@@ -37,6 +37,8 @@ struct Fence {
     /// when a waiter has blocked. Changed only while holding `waiters`.
     #[cfg(test)]
     blocked: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    deliveries: AtomicU64,
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -60,6 +62,8 @@ pub(crate) extern "system" fn create(
         changed: Condvar::new(),
         #[cfg(test)]
         blocked: std::sync::atomic::AtomicUsize::new(0),
+        #[cfg(test)]
+        deliveries: AtomicU64::new(0),
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
@@ -175,6 +179,11 @@ extern "system" fn completed(this: This) -> u64 {
 pub(crate) fn value(this: This) -> u64 {
     fence(this).value.load(Ordering::Acquire)
 }
+#[cfg(test)]
+pub(crate) fn deliveries(this: This) -> u64 {
+    fence(this).deliveries.load(Ordering::Relaxed)
+}
+
 impl Fence {
     /// Blocks until `self.value` reaches at least `value` (`SetEventOnCompletion`
     /// with a null event handle). Invokes `settle` once without holding
@@ -225,6 +234,8 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
 pub(crate) fn set(this: This, value: u64) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(test)]
+    fence.deliveries.fetch_add(1, Ordering::Relaxed);
     fence.value.store(value, Ordering::Release);
     wake_address((&raw const fence.value).cast());
     crate::framewaits::reached(this as usize, value);
@@ -243,7 +254,7 @@ pub(crate) fn set(this: This, value: u64) {
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     set(this, value);
     // A queue may have waited for it: what it held runs now.
-    crate::queue::release_held(false, crate::queue::Releaser::Fence);
+    crate::queue::release_held(crate::queue::Releaser::Fence);
     S_OK
 }
 

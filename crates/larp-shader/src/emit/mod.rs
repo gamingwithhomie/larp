@@ -195,13 +195,16 @@ fn on_wine() -> bool {
     })
 }
 
-/// A translator switch that is on by default on Windows and off under Wine (vkd3d-proton):
-/// `1` turns it on, `0` off, anything else (or unset) leaves the default.
+/// A translator switch that is on by default on an AMD card on Windows, where it was
+/// measured, and off on other vendors' cards and under Wine (vkd3d-proton): `1` turns it
+/// on, `0` off, anything else (or unset) leaves the default.
 fn windows_switch(name: &str) -> bool {
     match std::env::var(name).ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => !on_wine(),
+        // Read after the host is made (`set_host_amd`): the shader cache's key
+        // is the first to ask, and it is made behind the host's view limit.
+        _ => lower::host_is_amd() && !on_wine(),
     }
 }
 
@@ -212,8 +215,8 @@ fn windows_switch(name: &str) -> bool {
 /// loop made AMD's compiler keep the values of the whole program live through its loops
 /// (CS_Gather_Classified_19: 256 VGPRs and spills, 144 without). A lane stopped by the limit
 /// then goes on after the loop (a pixel lane is no longer discarded there). On by default on
-/// Windows (measured on an RX 7900 XT), off under Wine (never measured under vkd3d-proton);
-/// `0` / `1` say otherwise. Part of the translation: the shader cache keys on it
+/// an AMD card on Windows (measured on an RX 7900 XT), off on other vendors' cards and under
+/// Wine (never measured there); `0` / `1` say otherwise. Part of the translation: the shader cache keys on it
 /// ([`crate::SWITCHES`], and its value as this host takes it). Ported from cool_fox 6becc5fc2.
 pub fn loop_exit() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -224,8 +227,9 @@ pub fn loop_exit() -> bool {
 /// ([`bitcode::Module::skip_empty_edges`]), so that a loop whose exits all lead to one join
 /// has one exit block, as DXC's code has, not one empty block per exit, which the AMD
 /// compiler joined behind per-lane flags (CS 8cb27ccf 144 -> 72 VGPRs, 57724872 96 -> 45).
-/// Exact: no instruction moves. On by default on Windows (measured on an RX 7900 XT), off
-/// under Wine (never measured under vkd3d-proton); `0` / `1` say otherwise. Part of the
+/// Exact: no instruction moves. On by default on an AMD card on Windows (measured on an
+/// RX 7900 XT), off on other vendors' cards, whose compilers were never measured with it,
+/// and under Wine (never measured under vkd3d-proton); `0` / `1` say otherwise. Part of the
 /// translation: the shader cache keys on it ([`crate::SWITCHES`], and its value as this host
 /// takes it). Ported from cool_fox 1e316adbe.
 pub fn join_edges() -> bool {

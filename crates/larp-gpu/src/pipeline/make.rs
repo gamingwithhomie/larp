@@ -1701,15 +1701,16 @@ fn leave_out() -> &'static [String] {
 }
 
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
-    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_AMD_GLASS_PREPASS").ok().as_deref() {
-        Some("1") => Some(false),
-        Some("0") => Some(true),
-        _ => None,
-    });
-    let skip_on_amd = asked.unwrap_or_else(|| {
-        static IS_WINDOWS_AMD: OnceLock<bool> = OnceLock::new();
-        *IS_WINDOWS_AMD.get_or_init(|| !crate::host::on_wine() && crate::host::host().is_some_and(|h| h.is_amd()))
+    // Only ever on an AMD card: `1` keeps the shader, `0` leaves it out under
+    // Wine too, unset leaves it out on native Windows (where amdxc64 compiles).
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    let skip_on_amd = *SKIP.get_or_init(|| {
+        let amd = crate::host::host().is_some_and(|h| h.is_amd());
+        match std::env::var("LARP_AMD_GLASS_PREPASS").ok().as_deref().map(str::trim) {
+            Some("1") => false,
+            Some("0") => amd,
+            _ => amd && !crate::host::on_wine(),
+        }
     });
     skip_on_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }

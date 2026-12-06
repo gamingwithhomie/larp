@@ -242,7 +242,7 @@ fn main() -> Result<()> {
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
-                advisor::check();
+                advisor::check(&exe);
                 mods::load_all(host);
             }
             run::run(

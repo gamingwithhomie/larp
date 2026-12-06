@@ -444,6 +444,7 @@ fn ctl_label(row: ControlRow, english: &'static str) -> String {
         ControlRow::WheelInvert => "pretty.ctl.wheel_invert",
         ControlRow::VehicleAutoCenter => "pretty.ctl.vehicle_auto_center",
         ControlRow::ResetDefaults => "pretty.ctl.preset",
+        ControlRow::KeyboardDriving => return t("controls.keyboard_driving.label").to_owned(),
         ControlRow::Bind(_) => return english.to_owned(),
     };
     larp_core::i18n::lookup(&format!("{key}.label"))
@@ -459,6 +460,7 @@ fn ctl_about(row: ControlRow, english: &'static str) -> String {
         ControlRow::WheelInvert => "pretty.ctl.wheel_invert",
         ControlRow::VehicleAutoCenter => "pretty.ctl.vehicle_auto_center",
         ControlRow::ResetDefaults => "pretty.ctl.preset",
+        ControlRow::KeyboardDriving => return t("controls.about.keyboard_driving").to_owned(),
         ControlRow::Bind(_) => return english.to_owned(),
     };
     larp_core::i18n::lookup(&format!("{key}.about"))
@@ -543,6 +545,19 @@ fn info(s: &State, row: Row) -> Info {
                 menu::style_index(s),
                 Effect::Now,
             )
+        }
+        Row::Item(Item::KeyboardDriving) => {
+            let on = crate::modules::gameinput::mouse::keyboard_driving_wanted();
+            let mut i = Info::new(
+                t("controls.keyboard_driving.label"),
+                t("controls.about.keyboard_driving"),
+                vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
+                usize::from(on),
+                Effect::Now,
+            );
+            i.switch = Some(on);
+            i.pending = on != crate::vehicle::keyboard_driving();
+            i
         }
         Row::Item(Item::Console) => {
             let chosen = menu::series_s(s);
@@ -763,12 +778,11 @@ fn default_index(row: Row) -> Option<usize> {
             .position(|&v| (v - 1.0).abs() < 1e-3),
         Row::Ctl(ControlRow::InvertY | ControlRow::WheelInvert) => Some(0),
         Row::Ctl(ControlRow::VehicleAutoCenter) => Some(2),
+        Row::Ctl(ControlRow::KeyboardDriving) => Some(0),
         Row::Ctl(ControlRow::Bind(_) | ControlRow::ResetDefaults) => None,
     }
 }
 
-/// The row's value moved one along (`back`: one back), or to its default
-/// (`reset`), and saved. True if a value changed.
 /// Whether "I own the Ultimate Edition" is on (`None`: not offered, or set
 /// by the environment).
 fn ultimate_on(s: &State) -> Option<bool> {
@@ -791,6 +805,8 @@ fn activate_ultimate(s: &mut State) -> bool {
     true
 }
 
+/// The row's value moved one along (`back`: one back), or to its default
+/// (`reset`), and saved. True if a value changed.
 fn step(s: &mut State, row: Row, back: bool, reset: bool) -> bool {
     // "I own the Ultimate Edition" only turns on: once on, it stays.
     if let Row::Item(Item::Start(k)) = row

@@ -434,6 +434,10 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// `LARP_LOOP_EXIT` ([`super::loop_exit`]): latches (IR blocks that only jump back to a
+    /// counted header) whose one predecessor counted the iteration and folded the limit into
+    /// its own exit branch ([`Self::folded_latch`]), with the count they carry back.
+    latch_next: HashMap<usize, V>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -1973,6 +1977,31 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU is AMD (`VendorId == 0x1002`),
+/// enabling AMD-only workarounds (such as BVH builder atomic UAV fences)
+/// without affecting NVIDIA GPUs.
+pub fn set_host_amd(on: bool) {
+    HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether [`set_host_amd`] said the host GPU is AMD.
+pub(super) fn host_is_amd() -> bool {
+    HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
+/// memory fence (`dx.op.barrier(2)`): on by default on AMD GPUs (port of
+/// VIctory-Belobug-AMD `72e748ea` / Darner `builder_fences`), off by default
+/// on NVIDIA, and overrideable via `LARP_BVH_FENCES=0|1`.
+pub fn bvh_fences_enabled() -> bool {
+    match std::env::var("LARP_BVH_FENCES").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
 
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
@@ -2803,6 +2832,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            latch_next: HashMap::new(),
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
@@ -3339,12 +3369,18 @@ impl<'a> Lower<'a> {
     /// lane whose number differs in one bit, step by step; two host waves of 32 then exchange
     /// their halves' sums for the last addition. The high half of the result is lane 0's,
     /// which no `v_add_f16` writes.
-    /// That needs every lane of a full wave there to be read: refused where not every lane
-    /// runs, in a thread group that does not fill its waves, and for each half-wave on its
-    /// own (half a sum is no sum).
+    /// On a host wave of 64 lanes where not every lane runs, the lanes that are elsewhere
+    /// count as the console's do (it masks them to +0): a partner's partial sum is read from
+    /// the first lane there is of the partner's run of lanes, and is +0 without one. Two host
+    /// waves of 32 can only exchange where every lane runs: refused elsewhere, in a thread
+    /// group that does not fill its waves, and for each half-wave on its own (half a sum is
+    /// no sum).
     fn half_sum(&mut self, x: V) -> Result<V, Why> {
         const WHERE: Why = "a wave sum of 16-bit floats where not every lane runs";
-        let threads = self.s.threads.ok_or("a wave sum of 16-bit floats outside compute")?;
+        let threads = self
+            .s
+            .threads
+            .ok_or("a wave sum of 16-bit floats outside compute")?;
         if threads.iter().product::<u32>() % 64 != 0 {
             return Err("a wave sum of 16-bit floats in a wave that is not full");
         }
@@ -3362,24 +3398,63 @@ impl<'a> Lower<'a> {
         } else {
             all_lane_blocks(self.x.st).is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
         };
-        if !every {
-            if halves {
-                need(self.cur_ir);
-            }
+        if !every && halves {
+            need(self.cur_ir);
             return Err(WHERE);
         }
         let c = self.cur;
         let i32t = self.s.t.i32;
-        let lane = self.s.op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let lane = self
+            .s
+            .op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let (high, low, zero) = (
+            self.s.m.i32(0xFFFF_0000),
+            self.s.m.i32(0xFFFF),
+            self.s.m.i32(0),
+        );
+        // the lanes that are here, when not all are
+        let here = (!every).then(|| {
+            self.s.flags |= flags::WAVE_OPS;
+            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let yes = self.s.m.bool(true);
+            let r = self
+                .s
+                .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
+            (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1))
+        });
+        // `v` of the first lane here of the `n` (a power of two) lanes from `base`: +0 of none
+        let first_of = |l: &mut Self, v: V, base: V, n: u32| {
+            let Some((lo, hi)) = here else {
+                return l.read_lane(v, base);
+            };
+            let (k31, k32) = (l.s.m.i32(31), l.s.m.i32(32));
+            let lower = l.s.m.cmp(c, pred::IULT, base, k32);
+            let word = l.s.m.select(c, lower, lo, hi);
+            let shift = l.s.m.bin(c, Bin::And, base, k31);
+            let word = l.s.m.bin(c, Bin::LShr, word, shift);
+            let run = l.s.m.i32(u32::MAX >> (32 - n));
+            let word = l.s.m.bin(c, Bin::And, word, run);
+            let any = l.s.m.cmp(c, pred::NE, word, zero);
+            let nth =
+                l.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[word]);
+            let from = l.s.m.bin(c, Bin::Add, base, nth);
+            // (no lane there: this one, which is here; the read is not used)
+            let from = l.s.m.select(c, any, from, lane);
+            let got = l.read_lane(v, from);
+            l.s.m.select(c, any, got, zero)
+        };
         let mut sum = x;
         for step in 0..if halves { 5 } else { 6 } {
             let bit = self.s.m.i32(1 << step);
-            let partner = self.s.m.bin(c, Bin::Xor, lane, bit);
-            let theirs = self.read_lane(sum, partner);
+            let mut partner = self.s.m.bin(c, Bin::Xor, lane, bit);
+            if !every {
+                let run = self.s.m.i32(!((1 << step) - 1));
+                partner = self.s.m.bin(c, Bin::And, partner, run);
+            }
+            let theirs = first_of(self, sum, partner, 1 << step);
             sum = self.add_halves(sum, theirs);
         }
-        let (high, low, zero) = (self.s.m.i32(0xFFFF_0000), self.s.m.i32(0xFFFF), self.s.m.i32(0));
-        let first = self.read_lane(x, zero);
+        let first = first_of(self, x, zero, 1);
         let first = self.s.m.bin(c, Bin::And, first, high);
         let sum = self.s.m.bin(c, Bin::And, sum, low);
         let mine = self.s.m.bin(c, Bin::Or, first, sum);
@@ -7141,7 +7216,16 @@ impl<'a> Lower<'a> {
             self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
         }
         if let Some(live) = live {
-            let r = match &inst.fields {
+            // AMD BVH structure builder atomic ordering (VIctory-Belobug-AMD 72e748ea /
+        // Darner builder_fences): ensures leaf/node writes before an atomic are visible
+        // across threadgroups on AMD GPUs. Off by default on NVIDIA.
+        if (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
+            && crate::spill::is_spilled(self.x.native)
+            && bvh_fences_enabled()
+        {
+            self.memory_fence();
+        }
+        let r = match &inst.fields {
                 Fields::Image { .. } if name.starts_with("image_bvh") => {
                     self.spanned(inst, live, |l| l.bvh(inst, b, i)).map_err(|why| unsupported(offset, why))?;
                     return Ok(());
@@ -7162,6 +7246,15 @@ impl<'a> Lower<'a> {
         }
         if let Some(s) = super::sites::Synthetic::of(&inst.machine) {
             return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));
+        }
+        // AMD BVH structure builder atomic ordering (VIctory-Belobug-AMD 72e748ea /
+        // Darner builder_fences): ensures leaf/node writes before an atomic are visible
+        // across threadgroups on AMD GPUs. Off by default on NVIDIA.
+        if (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
+            && crate::spill::is_spilled(self.x.native)
+            && bvh_fences_enabled()
+        {
+            self.memory_fence();
         }
         let r = match &inst.fields {
             _ if self.made_of.evals.contains(&(b, i)) => self.make(inst, b, i),
@@ -7301,6 +7394,14 @@ impl<'a> Lower<'a> {
     fn lds_meeting(&mut self) {
         self.meets.push(self.cur_ir);
         let mode = self.s.m.i32(MEETING_MODE);
+        let void = self.s.t.void;
+        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// UAV device memory fence (`dx.op.barrier` mode `2`): makes prior buffer
+    /// writes visible across all thread groups before subsequent accesses.
+    fn memory_fence(&mut self) {
+        let mode = self.s.m.i32(2);
         let void = self.s.t.void;
         self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
@@ -14187,6 +14288,13 @@ impl<'a> Lower<'a> {
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
+            LaneExit::Jump(t) if self.latch_next.contains_key(&b) => {
+                // (`LARP_LOOP_EXIT`: counted and limited by the branch that led here)
+                let next = self.latch_next[&b];
+                let c = self.cur;
+                self.counters.get_mut(&t).expect("header").1.push((next, c));
+                Term::Br(self.block[t].expect("reachable"))
+            }
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
                 let abort = self.abort_block();
@@ -14287,7 +14395,28 @@ impl<'a> Lower<'a> {
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
                 // (No `xor` of a compare: a loop exit testing one hung the
                 // AMD driver.)
-                let cond = if back(self, taken) {
+                // (`LARP_LOOP_EXIT`: a latch of its own behind this branch is counted here,
+                // and the limit leaves through the branch's other side, the loop's exit)
+                let cond = if let Some(h) = self.folded_latch(b, taken, not_taken) {
+                    let (ok, next) = self.count_ahead(h, pred::IULT);
+                    if super::loop_report() {
+                        let over = self.over_limit(next);
+                        let no = self.s.m.bool(false);
+                        let stop = self.s.m.select(self.cur, cond, over, no);
+                        self.report_limit(h, stop);
+                    }
+                    self.latch_next.insert(taken, next);
+                    self.s.m.bin(self.cur, Bin::And, cond, ok)
+                } else if let Some(h) = self.folded_latch(b, not_taken, taken) {
+                    let (stop, next) = self.count_ahead(h, pred::IUGE);
+                    if super::loop_report() {
+                        let no = self.s.m.bool(false);
+                        let stopped = self.s.m.select(self.cur, cond, no, stop);
+                        self.report_limit(h, stopped);
+                    }
+                    self.latch_next.insert(not_taken, next);
+                    self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                } else if back(self, taken) {
                     let ok = self.count_iteration(taken, pred::IULT);
                     self.s.m.bin(self.cur, Bin::And, cond, ok)
                 } else if back(self, not_taken) {
@@ -14345,10 +14474,85 @@ impl<'a> Lower<'a> {
     /// critical-edge block): the count goes up; the result compares it with
     /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
     fn count_iteration(&mut self, to: usize, p: u8) -> V {
+        let (over, next) = self.count_ahead(to, p);
+        if super::loop_report() {
+            let stop = if p == pred::IUGE { over } else { self.over_limit(next) };
+            self.report_limit(to, stop);
+        }
+        self.counters
+            .get_mut(&to)
+            .expect("header")
+            .1
+            .push((next, self.cur));
+        over
+    }
+
+    /// `LARP_LOOP_EXIT` ([`super::loop_exit`]): the loop header `latch` jumps back to, when IR
+    /// block `latch` is a latch whose only predecessor is `from` (branching to it or to
+    /// `other`) and `other` lies outside the loop. `from` then counts the iteration and leaves
+    /// through `other` at the limit, as a branch straight back to a header does: the loop keeps
+    /// its one exit, where the latch's own count would add a second one, a return from the
+    /// program ([`Self::abort_block`]). That second exit (a return inside each loop) is what
+    /// made AMD's compiler keep the values of the whole program live through its loops
+    /// (CS_Gather_Classified_19 256 VGPRs and spills -> 144). Ported from cool_fox 6becc5fc2.
+    fn folded_latch(&self, from: usize, latch: usize, other: usize) -> Option<usize> {
+        // (Not where the other side is itself a back edge, "continue" of an outer loop: that
+        // edge must keep its own count, `count_iteration`, which the fold would skip.)
+        if !super::loop_exit() || latch == from || self.rpo[other] <= self.rpo[from] {
+            return None;
+        }
+        let LaneExit::Jump(h) = self.x.st.exits[latch] else { return None };
+        if !self.counters.contains_key(&h) || self.rpo[h] > self.rpo[latch] || h == latch {
+            return None;
+        }
+        let preds = |n: usize| self.x.p.blocks[n].preds.iter().copied().filter(|&q| self.block[q].is_some());
+        if preds(latch).any(|q| q != from) {
+            return None;
+        }
+        // the natural loop of the back edge latch -> h
+        let mut inside: HashSet<usize> = [h, latch].into_iter().collect();
+        let mut work = vec![latch];
+        // (`h` starts inside, so the walk never goes past it)
+        while let Some(n) = work.pop() {
+            for q in preds(n) {
+                if inside.insert(q) {
+                    work.push(q);
+                }
+            }
+        }
+        (!inside.contains(&other)).then_some(h)
+    }
+
+    /// The loop report ([`super::loop_report`]): the lanes where `stop` holds (stopped by the
+    /// limit of loop `to`) say which program and loop, in a block only they run. The code
+    /// after it goes on in the block after that block (`self.cur`).
+    fn report_limit(&mut self, to: usize, stop: V) {
+        let at = self.begin_guarded(Some(stop));
+        let offset = self.x.p.blocks[to].offset as u32;
+        self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
+        self.end_guarded(at, &[]);
+    }
+
+    /// Whether count `next` is at or above the iteration limit, in the current block.
+    fn over_limit(&mut self, next: V) -> V {
+        let limit = self.iteration_limit();
+        self.s.m.cmp(self.cur, pred::IUGE, next, limit)
+    }
+
+    /// The count of loop `to`'s next iteration and its comparison with the limit by `p`, made
+    /// in the current block; the caller hands the count to the header's phi.
+    fn count_ahead(&mut self, to: usize, p: u8) -> (V, V) {
         let c = self.cur;
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
         let next = self.s.m.bin(c, Bin::Add, phi, one);
+        let limit = self.iteration_limit();
+        let over = self.s.m.cmp(c, p, next, limit);
+        (over, next)
+    }
+
+    /// The iteration limit of this program's loops, as a constant.
+    fn iteration_limit(&mut self) -> V {
         // Per stage unless the switch names one: a loop that never meets its
         // exit (a count read from a buffer the host has not got yet, say)
         // runs to the limit in every lane. A million iterations a pixel
@@ -14366,24 +14570,7 @@ impl<'a> Lower<'a> {
             LOOP_LIMIT => 1 << 12,
             named => named,
         };
-        let limit = self.s.m.i32(limit);
-        let over = self.s.m.cmp(c, p, next, limit);
-        if super::loop_report() {
-            // The loop report: the lanes the limit stops here say which
-            // program and loop, in a block only they run. The back edge
-            // then leaves from the block after it (`self.cur`).
-            let stop = if p == pred::IUGE { over } else { self.s.m.cmp(c, pred::IUGE, next, limit) };
-            let at = self.begin_guarded(Some(stop));
-            let offset = self.x.p.blocks[to].offset as u32;
-            self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
-            self.end_guarded(at, &[]);
-        }
-        self.counters
-            .get_mut(&to)
-            .expect("header")
-            .1
-            .push((next, self.cur));
-        over
+        self.s.m.i32(limit)
     }
 
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
@@ -14426,7 +14613,9 @@ impl<'a> Lower<'a> {
     /// a lane can take on its way there: each step back adds the branch a lane took on that
     /// edge, and a contradiction (a lane that skipped an arm is not one that ran it) leaves
     /// the edge dead. A back edge forgets the branches (the loop redefines their
-    /// conditions); so does a loop's exit, taken at the iteration limit too. A branch the
+    /// conditions); so does a loop's exit, taken at the iteration limit too (also a forward
+    /// branch into a latch of its own that `LARP_LOOP_EXIT` counts, [`Self::folded_latch`]:
+    /// its other side, the loop's exit, takes the lanes the limit stops). A branch the
     /// whole wave takes together (`wide`), and the way out a wave with no lane left takes
     /// behind a branch a stripped form left out ([`Self::exit`]), say nothing of the lane's
     /// own condition. Fewer conditions are weaker, so keeping only the last few stays sound.
@@ -14478,6 +14667,10 @@ impl<'a> Lower<'a> {
                     && self.rpo[not_taken] > self.rpo[q]
                     && !st.wide.contains(&q)
                     && !way
+                    // (`LARP_LOOP_EXIT`: a branch that counts its loop's latch also leaves
+                    // the loop at the limit, whatever its condition says)
+                    && !self.latch_next.contains_key(&taken)
+                    && !self.latch_next.contains_key(&not_taken)
                 {
                     k.clone_from(&known);
                     k.push((when, taken == b));

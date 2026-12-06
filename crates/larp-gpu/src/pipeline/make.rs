@@ -28,7 +28,9 @@
 //! own: it creates each of its few thousand before its world. They are the
 //! slowest to make again from a blob, a thread that dispatches with one not
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
-//! passes and frames read ([`Pending::lasting`]).
+//! passes and frames read ([`Pending::lasting`]). With `LARP_DEFER_CACHED_COMPUTE=1`
+//! and a supported title watchdog, an existing cached compute pipeline is
+//! loaded on first dispatch. Newly compiled compute pipelines stay resident.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -152,13 +154,19 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
+        // Only defer a cached compute pipeline when dispatch is guaranteed to wait.
+        // The heartbeat may not yet be installed when the first warm-up workers start.
+        static DEFER_COMPUTE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var("LARP_DEFER_CACHED_COMPUTE").as_deref() == Ok("1")
+        });
         // In resident mode an existing blob must still become a live D3D12
         // object during warmup, including for a quad-mask variant. Graphics
         // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
         // are also kept resident unless opted out or Windows commit headroom is low.
         let compute = self.computes();
+        let defer_compute = compute && *DEFER_COMPUTE && HEARTBEAT.load(Ordering::Relaxed) != 0 && waits_for_all();
         let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
-        let keep_resident = compute || keep_graphics_pipelines() || keep_drawn;
+        let keep_resident = (compute && !defer_compute) || keep_graphics_pipelines() || keep_drawn;
         let warming = self.needs_blob_only(keep_resident);
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
@@ -1460,7 +1468,11 @@ fn next() -> Arc<Pending> {
 fn worker_count() -> (usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
-    let default = default_workers_for(logical, ram_gib);
+    let default = if crate::host::is_uma_if_ready() {
+        default_workers_for(logical, ram_gib).min((logical / 4).clamp(2, 4))
+    } else {
+        default_workers_for(logical, ram_gib)
+    };
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
@@ -1689,13 +1701,18 @@ fn leave_out() -> &'static [String] {
 }
 
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
-    static KEEP: OnceLock<bool> = OnceLock::new();
-    if *KEEP.get_or_init(|| std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
-        return false;
-    }
-    static IS_AMD: OnceLock<bool> = OnceLock::new();
-    let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
-    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+    // Only ever on an AMD card: `1` keeps the shader, `0` leaves it out under
+    // Wine too, unset leaves it out on native Windows (where amdxc64 compiles).
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    let skip_on_amd = *SKIP.get_or_init(|| {
+        let amd = crate::host::host().is_some_and(|h| h.is_amd());
+        match std::env::var("LARP_AMD_GLASS_PREPASS").ok().as_deref().map(str::trim) {
+            Some("1") => false,
+            Some("0") => amd,
+            _ => amd && !crate::host::on_wine(),
+        }
+    });
+    skip_on_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {

@@ -14641,6 +14641,8 @@ fn pump() {
             DispatchMessageW(&message);
         }
     }
+    // Display requests are per-thread; clear if the fallback window thread exits.
+    crate::display_awake::clear_for_thread();
 }
 
 #[cfg(test)]

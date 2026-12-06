@@ -963,6 +963,7 @@ mod created;
 pub(crate) mod host;
 mod known;
 mod make;
+mod pack;
 mod manifest;
 pub(crate) mod samplers;
 

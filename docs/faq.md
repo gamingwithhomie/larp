@@ -55,8 +55,8 @@ Two possibilities:
   4. On 16 GB RAM PCs, make sure your Windows **Pagefile (Virtual Memory)** is enabled on an SSD (System Managed or 16–32 GB).
 - **Stutters / frame drops in new areas:**
   - Update to **v1.1.8+**, which fixes the progressive host RAM leak (`#795`/`#826`), removes the blocking 5-second GPU settle hitch (`#464`), and decouples XMA audio decoding from mixer stalls (`#515` + `LARP_AUDIO_LOCK=1`).
-  - Ensure the game and `Larp\cache` are on an **NVMe SSD** (you can move `cache\pipelines` to another SSD with `LARP_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `settings.ini`), and optionally run `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` to stop Windows Defender from scanning 75,000 `.blob` writes.
-  - Since **v1.1.7 (#376)**, native Windows caches are automatically scoped by GPU and driver version (`blobs-windows-v1-...`), so you no longer need to manually wipe `cache\` after updating GPU drivers (though you can delete old legacy `cache\pipelines\blobs\` folders afterwards to reclaim ~6 GB).
+  - Ensure the game and its active cache directory (shown by `larp.exe config`) are on an **NVMe SSD**. By default on Windows, the cache is a sibling of the configured game folder on the same volume; you can move only the pipeline cache to another SSD with `LARP_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `settings.ini`. Optionally run `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` after one successful launch to stop Windows Defender from scanning 75,000 `.blob` writes.
+  - Since **v1.1.7 (#376)**, native Windows caches are automatically scoped by GPU and driver version (`blobs-windows-v1-...`), so you no longer need to manually wipe the active cache after updating GPU drivers (though you can delete old legacy `cache\pipelines\blobs\` folders afterwards to reclaim ~6 GB).
 
 ---
 

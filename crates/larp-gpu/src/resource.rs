@@ -651,9 +651,44 @@ fn cast_list(srgb: u32) -> &'static [u32] {
     }
 }
 
-/// The driver refused a castable copy ([`host_texture`]): later textures
-/// are made typeless without asking again.
+/// The driver refused a castable copy's description ([`host_texture`],
+/// [`refuses_castable`]): later textures are made typeless without asking
+/// again.
 static CASTABLE_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a failed castable creation says the driver does not take the
+/// description (`E_INVALIDARG`), which turns the path off for the run. Any
+/// other failure (`E_OUTOFMEMORY` under memory pressure, a lost device)
+/// falls back for that texture alone.
+fn refuses_castable(error: Option<&windows::core::Error>) -> bool {
+    error.is_some_and(|e| e.code() == windows::Win32::Foundation::E_INVALIDARG)
+}
+
+/// The formats the host copy of the title texture `desc` is made castable
+/// between ([`castable_formats_for`]: its linear twin, then its sRGB
+/// format), or `None` for the typeless copy as before. Only for a committed
+/// title texture (`at == 0`, `titled`) with unordered access on the host
+/// whose format, as `host_desc` maps it before its typeless fallback, is
+/// sRGB; and only when the driver has not refused one (`refused`) and the
+/// run asked for it on a card that takes it (`allowed`, asked last).
+fn castable_choice(
+    desc: &ResourceDesc,
+    at: usize,
+    titled: bool,
+    refused: bool,
+    allowed: impl FnOnce() -> bool,
+) -> Option<[u32; 2]> {
+    const TARGET: u32 = 1;
+    const UNORDERED: u32 = 4;
+    if host_desc(desc).flags & UNORDERED == 0 || at != 0 || !titled || refused {
+        return None;
+    }
+    let mut probe = pc_format(desc.format);
+    if desc.flags & (TARGET | UNORDERED) != 0 {
+        probe = target_format(probe);
+    }
+    castable_formats_for(probe).filter(|_| allowed())
+}
 
 /// The linear twin and the sRGB format itself, for a typed copy that stays
 /// compressed: `Some([linear, srgb])` for 29/91/93, `None` otherwise.
@@ -1626,9 +1661,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
             _ => 0,
         };
-        let Some((texture, casts, made_layout)) =
-            host_texture(&r.desc, layout, clear, Some(&r.host.casts), at)
-        else {
+        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -1656,7 +1689,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 "depth textures: one with unordered access made"
             );
         }
-        let mut host = HostTexture::new(texture, made_layout);
+        let mut host = HostTexture::new(texture, layout);
         host.filled = fills(&r.desc);
         if !casts.is_empty() {
             use crate::formatviews::{N, add};
@@ -2266,11 +2299,7 @@ fn host_texture(
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
-) -> Option<(
-    windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-    Box<[u32]>,
-    u32,
-)> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
     if desc.dimension == BUFFER {
@@ -2286,29 +2315,18 @@ fn host_texture(
     }
     // The castable path (RedHex `castable_formats_for`, commit 36f4d3b9):
     // an sRGB texture with unordered access is made typed in its linear
-    // twin with the sRGB format in the cast list. The probe repeats
-    // `host_desc`'s format mapping before its typeless fallback, so it
-    // still names 29/91/93 where `d` already names the typeless family.
-    // Title textures made committed only (`at == 0`, `title`): alias-pool
-    // members and textures placed in a heap of the layer's (`texheap`,
-    // which takes no cast list) stay legacy, and so does every texture once
-    // the driver refused one ([`CASTABLE_REFUSED`]).
-    let probe = {
-        let mut f = pc_format(desc.format);
-        if desc.flags & (TARGET | UNORDERED) != 0 {
-            f = target_format(f);
-        }
-        f
-    };
-    let castable = (d.flags & UNORDERED != 0)
-        .then(|| castable_formats_for(probe))
-        .flatten()
-        .filter(|_| {
-            at == 0
-                && title.is_some()
-                && !CASTABLE_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
-                && castable_supported()
-        });
+    // twin with the sRGB format in the cast list ([`castable_choice`]).
+    // Title textures made committed only: alias-pool members and textures
+    // placed in a heap of the layer's (`texheap`, which takes no cast list)
+    // stay legacy, and so does every texture once the driver refused one
+    // ([`CASTABLE_REFUSED`]).
+    let castable = castable_choice(
+        desc,
+        at,
+        title.is_some(),
+        CASTABLE_REFUSED.load(std::sync::atomic::Ordering::Relaxed),
+        castable_supported,
+    );
     // The legacy typeless copy, for the fallback when the driver refuses
     // the cast list.
     let legacy = d;
@@ -2363,7 +2381,7 @@ fn host_texture(
         let texture = crate::texheap::texture(host, (&raw const d).cast(), legacy)?;
         name(&texture, false, &d);
         crate::host::note_texture(what, &texture);
-        return Some((texture, Box::default(), state));
+        return Some((texture, Box::default()));
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
@@ -2402,7 +2420,6 @@ fn host_texture(
     // COMMON would be named in a layout it is not in by the first one, and
     // used as a target or for unordered access in COMMON by a title that
     // created it in that layout. (RedHex 36f4d3b9 made it in COMMON.)
-    let commit_layout = state;
     let make = |casts: &[u32],
                 desc1: &D3D12_RESOURCE_DESC1,
                 clear_value: Option<&[u32; 5]>,
@@ -2454,7 +2471,7 @@ fn host_texture(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
                 desc1,
-                D3D12_BARRIER_LAYOUT(commit_layout as i32),
+                D3D12_BARRIER_LAYOUT(state as i32),
                 clear_value.map(|v| std::ptr::from_ref(v).cast()),
                 None::<&ID3D12ProtectedResourceSession>,
                 (!formats.is_empty()).then_some(formats.as_slice()),
@@ -2470,9 +2487,16 @@ fn host_texture(
         &d,
     );
     if castable.is_some() && !matches!(made, Ok(Some(_))) {
-        // Once refused, no later texture asks again (each would be made
-        // twice).
-        if !CASTABLE_REFUSED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        // Once the driver refuses the description, no later texture asks
+        // again (each would be made twice). Any other failure falls back for
+        // this texture alone ([`refuses_castable`]).
+        if !refuses_castable(made.as_ref().err()) {
+            tracing::debug!(
+                error = ?made.as_ref().err(),
+                desc = ?d,
+                "castable host texture not made (not refused): this one is made typeless"
+            );
+        } else if !CASTABLE_REFUSED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             tracing::warn!(
                 error = ?made.as_ref().err(),
                 desc = ?d,
@@ -2512,10 +2536,10 @@ fn host_texture(
             }
             name(&t, !casts.is_empty(), &d);
             crate::host::note_texture(what, &t);
-            Some((t, casts.into_boxed_slice(), commit_layout))
+            Some((t, casts.into_boxed_slice()))
         }
         made => {
-            tracing::warn!(error = ?made.err(), desc = ?d, layout = commit_layout, "no host texture");
+            tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
             None
         }
     }
@@ -3169,7 +3193,7 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _, _)| t)
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _)| t)
 }
 
 /// Textures the title placed in its own memory and views without a
@@ -3747,23 +3771,77 @@ mod castable_tests {
         assert!(cast_list(28).is_empty());
     }
 
-    #[test]
-    fn srgb_with_unordered_access_stays_typeless_without_the_switch() {
-        // `host_desc` keeps the legacy typeless fallback; `host_texture`
-        // overrides it to linear only behind `LARP_CASTABLE_FORMATS=1`.
-        let desc = ResourceDesc {
+    /// A 2D texture of `format` with `flags` (1 target, 2 depth, 4 unordered access).
+    fn texture(format: u32, flags: u32) -> ResourceDesc {
+        ResourceDesc {
             dimension: 3,
             alignment: 0,
             width: 8,
             height: 8,
             depth_or_array_size: 1,
             mip_levels: 1,
-            format: 29,
+            format,
             sample_count: 1,
             sample_quality: 0,
             layout: 0,
-            flags: 4,
+            flags,
+        }
+    }
+
+    /// [`castable_choice`] for a committed title texture nothing refused,
+    /// with the switch and the card answering `allowed`.
+    fn chosen(desc: &ResourceDesc, allowed: bool) -> Option<[u32; 2]> {
+        castable_choice(desc, 0, true, false, || allowed)
+    }
+
+    #[test]
+    fn srgb_with_unordered_access_is_castable_only_with_the_switch() {
+        for (srgb, linear) in [(29, 28), (91, 87), (93, 88)] {
+            for flags in [4, 4 | 1] {
+                let desc = texture(srgb, flags);
+                // On: typed in the linear twin, the sRGB format in the list.
+                assert_eq!(chosen(&desc, true), Some([linear, srgb]), "format {srgb} flags {flags}");
+                // Off (switch unset, or a card without the features): the
+                // typeless copy, as `host_desc` makes it.
+                assert_eq!(chosen(&desc, false), None, "format {srgb} flags {flags}");
+                assert_eq!(host_desc(&desc).format, family(srgb));
+            }
+        }
+    }
+
+    #[test]
+    fn other_textures_stay_as_before_and_the_switch_is_not_asked() {
+        let asked = std::cell::Cell::new(false);
+        let allowed = || {
+            asked.set(true);
+            true
         };
-        assert_eq!(host_desc(&desc).format, family(29));
+        let srgb_uav = texture(29, 4);
+        let cases: [(&str, ResourceDesc, usize, bool, bool); 7] = [
+            ("no unordered access", texture(29, 0), 0, true, false),
+            ("a target only", texture(29, 1), 0, true, false),
+            ("not sRGB", texture(28, 4), 0, true, false),
+            ("a depth texture (its unordered access is dropped)", texture(29, 2 | 4), 0, true, false),
+            ("an alias-pool member (at an address)", srgb_uav, 0x1000, true, false),
+            ("placed in a heap of the layer's (no title list)", srgb_uav, 0, false, false),
+            ("after the driver refused one", srgb_uav, 0, true, true),
+        ];
+        for (what, desc, at, titled, refused) in cases {
+            asked.set(false);
+            assert_eq!(castable_choice(&desc, at, titled, refused, allowed), None, "{what}");
+            assert!(!asked.get(), "{what}: the switch is asked only for a candidate");
+        }
+    }
+
+    #[test]
+    fn only_a_refused_description_turns_the_path_off() {
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+        use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
+        let error = |code| windows::core::Error::from(code);
+        assert!(refuses_castable(Some(&error(E_INVALIDARG))));
+        assert!(!refuses_castable(Some(&error(E_OUTOFMEMORY))));
+        assert!(!refuses_castable(Some(&error(DXGI_ERROR_DEVICE_REMOVED))));
+        // Made, but no texture given back: not a refusal of the description.
+        assert!(!refuses_castable(None));
     }
 }

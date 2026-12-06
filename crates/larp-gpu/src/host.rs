@@ -1718,6 +1718,24 @@ pub(crate) fn frame_thread() {
     }
 }
 
+/// What each of the layer's pipeline workers calls before each pipeline it
+/// makes (`larp-hle`'s placement with `LARP_WORKERS_APART`: binds it off
+/// the title's cores, or, `true`: while many wait, on all of them).
+static ON_WORKER_THREAD: OnceLock<fn(bool)> = OnceLock::new();
+
+/// Sets what each pipeline worker calls before each pipeline.
+pub fn on_worker_thread(start: fn(bool)) {
+    let _ = ON_WORKER_THREAD.set(start);
+}
+
+/// Called by each pipeline worker before each pipeline (`pipeline::make`);
+/// `wide`: many wait.
+pub(crate) fn worker_thread(wide: bool) {
+    if let Some(start) = ON_WORKER_THREAD.get() {
+        start(wide);
+    }
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
@@ -1980,10 +1998,22 @@ fn create() -> windows::core::Result<Host> {
             .and_then(|a| a.GetDesc1().ok())
             .is_some_and(|d| d.VendorId == 0x1002);
         larp_shader::emit::set_host_amd(is_amd);
+        // AMD RDNA 2 under Windows, by what its driver lacks: byte offset views
+        // (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported`, see `crate::byteviews`).
+        let rdna2 = is_amd && {
+            let mut options = [0i32; 4];
+            device
+                .CheckFeatureSupport(D3D12_FEATURE(65), options.as_mut_ptr().cast(), size_of_val(&options) as u32)
+                .is_err()
+                || options[1] == 0
+        };
+        larp_shader::emit::set_host_rdna2(rdna2);
         if is_amd {
             tracing::info!(
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
-                "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected)"
+                rdna2,
+                heap_first_lane = larp_shader::emit::heap_first_lane(),
+                "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected); heap indices read as one value for the wave (LARP_HEAP_FIRST_LANE); rdna2: no byte offset views"
             );
         }
         if let Some(programs) = larp_shader::emit::no_live_quads_key() {
@@ -13061,6 +13091,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
         if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
+            crate::dlssfg::shown_line(self.logged.elapsed().as_secs_f64());
             self.logged = std::time::Instant::now();
             self.intervals_line();
             crate::reflex::line();

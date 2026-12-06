@@ -2003,6 +2003,43 @@ pub fn bvh_fences_enabled() -> bool {
     }
 }
 
+static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU looks like AMD RDNA 2 under Windows: an AMD card
+/// whose driver reports no byte offset views (`D3D12_OPTIONS22`), which every RDNA 2 card that
+/// lost the device did and no RDNA 3 or 4 card does.
+pub fn set_host_rdna2(on: bool) {
+    HOST_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a heap index that is not marked non-uniform is read as one value for the wave
+/// (`WaveReadLaneFirst`) before its handle is made ([`super::shader::Shader::heap_handle`]):
+/// on by default on AMD hosts (RDNA 2 needs it; RX 7000/9000 cards lost the device the same
+/// way in a few programs, and one got past it with it on), else off;
+/// `LARP_HEAP_FIRST_LANE=0|1` overrides.
+///
+/// Why: AMD's Windows driver for RDNA 2 (amdxc64, GFX10.3) makes a wrong address from
+/// `createHandleFromHeap` with an index loaded per lane inside a pixel program's divergent
+/// code (the quad's live lanes, `quad_live`): the card faults inside the view heap's range
+/// although the index is clamped, a page fault outside every resource ("device hung" seconds
+/// into the world). Read as one value it is a scalar there. Found and measured on an
+/// RX 6750 XT by a tester (the pixel programs drawn with the indirect mesh draws that fault).
+/// An index without the non-uniform mark is the same in every lane by D3D12's rules, so this
+/// changes no result where the rules hold.
+pub fn heap_first_lane() -> bool {
+    match std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// Whether the program is being lowered with console lanes in pairs ([`with_lane_pairs`]),
+/// where a wave operation in a lane branch is not expected.
+pub(super) fn in_lane_pairs() -> bool {
+    LANE_PAIRS.get()
+}
+
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
@@ -2194,7 +2231,30 @@ pub fn host_uses_wave32() -> bool {
     if LANE_PAIRS.get() {
         return false;
     }
-    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+    FORCED_WAVE32.get() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+}
+
+thread_local! {
+    /// See [`with_forced_wave32`].
+    static FORCED_WAVE32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the host runs waves of 64 lanes as its widest, and so (AMD RDNA) waves of 32
+/// too: a program may then also be translated with the forms for 32 lanes
+/// ([`with_forced_wave32`]).
+pub(super) fn host_runs_wave64() -> bool {
+    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 64
+}
+
+/// Runs `f` (one program's translation) with the forms for a host of 32-lane waves, on a
+/// host whose widest waves are 64 lanes: for a program that does not translate for 64
+/// lanes. What it makes declares its wave size (`WaveSize(32)`, or 64 where it still needs
+/// them), which such a host takes either way.
+pub(super) fn with_forced_wave32<R>(f: impl FnOnce() -> R) -> R {
+    let was = FORCED_WAVE32.replace(true);
+    let r = f();
+    FORCED_WAVE32.set(was);
+    r
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {

@@ -3246,8 +3246,11 @@ fn create() -> windows::core::Result<Host> {
                     source = "env";
                 }
                 _ if !is_uma && on_wine() => {
-                    // vkd3d-proton exposes AMD/Intel APUs as discrete-like VRAM carveout + GTT;
-                    // identify integrated APUs via DXGI adapter memory sizes.
+                    // vkd3d-proton exposes AMD/Intel APUs as discrete-like VRAM carveout + GTT,
+                    // so D3D12 says "not UMA" for them. Their DXGI memory sizes look like an
+                    // APU's, but so do a 4 GiB discrete card's on a PC with enough memory: the
+                    // sizes alone do not overrule D3D12. They are said, with the switch that
+                    // turns the UMA paths on.
                     if let Some(desc) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
                         let vram = desc.DedicatedVideoMemory as u64;
                         let shared = desc.SharedSystemMemory as u64;
@@ -3256,8 +3259,12 @@ fn create() -> windows::core::Result<Host> {
                             && shared >= (4u64 << 30)
                             && shared >= vram.saturating_mul(2)
                         {
-                            is_uma = true;
-                            source = "wine-dxgi-apu";
+                            tracing::info!(
+                                vram_mb = vram >> 20,
+                                shared_mb = shared >> 20,
+                                "host device: the adapter's memory sizes are those of an APU or of a small discrete card, and D3D12 does not report UMA: taken as discrete (LARP_UMA=1 turns the UMA paths on for a handheld or an iGPU)"
+                            );
+                            source = "wine-dxgi-ambiguous";
                         }
                     }
                 }

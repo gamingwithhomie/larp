@@ -67,6 +67,14 @@ fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &
     }
 }
 
+fn is_log_file(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("log"))
+        || path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("play.err"))
+}
+
 fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
     let mut f = File::create(dest).with_context(|| format!("creating {}", dest.display()))?;
     let mut central = Vec::new();
@@ -145,7 +153,10 @@ fn controls_file(
     bin_dir: &Path,
     cwd: Option<&Path>,
 ) -> Option<PathBuf> {
-    let explicit = explicit.map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from);
+    let explicit = explicit
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from);
     explicit
         .into_iter()
         .chain([
@@ -162,7 +173,11 @@ fn controls_file(
 /// (`configured`, `larp_core::Config`'s: `LARP_DATA_DIR`, else the user's
 /// folder) as `data`, and without the variable (`env_set`) the folder beside
 /// larp as well, which the launchers point the variable at.
-fn data_dirs(configured: Option<PathBuf>, env_set: bool, root: &Path) -> Vec<(&'static str, PathBuf)> {
+fn data_dirs(
+    configured: Option<PathBuf>,
+    env_set: bool,
+    root: &Path,
+) -> Vec<(&'static str, PathBuf)> {
     let beside = root.join("data");
     match configured {
         Some(dir) if env_set || dir == beside => vec![("data", dir)],
@@ -184,7 +199,7 @@ pub fn run() -> Result<()> {
         if let Ok(rd) = fs::read_dir(&dir) {
             for ent in rd.flatten() {
                 let p = ent.path();
-                if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("log")) {
+                if p.is_file() && is_log_file(&p) {
                     if let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
                         add_file(format!("logs/{name}"), &p);
                     }
@@ -199,7 +214,12 @@ pub fn run() -> Result<()> {
         add_file("options.ini".to_owned(), &options);
     }
     let explicit = std::env::var("LARP_CONTROLS_INI").ok();
-    if let Some(controls) = controls_file(explicit.as_deref(), root, bin_dir, std::env::current_dir().ok().as_deref()) {
+    if let Some(controls) = controls_file(
+        explicit.as_deref(),
+        root,
+        bin_dir,
+        std::env::current_dir().ok().as_deref(),
+    ) {
         add_file("controls.ini".to_owned(), &controls);
     }
 
@@ -240,9 +260,30 @@ pub fn run() -> Result<()> {
     if entries.is_empty() {
         println!("No log files found yet.");
     }
-    let kb = fs::metadata(&zip_path).map_or(0, |m| m.len()).div_ceil(1024);
-    println!("Logs zipped ({kb} KB, Windows username stripped): {}", zip_path.display());
+    let kb = fs::metadata(&zip_path)
+        .map_or(0, |m| m.len())
+        .div_ceil(1024);
+    println!(
+        "Logs zipped ({kb} KB, Windows username stripped): {}",
+        zip_path.display()
+    );
     Ok(())
+}
+
+#[cfg(test)]
+mod log_file_tests {
+    use super::is_log_file;
+    use std::path::Path;
+
+    #[test]
+    fn includes_logs_and_play_error_case_insensitively() {
+        assert!(is_log_file(Path::new("play.log")));
+        assert!(is_log_file(Path::new("PLAY.LOG")));
+        assert!(is_log_file(Path::new("play.err")));
+        assert!(is_log_file(Path::new("PLAY.ERR")));
+        assert!(!is_log_file(Path::new("other.err")));
+        assert!(!is_log_file(Path::new("options.ini")));
+    }
 }
 
 #[cfg(test)]
@@ -329,21 +370,42 @@ mod place_tests {
         let cwd = root.join("cwd");
         std::fs::create_dir_all(&cwd).unwrap();
         std::fs::write(cwd.join("controls.ini"), "w").unwrap();
-        assert_eq!(controls_file(None, &root, &bin, Some(&cwd)), Some(cwd.join("controls.ini")));
+        assert_eq!(
+            controls_file(None, &root, &bin, Some(&cwd)),
+            Some(cwd.join("controls.ini"))
+        );
         std::fs::write(bin.join("controls.ini"), "a").unwrap();
-        assert_eq!(controls_file(None, &root, &bin, None), Some(bin.join("controls.ini")));
-        assert_eq!(controls_file(None, &root, &bin, Some(&cwd)), Some(bin.join("controls.ini")));
+        assert_eq!(
+            controls_file(None, &root, &bin, None),
+            Some(bin.join("controls.ini"))
+        );
+        assert_eq!(
+            controls_file(None, &root, &bin, Some(&cwd)),
+            Some(bin.join("controls.ini"))
+        );
         std::fs::write(title.join("controls.ini"), "b").unwrap();
-        assert_eq!(controls_file(None, &root, &bin, None), Some(title.join("controls.ini")));
+        assert_eq!(
+            controls_file(None, &root, &bin, None),
+            Some(title.join("controls.ini"))
+        );
         std::fs::write(root.join("controls.ini"), "c").unwrap();
-        assert_eq!(controls_file(None, &root, &bin, None), Some(root.join("controls.ini")));
+        assert_eq!(
+            controls_file(None, &root, &bin, None),
+            Some(root.join("controls.ini"))
+        );
         let elsewhere = root.join("mine.ini");
         std::fs::write(&elsewhere, "d").unwrap();
         let given = format!(" {} ", elsewhere.display());
-        assert_eq!(controls_file(Some(&given), &root, &bin, None), Some(elsewhere.clone()));
+        assert_eq!(
+            controls_file(Some(&given), &root, &bin, None),
+            Some(elsewhere.clone())
+        );
         // A path given that is not there: larp goes on to its own places.
         let missing = root.join("missing.ini").display().to_string();
-        assert_eq!(controls_file(Some(&missing), &root, &bin, None), Some(root.join("controls.ini")));
+        assert_eq!(
+            controls_file(Some(&missing), &root, &bin, None),
+            Some(root.join("controls.ini"))
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -356,12 +418,24 @@ mod place_tests {
         let user = PathBuf::from("U:/AppData/Local/larp/data");
         assert_eq!(
             data_dirs(Some(user.clone()), false, root),
-            vec![("data", user.clone()), ("data-beside-larp", root.join("data"))]
+            vec![
+                ("data", user.clone()),
+                ("data-beside-larp", root.join("data"))
+            ]
         );
         let set = PathBuf::from("D:/saves");
-        assert_eq!(data_dirs(Some(set.clone()), true, root), vec![("data", set)]);
+        assert_eq!(
+            data_dirs(Some(set.clone()), true, root),
+            vec![("data", set)]
+        );
         // The launchers point the variable beside larp: one folder, once.
-        assert_eq!(data_dirs(Some(root.join("data")), false, root), vec![("data", root.join("data"))]);
-        assert_eq!(data_dirs(None, false, root), vec![("data", root.join("data"))]);
+        assert_eq!(
+            data_dirs(Some(root.join("data")), false, root),
+            vec![("data", root.join("data"))]
+        );
+        assert_eq!(
+            data_dirs(None, false, root),
+            vec![("data", root.join("data"))]
+        );
     }
 }

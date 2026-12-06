@@ -36,7 +36,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |
 |---|---|---|---|
-| `LARP_RESOLUTION` | `<WxH>` | title default | Selects the output at startup. On retail build 1.0.2.1, `3440x1440` and `5120x1440` enable native ultrawide output. `LARP_NATIVE_OUTPUT` and `LARP_NATIVE_SIZE` take precedence, in that order. |
+| `LARP_RESOLUTION` | `<WxH>` | title default | Selects the output at startup. On retail build 1.0.2.1, any non-stock resolution — including `16:10` (`1920x1200`, `2560x1600`, `2880x1800`, `3840x2400`) and ultrawide (`2560x1080`, `3440x1440`, `3840x1600`, `5120x1440`, `5120x2160`, `7680x2160`) — enables native SDR output. `LARP_NATIVE_OUTPUT` and `LARP_NATIVE_SIZE` take precedence, in that order. |
 | `LARP_DISPLAY_MODE` | `windowed`, `borderless`, `fullscreen` | `windowed` | Automatically enters Borderless or Exclusive Fullscreen at startup. |
 | `LARP_DISPLAY_REFRESH` | `<Hz>` (`24..500`) | desktop | Target refresh rate when `LARP_DISPLAY_MODE=fullscreen`. |
 | `LARP_DARK_TITLE` | `auto`, `1`, `0` | `auto` | Applies Windows 10/11 dark title bar (`auto` follows system theme). |

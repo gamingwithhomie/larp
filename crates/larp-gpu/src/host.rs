@@ -1225,6 +1225,49 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    reclaim_over_budget(now, false);
+}
+
+/// Drains idle VRAM/RAM pools when DXGI card memory usage exceeds budget.
+/// Throttled to once every 5 s unless `force` is true (e.g. paging cliff).
+fn reclaim_over_budget(now: u64, force: bool) {
+    if !crate::cardmem::overbudget_reclaim_enabled() {
+        return;
+    }
+    let Some(f) = crate::cardmem::figures() else {
+        return;
+    };
+    if !crate::cardmem::is_over_budget(f) {
+        return;
+    }
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let last = LAST.load(Ordering::Relaxed);
+    if !force && now < last + 5_000 {
+        return;
+    }
+    if LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() && !force {
+        return;
+    }
+    if force {
+        LAST.store(now, Ordering::Relaxed);
+    }
+    let mips = crate::mips::drain_kept_now();
+    let (heaps_n, heaps_b) = crate::heaps::trim_empty();
+    let scratch = trim_spare_chunks();
+    let snap = crate::shadow::trim_snapshot_pool() as u64;
+    if mips + heaps_b + scratch + snap > 0 {
+        tracing::info!(
+            "card memory: over-budget reclaim freed {} MB (kept mips {} MB, empty heaps {} / {} MB, scratch {} MB, snapshots {} MB); used {} / budget {} MB",
+            (mips + heaps_b + scratch + snap) >> 20,
+            mips >> 20,
+            heaps_n,
+            heaps_b >> 20,
+            scratch >> 20,
+            snap >> 20,
+            f.used >> 20,
+            f.budget >> 20,
+        );
+    }
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -3863,10 +3906,30 @@ impl<T> Spare<T> {
         self.kept.push((thing, size));
         None
     }
+
+    /// Drains all kept entries and returns them alongside total drained bytes.
+    fn drain(&mut self) -> (Vec<(T, u64)>, u64) {
+        let bytes = std::mem::replace(&mut self.bytes, 0);
+        (std::mem::take(&mut self.kept), bytes)
+    }
 }
 
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+/// Drops all idle scratch chunks held in [`SPARE`] outside the lock.
+fn trim_spare_chunks() -> u64 {
+    let (drained, bytes) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).drain();
+    let count = drained.len() as u64;
+    if count > 0 {
+        ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+        ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+        ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+        ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+    }
+    drop(drained);
+    bytes
+}
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
@@ -14068,6 +14131,7 @@ struct Meter {
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
     plots: Plots,
+    cliff: crate::cardmem::CliffTracker,
 }
 
 impl Meter {
@@ -14084,6 +14148,7 @@ impl Meter {
             intervals: Vec::new(),
             caption: None,
             plots: Plots::new(),
+            cliff: crate::cardmem::CliffTracker::new(),
         }
     }
 
@@ -14246,6 +14311,18 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::line(frames);
         let busy = card_clock_line(frames, ms);
+        if crate::cardmem::overbudget_reclaim_enabled() {
+            let over_budget = crate::cardmem::figures().is_some_and(crate::cardmem::is_over_budget);
+            let now = now_ms();
+            if self.cliff.observe(now, over_budget, ms) {
+                tracing::warn!(
+                    frame_ms = format_args!("{ms:.1}"),
+                    "card memory: sustained over-budget slow frames detected; forcing pool reclaim and FG feature recreate"
+                );
+                reclaim_over_budget(now, true);
+                crate::dlssfg::request_recreate();
+            }
+        }
         self.headline.add(
             elapsed.as_secs_f64(),
             frames,
@@ -18472,5 +18549,16 @@ pub(crate) mod pix_test_support {
                 MockListPixOp::Close,
             ]
         );
+    }
+
+    #[test]
+    fn spare_drain_empties_kept_entries_and_returns_total_bytes() {
+        let mut spare = Spare::new();
+        assert!(spare.give(1u32, 4 << 20, 16 << 20).is_none());
+        assert!(spare.give(2u32, 256 << 10, 16 << 20).is_none());
+        let (drained, bytes) = spare.drain();
+        assert_eq!(drained, vec![(1u32, 4 << 20), (2u32, 256 << 10)]);
+        assert_eq!(bytes, (4 << 20) + (256 << 10));
+        assert_eq!(spare.drain(), (Vec::new(), 0));
     }
 }

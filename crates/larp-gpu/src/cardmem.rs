@@ -100,6 +100,63 @@ pub fn ask(budget: Option<u64>) {
     if let Some(b) = budget {
         tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);
     }
+    let on = overbudget_reclaim_enabled();
+    tracing::info!(on, "card memory: over-budget idle pool reclaim (LARP_OVERBUDGET_RECLAIM)");
+}
+
+fn parse_reclaim_switch(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_none_or(|v| {
+            v != "0"
+                && !v.eq_ignore_ascii_case("off")
+                && !v.eq_ignore_ascii_case("false")
+                && !v.eq_ignore_ascii_case("no")
+        })
+}
+
+/// Whether idle pool draining and WDDM paging-cliff recovery under DXGI
+/// over-budget VRAM pressure are enabled (`LARP_OVERBUDGET_RECLAIM`, default on).
+#[inline]
+pub(crate) fn overbudget_reclaim_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_reclaim_switch(std::env::var_os("LARP_OVERBUDGET_RECLAIM").as_deref()))
+}
+
+/// Whether the process's reported card memory usage exceeds its DXGI budget.
+#[inline]
+pub(crate) fn is_over_budget(f: Figures) -> bool {
+    f.budget > 0 && f.used > f.budget
+}
+
+/// Detects sustained WDDM oversubscription paging cliffs (`used > budget` and
+/// average frame time >= 100 ms for 3 consecutive 1 s samples) with a 60 s
+/// cooldown between recovery triggers.
+pub(crate) struct CliffTracker {
+    streak: u32,
+    last_trigger_ms: u64,
+}
+
+impl CliffTracker {
+    pub(crate) const fn new() -> Self {
+        Self { streak: 0, last_trigger_ms: 0 }
+    }
+
+    pub(crate) fn observe(&mut self, now_ms: u64, over_budget: bool, frame_ms: f64) -> bool {
+        if over_budget && frame_ms >= 100.0 {
+            self.streak += 1;
+        } else {
+            self.streak = 0;
+            return false;
+        }
+        if self.streak >= 3 && (self.last_trigger_ms == 0 || now_ms.saturating_sub(self.last_trigger_ms) >= 60_000) {
+            self.streak = 0;
+            self.last_trigger_ms = now_ms;
+            return true;
+        }
+        false
+    }
 }
 
 /// The card's memory as the layer goes by it, in bytes.
@@ -357,4 +414,55 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod overbudget_tests {
+    use std::ffi::OsStr;
+
+    use super::{CliffTracker, Figures, is_over_budget, parse_reclaim_switch};
+
+    #[test]
+    fn reclaim_switch_defaults_on_and_honors_disable_words() {
+        assert!(parse_reclaim_switch(None));
+        assert!(parse_reclaim_switch(Some(OsStr::new(""))));
+        assert!(parse_reclaim_switch(Some(OsStr::new("1"))));
+        assert!(parse_reclaim_switch(Some(OsStr::new("on"))));
+        for off in ["0", "off", "OFF", "false", "FALSE", "no", "NO", " 0 ", "off\r\n"] {
+            assert!(!parse_reclaim_switch(Some(OsStr::new(off))), "{off:?} should disable");
+        }
+    }
+
+    #[test]
+    fn is_over_budget_requires_positive_budget_and_strict_excess() {
+        assert!(!is_over_budget(Figures { budget: 0, system: 0, used: 100 }));
+        assert!(!is_over_budget(Figures { budget: 1000, system: 1000, used: 1000 }));
+        assert!(is_over_budget(Figures { budget: 1000, system: 1000, used: 1001 }));
+    }
+
+    #[test]
+    fn cliff_tracker_triggers_after_three_slow_overbudget_samples_and_cools_down() {
+        let mut tracker = CliffTracker::new();
+        assert!(!tracker.observe(1_000, true, 110.0));
+        assert!(!tracker.observe(2_000, true, 120.0));
+        // Recovery resets the streak.
+        assert!(!tracker.observe(3_000, false, 120.0));
+        assert!(!tracker.observe(4_000, true, 120.0));
+        assert!(!tracker.observe(5_000, true, 50.0));
+
+        // 3 consecutive slow over-budget samples trigger.
+        assert!(!tracker.observe(6_000, true, 100.0));
+        assert!(!tracker.observe(7_000, true, 115.0));
+        assert!(tracker.observe(8_000, true, 125.0));
+
+        // Suppressed during 60s cooldown even after 3 more slow samples.
+        assert!(!tracker.observe(9_000, true, 125.0));
+        assert!(!tracker.observe(10_000, true, 125.0));
+        assert!(!tracker.observe(11_000, true, 125.0));
+
+        // Fires again once 60s have elapsed since last trigger (8_000 + 60_000 = 68_000).
+        assert!(!tracker.observe(66_000, true, 125.0));
+        assert!(!tracker.observe(67_000, true, 125.0));
+        assert!(tracker.observe(68_000, true, 125.0));
+    }
 }

@@ -1634,6 +1634,7 @@ fn make_ngx(list: &ID3D12GraphicsCommandList, picture: (u32, u32, i32), render: 
     map.set_u32(c"DLSSG.InternalWidth", render[0]);
     map.set_u32(c"DLSSG.InternalHeight", render[1]);
     map.set_u32(c"DLSSG.DynamicResolution", 0);
+    map.set_i32(c"FreeMemOnReleaseFeature", 1);
     crate::mfg::try_unlock_loaded_providers();
     let mut handle = std::ptr::null_mut();
     // SAFETY: an open list of ours, a map of the core's and its out pointer.
@@ -1948,6 +1949,15 @@ fn forget_inputs() {
     *held(&COPIES) = None;
 }
 
+/// Requests recreating the active frame-generation feature on the next present
+/// so internal buffers paged out to system RAM during a WDDM cliff are freed
+/// and re-allocated in local VRAM.
+static RECREATE_FOR_VRAM: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn request_recreate() {
+    RECREATE_FOR_VRAM.store(true, Relaxed);
+}
+
 /// Takes up `wanted`, the generator and count asked for, at this present
 /// of the title's where they are not the ones in use (the module's comment
 /// says what each change does); the count in use after.
@@ -2125,6 +2135,17 @@ pub(crate) fn present(
         );
         return aside(p, failed);
     };
+    if RECREATE_FOR_VRAM.swap(false, Relaxed) && p.feature.is_some() {
+        p.wait();
+        p.land();
+        // SAFETY: our fence; only drop retired entries whose list has finished.
+        let finished = unsafe { p.fence.GetCompletedValue() };
+        p.retiring.retain(|(value, _)| *value > finished);
+        p.feature = None;
+        p.anew = true;
+        p.earlier = None;
+        tracing::info!("frame generation: recreating feature after over-budget VRAM reclaim");
+    }
     let reset = p.anew || inputs.reset || p.earlier.is_none();
     let earlier = p.earlier.unwrap_or(view);
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);

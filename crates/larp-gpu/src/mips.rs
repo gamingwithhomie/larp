@@ -1702,6 +1702,10 @@ impl Store {
         };
         self.limit = kept_limit(f.target(), kept_cap());
         self.trim_to_limit(frame);
+        if should_drain_kept_on_overbudget(crate::cardmem::overbudget_reclaim_enabled(), f) {
+            self.drain_all_kept(frame);
+            return;
+        }
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
@@ -1713,6 +1717,14 @@ impl Store {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
         }
+    }
+
+    fn drain_all_kept(&mut self, frame: u64) -> u64 {
+        let mut dropped = 0u64;
+        while let Some(bytes) = self.drop_oldest(frame) {
+            dropped += bytes;
+        }
+        dropped
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
@@ -1741,6 +1753,11 @@ impl Store {
 /// An explicit launch limit takes precedence over the target-based ceiling.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
     cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+}
+
+#[inline]
+fn should_drain_kept_on_overbudget(enabled: bool, f: crate::cardmem::Figures) -> bool {
+    enabled && crate::cardmem::is_over_budget(f)
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -1784,11 +1801,29 @@ mod kept_cap_tests {
         // Never overflows.
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
     }
+
+    #[test]
+    fn overbudget_kept_drain_triggers_only_when_enabled_and_over_budget() {
+        use super::{Store, should_drain_kept_on_overbudget};
+        use crate::cardmem::Figures;
+
+        assert!(should_drain_kept_on_overbudget(true, Figures { budget: 1000, system: 1000, used: 1001 }));
+        assert!(!should_drain_kept_on_overbudget(true, Figures { budget: 1000, system: 1000, used: 1000 }));
+        assert!(!should_drain_kept_on_overbudget(false, Figures { budget: 1000, system: 1000, used: 1001 }));
+        let mut empty = Store::default();
+        assert_eq!(empty.drain_all_kept(1), 0);
+        assert_eq!(empty.kept_bytes, 0);
+    }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
 /// handles' lock.
 pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
+}
+
+/// Drops all unused kept mip textures immediately (used under over-budget pressure).
+pub(crate) fn drain_kept_now() -> u64 {
+    with_mips(|m| m.store.drain_all_kept(crate::frame::current()))
 }
 
 /// The store's look at the card's memory once a submission

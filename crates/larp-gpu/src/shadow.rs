@@ -779,6 +779,17 @@ fn give_back(v: Vec<u8>) {
     drop(dropped);
 }
 
+/// Releases all cached snapshot buffers retained in [`POOL`] under memory pressure.
+pub(crate) fn trim_snapshot_pool() -> usize {
+    let drained = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *pool)
+    };
+    let bytes: usize = drained.iter().map(Vec::capacity).sum();
+    drop(drained);
+    bytes
+}
+
 const NOT_WATCHED: u8 = 2;
 
 // Fixed-size equality compiles to two SIMD comparisons on Windows x64.
@@ -5222,5 +5233,21 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+}
+
+#[cfg(test)]
+mod snapshot_pool_tests {
+    use super::{POOL, give_back, trim_snapshot_pool};
+
+    #[test]
+    fn trim_snapshot_pool_frees_retained_buffers() {
+        let buf = Vec::<u8>::with_capacity(64 * 1024);
+        let cap = buf.capacity();
+        give_back(buf);
+        let freed = trim_snapshot_pool();
+        assert!(freed >= cap);
+        assert!(POOL.lock().unwrap().is_empty());
+        assert_eq!(trim_snapshot_pool(), 0);
     }
 }

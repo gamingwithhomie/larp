@@ -312,6 +312,11 @@ pub fn run(
     // native kbm, before the last input and the title run.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::prompticons::install(image.base()) };
+    // The text elements that drew input icons lay out again when the device
+    // in use changes (`LARP_PROMPT_RELAYOUT`, on with `LARP_PROMPT_ICONS`;
+    // build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::promptrelayout::install(image.base()) };
     // The title's device in use follows the last device with real input
     // again, starting on the keyboard without a host pad (with
     // `LARP_NATIVE_KBM=1` unless `LARP_LAST_INPUT=0`; build 1.0.2.1 only),
@@ -353,6 +358,11 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // The input icons' draw for the prompt relayout, detoured there only when
+    // no module above did (`crate::keymapscreen` hands its draws over): after
+    // every module that may detour `0x2a52d80`, before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::promptrelayout::install_icon_draws(image.base()) };
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };

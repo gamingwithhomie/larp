@@ -15904,6 +15904,28 @@ mod int_image_load_tests {
             0xBF84_0001, // s_cbranch_scc0 +1: leave the outer loop
             0xBF82_FFF9, // s_branch -7: outer back edge to word 0
         ];
+        let mut code = Vec::new();
+        for word in body.into_iter().chain([S_ENDPGM]) {
+            code.extend_from_slice(&word.to_le_bytes());
+        }
+        let program = ir::build(&code, false, 8).expect("nested-loop IR");
+        let back_edges = program
+            .blocks
+            .iter()
+            .map(|block| {
+                let targets = match block.exit {
+                    ir::Exit::Jump(to) => vec![to],
+                    ir::Exit::Branch { taken, not_taken } => vec![taken, not_taken],
+                    ir::Exit::End | ir::Exit::Indirect => Vec::new(),
+                };
+                targets
+                    .into_iter()
+                    .filter(|&to| program.blocks[to].offset <= block.offset)
+                    .count()
+            })
+            .sum::<usize>();
+        assert_eq!(back_edges, 2, "expected two nested CFG back edges: {:#?}", program.blocks);
+
         let dxil = emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), &body);
         super::super::set_test_loop_budget(previous);
 

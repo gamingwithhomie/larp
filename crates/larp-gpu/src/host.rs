@@ -8467,6 +8467,8 @@ impl Host {
                 }
             }
         }
+        self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
+        self.behind_copies(crate::queues::GRAPHICS);
         // SAFETY: `list` is fresh from `small_list()`; all source/destination
         // textures are kept alive until `number` finishes via `keep_small` / `retire`.
         let sent = unsafe {
@@ -8486,6 +8488,10 @@ impl Host {
             return false;
         }
         keep_small(number, (lease, list), Vec::new());
+        for (old_host, new_tex, _) in pairs {
+            retire(old_host.texture.clone());
+            retire(new_tex.clone());
+        }
         self.card_sent(crate::queues::GRAPHICS);
         true
     }

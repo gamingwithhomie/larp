@@ -39,6 +39,8 @@ pub mod mapmouse;
 pub mod memcheck;
 pub mod settings;
 pub mod vehicle;
+#[cfg(any(test, feature = "diagnostics"))]
+pub mod rowprobe;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

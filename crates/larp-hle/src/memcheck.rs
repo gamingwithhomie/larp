@@ -47,6 +47,7 @@
 //!   not a write into memory the title freed and gave to something else,
 //!   nor into this process's own (Rust-owned) memory.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, OnceLock, RwLock};
 use std::time::Instant;
 
@@ -81,6 +82,13 @@ struct Region {
 }
 
 static REGIONS: RwLock<Vec<Region>> = RwLock::new(Vec::new());
+
+/// Counters since the last summary: queries, their µs, kept answers, copies
+/// that faulted.
+static QUERIES: AtomicU64 = AtomicU64::new(0);
+static QUERY_NS: AtomicU64 = AtomicU64::new(0);
+static HITS: AtomicU64 = AtomicU64::new(0);
+static FAULTS: AtomicU64 = AtomicU64::new(0);
 
 fn now_us() -> u64 {
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
@@ -148,8 +156,11 @@ fn keep(r: Region, now: u64, ttl: u64) {
 fn query(at: usize, now: u64, ttl: u64) -> Option<Region> {
     // SAFETY: plain data, filled by the call.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let began = Instant::now();
     // SAFETY: a query of our own process's address space into a value of ours.
     let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+    QUERIES.fetch_add(1, Ordering::Relaxed);
+    QUERY_NS.fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
     if got == 0 || info.State != MEM_COMMIT {
         return None;
     }
@@ -180,6 +191,7 @@ fn check(at: usize, len: usize, use_: Use) -> bool {
     if ttl > 0
         && let Some(r) = kept(at, end, use_, now, ttl)
     {
+        HITS.fetch_add(1, Ordering::Relaxed);
         return answers(&r, use_);
     }
     match query(at, now, ttl) {
@@ -250,6 +262,7 @@ fn read_bytes_if(watched: bool, at: usize, buf: &mut [u8]) -> bool {
     if watched_copy(buf.as_mut_ptr(), at as *const u8, buf.len()) {
         return true;
     }
+    FAULTS.fetch_add(1, Ordering::Relaxed);
     forget(at);
     forget(at + buf.len() - 1);
     false
@@ -464,6 +477,87 @@ fn watched_copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
         false
     }
 }
+
+// ---------------------------------------------------------------------------
+// The hooks' time.
+// ---------------------------------------------------------------------------
+
+/// The modules whose hooks are timed.
+#[derive(Clone, Copy, Debug)]
+pub enum Hook {
+    MouseLook = 0,
+    LastInput = 1,
+    MouseSens = 2,
+    PromptIcons = 3,
+    KeymapScreen = 4,
+}
+
+const HOOKS: usize = 5;
+const HOOK_NAMES: [&str; HOOKS] = ["mouselook", "lastinput", "mousesens", "prompticons", "keymapscreen"];
+static HOOK_NS: [AtomicU64; HOOKS] = [const { AtomicU64::new(0) }; HOOKS];
+static HOOK_CALLS: [AtomicU64; HOOKS] = [const { AtomicU64::new(0) }; HOOKS];
+const SUMMARY_EVERY_US: u64 = 5_000_000;
+static NEXT_SUMMARY_US: AtomicU64 = AtomicU64::new(0);
+
+/// Times our own work in a hook (not the title's function it calls): the
+/// time goes to `hook` when the value is dropped.
+pub struct Timed {
+    hook: Hook,
+    began: Instant,
+}
+
+pub fn timed(hook: Hook) -> Timed {
+    Timed { hook, began: Instant::now() }
+}
+
+impl Drop for Timed {
+    fn drop(&mut self) {
+        let i = self.hook as usize;
+        HOOK_NS[i].fetch_add(self.began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        HOOK_CALLS[i].fetch_add(1, Ordering::Relaxed);
+        summary_if_due();
+    }
+}
+
+/// One line each ~5 s: µs and calls of each module's hooks, the queries
+/// asked of the kernel and their µs, the kept answers, the copies that
+/// faulted.
+pub fn summary_if_due() {
+    let now = now_us();
+    let next = NEXT_SUMMARY_US.load(Ordering::Relaxed);
+    if next == 0 {
+        let _ = NEXT_SUMMARY_US.compare_exchange(0, now + SUMMARY_EVERY_US, Ordering::Relaxed, Ordering::Relaxed);
+        return;
+    }
+    if now < next
+        || NEXT_SUMMARY_US
+            .compare_exchange(next, now + SUMMARY_EVERY_US, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let mut hooks = String::new();
+    let mut total_ns = 0;
+    for i in 0..HOOKS {
+        let ns = HOOK_NS[i].swap(0, Ordering::Relaxed);
+        let calls = HOOK_CALLS[i].swap(0, Ordering::Relaxed);
+        total_ns += ns;
+        hooks.push_str(&format!(" {}_us={} {}_calls={}", HOOK_NAMES[i], ns / 1_000, HOOK_NAMES[i], calls));
+    }
+    let queries = QUERIES.swap(0, Ordering::Relaxed);
+    let query_ns = QUERY_NS.swap(0, Ordering::Relaxed);
+    let hits = HITS.swap(0, Ordering::Relaxed);
+    let faults = FAULTS.swap(0, Ordering::Relaxed);
+    let frame = larp_gpu::frame::current();
+    tracing::info!(
+        "perf: hooks the last ~5 s total_us={}{hooks} memcheck_queries={queries} memcheck_query_us={} memcheck_kept_answers={hits} memcheck_copy_faults={faults} ttl_ms={} frame={frame}",
+        total_ns / 1_000,
+        query_ns / 1_000,
+        TTL_MS,
+    );
+}
+
+#[cfg(test)]
 
 /// The copies are x86_64 only: elsewhere every copy is refused, so the tests
 /// that expect one to succeed run on x86_64.

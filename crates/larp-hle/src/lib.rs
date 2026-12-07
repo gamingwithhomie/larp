@@ -30,17 +30,36 @@ macro_rules! assert_layout {
 
 pub mod firstperson;
 mod host;
+pub mod lastinput;
+pub mod input_gates;
 pub mod mousehook;
+pub mod mouselook;
+pub mod mousesens;
 pub mod modules;
+pub mod inputnames;
 mod registry;
 pub mod rainrange;
+pub mod keymap;
+pub mod keymapscreen;
+pub mod keymaprow;
+pub mod namehash;
 pub mod runtime;
+pub mod input_state;
+pub mod nativekbm;
 pub mod mapmouse;
+pub mod menucursor;
 pub mod memcheck;
 pub mod settings;
+pub mod menumappings;
+pub mod inputrules;
 pub mod vehicle;
 #[cfg(any(test, feature = "diagnostics"))]
 pub mod rowprobe;
+pub mod playerstate;
+pub mod prompticons;
+pub mod promptroute;
+pub mod actionnames;
+pub mod contextprobe;
 
 pub use host::HostPolicy;
 pub use registry::{HleExport, HleModule, registry};

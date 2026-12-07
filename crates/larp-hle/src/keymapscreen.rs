@@ -106,6 +106,10 @@
 //!   arrives at `StateRestoreDefaultSettings`'s enter. If it cannot open, the
 //!   question goes on the row. [`capturing`] says when the page takes keys.
 //! - Every read of the title's memory goes through `crate::memcheck`.
+//! - `LARP_KEYMAP_ROW_STAGE=1..2` (`crate::keymaprow`): the page's rows become
+//!   the title's native row type (a copy of its `GeneralInfo` prefab, made at
+//!   run time), step by step; any step that fails brings the page back to
+//!   these rows.
 //! - The page (as the classic PC layout: its Controls list's `keyMapping` item, a
 //!   `kSettingDisplay_Button` whose `transition` `to_input_mappings` opens
 //!   `input_mappings_flow`): a native `Button` row ("Mouse e teclado")
@@ -1985,6 +1989,48 @@ fn compute_conflicts() -> usize {
     n
 }
 
+/// The two keys of a row for the right-hand text: `icons` = the title's
+/// icon tokens (`~INPUT_<icon>~`, for rich text), else the short names.
+fn keys_text_of(i: u32, icons: bool) -> String {
+    if i == RESTORE_ROW {
+        return String::new();
+    }
+    let keys = keys_of(i as usize);
+    // `icons`: the keys as the title's icon tokens (`~INPUT_<icon>~`), else
+    // their short names (keyboard layout's language).
+    let shown = |k: u32| if icons { key_token(k) } else { key_name(k) };
+    let waiting_here = matches!(*CAPTURE.lock().unwrap_or_else(|e| e.into_inner()), Capture::Waiting { row, .. } if row == i as usize);
+    let mut cells: [String; 2] = [0, 1].map(|s| keys[s].map_or_else(|| "—".to_owned(), shown));
+    match *CAPTURE.lock().unwrap_or_else(|e| e.into_inner()) {
+        Capture::Waiting { row, slot, .. } if row == i as usize && slot < 2 => cells[slot] = "...".to_owned(),
+        Capture::Conflict { row, slot, key, .. } if row == i as usize && slot < 2 => {
+            let other = action_label(&CONFLICT_WITH.lock().unwrap_or_else(|e| e.into_inner()));
+            return format!(
+                "{} {} {} — {}",
+                key_name(key),
+                say("used_by"),
+                other,
+                say("use_here_short")
+            );
+        }
+        Capture::Dialog { conflict: Some((row, slot, key)), .. } if row == i as usize && slot < 2 => {
+            cells[slot] = format!("{}?", key_name(key));
+        }
+        _ => {}
+    }
+    // The selected key of the focused row (the arrows, the mouse over it),
+    // in the screen's selection colour, as the reference's focused cell;
+    // the key that waits ("...") marked the same way.
+    if icons && (FOCUSED.load(Ordering::Acquire) == i64::from(i) || waiting_here) {
+        let sel = match *CAPTURE.lock().unwrap_or_else(|e| e.into_inner()) {
+            Capture::Waiting { row, slot, .. } if row == i as usize => slot.min(1),
+            _ => SELECTED_SLOT.load(Ordering::Acquire).min(1),
+        };
+        cells[sel] = selected(&cells[sel], COLOR_OFF);
+    }
+    format!("{}   ·   {}", cells[0], cells[1])
+}
+
 /// A key chosen by the mouse before its row had the focus (slot + 1; 0 = none).
 static PENDING_SLOT: AtomicUsize = AtomicUsize::new(0);
 
@@ -2069,6 +2115,11 @@ fn row_words(i: u32) -> String {
     let k = keys_of(i);
     let others = conflicts_of_row(&id);
     let red = !others.is_empty() && *CONFLICT_RED;
+    if crate::keymaprow::desc_value() {
+        // The native row (or the value row): the label is the action's
+        // name (red in a conflict); the keys are the row's own fields.
+        return if red { format!("{RED_ON}{label}{COLOR_OFF}") } else { label };
+    }
     // The action's name: red with a mark in a conflict (the other action is
     // named in the description).
     let name = if others.is_empty() {
@@ -2114,6 +2165,11 @@ fn row_words(i: u32) -> String {
 static RESTORE_WORDS: Mutex<Option<String>> = Mutex::new(None);
 
 fn desc_words(i: u32) -> String {
+    // `crate::keymaprow::desc_value`: the row's Description is shown on the
+    // right of the row (prefab `larp_keymap_valor`): the two keys, as icons.
+    if crate::keymaprow::desc_value() && i != RESTORE_ROW {
+        return keys_text_of(i, true);
+    }
     if i == RESTORE_ROW {
         return say("restore_desc");
     }
@@ -2162,6 +2218,11 @@ fn refresh_text(i: u32) {
     // SAFETY: existing entries only (no lookup).
     unsafe {
         set_text(row_key(i), &row_words(i), false);
+        // The keys on the right (`crate::keymaprow::desc_value`): the
+        // selected key's brackets follow the focus, the arrows and the mouse.
+        if crate::keymaprow::desc_value() {
+            set_text(desc_key(i), &desc_words(i), false);
+        }
     }
 }
 
@@ -2172,9 +2233,17 @@ fn refresh_row(i: u32) {
         set_text(row_key(i), &row_words(i), false);
         set_text(desc_key(i), &desc_words(i), false);
     }
-    if *REBUILD_ON_CHANGE {
+    // The native row's fields are published by its slot 9 when the list
+    // binds it again (`crate::keymaprow` step 3): a rebuild.
+    if *REBUILD_ON_CHANGE || crate::keymaprow::desc_value() {
         REBUILD.store(true, Ordering::Release);
     }
+}
+
+/// The page is to be built again at the next screen update (for
+/// `crate::keymaprow`: back to these rows after a failed step).
+pub(crate) fn request_rebuild() {
+    REBUILD.store(true, Ordering::Release);
 }
 
 fn refresh_all() {
@@ -2315,6 +2384,9 @@ unsafe fn build_rows(list: usize) -> (u32, u32, u32) {
                 "keymap screen: K4 the page's names: the title's own SETTINGS_CONTROLS_* texts looked up, and its names and help phrases for the other languages; ours from pagina_teclas.tsv in English and pt-BR"
             );
         }
+        // `crate::keymaprow` step 1 (already done at the page's opening; here
+        // for the separate tab).
+        crate::keymaprow::prepare();
         note_differences();
         let found = compute_conflicts();
         if say_once("conflicts first") || found > 0 {
@@ -2426,6 +2498,11 @@ unsafe fn build_rows(list: usize) -> (u32, u32, u32) {
                     }
                     stop = true;
                     break;
+                }
+                // The native row (`crate::keymaprow` steps 2-3): our type and
+                // the vtable copy; the restore row stays a plain GeneralInfo.
+                if i != RESTORE_ROW {
+                    crate::keymaprow::adopt_row(row);
                 }
                 made += 1;
             }
@@ -2756,6 +2833,11 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
         if (open && tab == CONTROLS_TAB && !PAGE_ACTIVE.load(Ordering::Acquire)) || (close && PAGE_ACTIVE.load(Ordering::Acquire)) {
             PAGE_ACTIVE.store(open, Ordering::Release);
             REBUILD.store(false, Ordering::Release);
+            if open {
+                // `crate::keymaprow` step 1 (our prefabs registered before the
+                // list asks for them) and its checks again.
+                crate::keymaprow::on_page_open();
+            }
             // SAFETY: the title's rebuild of the current tab (Controls), with its
             // provider, on the UI thread inside the screen's update; its list
             // build at `0x239d3de` takes our id while the page is open.
@@ -2850,15 +2932,22 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
         let mut b = 0u32;
         // SAFETY: the title's lookup of a list row by index, as `0x23acd20`.
         let found = std::mem::transmute::<usize, RowAtFn>(base + ROW_AT)(list, index, &mut row, &mut a, &mut b) != 0;
-        let focused = if found
+        let index_focused = if found
             && row != 0
-            && peek::<usize>(row) == Some(base + GENERAL_INFO_VTABLE)
+            && peek::<usize>(row).is_some_and(crate::keymaprow::is_row_vtable)
             && peek::<u32>(row + ROW_KIND) == Some(KIND_OURS)
         {
             peek::<u32>(row + ROW_VALUE).map_or(NONE, i64::from)
         } else {
             NONE
         };
+        // `crate::keymaprow`: its checks, and from step 5 the focused row and
+        // cell read from the focused widget (the list's index may count the
+        // rows' navs, L4).
+        let index_row = (index_focused >= 0 && index_focused != i64::from(RESTORE_ROW)).then_some(index_focused as u32);
+        let _ = index_row;
+        crate::keymaprow::frame();
+        let focused = index_focused;
         FOCUSED.store(focused, Ordering::Release);
         let before_focus = LAST_FOCUSED.swap(focused, Ordering::Relaxed);
         if before_focus != focused {
@@ -3364,14 +3453,14 @@ pub unsafe fn row_of(row: usize) -> Option<u32> {
     // read through `crate::memcheck`'s checked copies.
     unsafe {
         let base = base();
-        if base == 0 || peek::<usize>(row)? != base + GENERAL_INFO_VTABLE || peek::<u32>(row + ROW_KIND)? != KIND_OURS {
+        if base == 0 || !crate::keymaprow::is_row_vtable(peek::<usize>(row)?) || peek::<u32>(row + ROW_KIND)? != KIND_OURS {
             return None;
         }
         peek::<u32>(row + ROW_VALUE)
     }
 }
 
-/// When "press a key" began, or
+/// When "press a key" began (`crate::keymaprow` step 7: 30 s at most), or
 /// the question of a conflict on the row.
 static WAITING_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 /// Mouse buttons pressed this soon after "press a key" began are not taken.
@@ -3869,10 +3958,12 @@ fn page_inert() -> bool {
     let inert = TAB_SHOWN.load(Ordering::Acquire) && top != FRONTEND_MENU;
     let was = INERT_TOP.swap(if inert { top } else { 0 }, Ordering::AcqRel);
     if inert && was == 0 {
+        crate::keymaprow::inert_changed(true);
         RESTORED_WHILE_INERT.store(false, Ordering::Release);
         WARNING_ANSWER.store(0, Ordering::Release);
         tracing::info!(top = %crate::contextprobe::context_label(top), "keymap screen: K4 page inert: another screen is on top (its keys are its own)");
     } else if !inert && was != 0 {
+        crate::keymaprow::inert_changed(false);
         // The answer by the warning's own actions (a run: Enter = yes did
         // not reach the restore state's enter on the wide tab): yes and no
         // restore yet = every key back to its default here.
@@ -4208,6 +4299,12 @@ pub unsafe fn install(base: usize) {
         tracing::info!("keymap screen: K3 off: LARP_CONTROLS=pad (the cells keep the pad)");
     }
     K3_LIVE.store(on && *CELLS && mnk, Ordering::Release);
+    if on && (*TAB_ON || *OWN_TAB) {
+        // The native row of the page (`LARP_KEYMAP_ROW_STAGE`), its hooks
+        // after this module's.
+        // SAFETY: the caller's promise.
+        unsafe { crate::keymaprow::install(base) };
+    }
 }
 
 /// K3 rewrites (not only logs) the cells.

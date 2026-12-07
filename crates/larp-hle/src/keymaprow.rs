@@ -752,12 +752,23 @@ unsafe extern "C" fn lookup_hook(map: usize, default: u32, out: *mut u32, key: u
         // title's own first instruction writes.
         unsafe { out.write(ours) };
         LOOKUPS_OURS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: the dictionary the title's caller is looking up in.
+        #[cfg(feature = "diagnostics")]
+        unsafe {
+            crate::rowprobe::note_lookup(map, default, key, Some(ours))
+        };
         return;
     }
     let original = ORIGINAL_LOOKUP.load(Ordering::Acquire);
     // SAFETY: the detour stored the copy before the hook could be reached;
     // the title's own arguments.
     unsafe { std::mem::transmute::<usize, LookupFn>(original)(map, default, out, key) };
+    #[cfg(feature = "diagnostics")]
+    if crate::rowprobe::probing() {
+        // SAFETY: the out slot the title handed its own lookup and the
+        // dictionary it looked up in (its stack or heap), just written by it.
+        unsafe { crate::rowprobe::note_lookup(map, default, key, crate::memcheck::read::<u32>(out as usize)) };
+    }
 }
 
 /// # Safety

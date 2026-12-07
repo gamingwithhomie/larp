@@ -140,6 +140,30 @@ unsafe extern "C" fn lookup_hook(map: usize, default: u32, out: *mut u32, key: u
     let ret = unsafe { std::mem::transmute::<usize, LookupFn>(original)(map, default, out, key) };
     // SAFETY: the out slot the title handed its own lookup (its stack or heap).
     let value = unsafe { crate::memcheck::read::<u32>(out as usize) };
+    // SAFETY: the dictionary the title just looked up in.
+    unsafe { note_lookup(map, default, key, value) };
+    ret
+}
+
+/// The probe is on (`LARP_KEYMAP_ROW_PROBE=1`). Its only reader is the key
+/// page's native row, in `diagnostics` builds.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn probing() -> bool {
+    *ON
+}
+
+/// One lookup of `0x230eaa0` (key and the value it answered), logged when
+/// the probe is on: from [`lookup_hook`], or from `crate::keymaprow`'s own
+/// detour of the same function when that one took it.
+///
+/// # Safety
+/// `map` is the dictionary the title's `0x230eaa0` just looked up in (title
+/// memory no Rust value owns, alive for the call), as `crate::memcheck::read`
+/// requires.
+pub(crate) unsafe fn note_lookup(map: usize, default: u32, key: u32, value: Option<u32>) {
+    if !*ON {
+        return;
+    }
     let value_or = value.unwrap_or(default);
     let first = {
         let mut counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -148,7 +172,8 @@ unsafe extern "C" fn lookup_hook(map: usize, default: u32, out: *mut u32, key: u
         *n == 1
     };
     if first && LOOKUP_LINES.fetch_add(1, Ordering::Relaxed) < MOST_LINES {
-        // SAFETY: a field of the dictionary the title just looked up in (its heap).
+        // SAFETY: a field of the dictionary the title just looked up in (its
+        // heap), the caller's promise.
         let groups = unsafe { crate::memcheck::read::<u32>(map + 0x18) };
         tracing::info!(
             key = format_args!("{key:#010x}"),
@@ -162,7 +187,6 @@ unsafe extern "C" fn lookup_hook(map: usize, default: u32, out: *mut u32, key: u
         );
     }
     summary_if_due();
-    ret
 }
 
 /// In place of `0x18e4f70`: the title's registration, then the prefab logged.
@@ -225,6 +249,13 @@ pub unsafe fn install(base: usize) {
         ),
     ];
     for (what, rva, code, prologue, hook, original) in hooks {
+        if rva == LOOKUP && crate::keymaprow::owns_lookup() {
+            tracing::info!(
+                function = what,
+                "row probe: 0x230eaa0 is detoured by the keymap row (LARP_KEYMAP_ROW_STAGE): its lookups are logged from there"
+            );
+            continue;
+        }
         if !bytes_match(base, rva, code) {
             tracing::warn!(
                 at = format_args!("{:#x}", PREFERRED + rva),

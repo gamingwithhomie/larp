@@ -281,13 +281,14 @@ pub fn run(
     // The prompts on screen for the key table's routes by prompt (only when
     // the table has one, with `LARP_NATIVE_KEYMAP=1`; build 1.0.2.1 only),
     // before the title runs.
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::promptroute::install(image.base()) };
     // The prompt probe (`LARP_PROMPT_PROBE=1`, log only; `diagnostics`
-    // builds; build 1.0.2.1 only), before the title runs.
+    // builds; build 1.0.2.1 only) goes first: the routes below leave the
+    // prompt hooks to it only if it actually placed them.
     #[cfg(feature = "diagnostics")]
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::promptprobe::install(image.base()) };
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::promptroute::install(image.base()) };
     // The title's device in use follows the last device with real input
     // again, starting on the keyboard without a host pad (with
     // `LARP_NATIVE_KBM=1` unless `LARP_LAST_INPUT=0`; build 1.0.2.1 only),

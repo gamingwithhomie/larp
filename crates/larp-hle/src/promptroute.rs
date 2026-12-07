@@ -24,9 +24,10 @@
 //! routed by prompt then goes to that action while the title keeps
 //! rebuilding the prompt (`LARP_PROMPT_ROUTE_MS`, default 250 ms).
 //!
-//! With the prompt probe on (`diagnostics` builds, `LARP_PROMPT_PROBE=1`)
-//! these hooks are not placed: the probe detours the same functions and
-//! notes the routes' prompts itself.
+//! With the prompt probe placed (`diagnostics` builds, `LARP_PROMPT_PROBE=1`,
+//! installed first) these hooks are not placed: the probe detours the same
+//! functions and notes the routes' prompts itself. A probe that was asked
+//! for but not placed (other code, a hook refused) leaves them to us.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -195,7 +196,7 @@ pub unsafe fn install(base: usize) {
         return;
     }
     #[cfg(feature = "diagnostics")]
-    if crate::promptprobe::requested() {
+    if crate::promptprobe::holds_prompt_hooks() {
         tracing::info!("prompt routes: the prompt probe (LARP_PROMPT_PROBE=1) holds the prompt hooks and notes the routes' prompts");
         return;
     }

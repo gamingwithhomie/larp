@@ -178,12 +178,21 @@ thread_local! {
     static HUD: Cell<usize> = const { Cell::new(0) };
 }
 
-/// `LARP_PROMPT_PROBE=1`: the probe places its hooks (then
-/// `crate::promptroute` does not place its own on the same functions;
-/// [`action_token_hook`] notes the prompts of the key routes instead).
+/// `LARP_PROMPT_PROBE=1`: the probe is asked for (it may still not be
+/// placed: see [`holds_prompt_hooks`]).
 pub fn requested() -> bool {
     *PROBE_ON
 }
+
+/// The probe placed its detour of the prompt text (`0xbb75b0`), so
+/// `crate::promptroute` must not place its own on the same function
+/// ([`action_token_hook`] notes the prompts of the key routes instead). False
+/// when the probe was not asked for or was refused before that hook.
+pub fn holds_prompt_hooks() -> bool {
+    PROMPT_HOOKS_HELD.load(Ordering::Acquire)
+}
+
+static PROMPT_HOOKS_HELD: AtomicBool = AtomicBool::new(false);
 
 /// The probe is in (its tick work is wanted).
 pub fn active() -> bool {
@@ -639,7 +648,16 @@ fn bytes_match(base: usize, rva: usize, expected: &[u8]) -> bool {
 /// # Safety
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(base: usize) {
-    if !*PROBE_ON {
+    // SAFETY: the caller's promise.
+    unsafe { install_if(*PROBE_ON, base) }
+}
+
+/// [`install`] with the switch given (tests).
+///
+/// # Safety
+/// As [`install`].
+unsafe fn install_if(requested: bool, base: usize) {
+    if !requested {
         return;
     }
     let checks: [(&str, usize, &[u8]); 4] = [
@@ -707,8 +725,19 @@ pub unsafe fn install(base: usize) {
         // SAFETY: the caller's promise; whole instructions without branches
         // or RIP-relative operands, at the function's entry.
         if let Err(e) = unsafe { larp_loader::detour(base + rva, prologue, &[], hook, original) } {
-            tracing::warn!(function = what, error = %e, "prompt probe: hook not placed: no probe");
+            if holds_prompt_hooks() {
+                tracing::warn!(
+                    function = what,
+                    error = %e,
+                    "prompt probe: hook not placed after the prompt text's: no probe, and the routes by prompt stay off"
+                );
+            } else {
+                tracing::warn!(function = what, error = %e, "prompt probe: hook not placed: no probe");
+            }
             return;
+        }
+        if rva == PROMPT_TEXT {
+            PROMPT_HOOKS_HELD.store(true, Ordering::Release);
         }
     }
     ACTIVE.store(true, Ordering::Release);
@@ -718,4 +747,24 @@ pub unsafe fn install(base: usize) {
         first_lines = FIRST_LINES,
         "prompt probe: hooks placed (LARP_PROMPT_PROBE=1): each prompt's actions, contexts and icons are logged"
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A probe asked for but refused (here: not build 1.0.2.1's code) holds no
+    /// hook, so the routes by prompt still place theirs.
+    #[test]
+    fn a_rejected_probe_leaves_the_prompt_hooks_to_the_routes() {
+        // An image of zeros: its headers give size 0, so no code matches.
+        let image = vec![0u8; 0x1000];
+        // SAFETY: a buffer of ours read as an image; nothing is written.
+        unsafe { install_if(true, image.as_ptr() as usize) };
+        assert!(!holds_prompt_hooks());
+        assert!(!active());
+        // SAFETY: as above.
+        unsafe { install_if(false, image.as_ptr() as usize) };
+        assert!(!holds_prompt_hooks(), "not asked for: nothing held");
+    }
 }

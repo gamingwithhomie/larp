@@ -475,6 +475,21 @@
     "status.taken_next_start": "Применится при следующем запуске.",
     "status.texture_drop_inactive": "не действует: выбор уровня текстур игры не совпал в этом билде",
     "status.upscaler_missing": "{0} не найден: {1}.",
-    "status.waits_frame_reset": "Ожидает сброса кадра игрой."
+    "status.waits_frame_reset": "Ожидает сброса кадра игрой.",
+        "keymap_page.help": "Enter или щелчок: сменить клавишу · Влево/Вправо: выбрать клавишу 1 или 2 · Delete или правый щелчок: очистить",
+        "keymap_page.key.down": "Вниз",
+        "keymap_page.key.left": "Влево",
+        "keymap_page.key.left_click": "Левая кнопка",
+        "keymap_page.key.middle_click": "Средняя кнопка",
+        "keymap_page.key.mouse4": "Кнопка мыши 4",
+        "keymap_page.key.mouse5": "Кнопка мыши 5",
+        "keymap_page.key.r_ctrl": "Правый Ctrl",
+        "keymap_page.key.r_shift": "Правый Shift",
+        "keymap_page.key.right": "Вправо",
+        "keymap_page.key.right_click": "Правая кнопка",
+        "keymap_page.key.space": "Пробел",
+        "keymap_page.key.up": "Вверх",
+        "keymap_page.key.wheel_down": "Колесо вниз",
+        "keymap_page.key.wheel_up": "Колесо вверх"
   }
 }

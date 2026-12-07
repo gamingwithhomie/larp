@@ -57,6 +57,7 @@ pub mod vehicle;
 pub mod rowprobe;
 pub mod playerstate;
 pub mod prompticons;
+pub mod promptrelayout;
 pub mod promptroute;
 pub mod actionnames;
 pub mod contextprobe;

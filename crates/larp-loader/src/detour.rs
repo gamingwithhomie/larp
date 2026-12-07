@@ -86,6 +86,18 @@ pub unsafe fn detour(
     hook: usize,
     original: &AtomicUsize,
 ) -> Result<(), DetourError> {
+    // SAFETY: forwarded from `detour`'s safety contract.
+    unsafe { detour_in(&PAGES, target, displaced, rip_relative, hook, original) }
+}
+
+unsafe fn detour_in(
+    pages_pool: &Mutex<Vec<(usize, usize)>>,
+    target: usize,
+    displaced: &[u8],
+    rip_relative: &[usize],
+    hook: usize,
+    original: &AtomicUsize,
+) -> Result<(), DetourError> {
     let len = displaced.len();
     if !(5..=MAX_DISPLACED).contains(&len) {
         return Err(DetourError::Length(len));
@@ -97,7 +109,7 @@ pub unsafe fn detour(
     if unsafe { std::slice::from_raw_parts(target as *const u8, len) } != displaced {
         return Err(DetourError::OtherCode(target));
     }
-    let mut pages = PAGES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pages = pages_pool.lock().unwrap_or_else(|e| e.into_inner());
     let serves = |&(page, used): &(usize, usize)| page.abs_diff(target) <= REACH && used + SLOT <= PAGE;
     let index = match pages.iter().position(serves) {
         Some(index) => index,
@@ -411,15 +423,19 @@ mod tests {
 
             let target = ro.Value as usize;
             let original = AtomicUsize::new(0);
-            let used_before: usize = PAGES
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .map(|&(_, used)| used)
-                .sum();
+            // Use a test-local pool so parallel tests mutating global `PAGES`
+            // can never race with our slot-usage assertions.
+            let local_pages: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
-            let err = detour(target, &stub, &[], dummy_hook as *const () as usize, &original)
-                .expect_err("VirtualProtect(PAGE_EXECUTE_READWRITE) must fail on FILE_MAP_READ view");
+            let err = detour_in(
+                &local_pages,
+                target,
+                &stub,
+                &[],
+                dummy_hook as *const () as usize,
+                &original,
+            )
+            .expect_err("VirtualProtect(PAGE_EXECUTE_READWRITE) must fail on FILE_MAP_READ view");
             assert!(
                 matches!(err, DetourError::Protect(addr) if addr == target),
                 "unexpected error: {err:?}"
@@ -429,17 +445,20 @@ mod tests {
                 0,
                 "original must not be mutated when VirtualProtect(target) fails"
             );
-            let used_after: usize = PAGES
+            let used_after: usize = local_pages
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
                 .map(|&(_, used)| used)
                 .sum();
             assert_eq!(
-                used_after, used_before,
+                used_after, 0,
                 "relay slot must not be consumed when VirtualProtect(target) fails"
             );
 
+            for (page, _) in local_pages.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                assert_ne!(VirtualFree(page as *mut _, 0, MEM_RELEASE), 0);
+            }
             assert_ne!(UnmapViewOfFile(ro), 0);
             assert_ne!(CloseHandle(mapping), 0);
         }

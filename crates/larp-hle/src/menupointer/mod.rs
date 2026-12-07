@@ -175,6 +175,14 @@ const FRAME_UPDATE_CODE: [u8; 9] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0x
 const QUEUE_DRAIN_SITE: usize = 0x0031_f5f2;
 const QUEUE_DRAIN: usize = 0x0031_f670;
 const QUEUE_DRAIN_CODE: [u8; 5] = [0x56, 0x48, 0x83, 0xec, 0x50];
+/// The UI manager's own update (a vtable slot, `0x14619bd38`): it takes the
+/// manager's lock (`this + 0x8cd18`, the `[0x1474f8af8]` of `0x31f560`) and
+/// drains the same queue (`this + 0x9fc30`, `[0x149e24e10]`) at `0xcab13e`.
+/// On the screens before a game is loaded (Terms, account selection) it is
+/// what drains the queue; the skeleton's `0x31f560` does not run there.
+const MANAGER_UPDATE: usize = 0x00ca_b0f0;
+const MANAGER_UPDATE_CODE: [u8; 13] = [0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30, 0xc5, 0xf8, 0x29, 0x74, 0x24, 0x20];
+const MANAGER_DRAIN_SITE: usize = 0x00ca_b13e;
 const UI_OWNER: usize = 0x09e2_4e10;
 /// Type ids (as the classes' "type id" getters read them) of
 /// `uiScreenSelectableBehavior` (`0x232ccd0` reads `[0x146868c70]`), the tab's
@@ -1358,6 +1366,33 @@ static FRAME_UPDATES: AtomicU64 = AtomicU64::new(0);
 static LAST_FRAME_US: AtomicU64 = AtomicU64::new(0);
 static LAST_FRAME_THREAD: AtomicU32 = AtomicU32::new(0);
 static FRAME_DRAIN_AFTER: AtomicUsize = AtomicUsize::new(0);
+/// The skeleton's UI update (`0x31f560`) ran last: at (us; 0: never), on
+/// which thread, in which presented frame.
+static LAST_SKELETON_US: AtomicU64 = AtomicU64::new(0);
+static LAST_SKELETON_THREAD: AtomicU32 = AtomicU32::new(0);
+static LAST_SKELETON_FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// The UI manager's update on `thread` leaves this frame's look to the
+/// skeleton's update: that one ran on the same thread, in this presented
+/// frame or the one before, less than 0.5 s ago. A skeleton update on another
+/// thread does not count (the screen this thread's manager drains may not be
+/// the one it looks at), nor one from frames ago; the time bound covers a
+/// frame counter that stopped advancing (no presents).
+fn manager_leaves_it(thread: u32, now_us: u64, frame: u64, skeleton: (u32, u64, u64)) -> bool {
+    let (skeleton_thread, skeleton_us, skeleton_frame) = skeleton;
+    skeleton_us != 0
+        && skeleton_thread == thread
+        && frame.saturating_sub(skeleton_frame) <= 1
+        && now_us.saturating_sub(skeleton_us) < 500_000
+}
+/// The UI manager's update (`0xcab0f0`): its after-drain stub, the looks it
+/// ran, the ones skipped (the skeleton's update ran; another thread).
+static MANAGER_DRAIN_AFTER: AtomicUsize = AtomicUsize::new(0);
+static MANAGER_UPDATES: AtomicU64 = AtomicU64::new(0);
+static MANAGER_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static MANAGER_OTHER_THREAD: AtomicU64 = AtomicU64::new(0);
+/// The thread the navigations' event handler (slot 8) ran on last.
+static NAV_EVENT_THREAD: AtomicU32 = AtomicU32::new(0);
 static NAV_SAME_THREAD: AtomicU64 = AtomicU64::new(0);
 static NAV_OTHER_THREAD: AtomicU64 = AtomicU64::new(0);
 static FRAME_THREADS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
@@ -1398,8 +1433,83 @@ unsafe extern "C" fn drain_after(_rax: u64, slot: *mut u64) {
         if base == 0 {
             return;
         }
+        // SAFETY: a plain thread query.
+        let skeleton_thread = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+        LAST_SKELETON_THREAD.store(skeleton_thread, Ordering::Relaxed);
+        LAST_SKELETON_FRAME.store(larp_gpu::frame::current(), Ordering::Relaxed);
+        LAST_SKELETON_US.store(now_us().max(1), Ordering::Relaxed);
         let _ = std::panic::catch_unwind(|| {
             // SAFETY: the UI's per-frame update, after its queue drain.
+            frame_update(base);
+        });
+    }
+}
+
+/// Before `call 0x31f670` in the UI manager's update `0xcab0f0`.
+unsafe extern "C" fn manager_drain_before(regs: *mut callhook::Regs) {
+    // SAFETY: `regs` is `callhook`'s saved registers and return slot on this thread's stack, for
+    // this call.
+    unsafe {
+        let after = MANAGER_DRAIN_AFTER.load(Ordering::Relaxed);
+        if after == 0 {
+            return;
+        }
+        // SAFETY: `callhook`'s saved registers and stack return slot.
+        let regs = &mut *regs;
+        DRAIN_CALLS.with(|c| c.borrow_mut().push(regs.ret));
+        regs.ret = after as u64;
+    }
+}
+
+/// `0x31f670` returned inside the UI manager's update: the manager's lock is
+/// held and its queue drained (the screens got their messages). The looks run
+/// here only where the skeleton's `0x31f560` does not run (none in the last
+/// 0.5 s) and only on the thread the navigations' events come on.
+unsafe extern "C" fn manager_drain_after(_rax: u64, slot: *mut u64) {
+    // SAFETY: `slot` is the stub's return-address slot on this thread's stack, for this call.
+    unsafe {
+        let Some(ret) = DRAIN_CALLS.with(|c| c.borrow_mut().pop()) else {
+            std::process::abort();
+        };
+        // SAFETY: the stub's return-address slot on the stack.
+        *slot = ret;
+        let base = BASE.load(Ordering::Acquire);
+        if base == 0 {
+            return;
+        }
+        // SAFETY: a plain thread query.
+        let thread = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+        let skeleton = (
+            LAST_SKELETON_THREAD.load(Ordering::Relaxed),
+            LAST_SKELETON_US.load(Ordering::Relaxed),
+            LAST_SKELETON_FRAME.load(Ordering::Relaxed),
+        );
+        if manager_leaves_it(thread, now_us(), larp_gpu::frame::current(), skeleton) {
+            MANAGER_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let nav_thread = NAV_EVENT_THREAD.load(Ordering::Relaxed);
+        if nav_thread != thread {
+            MANAGER_OTHER_THREAD.fetch_add(1, Ordering::Relaxed);
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if nav_thread != 0 && !LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    thread,
+                    nav_thread,
+                    "menu pointer: the UI manager's update (0xcab0f0) ran on another thread than the navigations' events: no look from it there"
+                );
+            }
+            return;
+        }
+        if MANAGER_UPDATES.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::info!(
+                thread,
+                frame = larp_gpu::frame::current(),
+                "menu pointer: the UI manager's update (0xcab0f0, after its queue drain) runs the looks on this thread (the skeleton's 0x31f560 does not run on this screen)"
+            );
+        }
+        let _ = std::panic::catch_unwind(|| {
+            // SAFETY: the UI manager's update, after its queue drain, on the navigations' thread.
             frame_update(base);
         });
     }
@@ -1410,7 +1520,8 @@ unsafe extern "C" fn drain_after(_rax: u64, slot: *mut u64) {
 unsafe fn frame_update(base: usize) {
     // SAFETY: every address here is a navigation our vtable thunks noted, the map's cursor
     // behaviour, the widgets read out of them, or an image global; inside the UI's per-frame
-    // update (owner thread, data store locked).
+    // update (owner thread, data store locked), or inside the UI manager's update (its lock held,
+    // the thread the navigations' events come on).
     unsafe {
         let _timed = crate::memcheck::timed(crate::memcheck::Hook::MenuPointer);
         let now = now_us();
@@ -1435,7 +1546,7 @@ unsafe fn frame_update(base: usize) {
                     owner_obj = format_args!("{owner_obj:#x}"),
                     owner = format_args!("{owner:#x}"),
                     frame = larp_gpu::frame::current(),
-                    "menu pointer: the UI's per-frame update (0x31f560, after its queue drain) runs on this thread"
+                    "menu pointer: the UI's per-frame update (0x31f560, or 0xcab0f0 where that does not run; after the queue drain) runs on this thread"
                 );
                 break;
             }
@@ -1569,6 +1680,9 @@ fn summary() {
         live_navs = live,
         frame_updates = FRAME_UPDATES.swap(0, Ordering::Relaxed),
         frame_thread = LAST_FRAME_THREAD.load(Ordering::Relaxed),
+        frame_updates_mgr = MANAGER_UPDATES.swap(0, Ordering::Relaxed),
+        mgr_skipped = MANAGER_SKIPPED.swap(0, Ordering::Relaxed),
+        mgr_other_thread = MANAGER_OTHER_THREAD.swap(0, Ordering::Relaxed),
         nav_events_on_frame_thread = NAV_SAME_THREAD.swap(0, Ordering::Relaxed),
         nav_events_on_other_threads = NAV_OTHER_THREAD.swap(0, Ordering::Relaxed),
         hover_sets = HOVER_SETS.swap(0, Ordering::Relaxed),
@@ -1682,6 +1796,11 @@ unsafe extern "C" fn on_nav(id: u32, this: u64) {
         if slot as u32 == SLOT_DTOR {
             forget(this);
             return;
+        }
+        if slot == 8 {
+            // SAFETY: a plain thread query.
+            let thread = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+            NAV_EVENT_THREAD.store(thread, Ordering::Relaxed);
         }
         let now = now_us();
         remember(this, now);
@@ -1877,6 +1996,13 @@ unsafe fn install_class(base: usize, name: &str, vtable: usize, first: [usize; 3
         if VirtualProtect(page as _, bytes, PAGE_EXECUTE_READ, &mut old) == 0 {
             return;
         }
+        // The thunks were written as data: the instruction cache must see
+        // them before any vtable points at them.
+        // SAFETY: a flush of our own finished page.
+        if windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache(windows_sys::Win32::System::Threading::GetCurrentProcess(), page as _, bytes) == 0 {
+            tracing::warn!("menu pointer: the thunks' instruction cache could not be flushed: no hook");
+            return;
+        }
         let mut written = 0;
         for (i, &(slot, _)) in slots.iter().enumerate() {
             let at = base + vtable + slot * 8;
@@ -1896,6 +2022,42 @@ unsafe fn install_class(base: usize, name: &str, vtable: usize, first: [usize; 3
             }
         }
         tracing::info!(name, slots = written, "menu pointer: class noted (its objects are logged with their rects in the dumps)");
+    }
+}
+
+/// The same cursor update after the UI manager's own queue drain
+/// (`0xcab0f0`, `call 0x31f670` at `0xcab13e`), for the screens where the
+/// skeleton's `0x31f560` does not run.
+///
+/// # Safety
+/// As [`install`].
+unsafe fn install_manager_frame(base: usize) {
+    // SAFETY: `base` is the mapped title image and no title thread runs yet (the caller's
+    // promise): the manager update's call site is redirected by `callhook`.
+    unsafe {
+        if !bytes_match(base, MANAGER_UPDATE, &MANAGER_UPDATE_CODE) || !bytes_match(base, QUEUE_DRAIN, &QUEUE_DRAIN_CODE) {
+            tracing::warn!("menu pointer: not build 1.0.2.1's UI manager update: before a game is loaded the looks stay on the navigation's events");
+            return;
+        }
+        let stub = match callhook::after_stub(manager_drain_after) {
+            Ok(stub) => stub,
+            Err(e) => {
+                tracing::warn!(error = %e, "menu pointer: no stub for the UI manager update: before a game is loaded the looks stay on the navigation's events");
+                return;
+            }
+        };
+        MANAGER_DRAIN_AFTER.store(stub, Ordering::Relaxed);
+        // SAFETY: the caller's promise; `redirect_call` checks the call's target.
+        match callhook::redirect_call(base + MANAGER_DRAIN_SITE, base + QUEUE_DRAIN, manager_drain_before) {
+            Ok(()) => tracing::info!(
+                site = format_args!("{:#x}", PREFERRED + MANAGER_DRAIN_SITE),
+                "menu pointer: where 0x31f560 does not run, the cursor update runs in the UI manager's update (0xcab0f0, after its queue drain)"
+            ),
+            Err(e) => {
+                MANAGER_DRAIN_AFTER.store(0, Ordering::Relaxed);
+                tracing::warn!(error = %e, "menu pointer: the UI manager update's call differs: before a game is loaded the looks stay on the navigation's events");
+            }
+        }
     }
 }
 
@@ -1975,6 +2137,13 @@ unsafe fn install_hotkeys(base: usize) {
         let mut old = 0;
         // SAFETY: our allocation.
         if VirtualProtect(page as _, bytes, PAGE_EXECUTE_READ, &mut old) == 0 {
+            return;
+        }
+        // The thunks were written as data: the instruction cache must see
+        // them before any vtable points at them.
+        // SAFETY: a flush of our own finished page.
+        if windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache(windows_sys::Win32::System::Threading::GetCurrentProcess(), page as _, bytes) == 0 {
+            tracing::warn!("menu pointer: the thunks' instruction cache could not be flushed: no hook");
             return;
         }
         let mut written = 0;
@@ -2149,6 +2318,13 @@ pub unsafe fn install(base: usize) {
             tracing::warn!("menu pointer: the thunks could not be made executable: no mouse on the menus' items");
             return;
         }
+        // The thunks were written as data: the instruction cache must see
+        // them before any vtable points at them.
+        // SAFETY: a flush of our own finished page.
+        if windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache(windows_sys::Win32::System::Threading::GetCurrentProcess(), page as _, bytes) == 0 {
+            tracing::warn!("menu pointer: the thunks' instruction cache could not be flushed: no hook");
+            return;
+        }
         let _ = SECTIONS.set(sections);
         BASE.store(base, Ordering::Release);
         let mut written = 0;
@@ -2188,6 +2364,7 @@ pub unsafe fn install(base: usize) {
             );
         // SAFETY: the caller's promise.
         install_frame(base);
+        install_manager_frame(base);
         tracing::info!(
             mode = ?*MODE,
             slots = written,
@@ -2238,5 +2415,27 @@ mod tests {
         assert_eq!(std::mem::offset_of!(StepMessage, dx), 0x10);
         assert_eq!(std::mem::offset_of!(StepMessage, dy), 0x11);
         assert_eq!(std::mem::size_of::<StepMessage>(), 0x40);
+    }
+}
+
+#[cfg(test)]
+mod manager_update_tests {
+    use super::manager_leaves_it;
+
+    #[test]
+    fn the_manager_leaves_the_look_only_to_a_skeleton_update_on_its_thread_this_frame() {
+        let (now, frame) = (10_000_000, 600);
+        // The skeleton's update never ran (screens before a game is loaded).
+        assert!(!manager_leaves_it(7, now, frame, (0, 0, 0)));
+        // It ran this frame on another thread: the manager still looks.
+        assert!(!manager_leaves_it(7, now, frame, (9, now - 1_000, frame)));
+        // It ran this frame (or the one before) on the same thread: left to it.
+        assert!(manager_leaves_it(7, now, frame, (7, now - 1_000, frame)));
+        assert!(manager_leaves_it(7, now, frame, (7, now - 16_000, frame - 1)));
+        // Same thread, but frames ago: the manager looks.
+        assert!(!manager_leaves_it(7, now, frame, (7, now - 40_000, frame - 3)));
+        // Same thread and frame number, but the counter stopped (no presents)
+        // for more than half a second: the manager looks.
+        assert!(!manager_leaves_it(7, now, frame, (7, now - 600_000, frame)));
     }
 }

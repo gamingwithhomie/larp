@@ -854,9 +854,17 @@ impl State {
             frame = larp_gpu::frame::current(),
             "autotest: started (F12 again stops it)"
         );
+        let mut outcomes = vec![None; rows.len()];
+        for ri in rows_without_press(rows.len(), &items) {
+            outcomes[ri] = Some(Outcome {
+                note: format!("no press is planned for the binding's sequences ({})", rows[ri].sequences),
+                result: "unplanned",
+                ..Outcome::default()
+            });
+        }
         self.run = Some(Run {
             group,
-            outcomes: vec![None; rows.len()],
+            outcomes,
             rows,
             items,
             on_key,
@@ -1145,6 +1153,12 @@ impl State {
     }
 }
 
+/// The rows no press covers (only unknown sequences, `press_of`): reported
+/// as unplanned, not as stopped before their key.
+fn rows_without_press(rows: usize, items: &[Item]) -> Vec<usize> {
+    (0..rows).filter(|ri| !items.iter().any(|it| it.rows.contains(ri))).collect()
+}
+
 /// Before item `at`'s key: which of its rows are live now (the others get
 /// "out-of-context"), and whether a harmful action is live on the key ("skipped").
 /// True when the key must be pressed.
@@ -1245,6 +1259,15 @@ fn log_report(group: Group, report: &Report) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A row in no press (an unknown sequence) is found, the others are not.
+    #[test]
+    fn rows_without_a_press_are_found() {
+        let item = |rows: Vec<usize>| Item { key: 0x41, press: Press::Tap, rows, opener: false };
+        assert_eq!(rows_without_press(4, &[item(vec![0, 2]), item(vec![3])]), vec![1]);
+        assert_eq!(rows_without_press(2, &[]), vec![0, 1]);
+        assert!(rows_without_press(0, &[]).is_empty());
+    }
 
     #[test]
     fn groups_parse_and_name() {

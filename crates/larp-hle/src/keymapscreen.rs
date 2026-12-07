@@ -1065,8 +1065,9 @@ static CELLS: LazyLock<bool> = LazyLock::new(|| sub_switch("LARP_KEYMAP_CELLS"))
 /// The page changes and clears keys (`LARP_KEYMAP_EDIT=0`: read-only).
 static EDIT: LazyLock<bool> = LazyLock::new(|| sub_switch("LARP_KEYMAP_EDIT"));
 /// The page restores the defaults: its last row, Backspace on a row and the
-/// title's own restore (`LARP_KEYMAP_RESTORE=0`: none of them).
-static RESTORE: LazyLock<bool> = LazyLock::new(|| sub_switch("LARP_KEYMAP_RESTORE"));
+/// title's own restore (`LARP_KEYMAP_RESTORE=0`: none of them). Changes keys,
+/// so only with [`EDIT`] (`LARP_KEYMAP_EDIT=0`: the page is read-only).
+static RESTORE: LazyLock<bool> = LazyLock::new(|| sub_switch("LARP_KEYMAP_RESTORE") && *EDIT);
 
 /// What Enter or a left click on a row starts.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -3169,6 +3170,8 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
                 set_warning_texts(row, key);
                 WARNING_OURS.store(true, Ordering::Release);
             }
+            // Our question on top: the restore one unless it is a conflict.
+            RESTORE_ASKED.store(conflict.is_none(), Ordering::Release);
             match open_warning(base) {
                 Ok(()) => tracing::info!(
                     conflict = conflict.is_some(),
@@ -3176,6 +3179,7 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
                 ),
                 Err(why) => {
                     WARNING_OURS.store(false, Ordering::Release);
+                    RESTORE_ASKED.store(false, Ordering::Release);
                     DIALOG_FAILED.store(true, Ordering::Release);
                     tracing::info!(why, "keymap screen: K4 the title's warning screen could not be opened: the question goes on the row");
                 }
@@ -3865,16 +3869,29 @@ fn poll_inner(keys: impl Iterator<Item = u8>) -> bool {
     // Another screen on top (the restore question the screen's own hotkey
     // opens; in a run its Enter was taken here as "press a key" and set as a
     // key): the page takes nothing; a capture or a question of ours ends.
-    if !matches!(*state, Capture::Dialog { .. }) && page_inert() {
-        if INERT_TOP.load(Ordering::Acquire) == WARNING_CONTEXT && !pressed.is_empty() {
-            let yes = action_keys("INPUT_FEED_MESSAGE_ACCEPT", RETURN);
-            let no = action_keys("INPUT_FEED_MESSAGE_BACK", ESCAPE);
-            if let Some(&k) = pressed.iter().find(|k| yes.contains(k) || no.contains(k)) {
-                let answer = if yes.contains(&k) { 1 } else { 2 };
-                WARNING_ANSWER.store(answer, Ordering::Release);
-                tracing::info!(key = %crate::keymap::key_name(k), answer = if answer == 1 { "yes" } else { "no" }, "keymap screen: K4 a key of the warning's answer seen");
-            }
+    // The warning's answer is noted whatever our state (our own question is
+    // `Dialog`); only our restore question's yes restores ([`RESTORE_ASKED`]).
+    let inert = page_inert();
+    if inert && INERT_TOP.load(Ordering::Acquire) == WARNING_CONTEXT && !pressed.is_empty() {
+        let yes = action_keys("INPUT_FEED_MESSAGE_ACCEPT", RETURN);
+        let no = action_keys("INPUT_FEED_MESSAGE_BACK", ESCAPE);
+        if let Some(&k) = pressed.iter().find(|k| yes.contains(k) || no.contains(k)) {
+            let answer = if yes.contains(&k) { 1 } else { 2 };
+            WARNING_ANSWER.store(answer, Ordering::Release);
+            tracing::info!(key = %crate::keymap::key_name(k), answer = if answer == 1 { "yes" } else { "no" }, "keymap screen: K4 a key of the warning's answer seen");
         }
+    }
+    // The warning closed: our question on it is over (its yes, if any, was
+    // done by the title's restore state or [`RESTORE_PENDING`]).
+    if WARNING_CLOSED.swap(false, Ordering::AcqRel) && matches!(*state, Capture::Dialog { .. }) {
+        WARNING_OURS.store(false, Ordering::Release);
+        *state = Capture::Idle;
+        drop(state);
+        tracing::info!("keymap screen: K4 the title's warning screen closed: our question on it ends");
+        refresh_all();
+        return false;
+    }
+    if !matches!(*state, Capture::Dialog { .. }) && inert {
         if !matches!(*state, Capture::Idle | Capture::Drain) {
             let which = format!("{:?}", *state);
             *state = Capture::Idle;
@@ -3944,7 +3961,7 @@ fn poll_inner(keys: impl Iterator<Item = u8>) -> bool {
                 // This action back to its default keys (how special keys
                 // such as Esc come back: Esc cancels "press a key").
                 drop(state);
-                reset_row(focused as usize);
+                reset_row(focused as usize, slot);
                 return true;
             }
         }
@@ -4034,8 +4051,9 @@ fn poll_inner(keys: impl Iterator<Item = u8>) -> bool {
                     Some((row, slot, key)) => Capture::Conflict { row, slot, key, armed: false },
                     None => Capture::ConfirmRestore { armed: false },
                 };
-            } else if !armed {
-                if !any {
+                *WAITING_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            } else if !armed && !back {
+                if dialog_arms(any, since.elapsed(), mouse) {
                     *state = Capture::Dialog { conflict, armed: true, since };
                 }
             } else if back || since.elapsed() > Duration::from_secs(120) {
@@ -4073,8 +4091,16 @@ fn poll_inner(keys: impl Iterator<Item = u8>) -> bool {
             }
         }
         Capture::ConfirmRestore { armed } => {
-            if !armed {
-                if !any {
+            let since = *WAITING_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+            let waited = since.map_or(Duration::ZERO, |t| t.elapsed());
+            if waited > CONFLICT_TIMEOUT {
+                tracing::info!("keymap screen: K4 restore question unanswered in 30 s: nothing changed");
+                *state = Capture::Drain;
+            } else if back && !armed {
+                tracing::info!("keymap screen: K4 restore question cancelled by back: nothing changed");
+                *state = Capture::Drain;
+            } else if !armed {
+                if dialog_arms(any, waited, mouse) {
                     *state = Capture::ConfirmRestore { armed: true };
                 }
             } else if accept {
@@ -4242,6 +4268,18 @@ const WARNING_CONTEXT: u32 = 0xd60d_9673;
 static WARNING_ANSWER: AtomicU8 = AtomicU8::new(0);
 /// The title's restore flow restored the page while another screen was on top.
 static RESTORED_WHILE_INERT: AtomicBool = AtomicBool::new(false);
+/// The warning on top is our restore question (opened by the page): only
+/// then does its yes key restore every key. Any other warning with that
+/// context leaves the keys alone.
+static RESTORE_ASKED: AtomicBool = AtomicBool::new(false);
+/// The warning closed (for the poll: our `Dialog` ends).
+static WARNING_CLOSED: AtomicBool = AtomicBool::new(false);
+
+/// The warning's answer restores every key: it was our restore question,
+/// its yes was seen, and the title's restore did not do it already.
+fn warning_restores(was_warning: bool, answer: u8, restore_asked: bool, restored: bool) -> bool {
+    was_warning && answer == 1 && restore_asked && !restored
+}
 
 /// Editing is on (`LARP_KEYMAP_EDIT`) and the context probe tells what is
 /// on top (`crate::contextprobe::top_context`): without it [`page_inert`]
@@ -4280,7 +4318,11 @@ fn page_inert() -> bool {
         // not reach the restore state's enter on the wide tab): yes and no
         // restore yet = every key back to its default here.
         let answer = WARNING_ANSWER.swap(0, Ordering::AcqRel);
-        if was == WARNING_CONTEXT && answer == 1 && !RESTORED_WHILE_INERT.load(Ordering::Acquire) {
+        let asked = RESTORE_ASKED.swap(false, Ordering::AcqRel);
+        if was == WARNING_CONTEXT {
+            WARNING_CLOSED.store(true, Ordering::Release);
+        }
+        if warning_restores(was == WARNING_CONTEXT, answer, asked, RESTORED_WHILE_INERT.load(Ordering::Acquire)) {
             // Done by the screen's next update (the caller may hold the
             // capture's lock, which the page's texts take).
             RESTORE_PENDING.store(true, Ordering::Release);
@@ -4312,16 +4354,10 @@ fn restore_all(signal: &str) {
     RESTORED_WHILE_INERT.store(true, Ordering::Release);
     after_change();
     let left = crate::keymap::bindings().iter().filter(|b| b.keys != b.defaults).count();
-    match crate::keymap::save() {
-        Ok(path) => tracing::info!(
-            signal,
-            removed,
-            left,
-            file = %path.display(),
-            "keymap screen: K4 restore all: the title said yes -> {removed} user keys removed, file saved with {left} differences"
-        ),
-        Err(e) => tracing::warn!(signal, removed, left, error = %e, "keymap screen: K4 restore all: yes, keys reset, but the file could not be saved"),
-    }
+    tracing::info!(signal, removed, left, "keymap screen: K4 restore all: the title said yes -> {removed} user keys removed, {left} differences left");
+    // Written at once (a failure is logged and tried again when the page or
+    // the settings close).
+    flush_save();
     refresh_all();
     REBUILD.store(true, Ordering::Release);
 }
@@ -4371,6 +4407,13 @@ fn say_received(row: usize, slot: usize, key: u32) {
 /// with only keys held since before it began (a key stuck in the poll).
 const CAPTURE_ARM_AFTER: Duration = Duration::from_millis(800);
 
+/// A question (the warning, or the row's restore question) takes its answer
+/// from now: every key let go, or [`CAPTURE_ARM_AFTER`] gone with no mouse
+/// button down (a key the poll lists as stuck, as for "press a key").
+fn dialog_arms(any: bool, waited: Duration, mouse: u32) -> bool {
+    !any || (waited > CAPTURE_ARM_AFTER && mouse == 0)
+}
+
 /// The title's restore hotkey's `Enabled`: on while restoring is on and some
 /// binding of the page is not at its default.
 fn hotkey_wanted(restore: bool, differences: bool) -> u8 {
@@ -4382,19 +4425,23 @@ fn default_has(row: usize, key: u32) -> bool {
     row_id(row).and_then(|id| binding(&id)).is_some_and(|b| b.defaults.contains(&Some(key)))
 }
 
-/// The row's action back to its default keys (Backspace on the row).
-fn reset_row(row: usize) {
+/// The selected key of the row back to its default (Backspace on the row;
+/// Enter and Delete also act on the selected key). Written at once, as the
+/// restore of every key.
+fn reset_row(row: usize, slot: usize) {
     let Some(id) = row_id(row) else { return };
-    if binding(&id).is_some_and(|b| b.keys == b.defaults) {
+    let Some(b) = binding(&id) else { return };
+    if slot > 1 || b.keys[slot] == b.defaults[slot] {
         return;
     }
-    if let Err(e) = crate::keymap::reset(&id) {
+    if let Err(e) = crate::keymap::set_key(&id, slot, b.defaults[slot]) {
         tracing::warn!(id, error = %e, "keymap screen: K4 crate::keymap refused the reset");
         return;
     }
     forget_snapshot();
-    tracing::info!(id, keys = %keys_text(keys_of(row)), "keymap screen: K4 action back to its default keys (Backspace)");
+    tracing::info!(id, slot = slot + 1, keys = %keys_text(keys_of(row)), "keymap screen: K4 the selected key back to its default (Backspace)");
     after_change();
+    flush_save();
     refresh_row(row as u32);
 }
 
@@ -4798,6 +4845,27 @@ mod tests {
         assert_eq!(normal(0x11), LCONTROL);
         assert_eq!(normal(0x12), 0xa4);
         assert_eq!(normal(b'Q'), u32::from(b'Q'));
+    }
+
+    #[test]
+    fn only_our_restore_question_restores_every_key() {
+        // Our restore question, yes: restore.
+        assert!(warning_restores(true, 1, true, false));
+        // Any other warning with that context, yes: nothing.
+        assert!(!warning_restores(true, 1, false, false));
+        // No, no key seen, another screen, or already restored: nothing.
+        assert!(!warning_restores(true, 2, true, false));
+        assert!(!warning_restores(true, 0, true, false));
+        assert!(!warning_restores(false, 1, true, false));
+        assert!(!warning_restores(true, 1, true, true));
+    }
+
+    #[test]
+    fn a_question_arms_with_a_key_stuck_after_a_while() {
+        assert!(dialog_arms(false, Duration::ZERO, 0));
+        assert!(!dialog_arms(true, Duration::from_millis(100), 0));
+        assert!(dialog_arms(true, CAPTURE_ARM_AFTER + Duration::from_millis(1), 0));
+        assert!(!dialog_arms(true, CAPTURE_ARM_AFTER + Duration::from_millis(1), 1));
     }
 
     #[test]

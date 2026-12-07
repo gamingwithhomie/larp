@@ -503,6 +503,7 @@
         "keymap_page.key.wheel_down": "Wheel down",
         "keymap_page.key.wheel_up": "Wheel up",
         "keymap_page.native_off": "   (native keymap off: LARP_NATIVE_KEYMAP=1)",
+        "keymap_page.press_key": "Press a key  (Esc: cancel)",
         "keymap_page.same_key_as": "Same key as",
         "keymap_page.section.a_pe": "On foot",
         "keymap_page.section.aeronaves": "Aircraft",
@@ -524,6 +525,8 @@
         "keymap_page.section.veiculo": "Land / water vehicles",
         "keymap_page.section_header": "KEYBOARD AND MOUSE",
         "keymap_page.title": "Keyboard mapping",
+        "keymap_page.use_here": "Enter: use here  Esc: cancel",
+        "keymap_page.used_by": "is used by",
         "keymap_page.use_here_short": "Enter: use here · Esc: cancel",
         "keymap_page.backspace_default": "Backspace: default",
         "keymap_page.help_short": "Enter/click: change · ←/→: key 1 or 2 · Delete/right click: clear"

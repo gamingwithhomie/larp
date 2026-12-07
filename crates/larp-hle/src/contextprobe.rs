@@ -510,6 +510,13 @@ static LIST_POSITION: AtomicU32 = AtomicU32::new(0);
 /// Every slot's top context at the last tick, lowest slot first.
 static TICK_TOPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
+/// The top context of the highest slot at the last tick (the screen on top:
+/// the settings screen is `FrontendMenu` at slot 36, its warning screen
+/// `0xd60d9673` at slot 40). `None`: not read yet.
+pub(crate) fn top_context() -> Option<u32> {
+    TICK_TOPS.lock().unwrap_or_else(|e| e.into_inner()).last().copied()
+}
+
 /// The contexts on now, the most specific first: those asked for
 /// (`0x19cfa60`) in the last `within_us`, then the slots' tops at the last
 /// tick from the highest slot down (slot 0 holds `OnFoot`/`InVehicle`).

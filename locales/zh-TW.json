@@ -505,6 +505,7 @@
         "keymap_page.key.wheel_down": "滾輪向下",
         "keymap_page.key.wheel_up": "滾輪向上",
         "keymap_page.native_off": "   (原生鍵位未開啟：LARP_NATIVE_KEYMAP=1)",
+        "keymap_page.press_key": "按下一個鍵  (Esc：取消)",
         "keymap_page.same_key_as": "與此按鍵相同：",
         "keymap_page.section.a_pe": "步行",
         "keymap_page.section.aeronaves": "飛行器",
@@ -526,6 +527,8 @@
         "keymap_page.section.veiculo": "陸地與水上載具",
         "keymap_page.section_header": "鍵盤與滑鼠",
         "keymap_page.title": "按鍵設定",
+        "keymap_page.use_here": "Enter：用於此處  Esc：取消",
+        "keymap_page.used_by": "已用於",
         "keymap_page.use_here_short": "Enter：用於此處 · Esc：取消",
         "keymap_page.backspace_default": "Backspace：預設",
         "keymap_page.help_short": "Enter/點擊：變更 · ←/→：按鍵 1 或 2 · Delete/右鍵：清除"

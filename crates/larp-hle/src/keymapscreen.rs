@@ -76,8 +76,27 @@
 //!   menus...) and one `GeneralInfo` row per named binding, made by the
 //!   title's functions above. The row's
 //!   label says the action and its two keys; its description the details.
-//!   The frame hook (`0x2350ff0`) follows the focused row. The page only
-//!   shows the keys: the title's own navigation moves through it.
+//!   The frame hook (`0x2350ff0`) follows the focused row;
+//!   `crate::modules::gameinput` hands each input poll to [`poll`]: Enter
+//!   (Shift+Enter: key 2) on a row = "press a key" (the row says so; every
+//!   key is kept from the title until it is let go), Esc cancels (the key
+//!   of `INPUT_FRONTEND_KEYMAPPING_CANCEL`), a key on a binding that is on
+//!   at the same time (`crate::keymap::conflicts`) asks again on the row
+//!   (Enter keeps the new key and takes it from the other binding), Delete
+//!   (Shift+Delete) clears a key. Changes go through `crate::keymap::set_key`, then
+//!   `apply` (the mapper compiles again) and, 1.5 s after the last change,
+//!   `save` (`keymappings.xml`, the classic PC layout's `KeyMappings` layout, only the
+//!   differences). After each change the current tab is rebuilt by the
+//!   title's `0x239d1b0` (`LARP_KEYMAP_SCREEN_REFRESH=live`: only the texts
+//!   change).
+//! - "Press a key" also takes the mouse's buttons (left, right, middle, 4,
+//!   5) and wheel notches, as the classic PC layout.
+//! - The title's own messages of the `SETTINGS` input context:
+//!   `CustomizeInputs`/`DeleteInputMapping`/`CancelInputMapping` (vtables
+//!   `0x6199220`/`0x61992c0`/`0x6199310`), seen at the hotkey behaviours'
+//!   handler `0x2331730`, start, clear and cancel like the keys of
+//!   `INPUT_FRONTEND_ACCEPT`/`_DELETE`/`_KEYMAPPING_CANCEL` (the native table).
+//! - [`capturing`] says when the page takes keys.
 //! - Every read of the title's memory goes through `crate::memcheck`.
 //! - The page (as the classic PC layout: its Controls list's `keyMapping` item, a
 //!   `kSettingDisplay_Button` whose `transition` `to_input_mappings` opens
@@ -303,6 +322,29 @@ const POOL_SIZE_LOOKUP_CODE: [u8; 0x10] = [
 ];
 const POOL_SIZE_HASH: u32 = 0xb74a_e5dd;
 const ROW_POOL_WANTED: u32 = 640;
+
+/// `uiScreenHotkeyBehavior`'s message handler (vtable `0x61bea00` slot 21):
+/// every message of the screen goes to every hotkey behaviour, which takes
+/// it when the message's `vt[0]` (IsA) says it is of the type at the
+/// behaviour's `+0x98` (the class's name hash); then `0x2329e60(behaviour,
+/// [[behaviour + 0x30] + 0x10], flags)` runs its ops (`FlowOp`,
+/// `CodeEventOp`), if the behaviour is on (`+0x3c`) and its screen too
+/// (`+0x153`).
+const HOTKEY_HANDLER: usize = 0x0233_1730;
+const HOTKEY_HANDLER_PROLOGUE: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x54];
+const HOTKEY_HANDLER_CODE: [u8; 0x20] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0xb0, 0x00, 0x00,
+    0x00, 0x8b, 0x81, 0x98, 0x00, 0x00, 0x00, 0x49, 0x89, 0xd6, 0x48, 0x8d, 0x54, 0x24, 0x70, 0x48,
+];
+const HOTKEY_VTABLE: usize = 0x061b_ea00;
+/// The vtables of the three messages the `SETTINGS` input context still
+/// binds (`000405`): `uiInputMessageCustomizeInputs` (IsA `0x224fa00`, type
+/// cell `0x684b2f0`), `uiInputMessageDeleteInputMapping` (`0x224f900`,
+/// `0x684b330`), `uiInputMessageCancelInputMapping` (`0x224f880`, `0x684b350`).
+const MSG_CUSTOMIZE_VTABLE: usize = 0x0619_9220;
+const MSG_DELETE_VTABLE: usize = 0x0619_92c0;
+const MSG_CANCEL_VTABLE: usize = 0x0619_9310;
+const MSG_ISA: [(usize, usize); 3] = [(MSG_CUSTOMIZE_VTABLE, 0x0224_fa00), (MSG_DELETE_VTABLE, 0x0224_f900), (MSG_CANCEL_VTABLE, 0x0224_f880)];
 
 /// Offsets: the provider in the screen, the list in the provider, the
 /// list's tab, the focused row's index.
@@ -731,6 +773,13 @@ fn pretty(id: &str) -> String {
     }
 }
 
+const RETURN: u32 = 0x0d;
+const ESCAPE: u32 = 0x1b;
+const DELETE: u32 = 0x2e;
+const LSHIFT: u32 = 0xa0;
+const RSHIFT: u32 = 0xa1;
+const LCONTROL: u32 = 0xa2;
+
 /// A key's name as the page shows it (`KEY_*` = the virtual key, `MOUSE_*`).
 fn key_name(param: u32) -> String {
     let fixed = match param {
@@ -826,6 +875,10 @@ fn snapshot() -> (Arc<Vec<crate::keymap::Binding>>, Arc<HashMap<String, usize>>)
     (all, by_id)
 }
 
+fn forget_snapshot() {
+    *SNAPSHOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 fn binding(id: &str) -> Option<crate::keymap::Binding> {
     let (all, by_id) = snapshot();
     by_id.get(id).map(|&i| all[i].clone())
@@ -837,6 +890,24 @@ fn row_id(i: usize) -> Option<String> {
 
 fn keys_of(i: usize) -> [Option<u32>; 2] {
     row_id(i).and_then(|id| binding(&id)).map_or([None, None], |b| b.keys)
+}
+
+static SAVE_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// `crate::keymap::save` 1.5 s after the last change (as the classic PC layout writes its
+/// `KeyMappings` after its screen), only the differences.
+fn save_later() {
+    let generation = SAVE_GEN.fetch_add(1, Ordering::Relaxed) + 1;
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        if SAVE_GEN.load(Ordering::Relaxed) != generation {
+            return;
+        }
+        match crate::keymap::save() {
+            Ok(path) => tracing::info!(file = %path.display(), "keymap screen: K4 keymappings.xml written by crate::keymap (only the differences, 1.5 s after the last change)"),
+            Err(e) => tracing::warn!(error = %e, "keymap screen: K4 keymappings.xml not written"),
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -864,7 +935,20 @@ fn sub_switch(var: &str) -> bool {
     *MODE == Mode::On && std::env::var(var).map_or(true, |v| v.trim() != "0")
 }
 static CELLS: LazyLock<bool> = LazyLock::new(|| sub_switch("LARP_KEYMAP_CELLS"));
+/// The page changes and clears keys (`LARP_KEYMAP_EDIT=0`: read-only).
+static EDIT: LazyLock<bool> = LazyLock::new(|| sub_switch("LARP_KEYMAP_EDIT"));
 
+/// What Enter or a left click on a row starts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Start {
+    /// "Press a key" for the row's slot ([`EDIT`]).
+    PressAKey,
+    Nothing,
+}
+
+fn start_of(edit: bool) -> Start {
+    if edit { Start::PressAKey } else { Start::Nothing }
+}
 /// The keyboard page (K4, as the classic PC layout): a native `Button` row "Mapeamento do
 /// teclado" in the title's Controls tab ("ESQUEMA DE CONTROLE"), above
 /// "PRÉVIA", opens the page (`LARP_KEYMAP_ROWS=0` leaves it out).
@@ -937,11 +1021,15 @@ static CURRENT_TAB: AtomicU32 = AtomicU32::new(0);
 /// The keyboard-or-pad state differs from the last build since (ms of the
 /// screen's clock; 0: not differing).
 static DEVICE_DIFFERS_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+static REBUILD_ON_CHANGE: LazyLock<bool> = LazyLock::new(|| {
+    !std::env::var("LARP_KEYMAP_SCREEN_REFRESH").is_ok_and(|v| v.trim().eq_ignore_ascii_case("live"))
+});
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static ORIGINAL_FILL_CELL: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_SCREEN_UPDATE: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_HOTKEY: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_ICON_DRAW: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_ICON_NUMBER: AtomicUsize = AtomicUsize::new(0);
 /// `0x27f6c70(n)`: the icon numbers an inline `~INPUT_<n>~` token may name
@@ -961,6 +1049,11 @@ const ICON_DRAW_CODE: [u8; 0x13] = [
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0xe8,
     0x00, 0x00, 0x00,
 ];
+/// The title's messages for the page (bits), taken by the next poll.
+static NATIVE_MESSAGES: AtomicU32 = AtomicU32::new(0);
+const NATIVE_CUSTOMIZE: u32 = 1;
+const NATIVE_DELETE: u32 = 2;
+const NATIVE_CANCEL: u32 = 4;
 
 /// Our tab is the one shown, and the action of the
 /// focused row (-1: none of ours).
@@ -1755,6 +1848,23 @@ fn action_label(id: &str) -> String {
     PAGE.get(id).map_or_else(|| pretty(id), |e| e.name(id))
 }
 
+/// The capture state (rows by index in [`ROWS`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Capture {
+    Idle,
+    /// "Press a key" for the row's `slot`; `armed` once every key is let go.
+    Waiting { row: usize, slot: usize, armed: bool },
+    /// `key` is on another binding on at the same time ([`CONFLICT_WITH`]):
+    /// Enter keeps it here, Esc cancels.
+    Conflict { row: usize, slot: usize, key: u32, armed: bool },
+    /// Done: every key is kept from the title until let go.
+    Drain,
+}
+
+static CAPTURE: Mutex<Capture> = Mutex::new(Capture::Idle);
+/// The other binding of a conflict (its id).
+static CONFLICT_WITH: Mutex<String> = Mutex::new(String::new());
+
 /// The bindings in conflict now (`crate::keymap::conflicts`: the same key
 /// on two bindings that are on together), by id: the others' ids.
 static CONFLICTS: LazyLock<Mutex<HashMap<String, Vec<String>>>> = LazyLock::new(Default::default);
@@ -1779,6 +1889,9 @@ fn compute_conflicts() -> usize {
     n
 }
 
+/// A key chosen by the mouse before its row had the focus (slot + 1; 0 = none).
+static PENDING_SLOT: AtomicUsize = AtomicUsize::new(0);
+
 fn conflicts_of_row(id: &str) -> Vec<String> {
     CONFLICTS.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned().unwrap_or_default()
 }
@@ -1791,6 +1904,11 @@ const COLOR_OFF: &str = "~s~";
 static CONFLICT_RED: LazyLock<bool> =
     LazyLock::new(|| std::env::var("LARP_KEYMAP_CONFLICT_RED").map_or(true, |v| v.trim() != "0"));
 
+/// The selected slot's brackets: the screen's own selection colour (the
+/// pink of the selected "PRÉVIA" option; `COLOR_PINK` = `0x561646e4` of
+/// `main_colortable`), not the conflict's red.
+const SELECT_ON: &str = "~COLOR_PINK~";
+
 /// A key as the row shows it: the key's own icon by the title's inline
 /// token `~INPUT_<icon number>~` (`0x1d87150`: a token that names no
 /// action is an icon number, `Main_Button_<n>`; the native key icons are
@@ -1802,6 +1920,10 @@ fn key_token(key: u32) -> String {
         None => key_name(key),
     }
 }
+
+/// The slot of the focused row the keys act on (0 = key 1, 1 = key 2):
+/// the arrows (`INPUT_FRONTEND_LEFT`/`_RIGHT`) choose it, as the classic PC layout's columns.
+static SELECTED_SLOT: AtomicUsize = AtomicUsize::new(0);
 
 /// The row's columns: action | key 1 | key 2. The label is the title's rich
 /// text (`IsRichText` of `settings_list_item_value`'s `TXT_Label`), which its
@@ -1830,8 +1952,14 @@ fn cell_key(key: u32) -> String {
     }
 }
 
+/// The selected cell, in the screen's selection colour.
+fn selected(inner: &str, base: &str) -> String {
+    format!("{SELECT_ON}[ {base}{inner}{SELECT_ON} ]{base}")
+}
+
 /// A row's label in the current state.
 fn row_words(i: u32) -> String {
+    let state = *CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     let i = i as usize;
     let Some(id) = row_id(i) else { return String::new() };
     let label = action_label(&id);
@@ -1848,7 +1976,31 @@ fn row_words(i: u32) -> String {
         format!("{label}  (!)")
     };
     let cell = |slot: usize| k[slot].map_or_else(|| "—".to_owned(), cell_key);
-    columns(&name, &cell(0), &cell(1))
+    match state {
+        Capture::Waiting { row, slot, .. } if row == i => {
+            let asking = selected(&say("press_key"), COLOR_OFF);
+            if slot == 0 { columns(&name, &asking, &cell(1)) } else { columns(&name, &cell(0), &asking) }
+        }
+        Capture::Conflict { row, slot, key, .. } if row == i => {
+            let asking = selected(
+                &format!(
+                    "{} {} {} — {}",
+                    key_name(key),
+                    say("used_by"),
+                    action_label(&CONFLICT_WITH.lock().unwrap_or_else(|e| e.into_inner())),
+                    say("use_here")
+                ),
+                COLOR_OFF,
+            );
+            if slot == 0 { columns(&name, &asking, &cell(1)) } else { columns(&name, &cell(0), &asking) }
+        }
+        _ => {
+            let focused = FOCUSED.load(Ordering::Acquire) == i as i64;
+            let sel = SELECTED_SLOT.load(Ordering::Acquire);
+            let one = |slot: usize| if focused && slot == sel { selected(&cell(slot), COLOR_OFF) } else { cell(slot) };
+            columns(&name, &one(0), &one(1))
+        }
+    }
 }
 
 fn desc_words(i: u32) -> String {
@@ -1877,7 +2029,7 @@ fn desc_words(i: u32) -> String {
         if matches!(lang(), LANG_EN | LANG_PT) || TITLE_LANGUAGE.load(Ordering::Acquire) == 0 { format!("{} {n}", say("key")) } else { n.to_string() }
     };
     format!(
-        "{}{conflict}{}: {} · {}: {} · {}: {} · {}{id}~n~{}",
+        "{}{conflict}{}: {} · {}: {} · {}: {} · {}{id}~n~{}{}",
         if what.is_empty() { String::new() } else { format!("{what}~n~") },
         key_word(1),
         one(b.keys[0]),
@@ -1886,6 +2038,7 @@ fn desc_words(i: u32) -> String {
         say("default"),
         dflt,
         group_words(section_of(&b.id, &b.group)),
+        say("help_short"),
         if crate::keymap::live() { String::new() } else { say("native_off") }
     )
 }
@@ -1896,6 +2049,25 @@ fn refresh_text(i: u32) {
     // SAFETY: existing entries only (no lookup).
     unsafe {
         set_text(row_key(i), &row_words(i), false);
+    }
+}
+
+/// Our texts of a row, again (after a change: the input thread).
+fn refresh_row(i: u32) {
+    // SAFETY: existing entries only (no lookup).
+    unsafe {
+        set_text(row_key(i), &row_words(i), false);
+        set_text(desc_key(i), &desc_words(i), false);
+    }
+    if *REBUILD_ON_CHANGE {
+        REBUILD.store(true, Ordering::Release);
+    }
+}
+
+fn refresh_all() {
+    let n = ROWS.lock().unwrap_or_else(|e| e.into_inner()).len() as u32;
+    for i in 0..n {
+        refresh_row(i);
     }
 }
 
@@ -2401,6 +2573,7 @@ unsafe extern "C" fn link_site(ctx: usize, link: u32) -> u8 {
         if link == BACK_LINK
             && PAGE_ACTIVE.load(Ordering::Acquire)
             && TAB_SHOWN.load(Ordering::Acquire)
+            && matches!(*CAPTURE.lock().unwrap_or_else(|e| e.into_inner()), Capture::Idle | Capture::Drain)
         {
             PAGE_CLOSE.store(true, Ordering::Release);
             tracing::info!("keymap screen: K4 back on the page (FlowOp link back at 0x230bbba): back to the Controls tab, the settings stay open");
@@ -2491,7 +2664,7 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
             let mut since = DEVICE_DIFFERS_SINCE.lock().unwrap_or_else(|e| e.into_inner());
             if want != ROWS_IN_CONTROLS.load(Ordering::Acquire) {
                 let t = *since.get_or_insert_with(Instant::now);
-                if t.elapsed() > Duration::from_millis(500) {
+                if t.elapsed() > Duration::from_millis(500) && matches!(*CAPTURE.lock().unwrap_or_else(|e| e.into_inner()), Capture::Idle) {
                     *since = None;
                     REBUILD.store(true, Ordering::Release);
                     tracing::info!(keyboard = want, "keymap screen: K4 the device in use changed: the Controls tab is built again (button {})", if want { "in" } else { "out" });
@@ -2541,6 +2714,11 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
         FOCUSED.store(focused, Ordering::Release);
         let before_focus = LAST_FOCUSED.swap(focused, Ordering::Relaxed);
         if before_focus != focused {
+            // A key the mouse chose on the row before the focus got there.
+            let pending = PENDING_SLOT.swap(0, Ordering::AcqRel);
+            SELECTED_SLOT.store(pending.saturating_sub(1).min(1), Ordering::Release);
+        }
+        if before_focus != focused {
             if before_focus >= 0 {
                 refresh_text(before_focus as u32);
             }
@@ -2548,6 +2726,7 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
                 refresh_text(focused as u32);
             }
         }
+        take_pending_click(focused);
         if before_focus != focused && focused != NONE {
             let what = row_id(focused as usize).unwrap_or_default();
             tracing::info!(index, row = what, "keymap screen: K4 focused row");
@@ -2583,12 +2762,163 @@ unsafe extern "C" fn pool_size_site(table: usize, buckets: u32, hash: u32, defau
     ROW_POOL_WANTED
 }
 
+type HotkeyFn = unsafe extern "C" fn(usize, usize) -> u64;
+
+/// The last message seen (the same message goes to every hotkey behaviour).
+static LAST_MESSAGE: Mutex<(usize, Option<Instant>)> = Mutex::new((0, None));
+
+/// In place of the hotkey behaviours' message handler: with the keyboard
+/// tab shown, the messages
+/// `CustomizeInputs`/`DeleteInputMapping`/`CancelInputMapping` the title
+/// makes and no behaviour of the screen takes (their handler, ours); then
+/// the title's handler.
+unsafe extern "C" fn hotkey_hook(behaviour: usize, message: usize) -> u64 {
+    // SAFETY: the title's own arguments of this call (or the caller's promise)
+    // and objects read out of them or of its image, read through
+    // `crate::memcheck`'s checked copies, on the title's thread.
+    unsafe {
+        let base = base();
+        if ACTIVE.load(Ordering::Acquire) && (*TAB_ON || *OWN_TAB) && peek::<usize>(behaviour) == Some(base + HOTKEY_VTABLE) {
+            if TAB_SHOWN.load(Ordering::Acquire)
+                && let Some(vt) = peek::<usize>(message)
+                && let Some(&(class, _)) = MSG_ISA.iter().find(|&&(v, _)| base + v == vt)
+            {
+                let mut last = LAST_MESSAGE.lock().unwrap_or_else(|e| e.into_inner());
+                let fresh = last.0 != message || last.1.is_none_or(|t| t.elapsed() > Duration::from_millis(100));
+                *last = (message, Some(Instant::now()));
+                drop(last);
+                if fresh {
+                    let (bit, name) = match class {
+                        MSG_CUSTOMIZE_VTABLE => (NATIVE_CUSTOMIZE, "uiInputMessageCustomizeInputs"),
+                        MSG_DELETE_VTABLE => (NATIVE_DELETE, "uiInputMessageDeleteInputMapping"),
+                        _ => (NATIVE_CANCEL, "uiInputMessageCancelInputMapping"),
+                    };
+                    NATIVE_MESSAGES.fetch_or(bit, Ordering::AcqRel);
+                    tracing::info!(message = name, "keymap screen: K4 the title's message for the keyboard tab (input context SETTINGS)");
+                }
+            }
+        }
+        let original = ORIGINAL_HOTKEY.load(Ordering::Acquire);
+        // SAFETY: the detour stored the copy before the hook could be reached.
+        std::mem::transmute::<usize, HotkeyFn>(original)(behaviour, message)
+    }
+}
+
+/// The page takes the keys now (capture, a question on the row, or until
+/// they are let go): the menu cursor should not click either (for
+/// `crate::menupointer`).
+pub fn capturing() -> bool {
+    !matches!(
+        *CAPTURE.lock().unwrap_or_else(|e| e.into_inner()),
+        Capture::Idle
+    )
+}
+
+/// A click on one of the page's rows (`crate::menupointer`): `row` is the
+/// row's value (`+0x4c` of our rows, [`row_of`]), `slot` 0 = key 1 (the left
+/// half of the row), 1 = key 2 (the right half). Starts "press a key" for
+/// that slot, as Enter / Shift+Enter. False
+/// when the page is not shown or busy.
+pub fn click(row: u32, slot: usize) -> bool {
+    if !ACTIVE.load(Ordering::Acquire) || !TAB_SHOWN.load(Ordering::Acquire) || slot > 1 {
+        return false;
+    }
+    if page_inert() {
+        tracing::info!(row, slot = slot + 1, "keymap screen: K4 click not taken: another screen is on top");
+        return false;
+    }
+    let mut state = CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    if *state != Capture::Idle {
+        return false;
+    }
+    if start_of(*EDIT) == Start::PressAKey && (row as usize) < ROWS.lock().unwrap_or_else(|e| e.into_inner()).len() {
+        *state = Capture::Waiting { row: row as usize, slot, armed: false };
+        *WAITING_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+    } else {
+        return false;
+    }
+    drop(state);
+    tracing::info!(row, slot = slot + 1, "keymap screen: K4 row clicked (crate::menupointer): \"press a key\" started for that row and slot (kept until a key, Esc, Alt+Tab or 30 s)");
+    refresh_row(row);
+    true
+}
+
+/// A click (`clear`: right click) asked by the menu pointer on the page
+/// before the focus moved to the clicked row: (fraction, clear, when, the
+/// focused row then).
+static PENDING_CLICK: Mutex<Option<(f32, bool, Instant, i64, bool)>> = Mutex::new(None);
+
+/// The pending click, once the focus moved (or 120 ms passed with it on a
+/// row of ours); dropped after 600 ms.
+fn take_pending_click(focused: i64) {
+    let mut pending = PENDING_CLICK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((fraction, clear, at, before, already_focused)) = *pending else { return };
+    if INERT_TOP.load(Ordering::Acquire) != 0 {
+        *pending = None;
+        tracing::info!("keymap screen: K4 a click on the page dropped: another screen is on top");
+        return;
+    }
+    let age = at.elapsed();
+    if age > Duration::from_millis(600) {
+        *pending = None;
+        tracing::info!("keymap screen: K4 a click on the page found no row of ours focused in 600 ms: dropped");
+        return;
+    }
+    if focused == NONE || (focused == before && (!already_focused || age < Duration::from_millis(120))) {
+        return;
+    }
+    *pending = None;
+    drop(pending);
+    let slot = slot_at(fraction);
+    let done = if clear { clear_click(focused as u32, slot) } else { click(focused as u32, slot) };
+    tracing::info!(
+        row = focused,
+        slot = slot + 1,
+        clear,
+        done,
+        "keymap screen: K4 click on the page by the row the focus landed on (the menu pointer found no row behind the item)"
+    );
+}
+
+/// The click on the focused row of ours (`fraction`: the cursor's place
+/// across the row, 0 left .. 1 right): left half = key 1, right half = key 2.
+pub fn click_focused(fraction: f32) -> bool {
+    let focused = FOCUSED.load(Ordering::Acquire);
+    if focused == NONE {
+        return false;
+    }
+    click(focused as u32, slot_at(fraction))
+}
+
 /// The key a click across a row of the page goes to (`fraction`: 0 left ..
 /// 1 right): the cells are at the label's tab stops, so key 2 from
 /// `LARP_KEYMAP_CELL_SPLIT` (default 0.75) on, key 1 before. For
 /// `crate::menupointer` in place of "the right half".
 pub fn slot_at(fraction: f32) -> usize {
     usize::from(fraction >= *CELL_SPLIT)
+}
+
+/// A right click on one of the page's rows (`crate::menupointer`): clears
+/// that slot (left half = key 1, right half = key 2), as Delete does on the
+/// selected slot. False when the page is not shown or busy.
+pub fn clear_click(row: u32, slot: usize) -> bool {
+    if !ACTIVE.load(Ordering::Acquire) || !TAB_SHOWN.load(Ordering::Acquire) || slot > 1 || !*EDIT || page_inert() {
+        return false;
+    }
+    if *CAPTURE.lock().unwrap_or_else(|e| e.into_inner()) != Capture::Idle
+        || row as usize >= ROWS.lock().unwrap_or_else(|e| e.into_inner()).len()
+    {
+        return false;
+    }
+    tracing::info!(row, slot = slot + 1, "keymap screen: K4 row right-clicked (crate::menupointer): that key cleared");
+    set_slot(row as usize, slot, None, None);
+    true
+}
+
+/// The right click on the focused row of ours (`fraction` across the row).
+pub fn clear_click_focused(fraction: f32) -> bool {
+    let focused = FOCUSED.load(Ordering::Acquire);
+    focused != NONE && clear_click(focused as u32, slot_at(fraction))
 }
 
 /// The value of one of our rows (a list row object of the title's), for
@@ -2608,6 +2938,501 @@ pub unsafe fn row_of(row: usize) -> Option<u32> {
             return None;
         }
         peek::<u32>(row + ROW_VALUE)
+    }
+}
+
+/// When "press a key" began, or
+/// the question of a conflict on the row.
+static WAITING_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+/// Mouse buttons pressed this soon after "press a key" began are not taken.
+const CAPTURE_MOUSE_GUARD: Duration = Duration::from_millis(400);
+/// A question of a conflict on the row gives up after this long (Esc).
+const CONFLICT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The keys of an action in the native table (`crate::keymap`), else `fallback`.
+fn action_keys(id: &str, fallback: u32) -> Vec<u32> {
+    match binding(id) {
+        Some(b) if b.keys.iter().any(Option::is_some) => b.keys.iter().flatten().copied().collect(),
+        _ => vec![fallback],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// K4: the keys (each input poll, `crate::modules::gameinput`).
+// ---------------------------------------------------------------------------
+
+static HELD: Mutex<[bool; 256]> = Mutex::new([false; 256]);
+/// The mouse buttons held at the last poll (bit per `MOUSE_LEFT + i`).
+static HELD_MOUSE: AtomicU32 = AtomicU32::new(0);
+/// The mouse buttons as the engine names them: (virtual key, parameter).
+const MOUSE_BUTTONS: [(i32, u32); 5] = [(0x01, 0x1000), (0x02, 0x1001), (0x04, 0x1002), (0x05, 0x1003), (0x06, 0x1004)];
+const MOUSE_WHEEL_UP: u32 = 0x1008;
+const MOUSE_WHEEL_DOWN: u32 = 0x1009;
+
+/// The mouse buttons held now (the window's buttons, as Windows has them).
+fn mouse_down() -> u32 {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    let mut bits = 0;
+    for (i, &(vk, _)) in MOUSE_BUTTONS.iter().enumerate() {
+        // SAFETY: a plain query of the key state.
+        if unsafe { GetAsyncKeyState(vk) } < 0 {
+            bits |= 1 << i;
+        }
+    }
+    bits
+}
+
+fn normal(vk: u8) -> u32 {
+    match vk {
+        0x10 => LSHIFT,
+        0x11 => LCONTROL,
+        0x12 => 0xa4,
+        k => u32::from(k),
+    }
+}
+
+/// The input poll's keys (virtual keys held now). True while the page
+/// takes the keys (capture, confirmation, until let go): the title gets
+/// none from this poll.
+pub fn poll(keys: impl Iterator<Item = u8>) -> bool {
+    if *MODE != Mode::On || !(*TAB_ON || *OWN_TAB) || !ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    let kept = poll_inner(keys);
+    // Every start and end of "the title gets no keys" is logged (a run: the
+    // keys stayed kept after the page was left).
+    if KEEPING.swap(kept, Ordering::AcqRel) != kept {
+        let state = *CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+        tracing::info!(kept, state = ?state, "keymap screen: K4 keys kept from the title: {}", if kept { "on" } else { "off" });
+    }
+    kept
+}
+
+/// The page keeps the keys from the title (the last poll's answer).
+static KEEPING: AtomicBool = AtomicBool::new(false);
+/// When the page began to wait for every key to be let go (`Drain`).
+static DRAIN_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+/// "Every key let go" gives up after this long (a key Windows keeps down
+/// that is not let go: in a run, `KEY_NUMPAD7` after the page was left, every
+/// key was kept from the title).
+const DRAIN_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+fn poll_inner(keys: impl Iterator<Item = u8>) -> bool {
+    let mut now = [false; 256];
+    let mut any = false;
+    let keys: Vec<u8> = keys.collect();
+    note_numpad7(&keys);
+    for k in keys {
+        let k = normal(k) as usize & 0xff;
+        // A key the poll lists but Windows has up (a run: a `KEY_NUMPAD7`
+        // event after a click, and "press a key" never armed): not held.
+        // The lock keys (Caps, Num, Scroll) are listed while their light is
+        // on: dropped without a line.
+        if !physically_down(k as u8) {
+            if !matches!(k, 0x14 | 0x90 | 0x91) {
+                note_phantom(k as u8);
+            }
+            continue;
+        }
+        now[k] = true;
+        any = true;
+    }
+    let mut pressed: Vec<u32> = {
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let p = (0..256u32).filter(|&k| now[k as usize] && !held[k as usize]).collect();
+        *held = now;
+        p
+    };
+    // The mouse (the classic PC layout's "press a key" takes its buttons and wheel too).
+    let mouse = mouse_down();
+    let mouse_before = HELD_MOUSE.swap(mouse, Ordering::Relaxed);
+    any |= mouse != 0;
+    for (i, &(_, param)) in MOUSE_BUTTONS.iter().enumerate() {
+        if mouse & !mouse_before & (1 << i) != 0 {
+            pressed.push(param);
+        }
+    }
+    let shift = now[LSHIFT as usize] || now[RSHIFT as usize];
+    let native = NATIVE_MESSAGES.swap(0, Ordering::AcqRel);
+    // The keys of the title's own actions (the native table): customize =
+    // `INPUT_FRONTEND_ACCEPT` (or the title's `CustomizeInputs` message),
+    // delete = `INPUT_FRONTEND_DELETE` (or `DeleteInputMapping`), cancel the
+    // capture = `INPUT_FRONTEND_KEYMAPPING_CANCEL` (or `CancelInputMapping`),
+    // the warning screen's no = `INPUT_FRONTEND_CANCEL`.
+    let hit = |keys: &[u32]| pressed.iter().any(|k| keys.contains(k));
+    let accept = hit(&action_keys("INPUT_FRONTEND_ACCEPT", RETURN));
+    let delete = hit(&action_keys("INPUT_FRONTEND_DELETE", DELETE));
+    let cancel_keys = action_keys("INPUT_FRONTEND_KEYMAPPING_CANCEL", ESCAPE);
+    let back = hit(&action_keys("INPUT_FRONTEND_CANCEL", ESCAPE));
+    let mut state = CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    // The page is not shown: nothing of ours holds the keys (a capture, a
+    // question or a wait for keys to be let go ends here).
+    if !TAB_SHOWN.load(Ordering::Acquire) {
+        if *state != Capture::Idle {
+            let which = format!("{:?}", *state);
+            *state = Capture::Idle;
+            *DRAIN_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            tracing::info!(state = %which, "keymap screen: K4 the page is not shown: our state ends, the title gets the keys");
+        }
+        return false;
+    }
+    // Another screen on top (the restore question the screen's own hotkey
+    // opens; in a run its Enter was taken here as "press a key" and set as a
+    // key): the page takes nothing; a capture or a question of ours ends.
+    if page_inert() {
+        if !matches!(*state, Capture::Idle | Capture::Drain) {
+            let which = format!("{:?}", *state);
+            *state = Capture::Idle;
+            drop(state);
+            tracing::info!(state = %which, "keymap screen: K4 capture cancelled: another screen opened on top; nothing changed");
+            refresh_all();
+        }
+        return false;
+    }
+    // Our window lost the keyboard (Alt+Tab) during "press a key" or a
+    // question on the row: cancelled, nothing changes.
+    if matches!(*state, Capture::Waiting { .. } | Capture::Conflict { .. }) && !window_has_focus() {
+        let which = format!("{:?}", *state);
+        *state = Capture::Idle;
+        drop(state);
+        tracing::info!(state = %which, "keymap screen: K4 capture cancelled: the window lost the keyboard (Alt+Tab); nothing changed");
+        refresh_all();
+        return false;
+    }
+    let before = *state;
+    match *state {
+        Capture::Idle => {
+            let focused = FOCUSED.load(Ordering::Acquire);
+            if !TAB_SHOWN.load(Ordering::Acquire) || focused == NONE || crate::settings::is_open_now() {
+                return false;
+            }
+            let left = hit(&action_keys("INPUT_FRONTEND_LEFT", 0x25));
+            let right = hit(&action_keys("INPUT_FRONTEND_RIGHT", 0x27));
+            if left || right {
+                let slot = usize::from(right);
+                if SELECTED_SLOT.swap(slot, Ordering::AcqRel) != slot {
+                    drop(state);
+                    refresh_text(focused as u32);
+                    return false;
+                }
+            }
+            let slot = if shift { 1 } else { SELECTED_SLOT.load(Ordering::Acquire) };
+            let customize = accept || native & NATIVE_CUSTOMIZE != 0;
+            if customize && start_of(*EDIT) == Start::PressAKey {
+                *state = Capture::Waiting { row: focused as usize, slot, armed: false };
+                *WAITING_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+            } else if (delete || native & NATIVE_DELETE != 0) && *EDIT {
+                drop(state);
+                let row = focused as usize;
+                set_slot(row, slot, None, None);
+                return false;
+            }
+        }
+        Capture::Waiting { row, slot, armed } => {
+            let since = *WAITING_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+            {
+                if armed && pressed.is_empty() {
+                    // The wheel's notches only while waiting for the key.
+                    if crate::input_state::take_notch(true) {
+                        pressed.push(MOUSE_WHEEL_UP);
+                    } else if crate::input_state::take_notch(false) {
+                        pressed.push(MOUSE_WHEEL_DOWN);
+                    }
+                }
+                // The click that started "press a key" (and a double click's
+                // second press) is not the new key: mouse buttons pressed in
+                // the first [`CAPTURE_MOUSE_GUARD`] are dropped (the buttons
+                // held at the start are already kept out until let go: the
+                // capture arms only with everything up).
+                if since.is_some_and(|t| t.elapsed() < CAPTURE_MOUSE_GUARD) {
+                    let before = pressed.len();
+                    pressed.retain(|k| !MOUSE_BUTTONS.iter().any(|&(_, p)| p == *k));
+                    if pressed.len() != before {
+                        tracing::info!(row = %row_id(row).unwrap_or_default(), "keymap screen: K4 a mouse button right after \"press a key\" began is not taken (the click that started it)");
+                    }
+                }
+                if armed && let Some(&key) = pressed.first() {
+                    say_received(row, slot, key);
+                }
+                if !armed {
+                    let waited = since.is_some_and(|t| t.elapsed() > CAPTURE_ARM_AFTER);
+                    if !any || (waited && mouse == 0) {
+                        crate::input_state::clear_notches();
+                        *state = Capture::Waiting { row, slot, armed: true };
+                        tracing::info!(
+                            row = %row_id(row).unwrap_or_default(),
+                            slot = slot + 1,
+                            keys_still_held = any,
+                            "keymap screen: K4 \"press a key\" ready (the keys that started it let go; a key pressed from now on is the new key)"
+                        );
+                    }
+                } else if native & NATIVE_CANCEL == 0
+                    && pressed.first().is_some_and(|k| cancel_keys.contains(k) && default_has(row, *k))
+                    && let Some(&key) = pressed.first()
+                {
+                    // Esc on an action whose default has it (Pause, the
+                    // menus' back): it is the new key, not "cancel".
+                    tracing::info!(row = %row_id(row).unwrap_or_default(), key = %crate::keymap::key_name(key), "keymap screen: K4 the cancel key taken as the new key (the action's default has it)");
+                    *state = Capture::Drain;
+                    drop(state);
+                    set_slot(row, slot, Some(key), None);
+                    return true;
+                } else if native & NATIVE_CANCEL != 0 || pressed.first().is_some_and(|k| cancel_keys.contains(k)) {
+                    tracing::info!(row = %row_id(row).unwrap_or_default(), "keymap screen: K4 capture cancelled (INPUT_FRONTEND_KEYMAPPING_CANCEL)");
+                    *state = Capture::Drain;
+                } else if let Some(&key) = pressed.first() {
+                    if let Some(other) = conflict(row, slot, key) {
+                        tracing::info!(
+                            row = %row_id(row).unwrap_or_default(),
+                            key = %crate::keymap::key_name(key),
+                            other = %other,
+                            "keymap screen: K4 conflict: the key is on a binding that is on at the same time (crate::keymap::conflicts; asking on the row: Enter uses it here, Esc cancels)"
+                        );
+                        *CONFLICT_WITH.lock().unwrap_or_else(|e| e.into_inner()) = other;
+                        // Not on the restore flow's warning screen: its own
+                        // question and buttons stay the restore's (a run:
+                        // the conflict shown with the restore's text, and
+                        // the answer left the state stuck).
+                        *WAITING_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                        *state = Capture::Conflict { row, slot, key, armed: false };
+                    } else {
+                        *state = Capture::Drain;
+                        drop(state);
+                        set_slot(row, slot, Some(key), None);
+                        return true;
+                    }
+                }
+            }
+        }
+        Capture::Conflict { row, slot, key, armed } => {
+            let since = *WAITING_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+            if since.is_some_and(|t| t.elapsed() > CONFLICT_TIMEOUT) {
+                tracing::info!(row = %row_id(row).unwrap_or_default(), "keymap screen: K4 conflict question unanswered in 30 s: nothing changed");
+                *state = Capture::Drain;
+            } else if !armed {
+                if !any {
+                    *state = Capture::Conflict { row, slot, key, armed: true };
+                }
+            } else if accept {
+                *state = Capture::Drain;
+                drop(state);
+                let other = CONFLICT_WITH.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                set_slot(row, slot, Some(key), Some(other));
+                return true;
+            } else if back || pressed.iter().any(|k| cancel_keys.contains(k)) {
+                tracing::info!(row = %row_id(row).unwrap_or_default(), "keymap screen: K4 conflict answered no on the row: nothing changed");
+                *state = Capture::Drain;
+            }
+        }
+        Capture::Drain => {
+            let since = *DRAIN_SINCE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Instant::now);
+            if !any {
+                *state = Capture::Idle;
+                *DRAIN_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                return false;
+            }
+            if since.elapsed() > DRAIN_TIMEOUT {
+                let held: Vec<String> = (0..256u32).filter(|&k| now[k as usize]).map(key_name).collect();
+                tracing::info!(held = %held.join(","), "keymap screen: K4 keys still down 1.5 s after the capture ended: the title gets the keys again");
+                *state = Capture::Idle;
+                *DRAIN_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                return false;
+            }
+        }
+    }
+    let after = *state;
+    drop(state);
+    if after != before {
+        if let Capture::Waiting { row, slot, armed: false } = after {
+            tracing::info!(row = %row_id(row).unwrap_or_default(), slot = slot + 1, "keymap screen: K4 press a key (every key and mouse button is kept from the title until let go)");
+        }
+        let rows: Vec<u32> = match (before, after) {
+            (Capture::Waiting { row, .. } | Capture::Conflict { row, .. }, _)
+            | (_, Capture::Waiting { row, .. } | Capture::Conflict { row, .. }) => vec![row as u32],
+            _ => Vec::new(),
+        };
+        for i in rows {
+            refresh_row(i);
+        }
+    }
+    !matches!(after, Capture::Idle)
+}
+
+/// Another binding on at the same time with `key`, by `crate::keymap`'s
+/// own rule (`conflicts`: same group, the context on, another pad button):
+/// the key is put in for a moment and taken back.
+fn conflict(row: usize, slot: usize, key: u32) -> Option<String> {
+    let id = row_id(row)?;
+    let before = binding(&id)?.keys;
+    if before[slot] == Some(key) {
+        return None;
+    }
+    let known: Vec<(String, String, String)> =
+        crate::keymap::conflicts().into_iter().map(|c| (c.key, c.first, c.second)).collect();
+    crate::keymap::set_key(&id, slot, Some(key)).ok()?;
+    let name = crate::keymap::key_name(key);
+    let other = crate::keymap::conflicts()
+        .into_iter()
+        .filter(|c| c.key == name && !known.contains(&(c.key.clone(), c.first.clone(), c.second.clone())))
+        .find_map(|c| if c.first == id { Some(c.second) } else if c.second == id { Some(c.first) } else { None });
+    let _ = crate::keymap::set_key(&id, slot, before[slot]);
+    forget_snapshot();
+    other
+}
+
+/// Puts `key` in the row's slot (`None`: clears it); with `take_from`, the
+/// key leaves that row's slots.
+fn set_slot(row: usize, slot: usize, key: Option<u32>, take_from: Option<String>) {
+    let Some(id) = row_id(row) else { return };
+    let before = binding(&id).map_or([None, None], |b| b.keys);
+    // The key is in one slot of the binding only.
+    if key.is_some() && before[1 - slot] == key {
+        let _ = crate::keymap::set_key(&id, 1 - slot, None);
+    }
+    if let Err(e) = crate::keymap::set_key(&id, slot, key) {
+        tracing::warn!(id, error = %e, "keymap screen: K4 crate::keymap refused the key");
+        return;
+    }
+    let mut rows = vec![row as u32];
+    let mut taken = String::new();
+    if let (Some(oid), Some(k)) = (take_from, key)
+        && let Some(ob) = binding(&oid)
+    {
+        for s in 0..2 {
+            if ob.keys[s] == Some(k) {
+                let _ = crate::keymap::set_key(&oid, s, None);
+            }
+        }
+        if let Some(o) = ROWS.lock().unwrap_or_else(|e| e.into_inner()).iter().position(|r| r.id == oid) {
+            rows.push(o as u32);
+        }
+        taken = oid;
+    }
+    forget_snapshot();
+    tracing::info!(
+        id,
+        slot = slot + 1,
+        key = %key.map_or_else(|| "none".to_owned(), crate::keymap::key_name),
+        keys = %keys_text(keys_of(row)),
+        taken_from = taken,
+        "keymap screen: K4 key {}",
+        if key.is_some() { "set" } else { "cleared" }
+    );
+    after_change();
+    for i in rows {
+        refresh_row(i);
+    }
+}
+
+/// `KEY_NUMPAD7` (vk 0x67) in the poll's keys (a run: it came with a
+/// click, with Shift/Enter and with Esc, and once stayed down): each time
+/// it appears, what Windows says of it (the async state, the thread's
+/// state, Num Lock) and the other keys of that poll.
+fn note_numpad7(keys: &[u8]) {
+    static WAS: AtomicBool = AtomicBool::new(false);
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    let here = keys.contains(&0x67);
+    if WAS.swap(here, Ordering::Relaxed) == here || !here || LINES.fetch_add(1, Ordering::Relaxed) >= 20 {
+        return;
+    }
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState};
+    // SAFETY: plain queries of the key states.
+    let (asynch, thread, numlock, home, shift) = unsafe {
+        (GetAsyncKeyState(0x67), GetKeyState(0x67), GetKeyState(0x90), GetAsyncKeyState(0x24), GetAsyncKeyState(0x10))
+    };
+    let others: Vec<String> = keys.iter().filter(|&&k| k != 0x67).map(|&k| key_name(u32::from(k))).collect();
+    tracing::info!(
+        async_state = format_args!("{asynch:#06x}"),
+        thread_state = format_args!("{thread:#06x}"),
+        num_lock_on = numlock & 1 != 0,
+        home_async = format_args!("{home:#06x}"),
+        shift_async = format_args!("{shift:#06x}"),
+        others = %others.join(","),
+        "keymap screen: K4 KEY_NUMPAD7 (vk 0x67) appeared in the input poll's keys (no code of ours sends it: GetAsyncKeyState says it is down)"
+    );
+}
+
+/// The settings screen's input context (`FrontendMenu`).
+const FRONTEND_MENU: u32 = 0x4418_df2d;
+/// The context on top while the page was inert (0: not inert).
+static INERT_TOP: AtomicU32 = AtomicU32::new(0);
+
+/// Another screen is on top of the page (its warning screen, a feed
+/// message...): the highest slot's top context is not the settings
+/// screen's (`crate::contextprobe::top_context`). The page takes no key,
+/// click or hover then. Logs each change.
+fn page_inert() -> bool {
+    let top = crate::contextprobe::top_context().unwrap_or(FRONTEND_MENU);
+    let inert = TAB_SHOWN.load(Ordering::Acquire) && top != FRONTEND_MENU;
+    let was = INERT_TOP.swap(if inert { top } else { 0 }, Ordering::AcqRel);
+    if inert && was == 0 {
+        tracing::info!(top = %crate::contextprobe::context_label(top), "keymap screen: K4 page inert: another screen is on top (its keys are its own)");
+    } else if !inert && was != 0 {
+        tracing::info!(
+            was = %crate::contextprobe::context_label(was),
+            "keymap screen: K4 the other screen closed: the page takes the keys again"
+        );
+    }
+    inert
+}
+
+/// The key is down for Windows now (`GetAsyncKeyState`).
+fn physically_down(vk: u8) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    // SAFETY: a plain query of the key state.
+    unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+}
+
+/// A key listed by the input poll but up for Windows (first few logged).
+fn note_phantom(vk: u8) {
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    if LINES.fetch_add(1, Ordering::Relaxed) < 8 {
+        tracing::info!(vk = format_args!("{vk:#04x}"), key = %key_name(u32::from(vk)), "keymap screen: K4 a key the input poll lists is up for Windows: not counted as held");
+    }
+}
+
+/// Our window has the keyboard (the foreground window is this process's).
+fn window_has_focus() -> bool {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    // SAFETY: plain queries.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, &mut pid);
+        pid == GetCurrentProcessId()
+    }
+}
+
+/// Logs the key "press a key" received (always: the capture's trail).
+fn say_received(row: usize, slot: usize, key: u32) {
+    tracing::info!(row = %row_id(row).unwrap_or_default(), slot = slot + 1, key = %crate::keymap::key_name(key), "keymap screen: K4 \"press a key\" received a key");
+}
+
+/// "Press a key" arms when every key and button is up, or after this long
+/// with only keys held since before it began (a key stuck in the poll).
+const CAPTURE_ARM_AFTER: Duration = Duration::from_millis(800);
+
+/// The row's action has `key` among its default keys.
+fn default_has(row: usize, key: u32) -> bool {
+    row_id(row).and_then(|id| binding(&id)).is_some_and(|b| b.defaults.contains(&Some(key)))
+}
+
+/// After a change: the mapper compiles again, the file 1.5 s later.
+fn after_change() {
+    forget_snapshot();
+    let found = compute_conflicts();
+    tracing::info!(conflicts = found, "keymap screen: K4 conflicts after the change (rows in red)");
+    refresh_all();
+    let applied = crate::keymap::apply();
+    save_later();
+    if applied {
+        tracing::info!("keymap screen: K4 crate::keymap::apply: the mapper compiles the keys in its next update");
+    } else if say_once("keymap off") {
+        tracing::info!("keymap screen: K4 the native keymap is off (LARP_NATIVE_KEYMAP=1 with LARP_NATIVE_KBM=1): the table and keymappings.xml change, the game's input does not");
     }
 }
 
@@ -2664,12 +3489,13 @@ pub unsafe fn install(base: usize) {
         ("239fb60 (GeneralInfo row)", GENERAL_INFO, &GENERAL_INFO_CODE),
         ("239c710 (visible rows)", COUNT_VISIBLE, &COUNT_VISIBLE_CODE),
     ];
-    let more: [(&str, usize, &[u8]); 9] = [
+    let more: [(&str, usize, &[u8]); 10] = [
         ("239c580 (row by index)", ROW_AT, &ROW_AT_CODE),
         ("239d1b0 (build the current tab)", BUILD_TAB, &BUILD_TAB_CODE),
         ("2350ff0 (settings screen update)", SCREEN_UPDATE, &SCREEN_UPDATE_CODE),
         ("5b03878 (rows' pool size call)", POOL_SIZE_SITE, &POOL_SIZE_SITE_CODE),
         ("50cef40 (pool size lookup)", POOL_SIZE_LOOKUP, &POOL_SIZE_LOOKUP_CODE),
+        ("2331730 (hotkey message handler)", HOTKEY_HANDLER, &HOTKEY_HANDLER_CODE),
         ("2a52d80 (input icons' draw)", ICON_DRAW, &ICON_DRAW_CODE),
         ("239d6f7 (PRÉVIA section call)", PREVIEW_SECTION_SITE, &PREVIEW_SECTION_SITE_CODE),
         ("27f6c70 (icon number check)", ICON_NUMBER, &ICON_NUMBER_CODE),
@@ -2701,6 +3527,18 @@ pub unsafe fn install(base: usize) {
         );
         return;
     }
+    // SAFETY: inside the image (its size checked first).
+    let hotkey21 = (HOTKEY_VTABLE + 0xb0 <= image_size(base))
+        .then(|| unsafe { ((base + HOTKEY_VTABLE + 21 * 8) as *const usize).read() });
+    // The three messages' vtables: slot 0 is each one's IsA.
+    let isa_ok = MSG_ISA.iter().all(|&(vt, isa)| {
+        // SAFETY: inside the image (checked).
+        vt + 8 <= image_size(base) && unsafe { ((base + vt) as *const usize).read() } == base + isa
+    });
+    if hotkey21 != Some(base + HOTKEY_HANDLER) || !isa_ok {
+        tracing::warn!("keymap screen: the hotkey behaviour's or the messages' vtables are not build 1.0.2.1's: no hooks");
+        return;
+    }
     // The Button constructor's own vtable (its `lea rax, [rip + ..]` at
     // `0x239fa45`, 7 bytes) is the one this module checks rows against.
     // SAFETY: inside the image (the ctor's bytes were compared above).
@@ -2718,6 +3556,7 @@ pub unsafe fn install(base: usize) {
     LazyLock::force(&TAB_ON);
     LazyLock::force(&OWN_TAB);
     LazyLock::force(&CONFLICT_RED);
+    LazyLock::force(&REBUILD_ON_CHANGE);
     LazyLock::force(&BUTTON_ALWAYS);
     LazyLock::force(&COLS);
     LazyLock::force(&TABSTOPS);
@@ -2745,9 +3584,10 @@ pub unsafe fn install(base: usize) {
             return;
         }
     }
-    let detours: [(&str, usize, &[u8], usize, &AtomicUsize); 4] = [
+    let detours: [(&str, usize, &[u8], usize, &AtomicUsize); 5] = [
         ("27f6c70 (icon number check)", ICON_NUMBER, &ICON_NUMBER_PROLOGUE, icon_number_hook as *const () as usize, &ORIGINAL_ICON_NUMBER),
         ("2a52d80 (input icons' draw)", ICON_DRAW, &ICON_DRAW_PROLOGUE, icon_draw_hook as *const () as usize, &ORIGINAL_ICON_DRAW),
+        ("2331730 (hotkey message handler)", HOTKEY_HANDLER, &HOTKEY_HANDLER_PROLOGUE, hotkey_hook as *const () as usize, &ORIGINAL_HOTKEY),
         ("2390070 (fill a cell)", FILL_CELL, &FILL_CELL_PROLOGUE, fill_cell_hook as *const () as usize, &ORIGINAL_FILL_CELL),
         ("2350ff0 (settings screen update)", SCREEN_UPDATE, &SCREEN_UPDATE_PROLOGUE, screen_update_hook as *const () as usize, &ORIGINAL_SCREEN_UPDATE),
     ];
@@ -2773,6 +3613,7 @@ pub unsafe fn install(base: usize) {
         tabstops = ?*TABSTOPS,
         cell_split = *CELL_SPLIT,
         page_table = PAGE.len(),
+        refresh = if *REBUILD_ON_CHANGE { "rebuild (0x239d1b0)" } else { "live texts" },
         keyboard_and_mouse = mnk,
         keymap = crate::keymap::requested(),
         "keymap screen: hooks placed (K3 cells of the Controls tab, K4 button and keyboard page; build 1.0.2.1)"
@@ -2852,6 +3693,20 @@ mod tests {
         for (tag, space) in [("en", "Space"), ("pt-BR", "Espaço")] {
             assert_eq!(larp_core::i18n::lookup_for(tag, "keymap_page.key.space"), Some(space));
         }
+    }
+
+    #[test]
+    fn a_row_starts_press_a_key_only_while_editing() {
+        assert_eq!(start_of(true), Start::PressAKey);
+        assert_eq!(start_of(false), Start::Nothing);
+    }
+
+    #[test]
+    fn held_modifiers_are_their_left_keys() {
+        assert_eq!(normal(0x10), LSHIFT);
+        assert_eq!(normal(0x11), LCONTROL);
+        assert_eq!(normal(0x12), 0xa4);
+        assert_eq!(normal(b'Q'), u32::from(b'Q'));
     }
 
     #[test]

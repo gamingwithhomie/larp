@@ -172,29 +172,31 @@ fn data_dirs(configured: Option<PathBuf>, env_set: bool, root: &Path) -> Vec<(&'
     }
 }
 
+/// Collects ordinary logs and the launcher's stderr while it is still separate.
+fn add_logs(entries: &mut Vec<(String, Vec<u8>)>, dir: &Path) {
+    let Ok(files) = fs::read_dir(dir) else { return };
+    for file in files.flatten() {
+        let path = file.path();
+        let name = file.file_name();
+        let is_log = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("log"));
+        if (is_log || name.eq_ignore_ascii_case("play.log.err")) && path.is_file() {
+            add_text_file(entries, format!("logs/{}", name.to_string_lossy()), &path);
+        }
+    }
+}
+
 pub fn run() -> Result<()> {
     let exe = std::env::current_exe().context("locating larp.exe")?;
     let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
     let root = bin_dir.parent().unwrap_or(bin_dir);
 
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
-
-    // 1. logs\*.log beside larp
     for dir in [root.join("logs"), bin_dir.join("logs")] {
-        if let Ok(rd) = fs::read_dir(&dir) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("log")) {
-                    if let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
-                        add_file(format!("logs/{name}"), &p);
-                    }
-                }
-            }
-        }
+        add_logs(&mut entries, &dir);
     }
 
     // 2. options.ini & controls.ini
+    let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
     let options = root.join("options.ini");
     if options.is_file() {
         add_file("options.ini".to_owned(), &options);
@@ -328,6 +330,31 @@ mod place_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a scratch folder");
         dir
+    }
+
+    #[test]
+    fn collects_launcher_logs_before_and_after_stderr_is_merged() {
+        let dir = scratch("stderr");
+        let stdout = dir.join("play.log");
+        let stderr = dir.join("play.log.err");
+        std::fs::write(&stdout, "start\n").unwrap();
+        std::fs::write(&stderr, "DRED\n").unwrap();
+        std::fs::write(dir.join("other.err"), "unrelated").unwrap();
+
+        let mut entries = Vec::new();
+        super::add_logs(&mut entries, &dir);
+        entries.sort();
+        assert_eq!(entries, vec![
+            ("logs/play.log".to_owned(), b"start\n".to_vec()),
+            ("logs/play.log.err".to_owned(), b"DRED\n".to_vec()),
+        ]);
+
+        std::fs::write(stdout, "start\nDRED\n").unwrap();
+        std::fs::remove_file(stderr).unwrap();
+        entries.clear();
+        super::add_logs(&mut entries, &dir);
+        assert_eq!(entries, vec![("logs/play.log".to_owned(), b"start\nDRED\n".to_vec())]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The controls file larp loads, in larp's order: `LARP_CONTROLS_INI`,

@@ -326,11 +326,10 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
 }
 
 fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64, u64)> {
-    let range = crate::regions::pool_range_of(address)?;
+    let (range, placement) = crate::regions::pool_range_and_placement(address)?;
     if !crate::cardmem::share_pool() {
         return None;
     }
-    let placement = crate::regions::pool_placements();
     let mut g = state();
     let s = g.as_mut()?;
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {

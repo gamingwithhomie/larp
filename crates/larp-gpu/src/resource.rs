@@ -1678,8 +1678,6 @@ pub(crate) fn migrate_stale_pool_textures(before: u64) -> (usize, u64) {
     let Some(host_dev) = crate::host::host() else {
         return (0, 0);
     };
-    let mut migrated = 0usize;
-    let mut migrated_bytes = 0u64;
     let mut copy_pairs: Vec<(std::sync::Arc<HostTexture>, windows::Win32::Graphics::Direct3D12::ID3D12Resource, Vec<([u32; 6], u32)>)> =
         Vec::new();
     let mut retired = Vec::new();
@@ -1736,29 +1734,57 @@ pub(crate) fn migrate_stale_pool_textures(before: u64) -> (usize, u64) {
             retired.push((at, old_arc, new_arc, new_twin));
         }
     }
-    if copy_pairs.is_empty() || !host_dev.copy_migrated_textures(&copy_pairs) {
+    if copy_pairs.is_empty() {
         return (0, 0);
     }
-    let all = textures();
-    for (at, old_arc, new_arc, new_twin) in retired {
-        // Revalidate `at` under `TEXTURES` (`Drop for Resource` removes `at`
-        // under this same lock before freeing the `Resource`).
-        if !all.contains(&at) {
-            continue;
-        }
-        // SAFETY: `at` is still in `TEXTURES` under the held lock `all`.
-        let r = unsafe { &*(at as *const Resource) };
-        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-        let still_same = made
-            .as_ref()
-            .is_some_and(|(cur, _)| std::sync::Arc::ptr_eq(cur, &old_arc));
-        if still_same {
+    commit_migrated_entries(
+        || host_dev.copy_migrated_textures(&copy_pairs),
+        retired,
+        |at, old_arc, new_arc, new_twin| {
+            let all = textures();
+            // Revalidate `at` under `TEXTURES` (`Drop for Resource` removes `at`
+            // under this same lock before freeing the `Resource`).
+            if !all.contains(&at) {
+                return None;
+            }
+            // SAFETY: `at` is still in `TEXTURES` under the held lock `all`.
+            let r = unsafe { &*(at as *const Resource) };
+            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let still_same = made
+                .as_ref()
+                .is_some_and(|(cur, _)| std::sync::Arc::ptr_eq(cur, &old_arc));
+            if still_same {
+                let bytes = new_arc.bytes;
+                *made = Some((new_arc, new_twin));
+                drop(made);
+                crate::descriptor::texture_made(at);
+                crate::host::retire(old_arc);
+                Some(bytes)
+            } else {
+                None
+            }
+        },
+    )
+}
+
+/// Production commit seam for alias-pool texture migration: runs `submit_copy`
+/// first and only invokes `commit_one` for each staged entry if the GPU copy
+/// succeeded. Leaving `submit_copy` -> `false` guarantees zero host-state
+/// mutations and zero retirements.
+fn commit_migrated_entries<H, T>(
+    submit_copy: impl FnOnce() -> bool,
+    staged: Vec<(usize, std::sync::Arc<H>, std::sync::Arc<H>, T)>,
+    mut commit_one: impl FnMut(usize, std::sync::Arc<H>, std::sync::Arc<H>, T) -> Option<u64>,
+) -> (usize, u64) {
+    if staged.is_empty() || !submit_copy() {
+        return (0, 0);
+    }
+    let mut migrated = 0usize;
+    let mut migrated_bytes = 0u64;
+    for (at, old_arc, new_arc, twin) in staged {
+        if let Some(bytes) = commit_one(at, old_arc, new_arc, twin) {
             migrated += 1;
-            migrated_bytes += new_arc.bytes;
-            *made = Some((new_arc, new_twin));
-            drop(made);
-            crate::descriptor::texture_made(at);
-            crate::host::retire(old_arc);
+            migrated_bytes += bytes;
         }
     }
     (migrated, migrated_bytes)
@@ -1766,19 +1792,65 @@ pub(crate) fn migrate_stale_pool_textures(before: u64) -> (usize, u64) {
 
 #[cfg(test)]
 mod alias_migration_tests {
-    #[test]
-    fn migration_commit_skips_concurrently_released_entries_and_failed_copy() {
-        let mut table = std::collections::HashSet::from([0x1000usize, 0x2000usize]);
-        // Simulate concurrent Resource::Drop removing 0x1000 between snapshot and commit:
-        table.remove(&0x1000usize);
-        let staged = [0x1000usize, 0x2000usize];
-        let committed_on_ok: Vec<usize> = staged.iter().copied().filter(|at| table.contains(at)).collect();
-        assert_eq!(committed_on_ok, vec![0x2000usize]);
+    use super::commit_migrated_entries;
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex};
 
-        // Simulate copy_migrated_textures() == false: nothing committed.
-        let copy_ok = false;
-        let committed_on_fail: Vec<usize> = if copy_ok { committed_on_ok } else { Vec::new() };
-        assert!(committed_on_fail.is_empty());
+    #[test]
+    fn failed_copy_leaves_host_made_unchanged_and_retires_nothing() {
+        let old = Arc::new(10u64);
+        let new = Arc::new(20u64);
+        let made: Mutex<Option<(Arc<u64>, ())>> = Mutex::new(Some((old.clone(), ())));
+        let mut retired: Vec<Arc<u64>> = Vec::new();
+        let staged = vec![(0x1000usize, old.clone(), new.clone(), ())];
+
+        let (n, bytes) = commit_migrated_entries(|| false, staged, |_at, o, n_arc, t| {
+            *made.lock().unwrap() = Some((n_arc, t));
+            retired.push(o);
+            Some(4096)
+        });
+        assert_eq!((n, bytes), (0, 0));
+        assert!(retired.is_empty());
+        assert!(Arc::ptr_eq(&made.lock().unwrap().as_ref().unwrap().0, &old));
+    }
+
+    #[test]
+    fn commit_skips_concurrently_released_resource_and_swaps_and_retires_live_entry() {
+        let old1 = Arc::new(1u64);
+        let new1 = Arc::new(2u64);
+        let old2 = Arc::new(3u64);
+        let new2 = Arc::new(4u64);
+        let made1: Mutex<Option<(Arc<u64>, ())>> = Mutex::new(Some((old1.clone(), ())));
+        let made2: Mutex<Option<(Arc<u64>, ())>> = Mutex::new(Some((old2.clone(), ())));
+        let mut live = HashSet::from([0x1000usize, 0x2000usize]);
+        // Simulate concurrent Resource::Drop removing 0x1000 before commit acquires TEXTURES.
+        live.remove(&0x1000usize);
+
+        let mut retired: Vec<Arc<u64>> = Vec::new();
+        let staged = vec![
+            (0x1000usize, old1.clone(), new1.clone(), ()),
+            (0x2000usize, old2.clone(), new2.clone(), ()),
+        ];
+        let (n, bytes) = commit_migrated_entries(|| true, staged, |at, o, n_arc, t| {
+            if !live.contains(&at) {
+                return None;
+            }
+            let slot = if at == 0x1000 { &made1 } else { &made2 };
+            let mut g = slot.lock().unwrap();
+            if g.as_ref().is_some_and(|(cur, _)| Arc::ptr_eq(cur, &o)) {
+                *g = Some((n_arc, t));
+                retired.push(o);
+                Some(8192)
+            } else {
+                None
+            }
+        });
+        assert_eq!((n, bytes), (1, 8192));
+        // Dropped entry untouched & not retired; live entry swapped to new2 and old2 retired.
+        assert!(Arc::ptr_eq(&made1.lock().unwrap().as_ref().unwrap().0, &old1));
+        assert!(Arc::ptr_eq(&made2.lock().unwrap().as_ref().unwrap().0, &new2));
+        assert_eq!(retired.len(), 1);
+        assert!(Arc::ptr_eq(&retired[0], &old2));
     }
 }
 

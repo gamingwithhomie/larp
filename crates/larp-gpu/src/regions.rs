@@ -950,6 +950,21 @@ pub(crate) fn pool_placements() -> u64 {
     POOL_PLACEMENTS.load(Relaxed)
 }
 
+/// Atomically returns the alias pool's reservation holding `address` together
+/// with the `POOL_PLACEMENTS` generation under the same `OWNED` read lock, so
+/// callers (`poolheap::place`) can never pair a superseded range with a newer
+/// placement generation.
+pub(crate) fn pool_range_and_placement(address: usize) -> Option<((usize, usize), u64)> {
+    let owned = OWNED.read();
+    let range = owned
+        .map
+        .range(..=address)
+        .next_back()
+        .filter(|(_, v)| v.1 == Owner::Pool && address < v.0)
+        .map(|(&s, v)| (s, v.0))?;
+    Some((range, POOL_PLACEMENTS.load(std::sync::atomic::Ordering::Acquire)))
+}
+
 /// The alias pool's reservation that holds `address`.
 #[inline]
 pub(crate) fn pool_range_of(address: usize) -> Option<(usize, usize)> {
@@ -1189,7 +1204,7 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
         let end = base.saturating_add(len);
         let mut changed = false;
         if (kind, flags, protect) == POOL {
-            POOL_PLACEMENTS.fetch_add(1, Relaxed);
+            POOL_PLACEMENTS.fetch_add(1, std::sync::atomic::Ordering::Release);
             let held = owned.map.range(..=base).next_back().is_some_and(|(_, v)| end <= v.0);
             if !held {
                 let gone: Vec<(usize, usize)> =
@@ -2561,5 +2576,48 @@ mod tests {
             new_dt.as_secs_f64() * 1e3,
             old_dt.as_secs_f64() / new_dt.as_secs_f64(),
         );
+    }
+
+    #[test]
+    fn pool_range_and_placement_never_pairs_stale_range_with_new_generation() {
+        use std::sync::atomic::Ordering;
+        let old_range = (0x7000_0000usize, 0x7010_0000usize);
+        let new_range = (0x8000_0000usize, 0x8010_0000usize);
+        let base_gen = {
+            let mut owned = OWNED.write();
+            owned.map.insert(old_range.0, (old_range.1, Owner::Pool));
+            owned.recompute_bounds();
+            OWNED.fast.publish(&owned);
+            POOL_PLACEMENTS.load(Ordering::Acquire)
+        };
+
+        let mid = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let m_w = mid.clone();
+        let writer = std::thread::spawn(move || {
+            let mut owned = OWNED.write();
+            // Advance generation first, then hold OWNED.write() across the
+            // map swap so any reader must see either (old_range, base_gen)
+            // before the lock or None / (new_range, base_gen + 1) after.
+            POOL_PLACEMENTS.fetch_add(1, Ordering::Release);
+            m_w.wait();
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            owned.map.remove(&old_range.0);
+            owned.map.insert(new_range.0, (new_range.1, Owner::Pool));
+            owned.recompute_bounds();
+            OWNED.fast.publish(&owned);
+        });
+
+        mid.wait();
+        // Must block on OWNED.read() until writer finishes and NOT return
+        // `(old_range, base_gen + 1)`.
+        assert_eq!(pool_range_and_placement(old_range.0 + 0x100), None);
+        assert_eq!(pool_range_and_placement(new_range.0 + 0x100), Some((new_range, base_gen + 1)));
+        writer.join().unwrap();
+
+        // Clean up global OWNED state.
+        let mut owned = OWNED.write();
+        owned.map.remove(&new_range.0);
+        owned.recompute_bounds();
+        OWNED.fast.publish(&owned);
     }
 }

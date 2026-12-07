@@ -33,6 +33,10 @@ struct Fence {
     /// Signalled whenever [`set`] publishes a new fence value so null-event
     /// blocking callers of `SetEventOnCompletion` wake without lost signals.
     changed: Condvar,
+    /// Null-event callers inside the wait on `changed`, so tests can tell
+    /// when a waiter has blocked. Changed only while holding `waiters`.
+    #[cfg(test)]
+    blocked: std::sync::atomic::AtomicUsize,
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -54,6 +58,8 @@ pub(crate) extern "system" fn create(
         flags,
         waiters: Mutex::new(Vec::new()),
         changed: Condvar::new(),
+        #[cfg(test)]
+        blocked: std::sync::atomic::AtomicUsize::new(0),
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
@@ -94,10 +100,14 @@ impl Fence {
         }
         settle();
         let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        self.blocked.fetch_add(1, Ordering::Relaxed);
         let _waiters = self
             .changed
             .wait_while(waiters, |_| self.value.load(Ordering::Acquire) < value)
             .unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        self.blocked.fetch_sub(1, Ordering::Relaxed);
         S_OK
     }
 }
@@ -197,6 +207,29 @@ mod tests {
         fn ptr(&self) -> This {
             self.0
         }
+
+        /// Waits until exactly `count` null-event callers are blocked in the
+        /// fence's wait. Read under `waiters`, which a caller holds from
+        /// counting itself until the wait releases it, so each one counted
+        /// is waiting on `changed`. The first such call makes the host
+        /// device first (see [`HANG_GUARD`]).
+        fn wait_until_blocked(&self, count: usize) {
+            let fence = fence(self.0);
+            let start = std::time::Instant::now();
+            loop {
+                let waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+                let blocked = fence.blocked.load(Ordering::Relaxed);
+                drop(waiters);
+                if blocked == count {
+                    return;
+                }
+                assert!(
+                    start.elapsed() < HANG_GUARD,
+                    "{blocked} waiters blocked after {HANG_GUARD:?}, wanted {count}"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
     }
 
     impl Drop for TestFence {
@@ -229,8 +262,10 @@ mod tests {
             Self { target, returned }
         }
 
-        /// The call has not returned. A fence that woke it early may not
-        /// have done so yet; [`Self::short_while`] gives it the chance.
+        /// The call has not returned. Only meaningful once the waiter has
+        /// blocked ([`TestFence::wait_until_blocked`]): before that it
+        /// passes whatever the fence does. A fence that woke it early may
+        /// not have returned yet; [`Self::short_while`] gives it the chance.
         fn assert_blocked(&self) {
             assert!(
                 matches!(self.returned.try_recv(), Err(mpsc::TryRecvError::Empty)),
@@ -272,6 +307,7 @@ mod tests {
     fn null_event_blocks_until_set_reaches_target_value() {
         let f = Arc::new(TestFence::new(0));
         let waiter = Waiter::spawn(&f, 5);
+        f.wait_until_blocked(1);
 
         // Intermediate value below target must not unblock the waiter.
         set(f.ptr(), 3);
@@ -288,6 +324,7 @@ mod tests {
         let w3 = Waiter::spawn(&f, 3);
         let w5a = Waiter::spawn(&f, 5);
         let w5b = Waiter::spawn(&f, 5);
+        f.wait_until_blocked(3);
 
         set(f.ptr(), 3);
         w3.assert_returns_ok();

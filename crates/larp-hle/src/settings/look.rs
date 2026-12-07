@@ -476,7 +476,7 @@ enum Line {
 /// painting (at the present) needs nothing of it.
 #[derive(Clone)]
 struct View {
-    chinese: bool,
+    typography: Typography,
     title: String,
     tabs: Vec<String>,
     tab: usize,
@@ -508,8 +508,36 @@ struct Words {
     no: String,
 }
 
-fn upper(text: &str, chinese: bool) -> String {
-    if chinese { text.to_owned() } else { text.to_uppercase() }
+#[derive(Clone, Copy)]
+enum Typography {
+    Default,
+    Russian,
+    Chinese,
+}
+
+impl Typography {
+    fn for_language(language: &str) -> Self {
+        match language {
+            "ru" => Self::Russian,
+            tag if tag.starts_with("zh") => Self::Chinese,
+            _ => Self::Default,
+        }
+    }
+
+    fn heading(self, text: &str) -> String {
+        match self {
+            Self::Default => text.to_uppercase(),
+            Self::Russian | Self::Chinese => text.to_owned(),
+        }
+    }
+
+    fn font(self, (face, px, weight): Font) -> Font {
+        match self {
+            Self::Default => (face, px, weight),
+            Self::Russian => ("Segoe UI", px, if face == BODY_FACE { weight } else { 600 }),
+            Self::Chinese => (CHINESE_FACE, px, weight),
+        }
+    }
 }
 
 /// The sizes of the new look's text: kept value, message key, scale (as Darner's).
@@ -543,7 +571,7 @@ fn console_name(series_s: bool) -> &'static str {
 }
 
 fn view(s: &State) -> View {
-    let chinese = larp_core::i18n::language().starts_with("zh");
+    let typography = Typography::for_language(larp_core::i18n::language());
     let tabs = tabs(s);
     let tab = s.menu.look.tab.min(tabs.len() - 1);
     let list = rows(&tabs[tab]);
@@ -555,7 +583,7 @@ fn view(s: &State) -> View {
     let mut n = 0;
     let mut pending_any = false;
     for section in &tabs[tab].sections {
-        lines.push(Line::Heading(upper(t(section.title), chinese)));
+        lines.push(Line::Heading(typography.heading(t(section.title))));
         for item in &section.items {
             if n == at {
                 picked = lines.len();
@@ -860,13 +888,13 @@ fn view(s: &State) -> View {
         None => None,
     };
     View {
-        chinese,
+        typography,
         title: t("look.title").to_owned(),
-        tabs: tabs.iter().map(|t_| upper(t(t_.name), chinese)).collect(),
+        tabs: tabs.iter().map(|t_| typography.heading(t(t_.name))).collect(),
         tab,
         lines,
         picked,
-        help_title: upper(&help_title, chinese),
+        help_title: typography.heading(&help_title),
         help_text,
         options,
         choosing: s.menu.look.choosing,
@@ -879,16 +907,16 @@ fn view(s: &State) -> View {
         words: Words {
             options: t("look.options").to_owned(),
             buttons: [
-                (upper(t("look.foot.reset_all"), chinese), 'Y'),
-                (upper(t("look.foot.reset_default"), chinese), 'X'),
-                (upper(t("look.foot.switch_tab"), chinese), 'T'),
-                (upper(t("look.foot.select"), chinese), 'A'),
-                (upper(t("look.foot.back"), chinese), 'B'),
+                (typography.heading(t("look.foot.reset_all")), 'Y'),
+                (typography.heading(t("look.foot.reset_default")), 'X'),
+                (typography.heading(t("look.foot.switch_tab")), 'T'),
+                (typography.heading(t("look.foot.select")), 'A'),
+                (typography.heading(t("look.foot.back")), 'B'),
             ],
-            reset_title: upper(t("look.reset.title"), chinese),
+            reset_title: typography.heading(t("look.reset.title")),
             reset_text: t("look.reset.text").to_owned(),
-            yes: upper(t("look.reset.yes"), chinese),
-            no: upper(t("look.reset.no"), chinese),
+            yes: typography.heading(t("look.reset.yes")),
+            no: typography.heading(t("look.reset.no")),
         },
     }
 }
@@ -1077,11 +1105,11 @@ struct Canvas {
     w: i32,
     h: i32,
     fonts: HashMap<Font, *mut c_void>,
-    chinese: bool,
+    typography: Typography,
 }
 
 impl Canvas {
-    fn new(w: u32, h: u32, chinese: bool) -> Option<Canvas> {
+    fn new(w: u32, h: u32, typography: Typography) -> Option<Canvas> {
         let info = BitmapInfo {
             header: BitmapInfoHeader {
                 size: size_of::<BitmapInfoHeader>() as u32,
@@ -1112,7 +1140,7 @@ impl Canvas {
             }
             let old = SelectObject(dc, bitmap);
             SetBkMode(dc, TRANSPARENT);
-            Some(Canvas { dc, bitmap, old, bits: bits.cast(), w: w as i32, h: h as i32, fonts: HashMap::new(), chinese })
+            Some(Canvas { dc, bitmap, old, bits: bits.cast(), w: w as i32, h: h as i32, fonts: HashMap::new(), typography })
         }
     }
 
@@ -1125,8 +1153,8 @@ impl Canvas {
         }
     }
 
-    fn font(&mut self, (face, px, weight): Font) -> *mut c_void {
-        let face = if self.chinese { CHINESE_FACE } else { face };
+    fn font(&mut self, font: Font) -> *mut c_void {
+        let (face, px, weight) = self.typography.font(font);
         *self.fonts.entry((face, px, weight)).or_insert_with(|| {
             let name: Vec<u16> = face.encode_utf16().chain([0]).collect();
             // SAFETY: a font of our own, deleted in `drop`.
@@ -1455,7 +1483,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if w < 64 || h < 36 {
         return None;
     }
-    let mut c = Canvas::new(w, h, v.chinese)?;
+    let mut c = Canvas::new(w, h, v.typography)?;
     let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
     let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
     // The background: the plum gradient (darkest bottom left, lightest top right), see-through.
@@ -1655,7 +1683,8 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     // then the text 39 a line.
     let (hx0, hx1): (f32, f32) = (1182.0, 1869.0);
     let mut hy = top;
-    c.text(geo.x(hx0), geo.y(hy + 35.0), &v.help_title, heading_font, WHITE);
+    let help_title = c.fitted(&v.help_title, heading_font, geo.s(hx1 - hx0));
+    c.text(geo.x(hx0), geo.y(hy + 35.0), &help_title, heading_font, WHITE);
     c.rect(geo.x(hx0), geo.y(hy + 63.0), geo.x(hx1), geo.y(hy + 63.0) + line_t, PINK, 0.9, true);
     hy += 109.0;
     let step = 39.0;
@@ -1774,7 +1803,7 @@ mod tests {
             pending: true,
         };
         View {
-            chinese: false,
+            typography: Typography::Default,
             title: "LARP SETTINGS".into(),
             tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
             tab: 5,
@@ -1801,6 +1830,59 @@ mod tests {
         }
     }
 
+    fn russian_sample() -> View {
+        let mut v = sample(false);
+        v.typography = Typography::for_language("ru");
+        v.title = "Настройки LARP".into();
+        v.tabs = ["Экран", "Качество", "Кадры", "Масштабирование", "Текстуры", "Память", "Интерфейс"].map(String::from).to_vec();
+        v.lines = vec![
+            Line::Heading(v.typography.heading("Лимиты памяти")),
+            Line::Row {
+                label: "Лимит памяти для подгрузки".into(),
+                value: "Авто".into(),
+                values: vec!["Авто".into(), "4 ГБ".into(), "6 ГБ".into()],
+                control: Control::Choice,
+                dim: false,
+                pending: false,
+            },
+        ];
+        v.help_title = "Лимит памяти для подгрузки".into();
+        v.help_text = "Лимит памяти под подгрузку текстур и геометрии. Меньший лимит экономит видеопамять. Слишком низкий может задержать подгрузку или скрыть часть деталей.".into();
+        v.options = vec![("Авто".into(), true), ("4 ГБ".into(), false), ("6 ГБ".into(), false)];
+        v.notes.clear();
+        v.foot_note = None;
+        v.words.options = "Варианты".into();
+        v.words.buttons = [("Сбросить всё", 'Y'), ("Сбросить", 'X'), ("Сменить вкладку", 'T'), ("Выбрать", 'A'), ("Назад", 'B')].map(|(w, k)| (w.to_owned(), k));
+        v
+    }
+
+    #[test]
+    fn russian_typography_paints_cyrillic() {
+        let heading = (HEAD_FACE, 24, 400);
+        let body = (BODY_FACE, 20, 400);
+        let ru = Typography::for_language("ru");
+        assert_eq!(ru.heading("Ёмкость"), "Ёмкость");
+        assert_eq!(ru.font(heading), ("Segoe UI", 24, 600));
+        assert_eq!(ru.font(body), ("Segoe UI", 20, 400));
+        assert_eq!(Typography::for_language("en").heading("Settings"), "SETTINGS");
+        assert_eq!(Typography::for_language("en").font(heading), heading);
+        assert_eq!(Typography::for_language("zh-Hans").font(heading), (CHINESE_FACE, 24, 400));
+
+        let mut canvas = Canvas::new(240, 40, ru).unwrap();
+        canvas.px().fill(0);
+        let text = "Подгрузка ресурсов";
+        assert!(canvas.width(text, body) > 0.0);
+        canvas.text(0.0, 20.0, text, body, WHITE);
+        assert!(canvas.px().chunks_exact(4).any(|p| p[0] != 0));
+        let mut view = russian_sample();
+        for scale in [1.0, 1.4] {
+            view.text = scale;
+            let (w, h, px) = paint(&view, 1280, 720).unwrap();
+            assert_eq!(px.len(), (w * h) as usize);
+            assert!(px.contains(&[255, 255, 255, 255]));
+        }
+    }
+
     #[test]
     fn paints() {
         for ask in [false, true] {
@@ -1818,7 +1900,18 @@ mod tests {
     #[ignore = "writes a picture; run with LARP_MENU_SHOT"]
     fn look_picture() {
         let Some(path) = std::env::var_os("LARP_MENU_SHOT") else { return };
-        let (w, h, px) = paint(&sample(false), 1920, 1080).unwrap();
+        save_picture(&sample(false), path);
+    }
+
+    #[test]
+    #[ignore = "writes a picture; run with LARP_MENU_SHOT"]
+    fn look_picture_russian() {
+        let Some(path) = std::env::var_os("LARP_MENU_SHOT") else { return };
+        save_picture(&russian_sample(), path);
+    }
+
+    fn save_picture(view: &View, path: std::ffi::OsString) {
+        let (w, h, px) = paint(view, 1920, 1080).unwrap();
         let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
         for p in px {
             ppm.extend_from_slice(&p[..3]);

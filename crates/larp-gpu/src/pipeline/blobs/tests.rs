@@ -519,3 +519,416 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+#[test]
+fn disk_index_finds_valid_blobs_ignores_short_and_tmp_and_updates_on_write_and_damage() {
+    const PSO_B: &str = "fedcba9876543210fedcba9876543210";
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+
+    let first = disk(&scratch.0, A);
+    driver.request(&first, BLOB_A, false);
+    driver.assert_calls(&[Call::Compiled]);
+    await_persistence(&first, BLOB_A);
+
+    // Plant a too-short file and a `.tmp` file in the same bucket; neither may enter the index.
+    let dir = first.entries.as_deref().unwrap();
+    let short_path = path_of(dir, PSO_B);
+    fs::create_dir_all(short_path.parent().unwrap()).unwrap();
+    fs::write(&short_path, b"short").unwrap();
+    let tmp_path = path_of(dir, PSO).with_extension("999.tmp");
+    fs::write(&tmp_path, [header(BLOB_A).as_slice(), BLOB_A].concat()).unwrap();
+    drop(first);
+
+    let store = disk(&scratch.0, A);
+    store.prime_disk_index();
+    let pso_key = hex16(PSO).unwrap();
+    let pso_b_key = hex16(PSO_B).unwrap();
+    assert!(store.on_disk(PSO));
+    assert!(store.on_disk_bytes(&pso_key));
+    assert!(!store.on_disk(PSO_B), "short file must not be indexed");
+    assert!(!store.on_disk_bytes(&pso_b_key));
+
+    // Corrupting the file and reading it through `pipeline_in` removes it from the
+    // index and repairs it via the writer, after which the index contains it again.
+    let path = entry(&store);
+    let mut broken = fs::read(&path).unwrap();
+    broken[HEADER] ^= 1;
+    fs::write(&path, broken).unwrap();
+    driver.request(&store, BLOB_A, false);
+    driver.assert_calls(&[Call::Compiled]);
+    await_persistence(&store, BLOB_A);
+    assert!(store.on_disk(PSO));
+    assert!(store.on_disk_bytes(&pso_key));
+}
+
+#[test]
+fn compile_gate_bounds_concurrent_cold_compiles() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let gate = CompileGate::new();
+    gate.set_limit(2);
+    let active = AtomicUsize::new(0);
+    let peak = AtomicUsize::new(0);
+    let reached_limit = std::sync::Barrier::new(2);
+
+    std::thread::scope(|s| {
+        for i in 0..6 {
+            let gate = &gate;
+            let active = &active;
+            let peak = &peak;
+            let reached_limit = &reached_limit;
+            s.spawn(move || {
+                let _permit = gate.acquire();
+                let now = active.fetch_add(1, SeqCst) + 1;
+                peak.fetch_max(now, SeqCst);
+                if i < 2 {
+                    reached_limit.wait();
+                }
+                std::thread::sleep(Duration::from_millis(10));
+                active.fetch_sub(1, SeqCst);
+            });
+        }
+    });
+    assert_eq!(active.load(SeqCst), 0);
+    assert_eq!(peak.load(SeqCst), 2, "concurrent cold compiles must stay within the gate limit");
+}
+
+#[test]
+fn non_replacing_write_over_short_file_does_not_index_key() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let path = entry(&store);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, b"short").unwrap();
+
+    store.prime_disk_index();
+    let pso_key = hex16(PSO).unwrap();
+    assert!(!store.on_disk(PSO));
+    assert!(!store.on_disk_bytes(&pso_key));
+
+    // Process a `replace = false` write through the real writer thread while
+    // the short file is in place: `write()` must not index the truncated file.
+    keep(&store, PSO, Arc::from(BLOB_A), false);
+    let began = Instant::now();
+    while !store.pending.lock().unwrap().is_empty() {
+        assert!(began.elapsed() < HANG_GUARD, "writer did not drain");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(fs::read(&path).unwrap(), b"short");
+    assert!(!store.on_disk(PSO), "short file must not be indexed after replace=false write");
+    assert!(!store.on_disk_bytes(&pso_key));
+
+    // A replacing write repairs the file and indexes the key.
+    keep(&store, PSO, Arc::from(BLOB_A), true);
+    await_persistence(&store, BLOB_A);
+    assert!(store.on_disk(PSO));
+    assert!(store.on_disk_bytes(&pso_key));
+}
+
+#[test]
+fn concurrent_reader_cannot_miss_pending_blob_during_keep_publication() {
+    struct Handshake {
+        in_keep_after_insert: bool,
+        reader_observed: Option<usize>,
+    }
+
+    for disk_backed in [true, false] {
+        let scratch = Scratch::new();
+        let store = if disk_backed {
+            disk(&scratch.0, A)
+        } else {
+            Store::new(&scratch.0, Scope::NativeWindows(None), CAP)
+        };
+        let gate = Arc::new((
+            Mutex::new(Handshake {
+                in_keep_after_insert: false,
+                reader_observed: None,
+            }),
+            Condvar::new(),
+        ));
+
+        let writer_gate = Arc::clone(&gate);
+        *store.keep_after_insert_hook.lock().unwrap() = Some(Arc::new(move || {
+            let (lock, cv) = &*writer_gate;
+            let mut st = lock.lock().unwrap();
+            st.in_keep_after_insert = true;
+            cv.notify_all();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while st.reader_observed.is_none() {
+                let rest = deadline.saturating_duration_since(Instant::now());
+                if rest.is_zero() {
+                    break;
+                }
+                let (guard, _) = cv.wait_timeout(st, rest).unwrap();
+                st = guard;
+            }
+            assert!(
+                st.reader_observed.is_some(),
+                "timed out waiting for concurrent reader to inspect pending_count (disk_backed={disk_backed})"
+            );
+        }));
+
+        let reader_gate = Arc::clone(&gate);
+        *store.read_count_hook.lock().unwrap() = Some(Arc::new(move |count| {
+            let (lock, cv) = &*reader_gate;
+            let mut st = lock.lock().unwrap();
+            st.reader_observed = Some(count);
+            cv.notify_all();
+        }));
+
+        let found = std::thread::scope(|s| {
+            let reader_store = &store;
+            let wait_gate = Arc::clone(&gate);
+            let reader = s.spawn(move || {
+                let (lock, cv) = &*wait_gate;
+                let mut st = lock.lock().unwrap();
+                while !st.in_keep_after_insert {
+                    st = cv.wait(st).unwrap();
+                }
+                drop(st);
+                read(reader_store, PSO)
+            });
+
+            keep(&store, PSO, Arc::from(BLOB_A), false);
+            reader.join().unwrap()
+        });
+
+        *store.keep_after_insert_hook.lock().unwrap() = None;
+        *store.read_count_hook.lock().unwrap() = None;
+
+        let observed = gate.0.lock().unwrap().reader_observed;
+        assert_eq!(
+            observed,
+            Some(1),
+            "reader must observe positive pending_count before map lock (disk_backed={disk_backed})"
+        );
+        assert_eq!(
+            found.as_slice(),
+            Some(BLOB_A),
+            "concurrent reader must not miss pending blob (disk_backed={disk_backed})"
+        );
+        if disk_backed {
+            await_persistence(&store, BLOB_A);
+        }
+    }
+}
+
+#[test]
+fn requested_worker_compile_bypasses_held_compile_gate_and_urgent_wake_unblocks_waiter() {
+    static URGENT: AtomicBool = AtomicBool::new(false);
+    URGENT.store(false, Ordering::SeqCst);
+
+    let gate = CompileGate::new();
+    gate.set_limit(1);
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+
+    std::thread::scope(|s| {
+        // Worker 1 holds the single background compile permit.
+        let bg_gate = &gate;
+        let bg = s.spawn(move || {
+            let _permit = bg_gate.acquire();
+            held_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Worker 2 pops an already-asked (`REQUESTED`) pipeline and must
+        // bypass the held permit immediately without waiting.
+        let req_gate = &gate;
+        let requested_done = s.spawn(move || {
+            with_compile_gate_bypass(true, None, || {
+                let permit = req_gate.acquire_unless(compile_gate_bypassed);
+                assert!(permit.is_none(), "bypassed acquire must not consume a permit");
+            });
+        });
+        requested_done.join().unwrap();
+
+        // Worker 3 started as a background compile and blocked on the gate;
+        // once a draw marks its urgent flag and notifies the gate, it must
+        // wake and bypass immediately while Worker 1 still holds the permit.
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        let (unblocked_tx, unblocked_rx) = std::sync::mpsc::channel();
+        let boosted_gate = &gate;
+        let boosted = s.spawn(move || {
+            with_compile_gate_bypass(false, Some(&URGENT), || {
+                waiting_tx.send(()).unwrap();
+                let permit = boosted_gate.acquire_unless(compile_gate_bypassed);
+                assert!(permit.is_none(), "urgent waiter must bypass without consuming a permit");
+                unblocked_tx.send(()).unwrap();
+            });
+        });
+        waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Wait until Worker 3 is waiting on the gate (cannot finish while urgent==false).
+        assert!(unblocked_rx.recv_timeout(Duration::from_millis(20)).is_err());
+
+        URGENT.store(true, Ordering::Release);
+        gate.notify_all();
+        unblocked_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("urgent worker must unblock while background permit is still held");
+        boosted.join().unwrap();
+
+        release_tx.send(()).unwrap();
+        bg.join().unwrap();
+    });
+    URGENT.store(false, Ordering::SeqCst);
+    assert_eq!(gate.state.lock().unwrap().0, 0, "all permits released");
+}
+
+#[test]
+fn verified_disk_read_self_heals_missing_disk_index_entry() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    // Prime while empty (simulating a write that raced the initial scan).
+    store.prime_disk_index();
+    let pso_key = hex16(PSO).unwrap();
+    assert!(!store.on_disk(PSO));
+    assert!(!store.on_disk_bytes(&pso_key));
+
+    // Plant a valid blob file directly on disk behind the primed index.
+    assert!(write(store.entries.as_deref().unwrap(), PSO, BLOB_A, false));
+    assert!(!store.on_disk(PSO), "blind snapshot does not see the file yet");
+
+    // A verified disk read self-heals the index entry.
+    let found = read(&store, PSO);
+    assert_eq!(found.as_slice(), Some(BLOB_A));
+    assert!(store.on_disk(PSO));
+    assert!(store.on_disk_bytes(&pso_key));
+}
+
+#[test]
+fn release_disk_index_frees_index_and_falls_back_to_metadata() {
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    assert!(write(store.entries.as_deref().unwrap(), PSO, BLOB_A, false));
+
+    store.prime_disk_index();
+    let pso_key = hex16(PSO).unwrap();
+    assert!(store.disk_index.is_active());
+    assert!(store.on_disk(PSO));
+    assert!(store.on_disk_bytes(&pso_key));
+
+    // Releasing drops the HashSet completely; subsequent lookups fall back to
+    // filesystem metadata and still observe files accurately.
+    store.release_disk_index();
+    assert!(!store.disk_index.is_active());
+    assert!(matches!(*store.disk_index.entries.read().unwrap(), DiskIndexState::Inactive));
+    assert!(store.on_disk(PSO));
+    assert!(store.on_disk_bytes(&pso_key));
+
+    // Removing the file on disk is observed immediately via the metadata fallback.
+    fs::remove_file(entry(&store)).unwrap();
+    assert!(!store.on_disk(PSO));
+    assert!(!store.on_disk_bytes(&pso_key));
+}
+
+#[test]
+fn with_compile_gate_bypass_and_predicate_honor_bypass_now_and_urgent_flag() {
+    static URGENT: AtomicBool = AtomicBool::new(false);
+    assert!(!compile_gate_bypassed());
+
+    // `bypass_now = true` bypasses immediately without needing the urgent flag.
+    with_compile_gate_bypass(true, None, || {
+        assert!(compile_gate_bypassed());
+    });
+    assert!(!compile_gate_bypassed(), "bypass_now must be restored on scope exit");
+
+    // `bypass_now = false` with an urgent flag transitions dynamically when raised.
+    URGENT.store(false, Ordering::SeqCst);
+    with_compile_gate_bypass(false, Some(&URGENT), || {
+        assert!(!compile_gate_bypassed());
+        URGENT.store(true, Ordering::SeqCst);
+        assert!(compile_gate_bypassed());
+    });
+    URGENT.store(false, Ordering::SeqCst);
+    assert!(!compile_gate_bypassed(), "urgent_flag must be restored on scope exit");
+}
+
+#[test]
+fn write_completed_during_disk_index_priming_is_retained_after_publication() {
+    const PSO_WRITTEN_MID_SCAN: &str = "0123456789abcdef0123456789abcdef";
+    const PSO_REMOVED_MID_SCAN: &str = "01ffffffffffffffffffffffffffffff";
+
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    let dir = store.entries.as_deref().unwrap();
+
+    // Seed one pre-existing blob in bucket `01` so bucket `01` already exists
+    // and is scanned, while `PSO_WRITTEN_MID_SCAN` (also in bucket `01`) does
+    // not exist yet during the directory walk.
+    assert!(write(dir, PSO_REMOVED_MID_SCAN, BLOB_B, false));
+
+    let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let hook_gate = Arc::clone(&gate);
+    *store.prime_after_scan_hook.lock().unwrap() = Some(Arc::new(move || {
+        let (lock, cv) = &*hook_gate;
+        let mut st = lock.lock().unwrap();
+        st.0 = true; // bucket scan finished, publication not yet run
+        cv.notify_all();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !st.1 {
+            let rest = deadline.saturating_duration_since(Instant::now());
+            if rest.is_zero() {
+                break;
+            }
+            let (guard, _) = cv.wait_timeout(st, rest).unwrap();
+            st = guard;
+        }
+        assert!(st.1, "timed out waiting for concurrent write during priming");
+    }));
+
+    std::thread::scope(|s| {
+        let prime_store = &store;
+        let primer = s.spawn(move || prime_store.prime_disk_index());
+
+        // Wait until `prime_disk_index` has finished scanning bucket `01` and is
+        // paused right before publishing the scanned snapshot.
+        {
+            let (lock, cv) = &*gate;
+            let mut st = lock.lock().unwrap();
+            while !st.0 {
+                st = cv.wait(st).unwrap();
+            }
+        }
+
+        // Write `PSO_WRITTEN_MID_SCAN` through the real writer thread (`keep` ->
+        // `write` -> `insert_if_active` -> `forget`) and wait until `pending` is
+        // completely drained BEFORE the primed index is published.
+        assert!(!store.disk_index.is_active(), "index must not be active during priming");
+        keep(&store, PSO_WRITTEN_MID_SCAN, Arc::from(BLOB_A), false);
+        await_persistence(&store, BLOB_A);
+        assert!(store.pending.lock().unwrap().is_empty(), "pending entry already forgotten before publication");
+
+        // Also exercise an invalidation landing during the priming window.
+        store.unindex(PSO_REMOVED_MID_SCAN);
+
+        // Resume publication.
+        {
+            let (lock, cv) = &*gate;
+            let mut st = lock.lock().unwrap();
+            st.1 = true;
+            cv.notify_all();
+        }
+        primer.join().unwrap();
+    });
+
+    *store.prime_after_scan_hook.lock().unwrap() = None;
+
+    let written_key = hex16(PSO_WRITTEN_MID_SCAN).unwrap();
+    let removed_key = hex16(PSO_REMOVED_MID_SCAN).unwrap();
+    assert!(store.disk_index.is_active());
+    assert_eq!(
+        store.disk_index.contains(&written_key),
+        Some(true),
+        "blob written after its bucket was scanned must be replayed from priming journal before publication"
+    );
+    assert!(store.on_disk(PSO_WRITTEN_MID_SCAN));
+    assert!(store.on_disk_bytes(&written_key));
+    assert_eq!(
+        store.disk_index.contains(&removed_key),
+        Some(false),
+        "blob invalidated during priming must not be resurrected by stale scan snapshot"
+    );
+}

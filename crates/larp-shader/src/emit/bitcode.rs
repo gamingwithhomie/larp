@@ -750,12 +750,10 @@ impl Module {
         }
     }
 
-    /// Moves active pixel-shader discard calls from eligible return blocks
-    /// into one exit block. This keeps killed lanes participating in
-    /// derivative/quad work until the shader has finished, avoiding an AMD
-    /// RDNA 2 driver miscompile triggered by early discard-and-return exits.
+    /// Moves eligible pixel-shader discard calls from multiple return blocks
+    /// into one shared exit block. The pass never moves a discard past
+    /// observable post-discard work or lane/derivative-sensitive operations.
     ///
-    /// Blocks with observable side effects after a discard are left unchanged.
     /// Returns the number of discard calls moved.
     pub fn unify_pixel_discards(&mut self) -> usize {
         let Some(&discard_fn) = self.func_ids.get("dx.op.discard") else {
@@ -820,10 +818,13 @@ impl Module {
                                     .unwrap_or(&function.name);
                                 let lane_sensitive = name.starts_with("wave")
                                     || name.starts_with("quad")
-                                    || name.starts_with("isHelperLane");
+                                    || name.starts_with("isHelperLane")
+                                    || name.starts_with("deriv")
+                                    || name.starts_with("sample")
+                                    || name.starts_with("calculateLOD");
                                 // Pixel outputs are suppressed by the unified discard at exit.
-                                // Wave/quad operations remain blocked even when marked ReadNone:
-                                // their result depends on which lanes are live.
+                                // Lane-, quad-, and derivative-sensitive calls remain blocked
+                                // even when marked ReadNone; their result depends on live lanes.
                                 !name.starts_with("storeOutput")
                                     && (lane_sensitive
                                         || matches!(
@@ -1831,15 +1832,33 @@ mod pixel_discard_tests {
     }
 
     #[test]
-    fn blocks_with_memory_or_wave_effects_after_discard_are_not_rewritten() {
+    fn blocks_with_memory_lane_and_derivative_effects_after_discard_are_not_rewritten() {
         let (mut module, discard) = module_with_discard();
         let buffer_store = declare_void_fn(&mut module, "dx.op.rawBufferStore.i32");
         let void = module.void();
-        let wave_ty = module.func_ty(void, vec![]);
-        let _ = module.ptr(wave_ty);
+        let pure_void_ty = module.func_ty(void, vec![]);
+        let _ = module.ptr(pure_void_ty);
         let wave_op = module.function(
             "dx.op.waveActiveBallot",
-            wave_ty,
+            pure_void_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let derivative_op = module.function(
+            "dx.op.derivCoarseX.f32",
+            pure_void_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let sample_op = module.function(
+            "dx.op.sample.f32",
+            pure_void_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
+        let calculate_lod_op = module.function(
+            "dx.op.calculateLOD.f32",
+            pure_void_ty,
             Some(Attr::ReadNone),
             false,
         );
@@ -1848,6 +1867,12 @@ mod pixel_discard_tests {
         let middle = module.new_block();
         let wave = module.new_block();
         let middle2 = module.new_block();
+        let derivative = module.new_block();
+        let middle3 = module.new_block();
+        let sample = module.new_block();
+        let middle4 = module.new_block();
+        let calculate_lod = module.new_block();
+        let middle5 = module.new_block();
         let clean = module.new_block();
         let normal = module.new_block();
         let opcode = module.i32(82);
@@ -1865,19 +1890,34 @@ mod pixel_discard_tests {
         module.call(wave, wave_op, vec![]);
         module.terminate(wave, Term::Ret);
 
-        module.terminate(middle2, Term::CondBr(condition, clean, normal));
+        module.terminate(middle2, Term::CondBr(condition, derivative, middle3));
+        module.call(derivative, discard, vec![opcode, always]);
+        module.call(derivative, derivative_op, vec![]);
+        module.terminate(derivative, Term::Ret);
+
+        module.terminate(middle3, Term::CondBr(condition, sample, middle4));
+        module.call(sample, discard, vec![opcode, always]);
+        module.call(sample, sample_op, vec![]);
+        module.terminate(sample, Term::Ret);
+
+        module.terminate(middle4, Term::CondBr(condition, calculate_lod, middle5));
+        module.call(calculate_lod, discard, vec![opcode, always]);
+        module.call(calculate_lod, calculate_lod_op, vec![]);
+        module.terminate(calculate_lod, Term::Ret);
+
+        module.terminate(middle5, Term::CondBr(condition, clean, normal));
         module.call(clean, discard, vec![opcode, always]);
         module.terminate(clean, Term::Ret);
         module.terminate(normal, Term::Ret);
 
         assert_eq!(module.unify_pixel_discards(), 1);
-        assert!(matches!(module.blocks[buffer].term, Some(Term::Ret)));
-        assert_eq!(module.blocks[buffer].body.len(), 2);
-        assert!(matches!(module.blocks[wave].term, Some(Term::Ret)));
-        assert_eq!(module.blocks[wave].body.len(), 2);
+        for block in [buffer, wave, derivative, sample, calculate_lod] {
+            assert!(matches!(module.blocks[block].term, Some(Term::Ret)));
+            assert_eq!(module.blocks[block].body.len(), 2);
+        }
         assert!(matches!(module.blocks[clean].term, Some(Term::Br(_))));
         assert!(matches!(module.blocks[normal].term, Some(Term::Br(_))));
-        assert_eq!(reachable_returns(&module).len(), 3);
+        assert_eq!(reachable_returns(&module).len(), 6);
         assert!(!module.write().is_empty());
     }
 }

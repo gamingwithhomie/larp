@@ -196,19 +196,88 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
-/// Whether pixel-shader discard calls are deferred to a unified exit block.
-/// This is an opt-in workaround for an AMD RDNA 2 DXIL compiler miscompile;
-/// it leaves translations unchanged unless LARP_DEFER_DISCARDS=1.
+fn parse_defer_pixel_discards(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on"
+        )
+    })
+}
+
+/// Canonical value for a translation switch when building the shader-cache key.
+/// Boolean switches must hash by their parsed value, not their raw spelling.
+fn normalized_switch_value(
+    name: &str,
+    value: Option<&std::ffi::OsStr>,
+) -> Option<std::ffi::OsString> {
+    if name == "LARP_DEFER_DISCARDS" {
+        Some(std::ffi::OsString::from(if parse_defer_pixel_discards(value) {
+            "1"
+        } else {
+            "0"
+        }))
+    } else {
+        value.map(std::ffi::OsStr::to_os_string)
+    }
+}
+
+/// The environment value used to identify a translation-cache entry.
+pub fn switch_value(name: &str) -> Option<std::ffi::OsString> {
+    if name == "LARP_DEFER_DISCARDS" {
+        Some(std::ffi::OsString::from(if defer_pixel_discards() {
+            "1"
+        } else {
+            "0"
+        }))
+    } else {
+        std::env::var_os(name)
+    }
+}
+
+/// Whether eligible pixel-shader discard calls are merged at a shared exit.
+/// The experimental pass only applies to shaders with multiple reachable
+/// return blocks and preserves blocks with post-discard observable work.
 pub fn defer_pixel_discards() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("LARP_DEFER_DISCARDS").is_ok_and(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "on"
-            )
-        })
+        let value = std::env::var_os("LARP_DEFER_DISCARDS");
+        normalized_switch_value("LARP_DEFER_DISCARDS", value.as_deref()).is_some_and(
+            |value| value.as_os_str() == std::ffi::OsStr::new("1"),
+        )
     })
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+    use std::ffi::{OsStr, OsString};
+
+    #[test]
+    fn deferred_discard_switch_cache_value_is_canonical() {
+        for value in ["1", " 1 ", "true", " TRUE ", "on", "ON"] {
+            assert_eq!(
+                normalized_switch_value("LARP_DEFER_DISCARDS", Some(OsStr::new(value))),
+                Some(OsString::from("1")),
+                "{value:?} should enable the switch"
+            );
+        }
+        for value in ["0", "false", "off", "", "invalid"] {
+            assert_eq!(
+                normalized_switch_value("LARP_DEFER_DISCARDS", Some(OsStr::new(value))),
+                Some(OsString::from("0")),
+                "{value:?} should disable the switch"
+            );
+        }
+        assert_eq!(
+            normalized_switch_value("LARP_DEFER_DISCARDS", None),
+            Some(OsString::from("0"))
+        );
+        assert_eq!(
+            normalized_switch_value("LARP_SHADER_OPT", Some(OsStr::new("1 "))),
+            Some(OsString::from("1 "))
+        );
+    }
 }
 
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or

@@ -2680,7 +2680,9 @@ fn has_strike(listed: &str, key: &str, fingerprint: &str) -> bool {
 fn bad_keys<R>(f: impl FnOnce(&mut HashSet<String>) -> R) -> R {
     let mut keys = BAD_KEYS.lock().unwrap_or_else(|e| e.into_inner());
     let keys = keys.get_or_insert_with(|| {
-        if warm_bad_disabled() {
+        // The list is the guard's. Another vendor's card on native Windows,
+        // where the guard is off unless asked for, does not read it.
+        if warm_bad_disabled() || !(guard_on() || crate::host::on_wine() || amd_host()) {
             return Default::default();
         }
         let listed = super::blobs::dir()
@@ -2698,11 +2700,20 @@ fn is_bad_key(key: &str) -> bool {
     bad_keys(|keys| keys.contains(key))
 }
 
-/// Whether the driver's compiler crashes are caught
-/// (`LARP_COMPILER_GUARD=0`: not).
+/// Whether the driver's compiler crashes are caught (`LARP_COMPILER_GUARD=0`:
+/// not; `1`: asked for). Left unset it is on, except on another vendor's card
+/// than AMD on native Windows, which runs as it did before the guard, without
+/// it ([`guard_start`] installs the handler only where `amdxc64.dll` is
+/// loaded in any case).
 fn guard_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("LARP_COMPILER_GUARD").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| match std::env::var("LARP_COMPILER_GUARD").ok().as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        // (Wine first: under it the host is not asked for, which `worker_count`
+        // takes care not to make before its time)
+        _ => crate::host::on_wine() || amd_host(),
+    })
 }
 
 /// Worker threads that can be told apart by the guard, over the run.

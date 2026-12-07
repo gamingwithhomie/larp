@@ -427,8 +427,9 @@ pub(crate) struct State {
     /// ([`State::note_views`]).
     #[cfg(feature = "diagnostics")]
     views: Views,
-    /// What the host list has: pipeline, root signature, heaps.
+    /// What the host list has: pipeline, root signature, heaps, topology.
     host_pipeline: usize,
+    host_topology: u32,
     /// Graphics, compute.
     host_roots: [usize; 2],
     /// The root arguments the host list has under those root signatures.
@@ -2261,6 +2262,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             views,
             host_pipeline,
+            host_topology,
             host_roots,
             sent: _,
             host_heaps,
@@ -2323,6 +2325,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         views.reuse();
         *host_pipeline = 0;
+        *host_topology = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
@@ -2404,6 +2407,10 @@ impl State {
             }
             t => t,
         };
+        if self.host_topology == host {
+            return;
+        }
+        self.host_topology = host;
         // SAFETY: an open list.
         unsafe {
             list.list
@@ -2787,6 +2794,7 @@ impl State {
     /// signatures and heaps are set by the next bind, the rest here.
     fn set_again(&mut self, list: &HostList) {
         self.host_pipeline = 0;
+        self.host_topology = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
         self.input_vertex = None;

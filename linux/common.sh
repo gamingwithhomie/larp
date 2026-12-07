@@ -116,6 +116,23 @@ larp_proton_has_fsr4() {
     grep -aq 'UpdateFfxApiProviderEx' "$1/files/lib/wine/x86_64-windows/amdxc64.dll" 2>/dev/null
 }
 
+# FSR 4's own frame generation (4.0.2) offers itself only on Windows 11 (AMD's
+# FidelityFX SDK 2.4.0 docs, frame-interpolation-ml.md, "Limitations"). A Proton
+# prefix reports Windows 10, so the loader offers only the driver's 4.0.1 provider,
+# which refuses larp's 4.0.2 description with FidelityFX 6 (#2984). Wine's
+# per-application version, HKCU\Software\Wine\AppDefaults\<exe>\Version, changes
+# that for one program alone.
+# Whether the prefix at $1 already reports Windows 11 to the program named $2.
+larp_prefix_has_win11() {
+  local reg="$1/pfx/user.reg"
+  [[ -f "$reg" ]] || return 1
+  LARP_REG_KEY='[software\\wine\\appdefaults\\'"${2,,}"']' awk '
+    { line = tolower($0) }
+    line ~ /^\[/ { inkey = (index(line, ENVIRON["LARP_REG_KEY"]) == 1); next }
+    inkey && line ~ /^"version"="win11"/ { found = 1 }
+    END { exit !found }' "$reg"
+}
+
 # Whether a Vulkan ICD manifest file or directory entry selects Mesa RADV.
 larp_icd_entry_is_radv() {
   local entry="$1"

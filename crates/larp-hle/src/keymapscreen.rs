@@ -2095,6 +2095,16 @@ fn conflict_map<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) -> HashMap<
     map
 }
 
+/// The other action of a conflict as the player reads it: its name here,
+/// else "another action" (an action without a name is a hash: never shown).
+fn other_label(id: &str) -> String {
+    let label = action_label(id);
+    if id.split(':').next().unwrap_or(id).starts_with("0x") && label == pretty(id) {
+        return say("another_action");
+    }
+    label
+}
+
 fn conflicts_of_row(id: &str) -> Vec<String> {
     CONFLICTS.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned().unwrap_or_default()
 }
@@ -2201,7 +2211,7 @@ fn row_words(i: u32) -> String {
                     "{} {} {} — {}",
                     key_name(key),
                     say("used_by"),
-                    action_label(&CONFLICT_WITH.lock().unwrap_or_else(|e| e.into_inner())),
+                    other_label(&CONFLICT_WITH.lock().unwrap_or_else(|e| e.into_inner())),
                     say("use_here")
                 ),
                 COLOR_OFF,
@@ -2235,7 +2245,7 @@ fn desc_words(i: u32) -> String {
             "{}(!) {}: {}{}   ·   ",
             if *CONFLICT_RED { RED_ON } else { "" },
             say("same_key_as"),
-            others.iter().map(|o| action_label(o)).collect::<Vec<_>>().join(", "),
+            others.iter().map(|o| other_label(o)).collect::<Vec<_>>().join(", "),
             if *CONFLICT_RED { COLOR_OFF } else { "" }
         )
     };
@@ -2969,6 +2979,8 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
             }
             // Our question on top: the restore one unless it is a conflict.
             RESTORE_ASKED.store(conflict.is_none(), Ordering::Release);
+            *QUESTION.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((conflict.map_or(Question::Restore, |(r, s, k)| Question::Conflict(r, s, k)), None));
             match open_warning(base) {
                 Ok(()) => tracing::info!(
                     conflict = conflict.is_some(),
@@ -2977,6 +2989,7 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
                 Err(why) => {
                     WARNING_OURS.store(false, Ordering::Release);
                     RESTORE_ASKED.store(false, Ordering::Release);
+                    *QUESTION.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     DIALOG_FAILED.store(true, Ordering::Release);
                     tracing::info!(why, "keymap screen: K4 the title's warning screen could not be opened: the question goes on the row");
                 }
@@ -3108,13 +3121,14 @@ unsafe extern "C" fn restore_state_hook(state: usize) -> u64 {
             asked
         };
         WARNING_OURS.store(false, Ordering::Release);
-        match asked {
-            Some(Some((row, slot, key))) => {
+        let question = QUESTION.lock().unwrap_or_else(|e| e.into_inner()).take().map(|(q, closed)| (q, closed.map(|t| t.elapsed())));
+        match on_restore_state(asked, question) {
+            OnRestoreState::UseKey(row, slot, key) => {
                 let other = CONFLICT_WITH.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                tracing::info!(row = %row_id(row).unwrap_or_default(), key = %crate::keymap::key_name(key), other = %other, "keymap screen: K4 conflict answered yes on the title's warning screen");
+                tracing::info!(row = %row_id(row).unwrap_or_default(), key = %crate::keymap::key_name(key), other = %other, "keymap screen: K4 conflict answered yes on the title's warning screen (the key used here; nothing restored)");
                 set_slot(row, slot, Some(key), Some(other));
             }
-            _ => {
+            OnRestoreState::RestoreAll => {
                 if !RESTORED_WHILE_INERT.load(Ordering::Acquire) && *RESTORE {
                     restore_all("the title's restore state entered (StateRestoreDefaultSettings)");
                 }
@@ -3224,7 +3238,7 @@ fn set_warning_texts(row: usize, key: u32) {
         "{} {} {}. {} {}? {}",
         key_name(key),
         say("already_used_by"),
-        action_label(&other),
+        other_label(&other),
         say("use_it_for"),
         action,
         say("taken_from_other")
@@ -3819,12 +3833,13 @@ fn poll_inner(keys: impl Iterator<Item = u8>) -> bool {
                             "keymap screen: K4 conflict: the key is on a binding that is on at the same time (crate::keymap::conflicts; asking on the row: Enter uses it here, Esc cancels)"
                         );
                         *CONFLICT_WITH.lock().unwrap_or_else(|e| e.into_inner()) = other;
-                        // Not on the restore flow's warning screen: its own
-                        // question and buttons stay the restore's (a run:
-                        // the conflict shown with the restore's text, and
-                        // the answer left the state stuck).
+                        // On the title's own warning screen (as "Restore
+                        // defaults"), with our title and question
+                        // (`set_warning_texts`); without it, on the row.
                         *WAITING_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-                        *state = Capture::Conflict { row, slot, key, armed: false };
+                        DIALOG_FAILED.store(false, Ordering::Release);
+                        DIALOG_REQUEST.store(true, Ordering::Release);
+                        *state = Capture::Dialog { conflict: Some((row, slot, key)), armed: false, since: Instant::now() };
                     } else {
                         *state = Capture::Drain;
                         drop(state);
@@ -4062,6 +4077,38 @@ static RESTORED_WHILE_INERT: AtomicBool = AtomicBool::new(false);
 /// then does its yes key restore every key. Any other warning with that
 /// context leaves the keys alone.
 static RESTORE_ASKED: AtomicBool = AtomicBool::new(false);
+/// The question we put on the title's warning screen, and when the warning
+/// closed (the restore state's enter may come just after): a conflict never
+/// restores every key.
+static QUESTION: Mutex<Option<(Question, Option<Instant>)>> = Mutex::new(None);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Question {
+    Restore,
+    Conflict(usize, usize, u32),
+}
+
+/// What the restore state's enter does: the conflict's key, or every key
+/// back (our restore question, or the title's own restore flow).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnRestoreState {
+    UseKey(usize, usize, u32),
+    RestoreAll,
+}
+
+/// Our state's question first, then the one remembered ([`QUESTION`],
+/// valid until 2 s after the warning closed); none: the title's own flow.
+fn on_restore_state(dialog: Option<Option<(usize, usize, u32)>>, asked: Option<(Question, Option<Duration>)>) -> OnRestoreState {
+    if let Some(Some((row, slot, key))) = dialog {
+        return OnRestoreState::UseKey(row, slot, key);
+    }
+    match asked {
+        Some((Question::Conflict(row, slot, key), closed)) if closed.is_none_or(|d| d < Duration::from_secs(2)) => {
+            OnRestoreState::UseKey(row, slot, key)
+        }
+        _ => OnRestoreState::RestoreAll,
+    }
+}
 /// The warning closed (for the poll: our `Dialog` ends).
 static WARNING_CLOSED: AtomicBool = AtomicBool::new(false);
 
@@ -4109,6 +4156,9 @@ fn page_inert() -> bool {
         let asked = RESTORE_ASKED.swap(false, Ordering::AcqRel);
         if was == WARNING_CONTEXT {
             WARNING_CLOSED.store(true, Ordering::Release);
+            if let Some((_, closed)) = QUESTION.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                closed.get_or_insert_with(Instant::now);
+            }
         }
         if warning_restores(was == WARNING_CONTEXT, answer, asked, RESTORED_WHILE_INERT.load(Ordering::Acquire)) {
             // Done by the screen's next update (the caller may hold the
@@ -4582,6 +4632,13 @@ mod tests {
     }
 
     #[test]
+    fn the_other_action_is_never_a_raw_hash() {
+        assert!(!other_label("0x1708C8B9").starts_with("0x"));
+        assert!(!other_label("0x1708C8B9:UP").starts_with("0x"));
+        assert_eq!(other_label("INPUT_JUMP"), action_label("INPUT_JUMP"));
+    }
+
+    #[test]
     fn a_conflict_names_each_other_binding_once() {
         let pairs = [("A", "B"), ("A", "B"), ("A", "C")];
         let map = conflict_map(pairs.into_iter());
@@ -4625,6 +4682,24 @@ mod tests {
         assert_eq!(normal(0x11), LCONTROL);
         assert_eq!(normal(0x12), 0xa4);
         assert_eq!(normal(b'Q'), u32::from(b'Q'));
+    }
+
+    #[test]
+    fn a_yes_to_a_conflict_never_restores_every_key() {
+        let c = (3, 1, 0x20);
+        // Our state still the conflict's question.
+        assert_eq!(on_restore_state(Some(Some(c)), None), OnRestoreState::UseKey(3, 1, 0x20));
+        // Our state already over, the conflict remembered (warning open, or
+        // closed 1 s ago): the key, not a restore.
+        assert_eq!(on_restore_state(None, Some((Question::Conflict(3, 1, 0x20), None))), OnRestoreState::UseKey(3, 1, 0x20));
+        assert_eq!(
+            on_restore_state(None, Some((Question::Conflict(3, 1, 0x20), Some(Duration::from_secs(1))))),
+            OnRestoreState::UseKey(3, 1, 0x20)
+        );
+        // Our restore question, or the title's own flow: every key back.
+        assert_eq!(on_restore_state(Some(None), None), OnRestoreState::RestoreAll);
+        assert_eq!(on_restore_state(None, Some((Question::Restore, None))), OnRestoreState::RestoreAll);
+        assert_eq!(on_restore_state(None, None), OnRestoreState::RestoreAll);
     }
 
     #[test]

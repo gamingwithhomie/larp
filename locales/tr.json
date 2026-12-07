@@ -481,6 +481,7 @@
         "status.waits_frame_reset": "Oyunun kare sıfırlaması bekleniyor.",
         "keymap_page.already_used_by": "zaten şurada kullanılıyor:",
         "keymap_page.answer_on_screen": "ekranda yanıtlayın",
+        "keymap_page.another_action": "başka bir eylem",
         "keymap_page.button": "Klavye ve fare",
         "keymap_page.button_desc": "Klavye ve fare atamasını özelleştirin.",
         "keymap_page.default": "Varsayılan",

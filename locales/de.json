@@ -484,6 +484,7 @@
         "status.waits_frame_reset": "Wartet auf Frame-Reset des Titels.",
         "keymap_page.already_used_by": "wird bereits verwendet von",
         "keymap_page.answer_on_screen": "auf dem Bildschirm antworten",
+        "keymap_page.another_action": "eine andere Aktion",
         "keymap_page.button": "Tastatur und Maus",
         "keymap_page.button_desc": "Tastatur- und Mausbelegung anpassen.",
         "keymap_page.default": "Standard",

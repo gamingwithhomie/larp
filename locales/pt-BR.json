@@ -480,6 +480,7 @@
         "status.waits_frame_reset": "Aguardando a reinicialização de quadros do jogo.",
         "keymap_page.already_used_by": "já é usada em",
         "keymap_page.answer_on_screen": "responda na tela",
+        "keymap_page.another_action": "outra ação",
         "keymap_page.button": "Teclado e mouse",
         "keymap_page.button_desc": "Personalize o mapeamento do teclado e do mouse.",
         "keymap_page.default": "Padrão",

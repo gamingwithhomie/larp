@@ -482,6 +482,7 @@
         "status.waits_frame_reset": "Espera al reinicio de fotograma del juego.",
         "keymap_page.already_used_by": "ya la usa",
         "keymap_page.answer_on_screen": "responde en pantalla",
+        "keymap_page.another_action": "otra acción",
         "keymap_page.button": "Teclado y ratón",
         "keymap_page.button_desc": "Personaliza la asignación del teclado y el ratón.",
         "keymap_page.default": "Predeterminada",

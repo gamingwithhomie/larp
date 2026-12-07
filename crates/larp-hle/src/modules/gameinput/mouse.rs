@@ -2411,6 +2411,22 @@ fn client_centre(left: i32, top: i32, right: i32, bottom: i32) -> Option<(i32, i
     (right > left && bottom > top).then_some(((left + right) / 2, (top + bottom) / 2))
 }
 
+/// Builds the 1×1 screen clip `(left, top, right, bottom)` for a client
+/// rectangle using `to_screen`; returns `None` for an empty client
+/// rectangle or when coordinate conversion fails.
+#[cfg(any(windows, test))]
+fn screen_centre_clip(
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    to_screen: impl FnOnce(i32, i32) -> Option<(i32, i32)>,
+) -> Option<(i32, i32, i32, i32)> {
+    let (cx, cy) = client_centre(left, top, right, bottom)?;
+    let (sx, sy) = to_screen(cx, cy)?;
+    Some((sx, sy, sx.checked_add(1)?, sy.checked_add(1)?))
+}
+
 /// The 1×1 clip at the window's client centre on screen, where a captured
 /// cursor is kept ([`clip_cursor_to_client_center`]).
 #[cfg(windows)]
@@ -2424,10 +2440,12 @@ fn centre_clip(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<windows_sys
         if GetClientRect(hwnd, &mut rc) == 0 {
             return None;
         }
-        let (x, y) = client_centre(rc.left, rc.top, rc.right, rc.bottom)?;
-        let mut c = POINT { x, y };
-        ClientToScreen(hwnd, &mut c);
-        Some(RECT { left: c.x, top: c.y, right: c.x + 1, bottom: c.y + 1 })
+        let (left, top, right, bottom) =
+            screen_centre_clip(rc.left, rc.top, rc.right, rc.bottom, |x, y| {
+                let mut c = POINT { x, y };
+                (ClientToScreen(hwnd, &mut c) != 0).then_some((c.x, c.y))
+            })?;
+        Some(RECT { left, top, right, bottom })
     }
 }
 
@@ -3491,6 +3509,24 @@ mod tests {
         assert_eq!(client_centre(0, 0, 3440, 1440), Some((1720, 720)));
         assert_eq!(client_centre(0, 0, 0, 0), None);
         assert_eq!(client_centre(10, 10, 10, 500), None);
+    }
+
+    #[test]
+    fn centre_clip_returns_none_when_client_to_screen_fails() {
+        assert_eq!(
+            screen_centre_clip(0, 0, 1920, 1080, |x, y| Some((x + 100, y + 50))),
+            Some((1060, 590, 1061, 591))
+        );
+        assert_eq!(screen_centre_clip(0, 0, 1920, 1080, |_, _| None), None);
+        let mut called = false;
+        assert_eq!(
+            screen_centre_clip(0, 0, 0, 0, |_, _| {
+                called = true;
+                Some((0, 0))
+            }),
+            None
+        );
+        assert!(!called);
     }
 
     fn ks(vk: u8) -> KeyState {

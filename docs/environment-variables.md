@@ -95,6 +95,8 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_STRETCH` | `0`, `1` | `0` (off) | `1` stretches the picture to the window instead of keeping its aspect with black letter/pillar-box bars on non-16:9 windows. |
 | `LARP_DLSS_NR` | `0`, `1`, `off`, `on` | `0` (`off`) | Opt-in native DLSS 5 Neural Rendering (NGX Feature 18), running post-tonemap pre-HUD and pre-FG (also live in `F10 -> DLSS 5`, `F11`, and `dlss5.ini`). Never downloads or auto-loads any compatibility DLL while off. All tuning (preset, style, strengths, backend, `allow_unverified`) lives in `dlss5.ini` and `F10`, not in the environment; see [docs/dlss5.md](dlss5.md). |
 | `LARP_DLSS_NR_PATH` | `<path>` | local search paths | Explicit file or folder path to a user-supplied local `nvngx_dlssnr.dll` (never downloaded; loaded only after explicit enable and SHA-256 verification). Neither this nor `LARP_DLSS_NR` changes the compiled pipelines: switching either keeps the warm manifest (`LARP_WARM_MANIFEST`). |
+| `LARP_DLSS_NR_HDR` | `0`, `1`, `off`, `on` | `0` (`off`) | Opt-in HDR bridge for DLSS 5 NR (`hdr_bridge` in `dlss5.ini`). Only acts with `LARP_HDR=1` on an HDR10 output whose picture is `R10G10B10A2`: NR gets a tone-mapped SDR copy and only its change is brought back in linear light, faded out from 1x to 2x paper white. See [docs/dlss5.md](docs/dlss5.md#hdr10-bridge). |
+| `LARP_DLSS_NR_HDR_CURVE` | `channel`, `maxrgb` | `channel` | Shoulder of the bridge's tone map (`hdr_bridge_curve`). `maxrgb` scales the three channels by the largest one's factor, so NR's saturation change is not amplified above the knee. |
 
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |

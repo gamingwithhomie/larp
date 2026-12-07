@@ -12,6 +12,15 @@ Native, opt-in **DLSS 5 Neural Rendering** (NGX Feature `18`) in `larp`, disable
 - **Colour defaults:** `style = natural`, `local_tone = 0.0`, `blend_mode = mix` at `mix_amount = 0.6`, so the title's grade is kept; the model's `default` style with local tone `0.5` and a direct resolve is still one setting away (`F10 -> DLSS 5`, `dlss5.ini`).
 - **Safety:** 250 ms rebuild debounce for `310.9.16` create-time parameters, GPU-fence-safe retirement of all textures and NGX handles, and a 3-failure circuit breaker that cleanly disables NR without crashing the title.
 
+## HDR10 bridge
+
+With `LARP_HDR=1` the title renders its picture itself in PQ / BT.2020 (`R10G10B10A2_UNORM`); the interface is a separate plane laid over later. Without a bridge NR reads those PQ codes as SDR, and its output is wrong. `LARP_DLSS_NR_HDR=1` (`hdr_bridge = on` in `dlss5.ini`, off by default) adds two passes around the evaluation:
+
+- **prep:** PQ -> linear BT.709 over paper white -> identity up to 0.75, then a Reinhard-extended shoulder reaching 1 at the display peak -> gamma 2.2. That is the SDR copy NR sees.
+- **resolve:** `k * (inv(NR) - inv(in_q))` in linear light, where `in_q` is the prep value recomputed and rounded as the NR surface stores it (so an identity NR adds exactly nothing). The change is faded out from 1x to 2x paper white, taken to BT.2020 and added to the unclamped original. `direct` uses `k = 1`, `mix` uses `mix_amount`.
+
+It acts only when the option is on, HDR is active and the picture is `R10G10B10A2`; in SDR it is inert. If its passes fail to compile, NR keeps running as before with the bridge off (error logged). Switching the option or `hdr_bridge_curve` (`channel` / `maxrgb`) resets NR without rebuilding the feature. Known limit: above 2x paper white (sky, sunlit walls) NR's change is dropped on purpose, so the effect is weaker in highlights. A Rust copy of the shader math (`dlssnr/bridge.rs`) is unit-tested: PQ and tone-map round trips, gamut matrices, identity NR exact, one 8-bit NR step bounded, max-RGB keeping NR's saturation change.
+
 ## Setup & Trust Boundary (User-Supplied `nvngx_dlssnr.dll`)
 
 - **No bundling, no download, no automatic execution:** `larp` never ships or downloads NVIDIA or `openNR` binaries, and **never calls `LoadLibraryExW` or executes any code in `nvngx_dlssnr.dll` while `dlss_nr = off`** (the default). Startup discovery only checks local file presence and computes SHA-256 over the raw file bytes; the DLL is loaded only after the user explicitly enables DLSS 5 (`dlss_nr = on`, `LARP_DLSS_NR=1`, or `F11`).

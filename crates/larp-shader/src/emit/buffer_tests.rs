@@ -889,14 +889,14 @@ mod gpu {
             assert_eq!(dxil_0, dxil_2, "bit 1 must not affect v_max_f32 lowering");
             assert_eq!(dxil_0, dxil_4, "bit 2 must not affect v_max_f32 lowering");
 
-            // 2. legacy_mul (dynamic): only bit 1 changes emitted DXIL.
+            // 2. legacy_mul (dynamic): bit 1 only optimizes constant factors; two dynamic operands stay unchanged.
             let mul_body = [vop2(0x07, 0, 2, vgpr(1))];
             let m0 = with_float_bits(0, || build_valu_cs(&mul_body).dxil);
             let m1 = with_float_bits(1, || build_valu_cs(&mul_body).dxil);
             let m2 = with_float_bits(2, || build_valu_cs(&mul_body).dxil);
             let m4 = with_float_bits(4, || build_valu_cs(&mul_body).dxil);
             assert_eq!(m0, m1, "bit 0 must not affect v_mul_legacy_f32 lowering");
-            assert_ne!(m0, m2, "bit 1 must affect v_mul_legacy_f32 lowering");
+            assert_eq!(m0, m2, "bit 1 must leave dynamic v_mul_legacy_f32 unchanged");
             assert_eq!(m0, m4, "bit 2 must not affect v_mul_legacy_f32 lowering");
 
             // 3. legacy_mul with inline normal constant vs subnormal literal:
@@ -904,8 +904,10 @@ mod gpu {
             let sub_const_body = [vop2(0x07, 0, 1, 0xFF), 0x0000_0001];
             let norm_const_body = [vop2(0x07, 0, 1, 244)]; // 2.0 inline float
             let sub_dxil = with_float_bits(2, || build_valu_cs(&sub_const_body).dxil);
+            let norm_base = with_float_bits(0, || build_valu_cs(&norm_const_body).dxil);
             let norm_dxil = with_float_bits(2, || build_valu_cs(&norm_const_body).dxil);
             assert_ne!(sub_dxil, norm_dxil, "subnormal constant must not use normal-constant shortcut");
+            assert!(norm_dxil.len() <= norm_base.len(), "bit 1 constant shortcut must not bloat DXIL");
 
             // 4. med3 with two non-NaN inline constants in all 3 permutations: only bit 2 changes emitted DXIL.
             for perm in [
@@ -1004,20 +1006,8 @@ mod gpu {
                 let body = [vop2(0x07, 0, 1, 0xFF), cbits];
                 let base_c = eval_shader(0, &body, &single_cases);
                 let fast_c = eval_shader(2, &body, &single_cases);
-                let c_subnormal = f32::from_bits(cbits).is_subnormal();
                 for ((_, b_res), (label_f, f_res)) in base_c.iter().zip(fast_c.iter()) {
                     for (&[a, ..], (&g0, &g1)) in single_cases.iter().zip(b_res.iter().zip(f_res.iter())) {
-                        let both_zero = (g0 & 0x7FFF_FFFF) == 0 && (g1 & 0x7FFF_FFFF) == 0;
-                        if c_subnormal
-                            && (both_zero
-                                || ((f32::from_bits(a).is_infinite() || f32::from_bits(a).is_nan()) && g1 == 0))
-                        {
-                            // Under FTZ, baseline DXC constant-folds `subnormal == 0.0` to false
-                            // and evaluates `inf/NaN * 0.0 -> NaN` or `-1.0 * 0.0 -> -0.0` at runtime,
-                            // whereas the fast path's `FMin(|a|, |subnormal|) == 0` evaluates at
-                            // runtime and returns +0.0 per the legacy_mul contract.
-                            continue;
-                        }
                         assert!(
                             bits_match_nan_aware(g1, g0),
                             "{label_f} const({cname}) legacy_mul ({a:#010x}): fast={g1:#010x}, base={g0:#010x}"

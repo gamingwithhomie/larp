@@ -5319,20 +5319,22 @@ impl<'a> Lower<'a> {
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
         // NVIDIA host float fast-path (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4):
-        // check only the non-constant factor when one factor is a finite non-zero constant,
-        // or check min(|a|, |b|) == 0 with a single compare.
+        // check only the non-constant factor when one factor is a finite non-zero constant;
+        // for two dynamic operands fall through to the 2-compare baseline instead of emitting
+        // FAbs + FAbs + FMin + OEQ (which bloats DXIL without helping).
         if host_float_bits() & 2 != 0 {
             let nonzero_normal = |x: V| self.s.m.float_k(x).is_some_and(|k| k.is_normal());
             let asked = if nonzero_normal(a) {
-                b
+                Some(b)
             } else if nonzero_normal(b) {
-                a
+                Some(a)
             } else {
-                let (aa, ab) = (self.unary(6, a), self.unary(6, b));
-                self.binary(36, aa, ab)
+                None
             };
-            let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
-            return self.s.m.select(c, z, zero, m);
+            if let Some(asked) = asked {
+                let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
+                return self.s.m.select(c, z, zero, m);
+            }
         }
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);

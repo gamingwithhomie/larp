@@ -480,6 +480,7 @@
         "status.waits_frame_reset": "Oczekuje na reset klatki gry.",
         "keymap_page.already_used_by": "jest już używany przez",
         "keymap_page.answer_on_screen": "odpowiedz na ekranie",
+        "keymap_page.another_action": "inna akcja",
         "keymap_page.button": "Klawiatura i mysz",
         "keymap_page.button_desc": "Dostosuj przypisanie klawiatury i myszy.",
         "keymap_page.default": "Domyślny",

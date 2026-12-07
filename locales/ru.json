@@ -478,6 +478,7 @@
     "status.waits_frame_reset": "Ожидает сброса кадра игрой.",
         "keymap_page.already_used_by": "уже используется в",
         "keymap_page.answer_on_screen": "ответьте на экране",
+        "keymap_page.another_action": "другое действие",
         "keymap_page.button": "Клавиатура и мышь",
         "keymap_page.button_desc": "Настройте назначение клавиатуры и мыши.",
         "keymap_page.default": "По умолчанию",

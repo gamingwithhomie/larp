@@ -930,21 +930,45 @@ fn keys_of(i: usize) -> [Option<u32>; 2] {
 }
 
 static SAVE_GEN: AtomicU64 = AtomicU64::new(0);
+/// The last change written to `keymappings.xml` (behind [`SAVE_GEN`]: a
+/// save is due).
+static SAVED_GEN: AtomicU64 = AtomicU64::new(0);
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
 
 /// `crate::keymap::save` 1.5 s after the last change (as the classic PC layout writes its
-/// `KeyMappings` after its screen), only the differences.
+/// `KeyMappings` after its screen), only the differences; at the latest when
+/// the page or the settings close ([`flush_save`]).
 fn save_later() {
     let generation = SAVE_GEN.fetch_add(1, Ordering::Relaxed) + 1;
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(1500));
-        if SAVE_GEN.load(Ordering::Relaxed) != generation {
-            return;
-        }
-        match crate::keymap::save() {
-            Ok(path) => tracing::info!(file = %path.display(), "keymap screen: K4 keymappings.xml written by crate::keymap (only the differences, 1.5 s after the last change)"),
-            Err(e) => tracing::warn!(error = %e, "keymap screen: K4 keymappings.xml not written"),
+        if SAVE_GEN.load(Ordering::Relaxed) == generation {
+            save_now("1.5 s after the last change");
         }
     });
+}
+
+/// Writes now if a change is not written yet (the page or the settings
+/// close); a save that failed is tried again here.
+fn flush_save() {
+    if SAVED_GEN.load(Ordering::Acquire) != SAVE_GEN.load(Ordering::Acquire) {
+        save_now("the page or the settings closed");
+    }
+}
+
+fn save_now(when: &str) {
+    let _one = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let generation = SAVE_GEN.load(Ordering::Acquire);
+    if SAVED_GEN.load(Ordering::Acquire) == generation {
+        return;
+    }
+    match crate::keymap::save() {
+        Ok(path) => {
+            SAVED_GEN.store(generation, Ordering::Release);
+            tracing::info!(file = %path.display(), when, "keymap screen: K4 keymappings.xml written by crate::keymap (only the differences)");
+        }
+        Err(e) => tracing::warn!(error = %e, when, "keymap screen: K4 keymappings.xml not written (tried again when the page or the settings close)"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2655,6 +2679,19 @@ unsafe extern "C" fn link_site(ctx: usize, link: u32) -> u8 {
             tracing::info!(link = format_args!("{link:#010x}"), "keymap screen: K4 the button's link (FlowOp at 0x230bbba): the page opens");
             return 1;
         }
+        if link == BACK_LINK && PAGE_ACTIVE.load(Ordering::Acquire) && TAB_SHOWN.load(Ordering::Acquire) && screen_live() {
+            let mut state = CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(*state, Capture::Waiting { .. } | Capture::Conflict { .. }) {
+                // `back` during "press a key" or a question: cancelled, the
+                // page stays (whatever key the player made "cancel").
+                *state = Capture::Drain;
+                *DRAIN_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                drop(state);
+                tracing::info!("keymap screen: K4 back during \"press a key\": cancelled, nothing changed");
+                refresh_all();
+                return 1;
+            }
+        }
         if link == BACK_LINK
             && PAGE_ACTIVE.load(Ordering::Acquire)
             && TAB_SHOWN.load(Ordering::Acquire)
@@ -2712,6 +2749,7 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
             PAGE_OPEN.store(false, Ordering::Release);
             PAGE_CLOSE.store(false, Ordering::Release);
             tracing::info!("keymap screen: K4 the settings screen closed with the page shown: the page is closed");
+            flush_save();
         }
         if !(*TAB_ON || *OWN_TAB) {
             // No page: only whether the Controls tab is shown, for the cells' icons.
@@ -2733,6 +2771,9 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
         }
         let open = PAGE_OPEN.swap(false, Ordering::AcqRel);
         let close = PAGE_CLOSE.swap(false, Ordering::AcqRel);
+        if close {
+            flush_save();
+        }
         if (open && tab == CONTROLS_TAB && !PAGE_ACTIVE.load(Ordering::Acquire)) || (close && PAGE_ACTIVE.load(Ordering::Acquire)) {
             PAGE_ACTIVE.store(open, Ordering::Release);
             REBUILD.store(false, Ordering::Release);
@@ -2906,8 +2947,9 @@ unsafe extern "C" fn hotkey_hook(behaviour: usize, message: usize) -> u64 {
 }
 
 /// The page takes the keys now (capture, a question on the row, or until
-/// they are let go): the menu cursor should not click either (for
-/// `crate::menupointer`).
+/// they are let go): the menu cursor should not click either. For the menu
+/// pointer (`crate::menupointer`, its own PR, #2382), which calls this and the
+/// click functions below; until it is in, the page is edited by keys.
 pub fn capturing() -> bool {
     !matches!(
         *CAPTURE.lock().unwrap_or_else(|e| e.into_inner()),
@@ -2932,7 +2974,7 @@ pub fn click(row: u32, slot: usize) -> bool {
     if *state != Capture::Idle {
         return false;
     }
-    if start_of(*EDIT) == Start::PressAKey && (row as usize) < ROWS.lock().unwrap_or_else(|e| e.into_inner()).len() {
+    if start_of(edit_live()) == Start::PressAKey && (row as usize) < ROWS.lock().unwrap_or_else(|e| e.into_inner()).len() {
         *state = Capture::Waiting { row: row as usize, slot, armed: false };
         *WAITING_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     } else {
@@ -3003,7 +3045,7 @@ pub fn slot_at(fraction: f32) -> usize {
 /// that slot (left half = key 1, right half = key 2), as Delete does on the
 /// selected slot. False when the page is not shown or busy.
 pub fn clear_click(row: u32, slot: usize) -> bool {
-    if !ACTIVE.load(Ordering::Acquire) || !TAB_SHOWN.load(Ordering::Acquire) || slot > 1 || !*EDIT || page_inert() {
+    if !ACTIVE.load(Ordering::Acquire) || !TAB_SHOWN.load(Ordering::Acquire) || slot > 1 || !edit_live() || page_inert() {
         return false;
     }
     if *CAPTURE.lock().unwrap_or_else(|e| e.into_inner()) != Capture::Idle
@@ -3049,6 +3091,8 @@ static WAITING_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 const CAPTURE_MOUSE_GUARD: Duration = Duration::from_millis(400);
 /// A question of a conflict on the row gives up after this long (Esc).
 const CONFLICT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long "press a key" waits for a key.
+const WAITING_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The keys of an action in the native table (`crate::keymap`), else `fallback`.
 fn action_keys(id: &str, fallback: u32) -> Vec<u32> {
@@ -3190,6 +3234,18 @@ fn poll_inner(keys: impl Iterator<Item = u8>) -> bool {
         }
         return false;
     }
+    // "Press a key" waited [`WAITING_TIMEOUT`] (a key Windows does not
+    // report, or nobody there): cancelled, nothing changes.
+    if matches!(*state, Capture::Waiting { .. })
+        && WAITING_SINCE.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() > WAITING_TIMEOUT)
+    {
+        *state = Capture::Drain;
+        *DRAIN_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        drop(state);
+        tracing::info!("keymap screen: K4 \"press a key\" ended after 30 s: nothing changed");
+        refresh_all();
+        return false;
+    }
     // Our window lost the keyboard (Alt+Tab) during "press a key" or a
     // question on the row: cancelled, nothing changes.
     if matches!(*state, Capture::Waiting { .. } | Capture::Conflict { .. }) && !window_has_focus() {
@@ -3219,10 +3275,10 @@ fn poll_inner(keys: impl Iterator<Item = u8>) -> bool {
             }
             let slot = if shift { 1 } else { SELECTED_SLOT.load(Ordering::Acquire) };
             let customize = accept || native & NATIVE_CUSTOMIZE != 0;
-            if customize && start_of(*EDIT) == Start::PressAKey {
+            if customize && start_of(edit_live()) == Start::PressAKey {
                 *state = Capture::Waiting { row: focused as usize, slot, armed: false };
                 *WAITING_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-            } else if (delete || native & NATIVE_DELETE != 0) && *EDIT {
+            } else if (delete || native & NATIVE_DELETE != 0) && edit_live() {
                 drop(state);
                 let row = focused as usize;
                 set_slot(row, slot, None, None);
@@ -3281,6 +3337,9 @@ fn poll_inner(keys: impl Iterator<Item = u8>) -> bool {
                 } else if native & NATIVE_CANCEL != 0 || pressed.first().is_some_and(|k| cancel_keys.contains(k)) {
                     tracing::info!(row = %row_id(row).unwrap_or_default(), "keymap screen: K4 capture cancelled (INPUT_FRONTEND_KEYMAPPING_CANCEL)");
                     *state = Capture::Drain;
+                } else if let Some(&key) = pressed.first().filter(|&&k| !savable(k)) {
+                    // Not taken: keymappings.xml could not keep it; still waiting.
+                    tracing::info!(row = %row_id(row).unwrap_or_default(), key = %crate::keymap::key_name(key), "keymap screen: K4 a key without a name is not taken (keymappings.xml could not keep it): still waiting");
                 } else if let Some(&key) = pressed.first() {
                     if let Some(other) = conflict(row, slot, key) {
                         tracing::info!(
@@ -3381,10 +3440,22 @@ fn conflict(row: usize, slot: usize, key: u32) -> Option<String> {
     other
 }
 
+/// A key `keymappings.xml` keeps: written by its name and read back as
+/// the same key (`crate::keymap::key_name` / `parse_key`). A key without a
+/// name (browser and media keys, some OEM keys) would be written in hex and
+/// lost on the next load.
+fn savable(key: u32) -> bool {
+    crate::keymap::parse_key(&crate::keymap::key_name(key)) == Some(key)
+}
+
 /// Puts `key` in the row's slot (`None`: clears it); with `take_from`, the
 /// key leaves that row's slots.
 fn set_slot(row: usize, slot: usize, key: Option<u32>, take_from: Option<String>) {
     let Some(id) = row_id(row) else { return };
+    if key.is_some_and(|k| !savable(k)) {
+        tracing::warn!(id, key = %key.map(crate::keymap::key_name).unwrap_or_default(), "keymap screen: K4 a key keymappings.xml cannot keep (no name): not set");
+        return;
+    }
     let before = binding(&id).map_or([None, None], |b| b.keys);
     // The key is in one slot of the binding only.
     if key.is_some() && before[1 - slot] == key {
@@ -3457,6 +3528,24 @@ fn note_numpad7(keys: &[u8]) {
 const FRONTEND_MENU: u32 = 0x4418_df2d;
 /// The context on top while the page was inert (0: not inert).
 static INERT_TOP: AtomicU32 = AtomicU32::new(0);
+
+/// Editing is on (`LARP_KEYMAP_EDIT`) and the context probe tells what is
+/// on top (`crate::contextprobe::top_context`): without it [`page_inert`]
+/// could not keep a popup's keys from "press a key", so the page stays
+/// read-only (said once).
+fn edit_live() -> bool {
+    let top = crate::contextprobe::top_context();
+    let live = edit_allowed(*EDIT, top);
+    if *EDIT && top.is_none() && say_once("edit without the context probe") {
+        tracing::warn!("keymap screen: K4 editing needs the context probe (what is on top of the settings): the page stays read-only (LARP_NATIVE_KBM=1 with LARP_CONTEXT_PROBE=1 or LARP_MENU_MAPPINGS=1)");
+    }
+    live
+}
+
+/// The page may edit: asked for, and the screen on top is known.
+fn edit_allowed(edit: bool, top: Option<u32>) -> bool {
+    edit && top.is_some()
+}
 
 /// Another screen is on top of the page (its warning screen, a feed
 /// message...): the highest slot's top context is not the settings
@@ -3870,6 +3959,29 @@ mod tests {
     fn a_row_starts_press_a_key_only_while_editing() {
         assert_eq!(start_of(true), Start::PressAKey);
         assert_eq!(start_of(false), Start::Nothing);
+    }
+
+    #[test]
+    fn only_keys_saved_by_name_are_taken() {
+        // Every key the capture can report (the host's 0x08..=0xFE scan and
+        // the mouse): taken only if keymappings.xml keeps it as itself.
+        for vk in 0x08..=0xfe_u32 {
+            if savable(vk) {
+                assert_eq!(crate::keymap::parse_key(&crate::keymap::key_name(vk)), Some(vk), "{vk:#x}");
+            }
+        }
+        assert!(savable(u32::from(b'A')));
+        assert!(savable(0x20));
+        // Browser/media keys have no name: not taken.
+        assert!(!savable(0xb3));
+        assert!(!savable(0xa6));
+    }
+
+    #[test]
+    fn editing_needs_the_context_probe() {
+        assert!(edit_allowed(true, Some(0x4418_df2d)));
+        assert!(!edit_allowed(true, None));
+        assert!(!edit_allowed(false, Some(0x4418_df2d)));
     }
 
     #[test]

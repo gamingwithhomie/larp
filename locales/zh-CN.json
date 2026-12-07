@@ -530,6 +530,6 @@
         "keymap_page.title": "键位设置",
         "keymap_page.use_here": "Enter：用于此处  Esc：取消",
         "keymap_page.used_by": "已用于",
-        "keymap_page.help_short": "Enter/单击：更改 · ←/→：按键 1 或 2 · Delete/右键：清除"
+        "keymap_page.help_short": "Enter：更改 · ←/→：按键 1 或 2 · Delete：清除"
     }
 }

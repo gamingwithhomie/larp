@@ -526,6 +526,6 @@
         "keymap_page.title": "Przypisanie klawiszy",
         "keymap_page.use_here": "Enter: użyj tutaj  Esc: anuluj",
         "keymap_page.used_by": "jest używany przez",
-        "keymap_page.help_short": "Enter/kliknięcie: zmień · ←/→: klawisz 1 lub 2 · Delete/prawy przycisk: wyczyść"
+        "keymap_page.help_short": "Enter: zmień · ←/→: klawisz 1 lub 2 · Delete: wyczyść"
     }
 }

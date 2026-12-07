@@ -530,6 +530,6 @@
         "keymap_page.title": "Affectation des touches",
         "keymap_page.use_here": "Entrée : utiliser ici  Échap : annuler",
         "keymap_page.used_by": "est utilisée par",
-        "keymap_page.help_short": "Entrée/clic : changer · ←/→ : touche 1 ou 2 · Suppr/clic droit : effacer"
+        "keymap_page.help_short": "Entrée : changer · ←/→ : touche 1 ou 2 · Suppr : effacer"
     }
 }

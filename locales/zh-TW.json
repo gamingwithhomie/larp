@@ -529,6 +529,6 @@
         "keymap_page.title": "按鍵設定",
         "keymap_page.use_here": "Enter：用於此處  Esc：取消",
         "keymap_page.used_by": "已用於",
-        "keymap_page.help_short": "Enter/點擊：變更 · ←/→：按鍵 1 或 2 · Delete/右鍵：清除"
+        "keymap_page.help_short": "Enter：變更 · ←/→：按鍵 1 或 2 · Delete：清除"
     }
 }

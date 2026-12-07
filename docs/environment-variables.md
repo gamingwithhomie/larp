@@ -82,7 +82,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_KEYMAP_COLS` | `b1`, `b2` | unset (lines) | How a row shows the keys. Unset or any other value: the action's name, then on the next line the two keys' icons. `b2`: one line, action \| key 1 \| key 2 by the title's rich-text tab stops, the keys as icons; `b1`: the same with the keys' names. |
 | `LARP_KEYMAP_TABSTOPS` | `a,b` (text field units) | `560,800` | The two tab stops of `LARP_KEYMAP_COLS=b1`/`b2` (`a < b < 4000`; otherwise the default). |
 | `LARP_KEYMAP_CELL_SPLIT` | fraction `0.05`–`0.95` | `0.75` | Where a click across a row goes to key 2 instead of key 1 (a fraction of the row's width; out of range: the default). |
-| `LARP_KEYMAP_EDIT` | `0` to leave out | on with `LARP_KEYMAP_SCREEN=1` | The page changes and clears keys (Enter, a click, Delete, the title's own customize/delete messages); `0`: the page is read-only. |
+| `LARP_KEYMAP_EDIT` | `0` to leave out | on with `LARP_KEYMAP_SCREEN=1` | The page changes and clears keys (Enter, Delete, the title's own customize/delete messages; the mouse comes with the menu pointer, #2382); a key without a name is not taken (`keymappings.xml` could not keep it); "press a key" ends after 30 s or with `back`. Needs the context probe live (`LARP_NATIVE_KBM=1` with `LARP_CONTEXT_PROBE=1` or `LARP_MENU_MAPPINGS=1`), else the page stays read-only (logged); `0`: the page is read-only. |
 | `LARP_KEYMAP_SCREEN_DEBUG` | `0`, `1` | `0` | The page's description panel also names the action's id (`INPUT_*`). |
 
 ### Display, HDR, Upscaling & Frame Generation

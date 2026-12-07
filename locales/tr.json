@@ -527,6 +527,6 @@
         "keymap_page.title": "Tuş ataması",
         "keymap_page.use_here": "Enter: burada kullan  Esc: iptal",
         "keymap_page.used_by": "şurada kullanılıyor:",
-        "keymap_page.help_short": "Enter/tıklama: değiştir · ←/→: 1. veya 2. tuş · Delete/sağ tık: temizle"
+        "keymap_page.help_short": "Enter: değiştir · ←/→: 1. veya 2. tuş · Delete: temizle"
     }
 }

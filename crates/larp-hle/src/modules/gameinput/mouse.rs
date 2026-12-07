@@ -2208,6 +2208,7 @@ pub fn handle_window_message(
     match message {
         WM_LARP_MOUSE_SYNC => {
             sync_menu_capture(hwnd);
+            crate::menucursor::apply_pad_cursor();
             return true;
         }
         WM_LARP_SET_CAPTURE => {

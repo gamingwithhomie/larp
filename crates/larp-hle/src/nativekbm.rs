@@ -243,6 +243,17 @@ pub fn requested() -> bool {
 }
 
 
+/// The title's device in use (`[0xab7b114]`) is a pad: its last input is a
+/// `PAD_*` source (`crate::menucursor` hides the cursor then).
+pub(crate) fn pad_in_use() -> bool {
+    base() != 0 && is_pad_input(read_u32(LAST_INPUT_FRAME))
+}
+
+/// `{param << 8 | device}` names a `PAD_*` source (`0x3000..0x3fff`).
+fn is_pad_input(last: u32) -> bool {
+    (last >> 8) & 0xf000 == PAD_FIRST
+}
+
 /// Raw mouse motion (`WM_INPUT`, while the mouse is captured) for
 /// `MOUSE_X/Y` (`LARP_NATIVE_KBM_MOUSE` only).
 static MOTION_X: AtomicI32 = AtomicI32::new(0);
@@ -1381,7 +1392,19 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::raw_residual;
+    use super::{is_pad_input, raw_residual};
+
+    /// A pad source is `0x3000..0x3fff`; keys, the mouse, the cursor and
+    /// the title's "none" are not.
+    #[test]
+    fn pad_inputs_are_the_pad_sources() {
+        assert!(is_pad_input(0x0030_0201));
+        assert!(is_pad_input(0x0030_1301));
+        assert!(!is_pad_input(0x0000_0d00));
+        assert!(!is_pad_input(0x0010_0a00));
+        assert!(!is_pad_input(0x0020_0000));
+        assert!(!is_pad_input(0x00f0_00ff));
+    }
 
     /// The raw counts balance across windows: what comes in is sent, thrown
     /// away by a release, or still waiting (carried to the next window).

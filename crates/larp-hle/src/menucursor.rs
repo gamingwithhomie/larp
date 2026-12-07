@@ -540,8 +540,43 @@ pub(crate) fn free_reason() -> Option<&'static str> {
 /// window's thread.
 pub(crate) fn watch_state() {
     let free = free_reason().is_some();
-    if WANT_FREE.swap(free, Ordering::Relaxed) != free {
+    let hidden = cursor_hidden_for_pad(crate::nativekbm::pad_in_use());
+    let hid_changed = PAD_HIDDEN.swap(hidden, Ordering::Relaxed) != hidden;
+    if hid_changed {
+        tracing::info!(
+            hidden,
+            frame = larp_gpu::frame::current(),
+            "menu cursor: {}",
+            if hidden { "hidden (the pad is the device in use)" } else { "shown again (the keyboard and mouse are in use)" }
+        );
+    }
+    if WANT_FREE.swap(free, Ordering::Relaxed) != free || hid_changed {
         crate::modules::gameinput::mouse::request_sync();
+    }
+}
+
+/// The menu's cursor (the layer's arrow and the Windows one) hides while the
+/// pad is the device in use, as on the engine's PC version; the first real
+/// move of the mouse makes the keyboard and mouse the device in use again
+/// (`crate::lastinput`), and it shows.
+static PAD_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+fn cursor_hidden_for_pad(pad_in_use: bool) -> bool {
+    pad_in_use
+}
+
+/// On the window's thread after a sync request: hides the Windows cursor
+/// at once when the pad became the device in use (no `WM_SETCURSOR` comes
+/// without a move), or shows the arrow again over a menu.
+pub(crate) fn apply_pad_cursor() {
+    if crate::modules::gameinput::mouse::mouse_captured() || !input_state::tracking() {
+        return;
+    }
+    if PAD_HIDDEN.load(Ordering::Relaxed) {
+        // SAFETY: plain cursor call on the window's thread.
+        unsafe { wm::SetCursor(std::ptr::null_mut()) };
+    } else if MENU_LIVE.load(Ordering::Relaxed) || input_state::menu_mappings_live() {
+        show_arrow();
     }
 }
 
@@ -564,6 +599,9 @@ fn overlay_pointer() -> Option<[f32; 2]> {
         return None;
     }
     let why = free_reason()?;
+    if why != "F10 menu" && PAD_HIDDEN.load(Ordering::Relaxed) {
+        return None;
+    }
     if why != "F10 menu" && crate::mapmouse::is_map_open_now() {
         return None;
     }
@@ -603,7 +641,12 @@ pub(crate) fn on_message(message: u32, lparam: isize) -> bool {
         && (lparam & 0xffff) as u32 == wm::HTCLIENT
         && !crate::modules::gameinput::mouse::mouse_captured()
     {
-        show_arrow();
+        if PAD_HIDDEN.load(Ordering::Relaxed) {
+            // SAFETY: plain cursor call on the window's thread.
+            unsafe { wm::SetCursor(std::ptr::null_mut()) };
+        } else {
+            show_arrow();
+        }
         return true;
     }
     false
@@ -683,6 +726,13 @@ pub unsafe fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The menu's cursor hides exactly while the pad is the device in use.
+    #[test]
+    fn the_cursor_hides_while_the_pad_is_in_use() {
+        assert!(cursor_hidden_for_pad(true));
+        assert!(!cursor_hidden_for_pad(false));
+    }
 
     /// With the menu switches off (`LARP_MENU_MAPPINGS`, `LARP_MENU_CURSOR`
     /// unset in the tests, as on main) no menu lets the mouse go and no left

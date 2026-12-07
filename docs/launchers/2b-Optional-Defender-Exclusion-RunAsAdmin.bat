@@ -37,10 +37,12 @@ echo.
 choice /c 123 /n /m "Press 1, 2 or 3: "
 if errorlevel 3 exit /b 0
 if errorlevel 2 (
-    powershell -NoProfile -Command "Remove-MpPreference -ExclusionPath '%PIPELINES%'"
+    powershell -NoProfile -Command "$p=$env:PIPELINES; if ([string]::IsNullOrWhiteSpace($p) -or $p -notmatch '^(?:[A-Za-z]:\\|\\\\[^\\]+\\[^\\]+(?:\\|$))') { throw 'PIPELINES must be an absolute path.' }; $p=[IO.Path]::GetFullPath($p); $root=[IO.Path]::GetPathRoot($p); if ([string]::Equals($p.TrimEnd('\'), $root.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) { throw 'Refusing to remove an exclusion for a volume root.' }; Remove-MpPreference -ExclusionPath $p"
+    if errorlevel 1 exit /b 1
     echo Removed.
 ) else (
-    powershell -NoProfile -Command "Add-MpPreference -ExclusionPath '%PIPELINES%'"
+    powershell -NoProfile -Command "$p=$env:PIPELINES; if ([string]::IsNullOrWhiteSpace($p) -or $p -notmatch '^(?:[A-Za-z]:\\|\\\\[^\\]+\\[^\\]+(?:\\|$))') { throw 'PIPELINES must be an absolute path.' }; $p=[IO.Path]::GetFullPath($p); $root=[IO.Path]::GetPathRoot($p); if ([string]::Equals($p.TrimEnd('\'), $root.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) { throw 'Refusing to add an exclusion for a volume root.' }; Add-MpPreference -ExclusionPath $p"
+    if errorlevel 1 exit /b 1
     echo Added.
 )
 echo.

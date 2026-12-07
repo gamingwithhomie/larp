@@ -481,6 +481,7 @@
         "status.waits_frame_reset": "Waits for the title's frame reset.",
         "keymap_page.already_used_by": "is already used by",
         "keymap_page.answer_on_screen": "answer on screen",
+        "keymap_page.another_action": "another action",
         "keymap_page.button": "Keyboard and mouse",
         "keymap_page.button_desc": "Customize keyboard and mouse mapping.",
         "keymap_page.default": "Default",

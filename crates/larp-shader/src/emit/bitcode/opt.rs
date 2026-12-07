@@ -36,6 +36,11 @@
 //!   stays there. Not by the view's kind alone: a program can hold a
 //!   writable view of memory its read-only views lie in (one of the whole
 //!   graphics heap, where its constants are).
+//! - [`LICM`]: work a loop cannot change is done above it, once, instead of
+//!   once per pass through it. An instruction qualifies when it has no
+//!   effect but reads (or, where the program stores to no buffer, reads
+//!   memory) and every operand it reads is made **outside** the loop: a
+//!   loop-carried value changes every pass, so what is made from it stays.
 //!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
@@ -61,13 +66,16 @@ pub const LOADS: u32 = 16;
 /// One read for one place of a buffer the program cannot change, over the
 /// blocks above it.
 pub const FIXED: u32 = 64;
+/// Loop-invariant code motion: out of natural loops, into the block above
+/// the header.
+pub const LICM: u32 = 128;
 /// Not a pass over the module: the lowering of a first-lane read in a
 /// wave64 program run as two host waves skips the exchange that asks which
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | LICM;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -122,7 +130,11 @@ fn inst_key_hash(insts: &[Inst], types: &[TypeDef], i: u32) -> Option<u64> {
             // is the hardware's choice by operand).
             let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
                 && matches!(types[inst.ty.0 as usize], TypeDef::Int(_));
-            let (a, b) = if commutes && b < a { (*b, *a) } else { (*a, *b) };
+            let (a, b) = if commutes && b < a {
+                (*b, *a)
+            } else {
+                (*a, *b)
+            };
             h.add(0);
             h.add(u64::from(*op as u8));
             a.hash(&mut h);
@@ -190,8 +202,16 @@ fn inst_key_eq(insts: &[Inst], types: &[TypeDef], a_idx: u32, b_idx: u32) -> boo
                 && matches!(types[ia.ty.0 as usize], TypeDef::Int(_));
             let c2 = matches!(op2, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
                 && matches!(types[ib.ty.0 as usize], TypeDef::Int(_));
-            let (x1, y1) = if c1 && y1 < x1 { (*y1, *x1) } else { (*x1, *y1) };
-            let (x2, y2) = if c2 && y2 < x2 { (*y2, *x2) } else { (*x2, *y2) };
+            let (x1, y1) = if c1 && y1 < x1 {
+                (*y1, *x1)
+            } else {
+                (*x1, *y1)
+            };
+            let (x2, y2) = if c2 && y2 < x2 {
+                (*y2, *x2)
+            } else {
+                (*x2, *y2)
+            };
             x1 == x2 && y1 == y2
         }
         (Op::Cast(op1, v1), Op::Cast(op2, v2)) => op1 == op2 && ia.ty == ib.ty && v1 == v2,
@@ -199,9 +219,7 @@ fn inst_key_eq(insts: &[Inst], types: &[TypeDef], a_idx: u32, b_idx: u32) -> boo
         (Op::Select(c1, t1, f1), Op::Select(c2, t2, f2)) => c1 == c2 && t1 == t2 && f1 == f2,
         (Op::Extract(x1, n1), Op::Extract(x2, n2)) => x1 == x2 && n1 == n2,
         (Op::Call(f1, args1), Op::Call(f2, args2)) => f1 == f2 && args1 == args2,
-        (Op::Gep(ty1, p1, idx1), Op::Gep(ty2, p2, idx2)) => {
-            ty1 == ty2 && p1 == p2 && idx1 == idx2
-        }
+        (Op::Gep(ty1, p1, idx1), Op::Gep(ty2, p2, idx2)) => ty1 == ty2 && p1 == p2 && idx1 == idx2,
         (Op::Load(p1), Op::Load(p2)) => p1 == p2,
         _ => false,
     }
@@ -330,6 +348,29 @@ struct Tree {
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
+    /// Per block: the block above it in the tree. The entry's own.
+    idom: Vec<usize>,
+}
+
+impl Tree {
+    /// Whether `a` is above `b` in the tree, `b` itself included.
+    fn dominates(&self, a: usize, b: usize) -> bool {
+        let mut x = b;
+        while x != usize::MAX {
+            if x == a {
+                return true;
+            }
+            let up = self.idom[x];
+            // The entry is its own immediate dominator (`idom[0] = 0`), so
+            // stopping there is what ends the walk: without it a pair where
+            // `a` is *not* above `b` never leaves block 0.
+            if up == x {
+                return false;
+            }
+            x = up;
+        }
+        false
+    }
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -457,12 +498,17 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | LICM) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
+            // Work moved out of a loop in one round can be made once and
+            // then reused in the next.
             for _ in 0..4 {
                 let mut changed = self.merge(passes);
+                if passes & LICM != 0 {
+                    changed |= self.licm();
+                }
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
@@ -576,6 +622,7 @@ impl Module {
             order,
             children,
             preds,
+            idom,
         }
     }
 
@@ -875,6 +922,23 @@ impl Module {
         }
     }
 
+    /// Whether the program writes to memory anywhere, by any means — the
+    /// guard for hoisting [`Effect::Reads`] out of a loop.
+    ///
+    /// Stricter than [`Module::stores_to_buffers`], which recognises only the
+    /// calls named `bufferStore*`, `rawBufferStore*` and `atomic*`. `class`
+    /// calls a plain `Op::Store`, `Op::AtomicRmw` and `Op::CmpXchg` writes,
+    /// and none of them is a call, so a loop that stored to a local pointer
+    /// and loaded it back would otherwise report no store and hoist a load
+    /// whose value the store changes. `FIXED` keeps the narrower guard: it
+    /// hoists buffer reads, which a store to a local cannot change.
+    fn writes_anything(&self, effects: &[Effect]) -> bool {
+        self.blocks
+            .iter()
+            .flat_map(|blk| &blk.body)
+            .any(|&i| self.class(effects, i) == Effect::Writes)
+    }
+
     /// Whether the program holds a store to a buffer or an atomic (texture
     /// stores change no buffer).
     fn stores_to_buffers(&self) -> bool {
@@ -891,9 +955,10 @@ impl Module {
         if !is_store.iter().any(|&s| s) {
             return false;
         }
-        self.blocks.iter().flat_map(|blk| &blk.body).any(|&i| {
-            matches!(self.insts[i as usize].op, Op::Call(f, _) if is_store[f as usize])
-        })
+        self.blocks
+            .iter()
+            .flat_map(|blk| &blk.body)
+            .any(|&i| matches!(self.insts[i as usize].op, Op::Call(f, _) if is_store[f as usize]))
     }
 
     fn fixed_funcs(&self) -> FixedFuncs {
@@ -910,7 +975,11 @@ impl Module {
                 binding = Some(idx as u32);
             }
         }
-        FixedFuncs { buf_load, annotate, binding }
+        FixedFuncs {
+            buf_load,
+            annotate,
+            binding,
+        }
     }
 
     /// [`FIXED`]: whether `i` reads a buffer the program cannot change:
@@ -950,7 +1019,11 @@ impl Module {
                 _ => None,
             };
             let tables = [SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES].map(u64::from);
-            Some(tables.contains(&field(0)?) && field(2)? == u64::from(ROOT_CBV_SPACE) && field(3)? == 0)
+            Some(
+                tables.contains(&field(0)?)
+                    && field(2)? == u64::from(ROOT_CBV_SPACE)
+                    && field(3)? == 0,
+            )
         };
         binding().unwrap_or(false)
     }
@@ -1148,7 +1221,11 @@ impl Module {
             self.blocks[b].body = kept;
             if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
                 let c = resolve(&repl, c);
-                let c = if has_bits { known_bit(&facts.bits, c) } else { c };
+                let c = if has_bits {
+                    known_bit(&facts.bits, c)
+                } else {
+                    c
+                };
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
             steps.push(Step::Leave(known_mark, bits_mark, cmp_mark));
@@ -1174,6 +1251,124 @@ impl Module {
             }
         }
         true
+    }
+
+    /// [`LICM`]: natural loops, and what leaves them. A loop is a header
+    /// and everything that reaches its latch without passing through it;
+    /// the block above the header is where hoisted work goes, and only
+    /// when that block is outside the loop — a header whose dominator is
+    /// itself in the loop has no such block, and is left alone rather than
+    /// split.
+    ///
+    /// Returns whether a module changed.
+    fn licm(&mut self) -> bool {
+        let n = self.blocks.len();
+        if n == 0 {
+            return false;
+        }
+        let effects = self.effects();
+        let tree = self.dominator_tree();
+        // Not `stores_to_buffers`: `Effect::Reads` covers every non-constant
+        // `Op::Load`, so the guard has to account for every write, a store to
+        // a local pointer included. See `writes_anything`.
+        let reads = !self.writes_anything(&effects);
+        // Which block each value is made in, to ask whether an operand is
+        // made inside the loop being walked.
+        let mut where_is = vec![usize::MAX; self.insts.len()];
+        for (b, blk) in self.blocks.iter().enumerate() {
+            for &p in &blk.phis {
+                where_is[p as usize] = b;
+            }
+            for &i in &blk.body {
+                where_is[i as usize] = b;
+            }
+        }
+        // Back edges: an edge to a block above the one that makes it. A
+        // block that branches to itself is one, and its loop is that block
+        // alone — worth hoisting out of, since the block runs every pass.
+        let mut backs = Vec::new();
+        for b in 0..n {
+            for &s in successors(self.blocks[b].term).iter() {
+                if tree.dominates(s, b) {
+                    backs.push((b, s));
+                }
+            }
+        }
+        let mut changed = false;
+        for &(latch, header) in &backs {
+            // The loop: the latch and everything that reaches it without
+            // going through the header.
+            let mut inside = vec![false; n];
+            let mut stack = vec![latch];
+            inside[latch] = true;
+            while let Some(x) = stack.pop() {
+                if x == header {
+                    continue;
+                }
+                for &p in tree.preds[x].iter() {
+                    if !inside[p] {
+                        inside[p] = true;
+                        stack.push(p);
+                    }
+                }
+            }
+            let above = tree.idom[header];
+            if above == usize::MAX || inside[above] {
+                continue;
+            }
+            // Dominator order, so hoisted work lands above what it feeds.
+            let members: Vec<usize> = tree.order.iter().copied().filter(|&b| inside[b]).collect();
+            for m in members {
+                let body = std::mem::take(&mut self.blocks[m].body);
+                let mut kept = Vec::with_capacity(body.len());
+                for i in body {
+                    if self.hoistable(&effects, i, reads, &inside, &where_is) {
+                        where_is[i as usize] = above;
+                        self.blocks[above].body.push(i);
+                        changed = true;
+                    } else {
+                        kept.push(i);
+                    }
+                }
+                self.blocks[m].body = kept;
+            }
+        }
+        changed
+    }
+
+    /// [`LICM`]: whether `i` may run above the loop — an effect it has none
+    /// of, and every operand made outside it.
+    fn hoistable(
+        &self,
+        effects: &[Effect],
+        i: u32,
+        reads: bool,
+        inside: &[bool],
+        where_is: &[usize],
+    ) -> bool {
+        match self.class(effects, i) {
+            Effect::Pure => {}
+            Effect::Reads if reads => {}
+            // Writes would run where the loop never did, and wave
+            // operations depend on which lanes the loop's own control left
+            // in EXEC.
+            _ => return false,
+        }
+        // No scratch `Vec`: `for_each_operand` takes an `FnMut`, so one
+        // captured flag answers the same question. This runs once per
+        // candidate instruction on the translation path, where an
+        // allocation each is the difference between a pass worth having and
+        // one worth measuring.
+        let mut outside = true;
+        for_each_operand(&self.insts[i as usize].op, |v| {
+            if let V::Inst(j) = v {
+                let b = where_is[j as usize];
+                if b != usize::MAX && inside[b] {
+                    outside = false;
+                }
+            }
+        });
+        outside
     }
 
     /// [`FOLD`]: a branch on a constant goes one way. The side not taken
@@ -1476,7 +1671,11 @@ mod tests {
             Op::Bin(op, a, b) => {
                 let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
                     && matches!(types[inst.ty.0 as usize], TypeDef::Int(_));
-                let (a, b) = if commutes && b < a { (*b, *a) } else { (*a, *b) };
+                let (a, b) = if commutes && b < a {
+                    (*b, *a)
+                } else {
+                    (*a, *b)
+                };
                 RefKey::Bin(*op as u8, a, b)
             }
             Op::Cast(op, v) => RefKey::Cast(*op as u8, inst.ty, *v),
@@ -1499,30 +1698,88 @@ mod tests {
         // (including commutative int vs non-commutative float Bin, duplicate Calls/Geps)
         // plus unkeyable Phi/Store.
         let mut insts = Vec::new();
-        let vals = [V::Const(0), V::Const(1), V::Const(2), V::Const(3), V::Const(4), V::Const(5)];
+        let vals = [
+            V::Const(0),
+            V::Const(1),
+            V::Const(2),
+            V::Const(3),
+            V::Const(4),
+            V::Const(5),
+        ];
         for round in 0..3 {
             for &a in &vals {
                 for &b in &vals {
                     // Commutative int Add (reversed on round 1 -> must collide!)
                     let (x, y) = if round == 1 { (b, a) } else { (a, b) };
-                    insts.push(Inst { ty: i32t, op: Op::Bin(Bin::Add, x, y) });
+                    insts.push(Inst {
+                        ty: i32t,
+                        op: Op::Bin(Bin::Add, x, y),
+                    });
                     // Non-commutative float Add (reversed -> must NOT collide when a != b!)
-                    insts.push(Inst { ty: f32t, op: Op::Bin(Bin::Add, x, y) });
+                    insts.push(Inst {
+                        ty: f32t,
+                        op: Op::Bin(Bin::Add, x, y),
+                    });
                     // Non-commutative int Sub
-                    insts.push(Inst { ty: i32t, op: Op::Bin(Bin::Sub, x, y) });
+                    insts.push(Inst {
+                        ty: i32t,
+                        op: Op::Bin(Bin::Sub, x, y),
+                    });
                 }
             }
             for k in 0..16u32 {
-                insts.push(Inst { ty: f32t, op: Op::Cast(Cast::Bitcast, vals[(k % 6) as usize]) });
-                insts.push(Inst { ty: i1t, op: Op::Cmp(pred::EQ, vals[(k % 6) as usize], vals[((k + 1) % 6) as usize]) });
-                insts.push(Inst { ty: i32t, op: Op::Select(vals[0], vals[(k % 6) as usize], vals[((k + 2) % 6) as usize]) });
-                insts.push(Inst { ty: i32t, op: Op::Extract(vals[(k % 6) as usize], k % 4) });
-                insts.push(Inst { ty: i32t, op: Op::Call(k % 3, vec![vals[0], vals[(k % 6) as usize], vals[((k + 3) % 6) as usize]]) });
-                insts.push(Inst { ty: i32t, op: Op::Gep(i32t, V::Global(0), vec![vals[0], vals[(k % 6) as usize]]) });
-                insts.push(Inst { ty: i32t, op: Op::Load(vals[(k % 6) as usize]) });
+                insts.push(Inst {
+                    ty: f32t,
+                    op: Op::Cast(Cast::Bitcast, vals[(k % 6) as usize]),
+                });
+                insts.push(Inst {
+                    ty: i1t,
+                    op: Op::Cmp(
+                        pred::EQ,
+                        vals[(k % 6) as usize],
+                        vals[((k + 1) % 6) as usize],
+                    ),
+                });
+                insts.push(Inst {
+                    ty: i32t,
+                    op: Op::Select(
+                        vals[0],
+                        vals[(k % 6) as usize],
+                        vals[((k + 2) % 6) as usize],
+                    ),
+                });
+                insts.push(Inst {
+                    ty: i32t,
+                    op: Op::Extract(vals[(k % 6) as usize], k % 4),
+                });
+                insts.push(Inst {
+                    ty: i32t,
+                    op: Op::Call(
+                        k % 3,
+                        vec![
+                            vals[0],
+                            vals[(k % 6) as usize],
+                            vals[((k + 3) % 6) as usize],
+                        ],
+                    ),
+                });
+                insts.push(Inst {
+                    ty: i32t,
+                    op: Op::Gep(i32t, V::Global(0), vec![vals[0], vals[(k % 6) as usize]]),
+                });
+                insts.push(Inst {
+                    ty: i32t,
+                    op: Op::Load(vals[(k % 6) as usize]),
+                });
             }
-            insts.push(Inst { ty: i32t, op: Op::Phi(vec![(vals[0], 0)]) });
-            insts.push(Inst { ty: i32t, op: Op::Store(vals[0], vals[1]) });
+            insts.push(Inst {
+                ty: i32t,
+                op: Op::Phi(vec![(vals[0], 0)]),
+            });
+            insts.push(Inst {
+                ty: i32t,
+                op: Op::Store(vals[0], vals[1]),
+            });
         }
 
         let mut set = InstSet::default();
@@ -1604,19 +1861,44 @@ mod tests {
 
         let f_bind_ty = m.func_ty(handle_ty, vec![i32t, bind_ty, i32t, i1t]);
         m.ptr(f_bind_ty);
-        let f_bind = m.function("dx.op.createHandleFromBinding", f_bind_ty, Some(Attr::ReadNone), false);
+        let f_bind = m.function(
+            "dx.op.createHandleFromBinding",
+            f_bind_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
 
         let f_ann_ty = m.func_ty(handle_ty, vec![i32t, handle_ty, props_ty]);
         m.ptr(f_ann_ty);
-        let f_ann = m.function("dx.op.annotateHandle", f_ann_ty, Some(Attr::ReadNone), false);
+        let f_ann = m.function(
+            "dx.op.annotateHandle",
+            f_ann_ty,
+            Some(Attr::ReadNone),
+            false,
+        );
 
         let f_load_ty = m.func_ty(res_ret, vec![i32t, handle_ty, i32t, i32t, i8t, i32t]);
         m.ptr(f_load_ty);
-        let f_load = m.function("dx.op.rawBufferLoad.i32", f_load_ty, Some(Attr::ReadOnly), false);
+        let f_load = m.function(
+            "dx.op.rawBufferLoad.i32",
+            f_load_ty,
+            Some(Attr::ReadOnly),
+            false,
+        );
 
-        let f_store_ty = m.func_ty(void, vec![i32t, handle_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t]);
+        let f_store_ty = m.func_ty(
+            void,
+            vec![
+                i32t, handle_ty, i32t, i32t, i32t, i32t, i32t, i32t, i8t, i32t,
+            ],
+        );
         m.ptr(f_store_ty);
-        let f_store = m.function("dx.op.rawBufferStore.i32", f_store_ty, Some(Attr::NoUnwind), false);
+        let f_store = m.function(
+            "dx.op.rawBufferStore.i32",
+            f_store_ty,
+            Some(Attr::NoUnwind),
+            false,
+        );
 
         let f_bin_ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
         m.ptr(f_bin_ty);
@@ -1624,7 +1906,12 @@ mod tests {
 
         let f_wave_ty = m.func_ty(i32t, vec![i32t, i32t]);
         m.ptr(f_wave_ty);
-        let f_wave = m.function("dx.op.waveReadLaneFirst.i32", f_wave_ty, Some(Attr::ReadOnly), false);
+        let f_wave = m.function(
+            "dx.op.waveReadLaneFirst.i32",
+            f_wave_ty,
+            Some(Attr::ReadOnly),
+            false,
+        );
 
         // Unused function + unused constant table to exercise DEAD cleanup.
         let f_dead_ty = m.func_ty(i32t, vec![i32t]);
@@ -1676,7 +1963,11 @@ mod tests {
         // Entry: fixed loads, ALU, branch facts (And / Cmp).
         for k in 0..8 {
             let off = m.i32(((next() % 4) as u32) * 4);
-            let r = m.call(b_entry, f_load, vec![op_load, h_srv, off, undef, mask15, four]);
+            let r = m.call(
+                b_entry,
+                f_load,
+                vec![op_load, h_srv, off, undef, mask15, four],
+            );
             let v = m.extract(b_entry, r, (k % 4) as u32);
             pool.push(v);
         }
@@ -1745,7 +2036,11 @@ mod tests {
 
         // Loop with induction phi + invariant table read.
         let l_phi = m.phi(b_loop, i32t);
-        let inv_r = m.call(b_loop, f_load, vec![op_load, h_srv, c0, undef, mask15, four]);
+        let inv_r = m.call(
+            b_loop,
+            f_load,
+            vec![op_load, h_srv, c0, undef, mask15, four],
+        );
         let inv_v = m.extract(b_loop, inv_r, 0);
         let l_next = m.bin(b_loop, Bin::Add, l_phi, inv_v);
         let l_cmp = m.cmp(b_loop, pred::IULT, l_next, c16);
@@ -1761,7 +2056,9 @@ mod tests {
         m.call(
             b_exit,
             f_store,
-            vec![op_store, h_uav, c0, undef, exit_phi, exit_phi, exit_phi, exit_phi, mask15, four],
+            vec![
+                op_store, h_uav, c0, undef, exit_phi, exit_phi, exit_phi, exit_phi, mask15, four,
+            ],
         );
         m.terminate(b_exit, Term::Ret);
         m
@@ -1785,6 +2082,110 @@ mod tests {
             assert!(!m1.funcs.iter().any(|f| f.name == "dx.op.unusedHelper"));
             assert!(!m1.globals.iter().any(|g| g.name == "dead_tbl"));
         }
+    }
+
+    /// Whether `i` is in block `b`'s body.
+    fn body_has(m: &Module, b: usize, i: V) -> bool {
+        let V::Inst(i) = i else { return false };
+        m.blocks[b].body.contains(&i)
+    }
+
+    /// [`LICM`]: work a loop cannot change goes to the block above its
+    /// header, and the loop-carried work stays. The header here is also the
+    /// latch, so the loop is that block alone and its dominator is the
+    /// preheader — the shape the random-module loop above has.
+    #[test]
+    fn licm_moves_what_a_loop_cannot_change_out_of_it() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        let _main = m.function("main", main_ty, None, true);
+        let c0 = m.i32(0);
+        let c1 = m.i32(1);
+        let c16 = m.i32(16);
+
+        let b_entry = m.new_block();
+        let b_header = m.new_block();
+        let b_exit = m.new_block();
+
+        // The counter: made in the header out of the last pass, so it
+        // differs every time round.
+        let i = m.phi(b_header, i32t);
+        // A sum of two constants, made in the header. Nothing in the loop
+        // can change it, so it belongs above the loop instead.
+        let inv = m.bin(b_header, Bin::Add, c0, c1);
+        let next = m.bin(b_header, Bin::Add, i, c1);
+        let more = m.bin(b_header, Bin::Add, inv, next);
+        let p = m.cmp(b_header, pred::IULT, more, c16);
+        m.set_phi(i, vec![(c0, b_entry), (next, b_header)]);
+        m.terminate(b_entry, Term::Br(b_header));
+        // The header is its own latch, so the loop is that block alone.
+        m.terminate(b_header, Term::CondBr(p, b_header, b_exit));
+        m.terminate(b_exit, Term::Ret);
+
+        assert!(body_has(&m, b_header, inv));
+        m.optimise(LICM);
+        assert!(body_has(&m, b_entry, inv), "the invariant left the loop");
+        assert!(!body_has(&m, b_header, inv), "and is out of the header");
+        // `next` is made from the loop's own phi, so it is not invariant.
+        assert!(body_has(&m, b_header, next), "the loop-carried sum stayed");
+    }
+
+    /// A loop that writes a pointer and reads it back: the read is not
+    /// invariant, because the write is in the loop.
+    ///
+    /// `stores_to_buffers` would not see that write — it recognises only the
+    /// calls named `bufferStore*`, `rawBufferStore*` and `atomic*`, and
+    /// `Op::Store` is none of those — so without `writes_anything` the loop
+    /// reports no store, `reads` stays true, and the load is hoisted above a
+    /// store it depends on. This is the difference between a missed
+    /// optimisation and a wrong shader.
+    #[test]
+    fn licm_leaves_a_read_alone_when_the_loop_writes_what_it_reads() {
+        let mut m = Module::default();
+        let void = m.void();
+        let i32t = m.int(32);
+        let main_ty = m.func_ty(void, vec![]);
+        let _main = m.function("main", main_ty, None, true);
+        let c0 = m.i32(0);
+        let c1 = m.i32(1);
+        let c16 = m.i32(16);
+
+        // A global with no initialiser, so a load of it is `Effect::Reads`
+        // rather than the `Pure` a constant table would give.
+        let g = m.global("scratch", i32t, 0);
+
+        let b_entry = m.new_block();
+        let b_header = m.new_block();
+        let b_exit = m.new_block();
+
+        let i = m.phi(b_header, i32t);
+        let inv = m.bin(b_header, Bin::Add, c0, c1);
+        let next = m.bin(b_header, Bin::Add, i, c1);
+        let more = m.bin(b_header, Bin::Add, inv, next);
+        let p = m.cmp(b_header, pred::IULT, more, c16);
+        m.set_phi(i, vec![(c0, b_entry), (next, b_header)]);
+        // The loop stores to the global and then reads it back.
+        m.store(b_header, g, i);
+        let loaded = m.load(b_header, g);
+        m.terminate(b_entry, Term::Br(b_header));
+        m.terminate(b_header, Term::CondBr(p, b_header, b_exit));
+        m.terminate(b_exit, Term::Ret);
+
+        assert!(body_has(&m, b_header, inv));
+        assert!(body_has(&m, b_header, loaded));
+        m.optimise(LICM);
+        assert!(
+            body_has(&m, b_header, loaded),
+            "the read stayed: the loop writes what it reads"
+        );
+        // And the pass is not simply off — the invariant still leaves.
+        assert!(
+            !body_has(&m, b_header, inv),
+            "and the invariant still left the loop"
+        );
     }
 
     #[test]
@@ -1842,7 +2243,14 @@ mod tests {
             let mut acc = s.m.i32(k);
             for step in 0..400u32 {
                 let off = s.m.i32((step % 32) * 4);
-                let r = s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, s.t.res_ret, 139, &[h_srv, off, undef, mask, four]);
+                let r = s.op(
+                    b,
+                    "rawBufferLoad.i32",
+                    Attr::ReadOnly,
+                    s.t.res_ret,
+                    139,
+                    &[h_srv, off, undef, mask, four],
+                );
                 let v0 = s.m.extract(b, r, 0);
                 let v1 = s.m.extract(b, r, 1);
                 let m0 = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[v0, v1]);
@@ -1851,7 +2259,14 @@ mod tests {
                 acc = s.m.bin(b, Bin::Xor, acc, sum);
             }
             let out_off = s.m.i32(0);
-            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_uav, out_off, undef, acc, acc, acc, acc, mask, four]);
+            s.op(
+                b,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                s.t.void,
+                140,
+                &[h_uav, out_off, undef, acc, acc, acc, acc, mask, four],
+            );
             s.m.terminate(b, Term::Ret);
             let dxil = black_box(s.finish());
             if k < 4 {

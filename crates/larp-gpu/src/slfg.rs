@@ -77,15 +77,20 @@ macro_rules! once {
 pub fn backend_streamline() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("LARP_FG_BACKEND")
-            .ok()
-            .map(|v| v.trim().to_ascii_lowercase())
-            .is_some_and(|v| v == "streamline" || v == "sl");
+        let on = asks_streamline(std::env::var_os("LARP_FG_BACKEND").as_deref());
         if on {
             tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
         }
         on || PREFERRED.load(Acquire)
     })
+}
+
+/// `LARP_FG_BACKEND` names Streamline (`streamline` or `sl`), as
+/// [`larp_core::switch::word`] reads it.
+fn asks_streamline(value: Option<&std::ffi::OsStr>) -> bool {
+    let backends = ["ngx", "streamline", "sl"];
+    let backend = larp_core::switch::word_in("LARP_FG_BACKEND", value, &backends);
+    matches!(backend, Some("streamline" | "sl"))
 }
 
 /// [`prefer`] was called.
@@ -716,6 +721,8 @@ struct State {
     stepped_down: bool,
     /// The input copies tagged last: kept until a later present.
     kept: Vec<Box<dyn std::any::Any + Send>>,
+    /// Render, motion-vector and output sizes of the last usable present.
+    previous_sizes: Option<[[u32; 2]; 3]>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -739,6 +746,8 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
+    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
+    let previous_sizes = state.previous_sizes.take();
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
         if wanted != 0 {
@@ -749,58 +758,54 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
+        switch(functions, state, false, wanted, size);
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
-    let inputs = if wanted != 0 { crate::dlssfg::for_streamline() } else { None };
-    let tagged = match &inputs {
-        Some(f) => {
-            let constants = f.constants();
-            // SAFETY: constants for this frame and viewport.
-            let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
-            if code != 0 {
-                once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
-            }
-            let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
-            let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
-            let tags = [
-                abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
-                abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
-            ];
-            // SAFETY: tags of live textures of ours in their state of rest;
-            // the lists that wrote them were submitted before this present.
-            let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
-            if code != 0 {
-                once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
-            }
-            once!(
-                info,
-                render = ?f.render,
-                motion_vectors = ?f.vectors_size,
-                back_buffer = ?size,
-                camera = f.camera,
-                near = constants.camera_near,
-                far = constants.camera_far,
-                fov = constants.camera_fov,
-                depth_inverted = constants.depth_inverted,
-                jitter = ?constants.jitter_offset,
-                mvec_scale = ?constants.mvec_scale,
-                "Streamline: the first frame with depth and motion vectors tagged"
-            );
-            code == 0
+    let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
+    let tagged = inputs.as_ref().is_some_and(|f| {
+        let constants = f.constants(previous_sizes != sizes);
+        // SAFETY: constants for this frame and viewport.
+        let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
+        if code != 0 {
+            once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
+            return false;
         }
-        None => {
-            if state.on {
-                // No upscaling this frame (a menu, a load): what was tagged
-                // may no longer hold what it did.
-                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
-                    .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
-                // SAFETY: null tags.
-                unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
-            }
-            false
+        let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
+        let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
+        let tags = [
+            abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
+            abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
+        ];
+        // SAFETY: tags of live textures of ours in their state of rest;
+        // the lists that wrote them were submitted before this present.
+        let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+        if code != 0 {
+            once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
+            return false;
         }
-    };
+        once!(
+            info,
+            render = ?f.render,
+            motion_vectors = ?f.vectors_size,
+            back_buffer = ?size,
+            near = constants.camera_near,
+            far = constants.camera_far,
+            fov = constants.camera_fov,
+            depth_inverted = constants.depth_inverted,
+            jitter = ?constants.jitter_offset,
+            mvec_scale = ?constants.mvec_scale,
+            "Streamline: the first frame with depth and motion vectors tagged"
+        );
+        true
+    });
+    if !tagged && state.on {
+        // A menu, load or rejected input invalidates the previous tags.
+        let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
+            .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+        // SAFETY: null tags.
+        unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
+    }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
         state.kept.push(f.keep);
@@ -809,6 +814,9 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         }
     }
     switch(functions, state, tagged, wanted, size);
+    if tagged && state.on {
+        state.previous_sizes = sizes;
+    }
 }
 
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
@@ -954,6 +962,7 @@ pub(crate) fn resizing() {
         unsafe { set_options(&viewport, &options) };
         s.on = false;
         s.generated = 0;
+        s.previous_sizes = None;
         FG_PER.store(1, Relaxed);
     }
 }
@@ -1011,6 +1020,19 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backend_variable_asks_streamline_only_by_its_names() {
+        let asks = |v: &str| asks_streamline(Some(std::ffi::OsStr::new(v)));
+        assert!(asks("streamline"));
+        assert!(asks("sl"));
+        assert!(asks("SL"));
+        assert!(asks(" Streamline\r"));
+        assert!(!asks_streamline(None), "unset");
+        for v in ["ngx", "NGX", "", "streamlin", "1"] {
+            assert!(!asks(v), "{v:?}");
+        }
+    }
 
     #[test]
     fn plugin_search_paths_includes_distinct_dlss_folder_second() {

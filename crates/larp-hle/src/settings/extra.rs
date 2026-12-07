@@ -69,6 +69,51 @@ pub(super) const STARTS: &[Start] = &[
         values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
         first: Some("LARP_DS_TRIGGERS"),
     },
+    Start {
+        key: "ds_trigger_strength",
+        store: Store::Menu,
+        values: &[
+            ("strong", "look.intensity.strong"),
+            ("medium", "look.intensity.medium"),
+            ("weak", "look.intensity.weak"),
+            ("off", "menu.choice.off"),
+        ],
+        first: Some("LARP_DS_TRIGGER_STRENGTH"),
+    },
+    Start {
+        key: "ds_lightbar",
+        store: Store::Menu,
+        values: &[
+            ("dynamic", "look.lightbar.dynamic"),
+            ("off", "menu.choice.off"),
+            ("blue", "look.lightbar.blue"),
+            ("red", "look.lightbar.red"),
+            ("amber", "look.lightbar.amber"),
+            ("magenta", "look.lightbar.magenta"),
+            ("white", "look.lightbar.white"),
+        ],
+        first: Some("LARP_DS_LIGHTBAR"),
+    },
+    Start {
+        key: "ds_haptics",
+        store: Store::Menu,
+        values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
+        first: Some("LARP_DS_HAPTICS"),
+    },
+    Start {
+        key: "haptics_gain",
+        store: Store::Menu,
+        values: &[
+            ("8", "+8 dB"),
+            ("0", "0 dB"),
+            ("4", "+4 dB"),
+            ("6", "+6 dB"),
+            ("10", "+10 dB"),
+            ("12", "+12 dB"),
+            ("14", "+14 dB"),
+        ],
+        first: Some("LARP_HAPTICS_GAIN_DB"),
+    },
     Start { key: "mfg_unlocker", store: Store::Menu, values: OFF_ON, first: Some("LARP_MFG_UNLOCKER") },
     Start {
         key: "fg_backend",
@@ -295,6 +340,32 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
         return;
     }
+    if o.key == "ds_trigger_strength" {
+        crate::modules::gameinput::set_dualsense_trigger_intensity(value);
+        println!("settings       menu: ds_trigger_strength -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "ds_lightbar" {
+        crate::modules::gameinput::set_dualsense_lightbar((value != "dynamic").then_some(value));
+        println!("settings       menu: ds_lightbar -> {}", name(o.values[to].1));
+        return;
+    }
+    if o.key == "ds_haptics" {
+        let now = crate::modules::gameinput::set_dualsense_haptics(value);
+        println!(
+            "settings       menu: ds_haptics -> {}{}",
+            name(o.values[to].1),
+            if now { "" } else { " at the next start" }
+        );
+        return;
+    }
+    if o.key == "haptics_gain" {
+        if let Ok(db) = value.parse::<f32>() {
+            crate::modules::gameinput::set_dualsense_haptics_gain_db(db);
+        }
+        println!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
+        return;
+    }
     println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
 }
 
@@ -439,9 +510,23 @@ pub(super) fn restart() -> bool {
 /// (none: the driver's default, 512).
 static HEAP: Mutex<Option<Option<u32>>> = Mutex::new(None);
 
-/// The shader heap as `larp run` read it at the start.
+/// The shader heap as `larp run` read it at the start; said in the log, as
+/// device-removed reports need it (the driver's 512 MiB default is a known
+/// cause of 0x887A0005, #2925).
 pub fn shader_heap_is(read: Option<Option<u32>>) {
+    if let Some(line) = heap_line(read) {
+        println!("nvidia         {line}");
+    }
     *HEAP.lock().unwrap_or_else(|e| e.into_inner()) = read;
+}
+
+/// The log's line for the heap read at the start (`None`: no NVIDIA driver,
+/// nothing to say).
+fn heap_line(read: Option<Option<u32>>) -> Option<String> {
+    Some(match read? {
+        None => "shader heap: 512 MiB, the driver's default (`larp nv-profile` raises it)".to_owned(),
+        Some(mb) => format!("shader heap: {mb} MiB, from the driver profile"),
+    })
 }
 
 pub(super) fn heap() -> Option<Option<u32>> {
@@ -496,6 +581,18 @@ pub(super) fn set_heap(mb: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The heap's size reaches the log at the start (#2925), and nothing is
+    /// said without an NVIDIA driver.
+    #[test]
+    fn heap_line_says_the_size_and_nothing_without_an_nvidia_driver() {
+        assert_eq!(heap_line(None), None);
+        assert_eq!(
+            heap_line(Some(None)).as_deref(),
+            Some("shader heap: 512 MiB, the driver's default (`larp nv-profile` raises it)")
+        );
+        assert_eq!(heap_line(Some(Some(2048))).as_deref(), Some("shader heap: 2048 MiB, from the driver profile"));
+    }
 
     /// A start option toggled in a UTF-16 controls.ini (PowerShell 5's `>`)
     /// changes its line and keeps the others, instead of writing a file of

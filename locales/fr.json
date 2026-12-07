@@ -540,6 +540,6 @@
         "keymap_page.use_it_for": "L'utiliser pour",
         "keymap_page.used_by": "est utilisée par",
         "keymap_page.backspace_default": "Retour arrière : par défaut",
-        "keymap_page.help_short": "Entrée/clic : changer · ←/→ : touche 1 ou 2 · Suppr/clic droit : effacer"
+        "keymap_page.help_short": "Entrée : changer · ←/→ : touche 1 ou 2 · Suppr : effacer"
     }
 }

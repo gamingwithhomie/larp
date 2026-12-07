@@ -111,6 +111,9 @@ impl Target {
     }
 }
 
+/// 16:9 5K output supported by the retail startup profile.
+pub const OUTPUT_5K: (u32, u32) = (5120, 2880);
+
 /// A size as one number, a [`Choice`]'s value for [`Target::OutputSize`]:
 /// width x 65536 + height. Both sides are below 65536, so the number is
 /// below 2^32 and an f64 holds it exactly; [`size_of`] gives the two back.
@@ -275,14 +278,13 @@ pub const SETTINGS: &[Setting] = &[
         about: "Output size the title renders at: its window, its back buffers and the targets sized from the output (the render size is a part of it).",
         // video.resolutionFullscreen: frame_settings_fill_device_cfg copies
         // it into the device config and takes the mode of that size from
-        // the title's own fixed list (these five sizes; one not in it
-        // becomes a listed one there, while the frame resets take the
-        // setting as it is). rdev_init makes the window and the back
-        // buffers at the config's size, once; nothing makes the back
-        // buffers again for a changed size.
+        // the title's own fixed list. For 5K and the two ultrawide modes,
+        // the launcher installs the requested mode there before startup.
+        // rdev_init creates the window and back buffers at that size once.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
             c("3840x2160", size(3840, 2160)),
+            c("5120x2880", size(OUTPUT_5K.0, OUTPUT_5K.1)),
             c("5120x1440", size(5120, 1440)),
             c("3440x1440", size(3440, 1440)),
             c("2560x1440", size(2560, 1440)),

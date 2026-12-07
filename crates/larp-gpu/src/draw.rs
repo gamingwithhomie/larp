@@ -4161,6 +4161,10 @@ impl State {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
+                shader = ?crate::pipeline::compute_shader_hash(self.pipeline as This),
+                frame = crate::frame::current(),
+                dimensions = ?[x, y, z],
+                threads,
                 "dispatch: dropped, no host pipeline"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -6513,7 +6517,8 @@ impl State {
 
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
         let &(width, height) = larp_core::NATIVE_OUTPUT.get()?;
-        if self.depth != 0 {
+        // The legacy frontend projection workaround targets the 1440p ultrawide modes.
+        if !matches!((width, height), (3440 | 5120, 1440)) || self.depth != 0 {
             return None;
         }
         let [viewport] = self.viewports.as_slice() else {
@@ -6808,19 +6813,30 @@ impl State {
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
-        // in parts if its program's record can pass that
-        // (`crate::indirect::bounded` says no), else as the title made it.
+        // dispatch_mode selects the number of records when it can pass that limit.
         let based = if kind == DISPATCH && max == 1 && count.is_none() {
             group_base(p)
         } else {
             None
         };
-        let exempt = based
+        let mode = based
             .and(p.stages.first())
-            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
-        let parts = based
-            .filter(|_| exempt.is_none())
-            .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+            .map(|stage| crate::indirect::dispatch_mode(&stage.shader.hash, crate::output_mode::selected(), crate::console::current()));
+        let parts = match (based, mode) {
+            (Some(base), Some(crate::indirect::Dispatch::Split(parts))) => {
+                let Some(signature) = host_signature(DISPATCH, crate::indirect::PART_BYTES as u32) else {
+                    why("no split dispatch signature");
+                    return false;
+                };
+                Some((base, signature, parts))
+            }
+            _ => None,
+        };
+        #[cfg(feature = "diagnostics")]
+        let exempt = match mode {
+            Some(crate::indirect::Dispatch::AsMade(bound)) => Some(bound),
+            _ => None,
+        };
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -6839,8 +6855,8 @@ impl State {
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
-            let bounded = if parts.is_some() {
-                crate::indirect::bound_split(list, (&args.buffer, offset))
+            let bounded = if let Some((_, _, parts)) = &parts {
+                crate::indirect::bound_split(list, (&args.buffer, offset), *parts)
             } else {
                 Some((args.buffer.clone(), offset))
             };
@@ -6908,8 +6924,8 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
-            if let Some(((param, dword), signature)) = &parts {
-                for part in 0..crate::indirect::SPLIT {
+            if let Some(((param, dword), signature, parts)) = &parts {
+                for part in 0..*parts {
                     list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                     list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
@@ -7001,7 +7017,7 @@ fn split_report(frames: f64) {
         "  indirect dispatches of programs that take their first group's number, per frame: {:.1} executed as the \
          title made them ({cpu:.1} bounded by the CPU's caps, {writer:.1} by their writer's groups, {screen:.1} by \
          the screen's tiles, {unread:.1} with no bound read and nothing read that passes the limit); {split:.1} \
-         executed in two parts through our clamp pass ({} programs), by program, most first: {}",
+         executed in parts through our clamp pass ({} programs), by program, most first: {}",
         cpu + writer + screen + unread,
         by.len(),
         most.join(", "),

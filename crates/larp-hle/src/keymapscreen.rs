@@ -129,7 +129,7 @@
 //!   also changed in game), not as it was at start.
 //! - The settings rows' pool `[0x75277b8]` is made (`0x5b03840`, at start)
 //!   with room for every binding: the game config's size (80/96/128) asked
-//!   at `0x5b03878` is raised to 640 while the tab is on.
+//!   at `0x5b03878` is raised to 768 while the tab is on.
 //!
 //! Hook patterns as `crate::menumappings` (code bytes of build 1.0.2.1
 //! compared before anything is written or called, the `gs:[0x58]` reads the
@@ -332,7 +332,9 @@ const POOL_SIZE_LOOKUP_CODE: [u8; 0x10] = [
     0x85, 0xd2, 0x74, 0x2a, 0x41, 0x89, 0xd2, 0x44, 0x89, 0xc0, 0x31, 0xd2, 0x41, 0xf7, 0xf2, 0x48,
 ];
 const POOL_SIZE_HASH: u32 = 0xb74a_e5dd;
-const ROW_POOL_WANTED: u32 = 640;
+/// Every binding of the key table (633, with `LARP_KEYMAP_SCREEN_ALL=1`)
+/// and the Controls tab's own rows fit.
+const ROW_POOL_WANTED: u32 = 768;
 
 /// `uiScreenHotkeyBehavior`'s message handler (vtable `0x61bea00` slot 21):
 /// every message of the screen goes to every hotkey behaviour, which takes
@@ -403,9 +405,9 @@ const _: () = assert!(joaat("DEFAULT") == STYLE_DEFAULT);
 // ---------------------------------------------------------------------------
 
 /// The `crate::keymap` groups the page shows (the context an action shows
-/// under). The group `Outros` (actions of no menu context, mostly without a
+/// under). The group `Other` (actions of no menu context, mostly without a
 /// name) is left out unless `LARP_KEYMAP_SCREEN_ALL=1`.
-const GROUPS: [&str; 10] = [
+const GROUPS: [&str; 12] = [
     "OnFoot",
     "InVehicle",
     "InteractionLockOn",
@@ -416,8 +418,11 @@ const GROUPS: [&str; 10] = [
     "InspectItem",
     "DocumentMenus",
     "MinigameFishing",
+    "PhotoMode",
+    "PrecisionAimContext",
 ];
-const GROUP_OTHERS: &str = "Outros";
+/// The key table's catch-all group (`keymap_default.tsv`, first column).
+const GROUP_OTHERS: &str = "Other";
 
 /// The page's sections, in the classic PC layout's order (common, camera,
 /// on foot, in vehicle, combat, game menu, HUD, inventory, minigames, photo
@@ -426,7 +431,11 @@ const GROUP_OTHERS: &str = "Outros";
 /// bicycles), swimming and parachute added, the multiplayer section's emotes
 /// as "gestures". (id, the title's own text of the title where it has one
 /// (the Controls tab's preview contexts and its Camera tab); our words:
-/// `locales/*.json`, `keymap_page.section.<id>`.)
+/// `locales/*.json`, `keymap_page.section.<id>`.) A section without a
+/// binding is not shown: here the groups fill 12 of them; `geral`, `hud`,
+/// `inventario` and `gestos` get theirs from the page's table (the next
+/// step); `corpo_a_corpo` and `camera_celular` keep the classic layout's
+/// order and stay empty while no binding is put there.
 const SECTIONS: [(&str, Option<u32>); 18] = [
     ("geral", None),
     ("camera", Some(0x41e8_3561)),
@@ -653,6 +662,8 @@ fn section_of(id: &str, group: &str) -> &'static str {
     }
     match group {
         "MinigameFishing" => "minijogos",
+        "PhotoMode" => "modo_foto",
+        "PrecisionAimContext" => "combate",
         "FrontendMenu" | "GameMenu" | "map" | "DocumentMenus" | "InspectItem" => "menus",
         "OnFoot" | "InteractionLockOn" => {
             if has(&["ATTACK", "AIM", "RELOAD", "WEAPON", "THROW", "GRENADE", "SNIPER", "DETONATE", "HOLSTER", "SWITCH_SHOULDER", "INTERACT"]) {
@@ -1939,28 +1950,29 @@ static CONFLICT_WITH: Mutex<String> = Mutex::new(String::new());
 /// on two bindings that are on together), by id: the others' ids.
 static CONFLICTS: LazyLock<Mutex<HashMap<String, Vec<String>>>> = LazyLock::new(Default::default);
 
-/// The keys in conflict now, by binding id (`crate::keymap::key_name` of
-/// each): which of a row's two cells is in conflict.
-static CONFLICT_KEYS: LazyLock<Mutex<HashMap<String, Vec<String>>>> = LazyLock::new(Default::default);
-
 fn compute_conflicts() -> usize {
-    let mut map: HashMap<String, Vec<String>> = HashMap::new();
-    let mut keys: HashMap<String, Vec<String>> = HashMap::new();
     let list = crate::keymap::conflicts();
-    for c in &list {
-        map.entry(c.first.clone()).or_default().push(c.second.clone());
-        map.entry(c.second.clone()).or_default().push(c.first.clone());
-        keys.entry(c.first.clone()).or_default().push(c.key.clone());
-        keys.entry(c.second.clone()).or_default().push(c.key.clone());
-    }
     let n = list.len();
-    *CONFLICTS.lock().unwrap_or_else(|e| e.into_inner()) = map;
-    *CONFLICT_KEYS.lock().unwrap_or_else(|e| e.into_inner()) = keys;
+    *CONFLICTS.lock().unwrap_or_else(|e| e.into_inner()) = conflict_map(list.iter().map(|c| (c.first.as_str(), c.second.as_str())));
     n
 }
 
 /// A key chosen by the mouse before its row had the focus (slot + 1; 0 = none).
 static PENDING_SLOT: AtomicUsize = AtomicUsize::new(0);
+/// Each binding's others in conflict, each named once (two bindings on the
+/// same two keys are one conflict for the row's words).
+fn conflict_map<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) -> HashMap<String, Vec<String>> {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    for (a, b) in pairs {
+        for (x, y) in [(a, b), (b, a)] {
+            let others = map.entry(x.to_owned()).or_default();
+            if !others.iter().any(|o| o == y) {
+                others.push(y.to_owned());
+            }
+        }
+    }
+    map
+}
 
 fn conflicts_of_row(id: &str) -> Vec<String> {
     CONFLICTS.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned().unwrap_or_default()
@@ -2533,7 +2545,10 @@ unsafe extern "C" fn preview_section_site(list: usize, id: *const [u32; 2]) -> u
     // `crate::memcheck`'s checked copies, on the title's thread.
     unsafe {
         let base = base();
+        // With a tab of its own (`LARP_KEYMAP_TAB=1`) the page is that tab:
+        // no button, so one entry point owns the page's flag.
         let ours = *TAB_ON
+            && !*OWN_TAB
             && ACTIVE.load(Ordering::Acquire)
             && list != 0
             && peek::<u32>(list + LIST_TAB) == Some(CONTROLS_TAB)
@@ -3833,6 +3848,22 @@ mod tests {
         for (tag, space) in [("en", "Space"), ("pt-BR", "Espaço")] {
             assert_eq!(larp_core::i18n::lookup_for(tag, "keymap_page.key.space"), Some(space));
         }
+    }
+
+    #[test]
+    fn every_group_of_the_key_table_is_shown_or_the_catch_all() {
+        for b in crate::keymap::bindings() {
+            assert!(GROUPS.contains(&b.group.as_str()) || b.group == GROUP_OTHERS, "{}: {}", b.id, b.group);
+        }
+        assert_eq!(section_of("INPUT_PHOTO_MODE_TAKE", "PhotoMode"), "modo_foto");
+    }
+
+    #[test]
+    fn a_conflict_names_each_other_binding_once() {
+        let pairs = [("A", "B"), ("A", "B"), ("A", "C")];
+        let map = conflict_map(pairs.into_iter());
+        assert_eq!(map["A"], vec!["B".to_owned(), "C".to_owned()]);
+        assert_eq!(map["B"], vec!["A".to_owned()]);
     }
 
     #[test]

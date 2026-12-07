@@ -174,6 +174,19 @@ pub fn run(
         }
         larp_hle::modules::gameinput::install_dualsense_triggers();
     }
+    if build.is_some_and(|build| build.blake3 == larp_game::KNOWN_BUILDS[0].blake3) {
+        // The one script-event hook, before any module registers a receiver:
+        // the pause menu's entry (#2530) and Exit Game share it.
+        // SAFETY: the recognized title image is mapped and has not started yet.
+        let events = unsafe { larp_hle::scriptevents::install(&image) };
+        if let Err(why) = events {
+            tracing::warn!(why, "script events: shared dispatcher skipped");
+        }
+        // The pause menu's Exit Game: shown, and it ends the title instead of
+        // loading the last save; only with the dispatcher in place
+        // (`LARP_EXIT_GAME=0` turns it off).
+        larp_hle::exitgame::install(events.is_ok());
+    }
     // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor
     // heap reservation always fits.
@@ -267,10 +280,6 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
-    // The pause menu's Exit Game: shown, and it ends the title instead of
-    // loading the last save (build 1.0.2.1; `LARP_EXIT_GAME=0` turns it off).
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::exitgame::install(image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

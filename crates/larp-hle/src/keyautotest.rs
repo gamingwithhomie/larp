@@ -53,6 +53,9 @@ const WARNING_CONTEXT: u32 = 0xd60d_9673;
 const BASELINE_MS: u64 = 350;
 /// After the last release (a tap's action fires on the release).
 const SETTLE_MS: u64 = 700;
+/// Past the baseline's time, how long reads of the action records may fail
+/// before the test stops (the baseline needs 2 readable samples).
+const UNREADABLE_MS: u64 = 3_000;
 /// A tap's down time (the key stays down at least one device update).
 const TAP_MS: u32 = 80;
 /// A hold's time past the sequence's.
@@ -704,6 +707,38 @@ struct Window {
     rows: Vec<RowSeen>,
     tops: Vec<u32>,
     samples: u32,
+    /// Reads of the action records that failed (`Records::nonzero` gave
+    /// `None`), apart from a readable sample with nothing non-zero.
+    failed_reads: u32,
+    /// Of those, while the key was pressed or settling.
+    failed_pressed: u32,
+}
+
+/// What the baseline does at a tick: wait, press the key, or stop the test
+/// because the action records stay unreadable.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BaselineStep {
+    Wait,
+    Press,
+    Unreadable,
+}
+
+/// `elapsed_ms` since the baseline began, its readable `samples` and its
+/// `failed` reads.
+fn baseline_step(elapsed_ms: u64, samples: u32, failed: u32) -> BaselineStep {
+    if elapsed_ms >= BASELINE_MS && samples >= 2 {
+        BaselineStep::Press
+    } else if elapsed_ms >= BASELINE_MS + UNREADABLE_MS && failed > 0 {
+        BaselineStep::Unreadable
+    } else {
+        BaselineStep::Wait
+    }
+}
+
+/// A row that did not fire is no failure when reads failed while its key
+/// was down or settling: it is inconclusive (a fire may have been missed).
+fn missed_by_reads(fired: Option<bool>, failed_pressed: u32) -> bool {
+    fired == Some(false) && failed_pressed > 0
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -898,6 +933,10 @@ impl State {
             return;
         };
         let Some(nonzero) = run.rec.nonzero(&mut self.buf) else {
+            self.win.failed_reads += 1;
+            if record_fired {
+                self.win.failed_pressed += 1;
+            }
             return;
         };
         self.win.samples += 1;
@@ -937,7 +976,11 @@ impl State {
         match stage {
             Stage::Baseline => {
                 self.sample(at, false);
-                if elapsed >= BASELINE_MS && self.win.samples >= 2 {
+                let step = baseline_step(elapsed, self.win.samples, self.win.failed_reads);
+                if step == BaselineStep::Unreadable {
+                    return self.stop_unreadable(at);
+                }
+                if step == BaselineStep::Press {
                     let run = self.run.as_ref()?;
                     let item = &run.items[at];
                     INTERFERENCE.store(false, Ordering::Relaxed);
@@ -1052,6 +1095,13 @@ impl State {
                     ),
                 }
             };
+            if missed_by_reads(fired, self.win.failed_pressed) {
+                note = format!(
+                    "the action records could not be read {} times while the key was down or settling: no conclusion; {note}",
+                    self.win.failed_pressed
+                );
+                result = "inconclusive";
+            }
             if !pressed {
                 note = format!("the key was not sent; {note}");
                 result = "fail";
@@ -1090,6 +1140,18 @@ impl State {
             interference,
             "autotest: key tested (others = actions without this key in the table that went non-zero; same_key = other actions of this key)"
         );
+    }
+
+    /// The action records stayed unreadable through the baseline of item
+    /// `at`: the test stops with a partial report (no key is pressed blind).
+    fn stop_unreadable(&mut self, at: usize) -> Option<Report> {
+        tracing::warn!(
+            item = at,
+            failed_reads = self.win.failed_reads,
+            samples = self.win.samples,
+            "autotest: the action records are not readable (every read failed through the baseline): stopped, partial report"
+        );
+        Some(self.finish("stopped: the action records are not readable"))
     }
 
     fn abort(&mut self, at: usize) -> Option<Report> {
@@ -1259,6 +1321,31 @@ fn log_report(group: Group, report: &Report) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Reads that fail all through the baseline stop the test after its
+    /// time plus `UNREADABLE_MS`; before that it waits; two readable
+    /// samples press the key.
+    #[test]
+    fn a_baseline_that_never_reads_stops() {
+        assert_eq!(baseline_step(BASELINE_MS, 0, 10), BaselineStep::Wait);
+        assert_eq!(baseline_step(BASELINE_MS + UNREADABLE_MS - 1, 0, 200), BaselineStep::Wait);
+        assert_eq!(baseline_step(BASELINE_MS + UNREADABLE_MS, 0, 200), BaselineStep::Unreadable);
+        assert_eq!(baseline_step(BASELINE_MS + UNREADABLE_MS, 1, 200), BaselineStep::Unreadable);
+        assert_eq!(baseline_step(BASELINE_MS, 2, 0), BaselineStep::Press);
+        assert_eq!(baseline_step(BASELINE_MS + UNREADABLE_MS, 2, 5), BaselineStep::Press);
+        // Readable but slow: no stop for read failures that did not happen.
+        assert_eq!(baseline_step(BASELINE_MS + UNREADABLE_MS, 1, 0), BaselineStep::Wait);
+    }
+
+    /// A failed read during a key's sample turns "did not fire" into
+    /// inconclusive; a fire seen, or no failed read, stays as it was.
+    #[test]
+    fn a_failed_read_while_pressed_is_inconclusive() {
+        assert!(missed_by_reads(Some(false), 1));
+        assert!(!missed_by_reads(Some(false), 0));
+        assert!(!missed_by_reads(Some(true), 3));
+        assert!(!missed_by_reads(None, 3));
+    }
 
     /// A row in no press (an unknown sequence) is found, the others are not.
     #[test]

@@ -177,174 +177,183 @@ pub(crate) struct ControlMeta {
     pub(crate) default_text: &'static str,
 }
 
-/// Ordered list of controls editable live in `F10 -> Controls`.
+/// Ordered list of controls editable live in `F10 -> Controls`: the pad's buttons by
+/// the names of Darner's `bindings.ini` (the file's keys), larp's older names as aliases.
+/// The defaults are the layout of the title's own controller pages.
 pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta {
-        key: "move_up",
-        aliases: &["moveup"],
-        label: "Move forward / Gas",
-        about: "Move forward on foot. Gas in a vehicle only with Keyboard driving on (Vehicle section; applies after a restart); otherwise LMB.",
+        key: "moveup",
+        aliases: &["move_up"],
+        label: "Move forward",
+        about: "Forward on foot; gas in a car with Keyboard driving on (Vehicle section; applies after a restart); pitch (aircraft), lean (bicycle).",
         default_text: "W",
     },
     ControlMeta {
-        key: "move_down",
-        aliases: &["movedown"],
-        label: "Move backward / Brake",
-        about: "Move backward on foot. Brake/reverse in a vehicle only with Keyboard driving on (Vehicle section; applies after a restart); otherwise RMB.",
+        key: "movedown",
+        aliases: &["move_down"],
+        label: "Move back",
+        about: "Back on foot; brake / reverse in a car with Keyboard driving on (Vehicle section; applies after a restart); pitch (aircraft), lean (bicycle).",
         default_text: "S",
     },
     ControlMeta {
-        key: "move_left",
-        aliases: &["moveleft"],
-        label: "Move left / Steer left",
-        about: "Strafe left on foot, or steer left in a vehicle.",
+        key: "moveleft",
+        aliases: &["move_left"],
+        label: "Move left",
+        about: "Left on foot; turn (vehicles), roll (aircraft).",
         default_text: "A",
     },
     ControlMeta {
-        key: "move_right",
-        aliases: &["moveright"],
-        label: "Move right / Steer right",
-        about: "Strafe right on foot, or steer right in a vehicle.",
+        key: "moveright",
+        aliases: &["move_right"],
+        label: "Move right",
+        about: "Right on foot; turn (vehicles), roll (aircraft).",
         default_text: "D",
     },
     ControlMeta {
-        key: "sprint",
-        aliases: &["a"],
-        label: "Jump / Confirm (A)",
-        about: "Default game layout: jump on foot, confirm in menus, handbrake in vehicles.",
-        default_text: "Shift",
+        key: "rt",
+        aliases: &["shoot_key"],
+        label: "Shoot (RT)",
+        about: "Shoot; accelerate (car), throttle up (aircraft), pedal (bicycle).",
+        default_text: "X",
     },
     ControlMeta {
-        key: "jump",
-        aliases: &["x"],
+        key: "lt",
+        aliases: &["aim_key"],
+        label: "Aim (LT)",
+        about: "Aim / interact; brake and reverse (car), throttle down (aircraft).",
+        default_text: "Z",
+    },
+    ControlMeta {
+        key: "a",
+        aliases: &["sprint"],
+        label: "Jump / climb (A)",
+        about: "Jump and climb; handbrake (car), open parachute, surface (swimming); confirm in menus.",
+        default_text: "Shift, Enter",
+    },
+    ControlMeta {
+        key: "b",
+        aliases: &["reload"],
+        label: "Crouch / rest (B)",
+        about: "Crouch, hold to rest; headlights (car), back in menus.",
+        default_text: "R, Backspace",
+    },
+    ControlMeta {
+        key: "x",
+        aliases: &["jump", "melee"],
         label: "Melee (X)",
-        about: "Default game layout: melee on foot and contextual actions.",
+        about: "Melee; punch / kick, yaw left (aircraft).",
         default_text: "Space",
     },
     ControlMeta {
-        key: "reload",
-        aliases: &["b"],
-        label: "Crouch / Back (B)",
-        about: "Default game layout: crouch on foot and go back in menus.",
-        default_text: "R",
-    },
-    ControlMeta {
-        key: "enter_vehicle",
-        aliases: &["y"],
-        label: "Enter / Hijack (Y)",
-        about: "Xbox Y: enter, hijack, or exit vehicles.",
+        key: "y",
+        aliases: &["enter_vehicle"],
+        label: "Interact / enter vehicle (Y)",
+        about: "Interact; get in or out of a vehicle, quick swap weapon when aiming.",
         default_text: "F",
     },
     ControlMeta {
-        key: "interact",
-        aliases: &[],
-        label: "Interact (D-pad Right)",
-        about: "Context interact action (also drives D-pad Right).",
-        default_text: "E",
-    },
-    ControlMeta {
-        key: "weapon_wheel",
-        aliases: &["lb"],
-        label: "Weapon wheel (LB)",
-        about: "Left bumper: hold to open the weapon/item wheel.",
+        key: "lb",
+        aliases: &["weapon_wheel"],
+        label: "Holster / loadout (LB)",
+        about: "Put the weapon away; hold for the loadout.",
         default_text: "Tab",
     },
     ControlMeta {
-        key: "cover",
-        aliases: &["rb"],
-        label: "Cover / Next inventory (RB)",
-        about: "Take cover on foot, switch inventory panels while holding the wheel key, fire from vehicles.",
+        key: "rb",
+        aliases: &["cover"],
+        label: "Cover (RB)",
+        about: "Take cover, hold to quick throw; shoot from vehicles, dive (swimming).",
         default_text: "Q",
     },
     ControlMeta {
-        key: "crouch",
-        aliases: &["ls"],
-        label: "Sprint / Horn (LS)",
-        about: "Default game layout: sprint on foot, horn in vehicles.",
+        key: "ls",
+        aliases: &["crouch"],
+        label: "Run (LS)",
+        about: "Run; horn / nitrous (car), undercarriage (aircraft), swim faster.",
         default_text: "Ctrl",
     },
     ControlMeta {
-        key: "look_behind",
-        aliases: &["rs"],
+        key: "rs",
+        aliases: &["look_behind"],
         label: "Look behind (RS)",
-        about: "Right stick click: look behind you. An unassigned middle click also sends this input.",
+        about: "Look behind (hold); zoom / throw path when aiming.",
         default_text: "C",
-    },
-    ControlMeta {
-        key: "focus",
-        aliases: &[],
-        label: "Focus / Special (LS+RS)",
-        about: "Presses LS + RS together in one button (CapsLock, Mouse4, Mouse5, or any key).",
-        default_text: "CapsLock",
     },
     ControlMeta {
         key: "menu",
         aliases: &["start"],
-        label: "Pause / Menu (Start)",
-        about: "Open the pause menu.",
-        default_text: "Esc",
+        label: "Pause (Menu)",
+        about: "Pause menu.",
+        default_text: "Esc, P, M",
     },
     ControlMeta {
         key: "view",
         aliases: &["back", "select"],
-        label: "Camera / View (Back)",
-        about: "Cycle camera distance or view mode.",
+        label: "Map (View)",
+        about: "Map.",
         default_text: "V",
     },
     ControlMeta {
-        key: "dpad_up",
-        aliases: &["dpadup"],
-        label: "D-pad Up (Phone)",
-        about: "D-pad Up: phone / menu up.",
-        default_text: "Up",
+        key: "dpadup",
+        aliases: &["dpad_up"],
+        label: "Phone (D-pad up)",
+        about: "Cellphone, hold for the app; zoom scope in when aiming.",
+        default_text: "Up, 1",
     },
     ControlMeta {
-        key: "dpad_down",
-        aliases: &["dpaddown"],
-        label: "D-pad Down",
-        about: "D-pad Down: character switch / menu down.",
-        default_text: "Down",
+        key: "dpaddown",
+        aliases: &["dpad_down"],
+        label: "Objective / minimap (D-pad down)",
+        about: "Objective and minimap, hold for quick navigation; zoom scope out when aiming.",
+        default_text: "Down, 2",
     },
     ControlMeta {
-        key: "dpad_left",
-        aliases: &["dpadleft"],
-        label: "D-pad Left",
-        about: "D-pad Left: context action / menu left.",
-        default_text: "Left",
+        key: "dpadleft",
+        aliases: &["dpad_left"],
+        label: "Radio (D-pad left)",
+        about: "Radio, hold for the radio menu; indicate left (car), switch shoulder when aiming.",
+        default_text: "Left, 3",
     },
     ControlMeta {
-        key: "dpad_right",
-        aliases: &["dpadright"],
-        label: "D-pad Right",
-        about: "D-pad Right: interact / menu right.",
-        default_text: "Right",
+        key: "dpadright",
+        aliases: &["dpad_right"],
+        label: "Detonate / partner (D-pad right)",
+        about: "Detonate explosives, hold for the partner menu; indicate right (car).",
+        default_text: "Right, E, 4",
     },
     ControlMeta {
-        key: "shoot_key",
-        aliases: &["rt"],
-        label: "Shoot fallback (RT)",
-        about: "Keyboard fallback for Right Trigger (LMB always fires/accelerates).",
-        default_text: "X",
+        key: "focus",
+        aliases: &[],
+        label: "Focus / special (LS+RS)",
+        about: "Presses both stick clicks at once.",
+        default_text: "CapsLock",
     },
     ControlMeta {
-        key: "aim_key",
-        aliases: &["lt"],
-        label: "Aim fallback (LT)",
-        about: "Keyboard fallback for Left Trigger (RMB always aims/brakes).",
-        default_text: "Z",
+        key: "lean_forward",
+        aliases: &[],
+        label: "Lean forward (keyboard driving)",
+        about: "With keyboard driving: the left stick forward, for bikes and in the air. No key by default.",
+        default_text: "",
+    },
+    ControlMeta {
+        key: "lean_back",
+        aliases: &[],
+        label: "Lean back (keyboard driving)",
+        about: "With keyboard driving: the left stick back, for wheelies and in the air. No key by default.",
+        default_text: "",
     },
     ControlMeta {
         key: "handbrake",
         aliases: &[],
         label: "Driving handbrake (A)",
-        about: "Vehicle handbrake when keyboard_driving=1 (yields to X in Cinematic Camera for Auto Drive).",
+        about: "Handbrake when keyboard driving is on (yields to X in the cinematic camera for auto drive).",
         default_text: "Space",
     },
     ControlMeta {
         key: "right_stick_mouse",
         aliases: &["rightstickmouse"],
-        label: "Mouse -> Right stick",
-        about: "Hold under LARP_MOUSE_CAMERA=direct to steer the 360-degree Right Stick with mouse (minigames).",
+        label: "Mouse -> right stick",
+        about: "Hold under LARP_MOUSE_CAMERA=direct to steer the right stick with the mouse (car jack, fishing).",
         default_text: "Alt",
     },
     ControlMeta {
@@ -391,70 +400,70 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     },
     ControlMeta {
         key: "flight_throttle_up",
-        aliases: &[],
+        aliases: &["flightthrottleup"],
         label: "Aircraft: throttle up / climb",
         about: "Pilot seat only: plane throttle, helicopter climb (Right Trigger). Replaces the key's normal action while flying. Unbound by default (Classic PC profile: Num+).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_throttle_down",
-        aliases: &[],
+        aliases: &["flightthrottledown"],
         label: "Aircraft: throttle down / descend",
         about: "Pilot seat only: plane brake / reverse, helicopter descend (Left Trigger). Unbound by default (Classic PC profile: Num-).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_yaw_left",
-        aliases: &[],
+        aliases: &["flightyawleft"],
         label: "Aircraft: yaw left (X)",
         about: "Pilot seat only: yaw / rudder left (sends X, the game's aircraft scheme). Unbound by default (Classic PC profile: Q, Num7).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_yaw_right",
-        aliases: &[],
+        aliases: &["flightyawright"],
         label: "Aircraft: yaw right (B)",
         about: "Pilot seat only: yaw / rudder right (sends B, the game's aircraft scheme). Unbound by default (Classic PC profile: E, Num9).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_pitch_down",
-        aliases: &[],
+        aliases: &["flightpitchdown"],
         label: "Aircraft: pitch forward (nose down)",
         about: "Pilot seat only: left stick forward. Unbound by default (Classic PC profile: W, Num8).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_pitch_up",
-        aliases: &[],
+        aliases: &["flightpitchup"],
         label: "Aircraft: pitch back (nose up)",
         about: "Pilot seat only: left stick back (lift off / climb). Unbound by default (Classic PC profile: S, Num5).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_roll_left",
-        aliases: &[],
+        aliases: &["flightrollleft"],
         label: "Aircraft: roll left",
         about: "Pilot seat only: left stick left. Unbound by default (Classic PC profile: A, Num4).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_roll_right",
-        aliases: &[],
+        aliases: &["flightrollright"],
         label: "Aircraft: roll right",
         about: "Pilot seat only: left stick right. Unbound by default (Classic PC profile: D, Num6).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_fire",
-        aliases: &[],
+        aliases: &["flightfire"],
         label: "Aircraft: fire (RB)",
         about: "Pilot seat only: fire the aircraft's weapons (sends RB, the game's aircraft scheme). Unbound by default (Classic PC profile: Space, Num0).",
         default_text: "none",
     },
     ControlMeta {
         key: "flight_gear",
-        aliases: &[],
+        aliases: &["flightgear"],
         label: "Aircraft: landing gear (L3)",
         about: "Pilot seat only: landing gear (sends Left Stick click). Unbound by default (Classic PC profile: G).",
         default_text: "none",
@@ -519,18 +528,25 @@ struct Bindings {
     buttons: Vec<(u8, u32)>,
     /// Keys or side mouse buttons that press LS + RS simultaneously (Focus / Special).
     focus_vks: Vec<u8>,
-    left_trigger_vk: u8,
-    right_trigger_vk: u8,
+    left_trigger_vks: Vec<u8>,
+    right_trigger_vks: Vec<u8>,
     move_up: Vec<u8>,
     move_down: Vec<u8>,
     move_left: Vec<u8>,
     move_right: Vec<u8>,
+    /// With keyboard driving, the left stick's forward and back (bikes, in the air): keys
+    /// of their own, so that no key of a button (Shift's horn, Ctrl's look behind) is lost.
+    lean_forward: Vec<u8>,
+    lean_back: Vec<u8>,
     /// Vehicle handbrake key when `keyboard_driving = 1` (default Space -> Xbox A,
     /// yielding back to Xbox X in Cinematic Camera so holding Space enables Auto Drive).
     handbrake_vk: u8,
     /// Modifier held under `LARP_MOUSE_CAMERA=direct` to steer the analog Right Stick
     /// with the mouse (carjacking, lockpicking, fishing; default Alt).
     right_stick_mouse_vk: u8,
+    /// Buttons the title toggles, played as presses while their key is held
+    /// (`tap = LS`, as Darner's `bindings.ini` names it; [`Taps`]).
+    taps: u32,
     /// Held: walk (the left stick shortened to `walk_scale`). None unless
     /// `walk` in controls.ini or `LARP_WALK_KEY` names keys.
     walk_vks: Vec<u8>,
@@ -546,6 +562,45 @@ struct Bindings {
     /// Pilot-seat keys. None by default.
     flight: FlightBinds,
 }
+
+/// The rows with keys of their own in one situation (the pilot's-seat flight rows
+/// that press a button, and the horn / radio / headlights rows at the wheel) and
+/// the button row each stands in for: empty, the button's keys are shown and act
+/// there as everywhere.
+const OWN_ROWS: [(&str, &str); 9] = [
+    ("flight_throttle_up", "rt"),
+    ("flight_throttle_down", "lt"),
+    ("flight_yaw_left", "x"),
+    ("flight_yaw_right", "b"),
+    ("flight_fire", "rb"),
+    ("flight_gear", "ls"),
+    ("horn", "ls"),
+    ("radio_wheel", "dpadleft"),
+    ("headlights", "x"),
+];
+
+/// The buttons a `tap` line can name, by their names in the file.
+const TAP_BUTTONS: [(&str, u32); 14] = [
+    ("a", A),
+    ("b", B),
+    ("x", X),
+    ("y", Y),
+    ("lb", LEFT_SHOULDER),
+    ("rb", RIGHT_SHOULDER),
+    ("ls", LEFT_STICK),
+    ("rs", RIGHT_STICK),
+    ("menu", MENU),
+    ("view", VIEW),
+    ("dpadup", UP),
+    ("dpaddown", DOWN),
+    ("dpadleft", LEFT),
+    ("dpadright", RIGHT),
+];
+
+/// No button is tapped by default: running toggles as the title has it. `tap = LS` (the
+/// KEYS tab's Running row) holds it instead: the left stick's click, which the title
+/// toggles, is tapped as the key goes down and again as it comes up.
+const DEFAULT_TAPS: &str = "none";
 
 fn parse_vk(name: &str) -> Option<u8> {
     let s = name.trim().to_ascii_uppercase();
@@ -824,6 +879,27 @@ fn default_controls_save_path() -> PathBuf {
     PathBuf::from("controls.ini")
 }
 
+/// The keys a comma list names (names it does not know are passed over).
+fn parse_keys(text: &str) -> Vec<u8> {
+    let mut keys = Vec::new();
+    for vk in text.split(',').filter_map(|part| parse_vk(part.trim())) {
+        if !keys.contains(&vk) {
+            keys.push(vk);
+        }
+    }
+    keys
+}
+
+/// The buttons a `tap` line names (`none` or empty: none).
+fn parse_taps(text: &str) -> u32 {
+    text.split(',')
+        .filter_map(|part| {
+            let name = part.trim().to_ascii_lowercase();
+            TAP_BUTTONS.iter().find(|(n, _)| *n == name).map(|&(_, bit)| bit)
+        })
+        .fold(0, |all, bit| all | bit)
+}
+
 /// The walk keys: `walk` in controls.ini, else `LARP_WALK_KEY`, else none.
 fn walk_keys(custom: &HashMap<String, String>) -> Vec<u8> {
     let raw = custom
@@ -849,140 +925,91 @@ fn walk_keys(custom: &HashMap<String, String>) -> Vec<u8> {
     out
 }
 
-fn key_list(custom: &HashMap<String, String>, names: &[&str], default: u8) -> Vec<u8> {
-    for &name in names {
-        if let Some(raw) = custom.get(name) {
-            let trimmed = raw.trim();
-            if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound") {
-                return Vec::new();
-            }
-            let mut parsed = Vec::new();
-            for part in trimmed.split(',') {
-                if let Some(vk) = parse_vk(part.trim())
-                    && !parsed.contains(&vk)
-                {
-                    parsed.push(vk);
-                }
-            }
-            if !parsed.is_empty() {
-                return parsed;
-            }
-        }
-    }
-    vec![default]
-}
-
 fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
-    let key_for = |names: &[&str], default: u8| -> Vec<u8> {
-        for &name in names {
+    // The keys of a row of `CONTROLS`: the file's line (its key, then its older
+    // names), `none` or `unbound` for none, else the row's default.
+    let keys_of = |key: &str| -> Vec<u8> {
+        let Some(meta) = CONTROLS.iter().find(|m| m.key == key) else {
+            return Vec::new();
+        };
+        for name in std::iter::once(meta.key).chain(meta.aliases.iter().copied()) {
             if let Some(raw) = custom.get(name) {
                 let trimmed = raw.trim();
-                if trimmed.eq_ignore_ascii_case("none")
-                    || trimmed.eq_ignore_ascii_case("unbound")
-                {
+                if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound") {
                     return Vec::new();
                 }
-                let parsed: Vec<u8> = trimmed
-                    .split(',')
-                    .filter_map(|part| parse_vk(part.trim()))
-                    .collect();
+                let parsed = parse_keys(trimmed);
                 if !parsed.is_empty() {
                     return parsed;
                 }
             }
         }
-        vec![default]
+        parse_keys(meta.default_text)
     };
+    let first = |key: &str| keys_of(key).first().copied().unwrap_or(0);
 
-    // Supports both larp controls.ini names (sprint, jump, enter_vehicle, ...)
-    // and Darner bindings.ini names (A, X, Y, B, LB, RB, LS, RS, Menu, View, DpadUp, MoveUp, ...),
-    // including comma-separated multi-key binds (e.g. `A = Shift, Enter`).
     let mut buttons: Vec<(u8, u32)> = Vec::new();
-    let mut push_bind = |names: &[&str], default: u8, bit: u32| {
-        for vk in key_for(names, default) {
+    for (key, bit) in [
+        ("menu", MENU),
+        ("view", VIEW),
+        ("a", A),
+        ("b", B),
+        ("x", X),
+        ("y", Y),
+        ("lb", LEFT_SHOULDER),
+        ("rb", RIGHT_SHOULDER),
+        ("ls", LEFT_STICK),
+        ("rs", RIGHT_STICK),
+        ("dpadup", UP),
+        ("dpaddown", DOWN),
+        ("dpadleft", LEFT),
+        ("dpadright", RIGHT),
+    ] {
+        for vk in keys_of(key) {
             buttons.push((vk, bit));
         }
-    };
-    push_bind(&["menu", "start"], 0x1B, MENU);
-    push_bind(&["pause"], b'P', MENU);
-    push_bind(&["view", "back", "select"], b'V', VIEW);
-    push_bind(&["map"], b'M', MENU);
-    push_bind(&["a", "sprint"], 0x10, A);
-    push_bind(&["confirm"], 0x0D, A);
-    push_bind(&["x", "jump"], 0x20, X);
-    push_bind(&["b", "reload"], b'R', B);
-    push_bind(&["cancel"], 0x08, B);
-    push_bind(&["y", "enter_vehicle"], b'F', Y);
-    push_bind(&["interact"], b'E', RIGHT);
-    push_bind(&["lb", "weapon_wheel"], 0x09, LEFT_SHOULDER);
-    push_bind(&["rb", "cover"], b'Q', RIGHT_SHOULDER);
-    push_bind(&["ls", "crouch"], 0x11, LEFT_STICK);
-    push_bind(&["rs", "look_behind"], b'C', RIGHT_STICK);
-    push_bind(&["dpadup", "dpad_up"], 0x26, UP);
-    push_bind(&["dpaddown", "dpad_down"], 0x28, DOWN);
-    push_bind(&["dpadleft", "dpad_left"], 0x25, LEFT);
-    push_bind(&["dpadright", "dpad_right"], 0x27, RIGHT);
-    // `melee`: more keys for X beside jump's, none by default.
-    for vk in key_for(&["melee"], 0) {
-        if vk != 0 {
-            buttons.push((vk, X));
-        }
     }
-    buttons.push((b'1', UP));
-    buttons.push((b'2', DOWN));
-    buttons.push((b'3', LEFT));
-    buttons.push((b'4', RIGHT));
-
-    let single_key = |names: &[&str], default: u8| -> u8 {
-        for &name in names {
-            if let Some(raw) = custom.get(name) {
-                let trimmed = raw.trim();
-                if trimmed.eq_ignore_ascii_case("none")
-                    || trimmed.eq_ignore_ascii_case("unbound")
-                {
-                    return 0;
-                }
-                if let Some(vk) = trimmed.split(',').find_map(|part| parse_vk(part.trim())) {
-                    return vk;
-                }
+    // Older larp files' extra keys, which have no row of their own now: kept
+    // when a file names them, none by default.
+    for (name, bit) in [("pause", MENU), ("map", MENU), ("confirm", A), ("cancel", B), ("interact", RIGHT)] {
+        for vk in custom.get(name).map(|v| parse_keys(v)).unwrap_or_default() {
+            if !buttons.contains(&(vk, bit)) {
+                buttons.push((vk, bit));
             }
         }
-        default
-    };
-
-    // Keys that are unbound unless the file names them.
-    let optional_keys = |names: &[&str]| -> Vec<u8> {
-        key_for(names, 0).into_iter().filter(|&vk| vk != 0).collect()
-    };
+    }
 
     Bindings {
         buttons,
-        focus_vks: key_for(&["focus"], 0x14),
-        left_trigger_vk: single_key(&["lt", "aim_key"], b'Z'),
-        right_trigger_vk: single_key(&["rt", "shoot_key"], b'X'),
-        move_up: key_list(custom, &["moveup", "move_up"], b'W'),
-        move_down: key_list(custom, &["movedown", "move_down"], b'S'),
-        move_left: key_list(custom, &["moveleft", "move_left"], b'A'),
-        move_right: key_list(custom, &["moveright", "move_right"], b'D'),
-        handbrake_vk: single_key(&["handbrake"], 0x20),
-        right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
+        focus_vks: keys_of("focus"),
+        left_trigger_vks: keys_of("lt"),
+        right_trigger_vks: keys_of("rt"),
+        move_up: keys_of("moveup"),
+        move_down: keys_of("movedown"),
+        move_left: keys_of("moveleft"),
+        move_right: keys_of("moveright"),
+        lean_forward: keys_of("lean_forward"),
+        lean_back: keys_of("lean_back"),
+        handbrake_vk: first("handbrake"),
+        right_stick_mouse_vk: first("right_stick_mouse"),
+        taps: parse_taps(custom.get("tap").map_or(DEFAULT_TAPS, String::as_str)),
         walk_vks: walk_keys(custom),
-        horn_vks: optional_keys(&["horn"]),
-        radio_vks: optional_keys(&["radio_wheel"]),
-        headlights_vks: optional_keys(&["headlights"]),
-        left_drag_vks: optional_keys(&["left_stick_drag"]),
-        right_drag_vks: optional_keys(&["right_stick_drag"]),
+        horn_vks: keys_of("horn"),
+        radio_vks: keys_of("radio_wheel"),
+        headlights_vks: keys_of("headlights"),
+        left_drag_vks: keys_of("left_stick_drag"),
+        right_drag_vks: keys_of("right_stick_drag"),
         flight: FlightBinds {
-            throttle_up: optional_keys(&["flight_throttle_up", "flightthrottleup"]),
-            throttle_down: optional_keys(&["flight_throttle_down", "flightthrottledown"]),
-            yaw_left: optional_keys(&["flight_yaw_left", "flightyawleft"]),
-            yaw_right: optional_keys(&["flight_yaw_right", "flightyawright"]),
-            pitch_down: optional_keys(&["flight_pitch_down", "flightpitchdown"]),
-            pitch_up: optional_keys(&["flight_pitch_up", "flightpitchup"]),
-            roll_left: optional_keys(&["flight_roll_left", "flightrollleft"]),
-            roll_right: optional_keys(&["flight_roll_right", "flightrollright"]),
-            fire: optional_keys(&["flight_fire", "flightfire"]),
-            gear: optional_keys(&["flight_gear", "flightgear"]),
+            throttle_up: keys_of("flight_throttle_up"),
+            throttle_down: keys_of("flight_throttle_down"),
+            yaw_left: keys_of("flight_yaw_left"),
+            yaw_right: keys_of("flight_yaw_right"),
+            pitch_down: keys_of("flight_pitch_down"),
+            pitch_up: keys_of("flight_pitch_up"),
+            roll_left: keys_of("flight_roll_left"),
+            roll_right: keys_of("flight_roll_right"),
+            fire: keys_of("flight_fire"),
+            gear: keys_of("flight_gear"),
         },
     }
 }
@@ -1423,6 +1450,130 @@ pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, P
     Ok((name, path))
 }
 
+/// The keys a row has now (the file's, else its default), first first.
+pub(crate) fn control_keys(control_key: &str) -> Vec<u8> {
+    let guard = store().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(meta) = CONTROLS.iter().find(|m| m.key == control_key) else {
+        return Vec::new();
+    };
+    let keys = match std::iter::once(meta.key).chain(meta.aliases.iter().copied()).find_map(|k| guard.entries.get(k)) {
+        Some(raw) if raw.trim().eq_ignore_ascii_case("none") || raw.trim().eq_ignore_ascii_case("unbound") => Vec::new(),
+        Some(raw) if !parse_keys(raw).is_empty() => parse_keys(raw),
+        _ => parse_keys(meta.default_text),
+    };
+    drop(guard);
+    // A row of one situation without keys of its own: the button's keys act there.
+    match OWN_ROWS.iter().find(|(row, _)| *row == control_key) {
+        Some(&(_, button)) if keys.is_empty() => control_keys(button),
+        _ => keys,
+    }
+}
+
+/// A row's default keys as the file writes them; an aircraft row's are its button's.
+pub(crate) fn default_text(control_key: &str) -> &'static str {
+    let control_key = OWN_ROWS.iter().find(|(row, _)| *row == control_key).map_or(control_key, |&(_, button)| button);
+    CONTROLS.iter().find(|m| m.key == control_key).map_or("", |m| m.default_text)
+}
+
+/// A key's name as the file writes it ("Space", "Mouse1", "F").
+pub(crate) fn key_name(vk: u8) -> String {
+    vk_name(normalize_rebind_vk(vk))
+}
+
+/// A row back to its default keys, saved.
+pub(crate) fn default_control(control_key: &str) -> Result<PathBuf, String> {
+    let meta = CONTROLS
+        .iter()
+        .find(|m| m.key == control_key)
+        .ok_or_else(|| format!("unknown control: {control_key}"))?;
+    mutate_and_save(|s| {
+        for &alias in meta.aliases {
+            s.entries.remove(alias);
+        }
+        s.entries.insert(meta.key.to_owned(), meta.default_text.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, meta.default_text);
+    })
+}
+
+/// Every row and running back to their defaults (the Modern profile), the file's other
+/// lines (the mouse, the camera) kept; saved.
+pub(crate) fn reset_keys() -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        for meta in CONTROLS {
+            for &alias in meta.aliases {
+                s.entries.remove(alias);
+            }
+            s.entries.insert(meta.key.to_owned(), meta.default_text.to_owned());
+            s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, meta.default_text);
+        }
+        // Older larp files' extra keys go too: they are on the rows now.
+        for name in ["pause", "map", "confirm", "cancel", "interact"] {
+            s.entries.remove(name);
+            s.raw_text = remove_ini_key(&s.raw_text, name);
+        }
+        s.entries.insert("tap".to_owned(), DEFAULT_TAPS.to_owned());
+        s.raw_text = upsert_ini_key(&s.raw_text, "tap", &[], DEFAULT_TAPS);
+        // The rows' defaults are the Modern layout.
+        set_profile_entry(s, Profile::Modern);
+    })
+}
+
+/// An INI text without its `key = ...` lines, the rest kept.
+fn remove_ini_key(text: &str, key: &str) -> String {
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let kept: Vec<&str> = text
+        .trim_start_matches('\u{FEFF}')
+        .lines()
+        .filter(|line| {
+            let code = line.split([';', '#']).next().unwrap_or("").trim();
+            !code.split_once('=').is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case(key))
+        })
+        .collect();
+    let mut out = kept.join(eol);
+    out.push_str(eol);
+    out
+}
+
+/// `raw_vk` added to a row's keys (after those it has), saved.
+pub(crate) fn add_control_key(control_key: &str, raw_vk: u8) -> Result<(String, PathBuf), String> {
+    let meta = CONTROLS
+        .iter()
+        .find(|m| m.key == control_key)
+        .ok_or_else(|| format!("unknown control: {control_key}"))?;
+    let vk = normalize_rebind_vk(raw_vk);
+    let mut keys = control_keys(control_key);
+    if !keys.contains(&vk) {
+        keys.push(vk);
+    }
+    let value = keys.iter().map(|&k| vk_name(k)).collect::<Vec<_>>().join(", ");
+    let path = mutate_and_save(|s| {
+        for &alias in meta.aliases {
+            s.entries.remove(alias);
+        }
+        s.entries.insert(meta.key.to_owned(), value.clone());
+        s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, &value);
+    })?;
+    Ok((value, path))
+}
+
+/// The rows whose keys include `vk` other than `control_key`, as their labels: what a
+/// key given to `control_key` would also press.
+pub(crate) fn rows_with_key(control_key: &str, vk: u8) -> Vec<&'static str> {
+    let vk = normalize_rebind_vk(vk);
+    // A key of a row of one situation (aircraft, at the wheel) does only that row's
+    // button there: it takes nothing from the rows on foot, nor they from it.
+    let air = |key: &str| OWN_ROWS.iter().any(|(row, _)| *row == key);
+    if air(control_key) {
+        return Vec::new();
+    }
+    CONTROLS
+        .iter()
+        .filter(|m| m.key != control_key && !matches!(m.key, "handbrake" | "right_stick_mouse") && !air(m.key))
+        .filter(|m| control_keys(m.key).contains(&vk))
+        .map(|m| m.key)
+        .collect()
+}
+
 pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
     let meta = CONTROLS
         .iter()
@@ -1709,7 +1860,7 @@ fn binding_key_names() -> Vec<&'static str> {
         names.push(m.key);
         names.extend(m.aliases.iter().copied());
     }
-    names.extend(["melee", "confirm", "cancel", "pause", "map"]);
+    names.extend(["melee", "confirm", "cancel", "pause", "map", "interact"]);
     names
 }
 
@@ -1856,6 +2007,8 @@ fn default_controls_ini_text(keyboard_driving: bool) -> String {
             if keyboard_driving { "1" } else { "0" }
         ),
     ];
+    lines.push("# Running: hold the key (the run button is tapped as it goes down and up), or none to toggle".to_owned());
+    lines.push(format!("tap = {DEFAULT_TAPS}"));
     for m in CONTROLS.iter().filter(|m| m.default_text != "none") {
         lines.push(format!("{} = {}", m.key, m.default_text));
     }
@@ -1915,6 +2068,15 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         }
         first
     };
+    // A trigger bound to a mouse button is that button alone; bound to keys,
+    // the hard mouse claim (`mnk_pad`) comes first.
+    let trigger = |hard: u8, vks: &[u8]| -> Vec<u8> {
+        if vks.iter().any(|&vk| is_mouse_vk(vk)) {
+            then(Vec::new(), vks)
+        } else {
+            then(vec![hard], vks)
+        }
+    };
     let mouse_claimed = |vk: u8| {
         cfg.buttons.iter().any(|&(k, _)| k == vk)
             || cfg.focus_vks.contains(&vk)
@@ -1945,8 +2107,8 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::LeftStick, keys(LEFT_STICK)),
         (C::RightStick, then_mouse(keys(RIGHT_STICK), VK_MBUTTON)),
         // The mouse buttons are the triggers first (`mnk_pad`): aim and shoot.
-        (C::LeftTrigger, then(vec![VK_RBUTTON], &[cfg.left_trigger_vk])),
-        (C::RightTrigger, then(vec![VK_LBUTTON], &[cfg.right_trigger_vk])),
+        (C::LeftTrigger, trigger(VK_RBUTTON, &cfg.left_trigger_vks)),
+        (C::RightTrigger, trigger(VK_LBUTTON, &cfg.right_trigger_vks)),
         (C::LeftStickUp, cfg.move_up.clone()),
         (C::LeftStickDown, cfg.move_down.clone()),
         (C::LeftStickLeft, cfg.move_left.clone()),
@@ -2764,6 +2926,11 @@ pub fn handle_window_message(
             false
         }
         wm::WM_MOUSEWHEEL => {
+            // The F10 menu open: the wheel scrolls its list, the title gets nothing.
+            if crate::settings::is_open() {
+                crate::settings::wheel(i32::from(((wparam >> 16) as u16) as i16));
+                return true;
+            }
             if owns_capture(target) {
                 let delta = ((wparam >> 16) as u16) as i16;
                 let signed = if WHEEL_INVERT.load(Ordering::Relaxed) {
@@ -2958,7 +3125,7 @@ fn eval_buttons(
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
     // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
     // enables/disables Auto Drive as prompted on screen.
-    let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
+    let lean_key = |vk: u8| cfg.lean_forward.contains(&vk) || cfg.lean_back.contains(&vk);
     let handbrake_active = driving && !cinematic && cfg.handbrake_vk != 0;
     let mut buttons = cfg
         .buttons
@@ -2999,8 +3166,8 @@ fn eval_buttons(
             || cfg.focus_vks.contains(&vk)
             || (handbrake_active && cfg.handbrake_vk == vk)
             || (direct_active && cfg.right_stick_mouse_vk == vk)
-            || cfg.left_trigger_vk == vk
-            || cfg.right_trigger_vk == vk
+            || cfg.left_trigger_vks.contains(&vk)
+            || cfg.right_trigger_vks.contains(&vk)
             || cfg.walk_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
@@ -3032,8 +3199,8 @@ fn apply_driving_overrides(
     right_trigger: &mut f32,
     left_y: &mut f32,
 ) {
-    let on = |vk: u8| -> f32 {
-        if key_held(keys, vk) {
+    let on = |vks: &[u8]| -> f32 {
+        if vks.iter().any(|&vk| key_held(keys, vk)) {
             1.0
         } else {
             0.0
@@ -3054,13 +3221,94 @@ fn apply_driving_overrides(
         *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
         *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
     } else {
-        *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
-        *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
+        *left_trigger = on(&cfg.left_trigger_vks).max(on_any(&cfg.move_down));
+        *right_trigger = on(&cfg.right_trigger_vks).max(on_any(&cfg.move_up));
         if !radial_wheel_active && (mb & MB_LEFT) != 0 {
             *buttons |= RIGHT_SHOULDER;
         }
     }
-    *left_y = on(0x10) - on(0x11);
+    *left_y = on(&cfg.lean_forward) - on(&cfg.lean_back);
+}
+
+/// A short press of a tap button, and the least time before the next, in ms: a title that
+/// reads the pad once a frame sees each press, and two presses apart (Darner's values).
+const TAP_MS: u64 = 80;
+const TAP_GAP_MS: u64 = 60;
+
+/// Buttons named on the `tap` line, for a title that toggles a state with a button where
+/// a PC player holds a key: running on the left stick's click, which this title toggles.
+/// The key going down presses the button briefly, and going up presses it again, so the
+/// state lasts while the key is held. Presses that come faster than a tap are played one
+/// after another. (Ported from Darner's `mnk.rs`.)
+#[derive(Default, Debug)]
+struct Taps {
+    /// The tap buttons' keys as last seen.
+    raw: u32,
+    /// Per button bit: presses still to make, the end of the one being made, no new one
+    /// before.
+    pending: [u8; 32],
+    until: [u64; 32],
+    next: [u64; 32],
+}
+
+impl Taps {
+    /// The buttons to report at `ms` for `raw` (what the keys hold), `mask` the tap buttons.
+    fn step(&mut self, raw: u32, mask: u32, ms: u64) -> u32 {
+        let mut out = raw & !mask;
+        for bit in 0..32 {
+            let m = 1u32 << bit;
+            if mask & m == 0 {
+                continue;
+            }
+            if (raw ^ self.raw) & m != 0 {
+                self.pending[bit] = (self.pending[bit] + 1).min(4);
+            }
+            if ms < self.until[bit] {
+                out |= m;
+            } else if self.pending[bit] > 0 && ms >= self.next[bit] {
+                self.pending[bit] -= 1;
+                self.until[bit] = ms + TAP_MS;
+                self.next[bit] = ms + TAP_MS + TAP_GAP_MS;
+                out |= m;
+            }
+        }
+        self.raw = raw & mask;
+        out
+    }
+}
+
+/// `buttons` as the keys hold them, with the `mask` buttons turned into presses ([`Taps`]).
+fn tapped(buttons: u32, mask: u32) -> u32 {
+    if mask == 0 {
+        return buttons;
+    }
+    static TAPS: Mutex<Option<(Instant, Taps)>> = Mutex::new(None);
+    let mut taps = TAPS.lock().unwrap_or_else(|e| e.into_inner());
+    let (start, taps) = taps.get_or_insert_with(|| (Instant::now(), Taps::default()));
+    taps.step(buttons, mask, start.elapsed().as_millis() as u64)
+}
+
+/// Whether running is held with its key (`tap` names the left stick's click).
+pub(crate) fn run_held() -> bool {
+    load_config().taps & LEFT_STICK != 0
+}
+
+/// Running held with its key or toggled with it (the `tap` line), saved.
+pub(crate) fn set_run_held(held: bool) -> Result<PathBuf, String> {
+    mutate_and_save(|s| {
+        let had = parse_taps(s.entries.get("tap").map_or(DEFAULT_TAPS, String::as_str));
+        let mut names: Vec<String> = TAP_BUTTONS
+            .iter()
+            .filter(|&&(_, bit)| bit != LEFT_STICK && had & bit != 0)
+            .map(|&(name, _)| name.to_ascii_uppercase())
+            .collect();
+        if held {
+            names.insert(0, "LS".to_owned());
+        }
+        let val = if names.is_empty() { "none".to_owned() } else { names.join(", ") };
+        s.entries.insert("tap".to_owned(), val.clone());
+        s.raw_text = upsert_ini_key(&s.raw_text, "tap", &[], &val);
+    })
 }
 
 /// The game's stick dead zone, cleared radially for the puzzle drag (as the
@@ -3191,8 +3439,8 @@ fn stronger(key: f32, mouse: f32) -> f32 {
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
-    let on = |vk: u8| -> f32 {
-        if key_held(keys, vk) {
+    let on = |vks: &[u8]| -> f32 {
+        if vks.iter().any(|&vk| key_held(keys, vk)) {
             1.0
         } else {
             0.0
@@ -3269,17 +3517,17 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // mouse buttons; the hard LMB/RMB claims only stand while that trigger
     // is not itself bound to a mouse button, so rebinding a trigger frees
     // the mouse button it used to own.
-    let bound_trigger = |vk: u8, hard_bit: u32| -> f32 {
-        if bound_vk_held(keys, mb, vk) {
+    let bound_trigger = |vks: &[u8], hard_bit: u32| -> f32 {
+        if vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
             1.0
-        } else if !is_mouse_vk(vk) && mb & hard_bit != 0 {
+        } else if !vks.iter().any(|&vk| is_mouse_vk(vk)) && mb & hard_bit != 0 {
             1.0
         } else {
             0.0
         }
     };
-    let mut left_trigger = bound_trigger(cfg.left_trigger_vk, MB_RIGHT);
-    let mut right_trigger = bound_trigger(cfg.right_trigger_vk, MB_LEFT);
+    let mut left_trigger = bound_trigger(&cfg.left_trigger_vks, MB_RIGHT);
+    let mut right_trigger = bound_trigger(&cfg.right_trigger_vks, MB_LEFT);
     let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
     let mut left_x = on_any(&cfg.move_right) - on_any(&cfg.move_left);
     if driving {
@@ -3375,7 +3623,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
     // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
     if rx == 0.0 && ry == 0.0 {
-        (rx, ry) = normalize_unit_circle(on(b'L') - on(b'J'), on(b'I') - on(b'K'));
+        (rx, ry) = normalize_unit_circle(on(&[b'L']) - on(&[b'J']), on(&[b'I']) - on(&[b'K']));
     }
 
     if !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
@@ -3390,7 +3638,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
 
     PadState {
-        buttons,
+        buttons: tapped(buttons, cfg.taps),
         left_trigger,
         right_trigger,
         left_x,
@@ -3661,7 +3909,7 @@ mod tests {
     #[test]
     fn the_gas_and_brake_rows_name_the_keyboard_driving_toggle() {
         for key in ["move_up", "move_down"] {
-            let m = CONTROLS.iter().find(|m| m.key == key).expect("a row");
+            let m = CONTROLS.iter().find(|m| m.key == key || m.aliases.contains(&key)).expect("a row");
             assert!(m.about.contains("Keyboard driving"), "{key}: {}", m.about);
             assert!(m.about.contains("restart"), "{key}: {}", m.about);
         }
@@ -3801,41 +4049,28 @@ mod tests {
         assert!(key_held(&keys, 0x12), "generic ALT must match VK_LMENU");
     }
 
+    /// larp's older layout, as a file of the time binds it (Space on X, Shift on A, the
+    /// triggers' keys Z and X): what the driving tests were written for.
     fn default_bindings() -> Bindings {
-        Bindings {
-            buttons: vec![
-                (0x1B, MENU),
-                (b'V', VIEW),
-                (0x10, A),
-                (0x0D, A),
-                (0x20, X),
-                (b'R', B),
-                (0x08, B),
-                (b'F', Y),
-                (b'E', RIGHT),
-                (0x27, RIGHT),
-                (0x09, LEFT_SHOULDER),
-                (b'Q', RIGHT_SHOULDER),
-                (0x11, LEFT_STICK),
-                (b'C', RIGHT_STICK),
-            ],
-            focus_vks: vec![0x14],
-            left_trigger_vk: b'Z',
-            right_trigger_vk: b'X',
-            move_up: vec![b'W'],
-            move_down: vec![b'S'],
-            move_left: vec![b'A'],
-            move_right: vec![b'D'],
-            handbrake_vk: 0x20,
-            right_stick_mouse_vk: 0x12,
-            walk_vks: Vec::new(),
-            horn_vks: Vec::new(),
-            radio_vks: Vec::new(),
-            headlights_vks: Vec::new(),
-            left_drag_vks: Vec::new(),
-            right_drag_vks: Vec::new(),
-            flight: FlightBinds::default(),
-        }
+        build_bindings(&parse_ini_text(
+            "a = Shift
+confirm = Enter
+x = Space
+b = R
+cancel = Backspace
+y = F
+interact = E
+             dpadright = Right
+ls = Ctrl
+rs = C
+rt = X
+lt = Z
+menu = Esc
+view = V
+             lean_forward = Shift
+lean_back = Ctrl
+",
+        ))
     }
 
     fn keys_of(
@@ -3858,7 +4093,7 @@ mod tests {
         assert_eq!(keys_of(&bound, C::Y), vec![b'F']);
         assert_eq!(keys_of(&bound, C::X), vec![0x20]);
         assert_eq!(keys_of(&bound, C::A), vec![0x10, 0x0D]);
-        assert_eq!(keys_of(&bound, C::Right), vec![b'E', 0x27]);
+        assert_eq!(keys_of(&bound, C::Right), vec![0x27, b'E']);
         assert_eq!(keys_of(&bound, C::LeftStick), vec![0x11]);
         assert_eq!(keys_of(&bound, C::RightStick), vec![b'C', 0x04]);
         assert_eq!(keys_of(&bound, C::LeftShoulder), vec![0x09, 0x05]);
@@ -3869,12 +4104,80 @@ mod tests {
         assert!(keys_of(&bound, C::RightStickUp).is_empty());
     }
 
+    /// The rows' defaults are the Modern layout's keys, including the ones it used
+    /// to add on its own (Enter / Backspace, P / M, 1-4, E): nobody's keys change.
+    #[test]
+    fn the_default_layout_is_the_modern_one() {
+        use larp_core::pad::PadControl as C;
+        let bound = bound_keys_of(&build_bindings(&HashMap::new()));
+        assert_eq!(keys_of(&bound, C::A), vec![0x10, 0x0D], "A: Shift, Enter");
+        assert_eq!(keys_of(&bound, C::B), vec![b'R', 0x08], "B: R, Backspace");
+        assert_eq!(keys_of(&bound, C::X), vec![0x20], "X: Space");
+        assert_eq!(keys_of(&bound, C::Y), vec![b'F'], "Y: F");
+        assert_eq!(keys_of(&bound, C::LeftStick), vec![0x11], "LS: Ctrl");
+        assert_eq!(keys_of(&bound, C::RightStick), vec![b'C', 0x04], "RS: C, and a middle click no row has");
+        assert_eq!(keys_of(&bound, C::View), vec![b'V'], "View: V");
+        assert_eq!(keys_of(&bound, C::Menu), vec![0x1B, b'P', b'M'], "Menu: Esc, P, M");
+        assert_eq!(keys_of(&bound, C::Up), vec![0x26, b'1']);
+        assert_eq!(keys_of(&bound, C::Down), vec![0x28, b'2']);
+        assert_eq!(keys_of(&bound, C::Left), vec![0x25, b'3']);
+        assert_eq!(keys_of(&bound, C::Right), vec![0x27, b'E', b'4']);
+        assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01, b'X'], "RT: the left mouse button, X");
+        assert_eq!(keys_of(&bound, C::LeftTrigger), vec![0x02, b'Z'], "LT: the right mouse button, Z");
+        assert_eq!(build_bindings(&HashMap::new()).taps, 0, "running toggles, as before");
+    }
+
+    #[test]
+    fn darner_bindings_ini_reads_as_it_is() {
+        let map = parse_ini_text(
+            "Sensitivity = 0.135
+MoveUp = W
+RT = Mouse1
+LT = Mouse2
+A = Space, Enter
+LS = Shift
+             Tap = LS
+RS = Ctrl, Mouse3
+B = R, Backspace
+DpadDown = Down, Z
+",
+        );
+        let b = build_bindings(&map);
+        assert_eq!(b.taps, LEFT_STICK);
+        assert_eq!(b.right_trigger_vks, vec![0x01]);
+        assert_eq!(eval_buttons(&b, &[ks(b'Z')], 0, false, false, false), DOWN);
+        let b = build_bindings(&parse_ini_text("tap = none
+"));
+        assert_eq!(b.taps, 0, "none: running toggled");
+    }
+
+    #[test]
+    fn a_tap_button_is_pressed_when_its_key_goes_down_and_again_when_it_comes_up() {
+        let mut t = Taps::default();
+        let ls = LEFT_STICK;
+        // Down: one short press, then nothing while held.
+        assert_eq!(t.step(ls | A, ls, 0), ls | A);
+        assert_eq!(t.step(ls, ls, 79), ls);
+        assert_eq!(t.step(ls, ls, 80), 0);
+        assert_eq!(t.step(ls, ls, 2_000), 0);
+        // Up: one more.
+        assert_eq!(t.step(0, ls, 2_010), ls);
+        assert_eq!(t.step(0, ls, 2_090), 0);
+        // Down and up inside a press: two presses, a gap between them.
+        assert_eq!(t.step(ls, ls, 3_000), ls);
+        assert_eq!(t.step(0, ls, 3_020), ls);
+        assert_eq!(t.step(0, ls, 3_100), 0);
+        assert_eq!(t.step(0, ls, 3_139), 0);
+        assert_eq!(t.step(0, ls, 3_140), ls);
+        assert_eq!(t.step(0, ls, 3_220), 0);
+    }
+
     #[test]
     fn a_key_bound_twice_to_one_control_is_listed_once() {
         use larp_core::pad::PadControl as C;
         let mut cfg = default_bindings();
         cfg.buttons.push((b'F', Y));
-        cfg.right_trigger_vk = 0x01;
+        cfg.right_trigger_vks = vec![0x01];
         let bound = bound_keys_of(&cfg);
         assert_eq!(keys_of(&bound, C::Y), vec![b'F']);
         assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01]);
@@ -3921,8 +4224,8 @@ mod tests {
         let map = parse_ini_text("jump = none\nsprint = unbound\nshoot_key = none\n");
         let b = build_bindings(&map);
         assert!(!b.buttons.iter().any(|&(_, bit)| bit == X));
-        assert!(!b.buttons.iter().any(|&(vk, bit)| bit == A && vk == 0x10));
-        assert_eq!(b.right_trigger_vk, 0);
+        assert!(!b.buttons.iter().any(|&(_, bit)| bit == A));
+        assert!(b.right_trigger_vks.is_empty());
     }
 
     #[test]
@@ -3957,27 +4260,8 @@ mod tests {
         // `rt = Mouse4`: Mouse4 is claimed by the trigger, no LB fallback.
         let map = parse_ini_text("rt = Mouse4\n");
         let b = build_bindings(&map);
-        assert_eq!(b.right_trigger_vk, 0x05);
+        assert_eq!(b.right_trigger_vks, vec![0x05]);
         assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
-    }
-
-    #[test]
-    fn melee_adds_a_key_for_x_beside_jump() {
-        let mouse4 = |b: &Bindings| eval_buttons(b, &[], MB_X1, false, false, false);
-        let space = |b: &Bindings| eval_buttons(b, &[ks(0x20)], 0, false, false, false);
-        // An explicit X binding and a separate melee binding both emit X.
-        let b = build_bindings(&parse_ini_text("jump = SPACE\nmelee = Mouse4\n"));
-        assert_eq!(mouse4(&b), X, "Mouse4 presses X, not LB");
-        assert_eq!(space(&b), X, "Space still jumps");
-        // Melee alone keeps jump's default key.
-        let b = build_bindings(&parse_ini_text("melee = Mouse4\n"));
-        assert_eq!(space(&b), X, "Space still jumps");
-        // Each is cleared on its own.
-        let b = build_bindings(&parse_ini_text("jump = none\nmelee = Mouse4\n"));
-        assert_eq!(mouse4(&b), X);
-        assert_eq!(space(&b), 0);
-        let b = build_bindings(&parse_ini_text("jump = SPACE\nmelee = none\n"));
-        assert_eq!(space(&b), X);
     }
 
     #[test]

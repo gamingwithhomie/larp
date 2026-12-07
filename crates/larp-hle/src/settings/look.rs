@@ -36,6 +36,8 @@ pub(super) struct Place {
     pub(super) choosing: Option<usize>,
     /// The last input came from a pad: its buttons are shown at the foot.
     pub(super) pad: bool,
+    /// The title's controls page the KEYS tab shows (`super::keys::PAGES`).
+    pub(super) keys_page: usize,
 }
 
 /// A row of a tab: an option (an index into the state's) or the menu's style.
@@ -59,6 +61,16 @@ pub(super) enum Item {
     Restart,
     /// Keyboard driving (takes effect after a restart).
     KeyboardDriving,
+    /// Which of the title's controls pages the KEYS tab shows.
+    KeysPage,
+    /// An action of a controls page, or one of the more keys: its keys.
+    Key(&'static super::keys::Action),
+    /// The camera: the mouse (shown, not changed here).
+    Look,
+    /// Running held with its key or toggled.
+    RunHeld,
+    /// Every key back to its default (two presses).
+    ResetKeys,
 }
 
 struct Section {
@@ -85,12 +97,15 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         ],
     ),
     (
-        "look.tab.controls",
+        "keys.tab.mouse",
         &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
+            ("keys.section.running", &["*run_held"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving"]),
+            ("keys.section.more", &["*more0", "*more1", "*more2", "*more3", "*more4", "*more5"]),
             ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
+            ("keys.section.reset", &["*reset_keys"]),
         ],
     ),
     (
@@ -187,6 +202,15 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*keyboard_driving" {
                                 return Some(Item::KeyboardDriving);
                             }
+                            if k == "*run_held" {
+                                return Some(Item::RunHeld);
+                            }
+                            if k == "*reset_keys" {
+                                return Some(Item::ResetKeys);
+                            }
+                            if let Some(i) = k.strip_prefix("*more").and_then(|i| i.parse::<usize>().ok()) {
+                                return super::keys::MORE.get(i).map(Item::Key);
+                            }
                             if let Some(key) = k.strip_prefix('+') {
                                 return super::extra::start(key).map(Item::Start);
                             }
@@ -202,6 +226,21 @@ fn tabs(s: &State) -> Vec<Tab> {
                 .collect(),
         })
         .collect();
+    // The KEYS tab, second: the page picked, then its actions as the title lists them.
+    let page = super::keys::page(s.menu.look.keys_page, mouse::keyboard_driving_wanted());
+    tabs.insert(
+        1,
+        Tab {
+            name: "keys.tab",
+            sections: vec![
+                Section { title: "keys.section.page", items: vec![Item::KeysPage] },
+                Section {
+                    title: page.name,
+                    items: page.actions.iter().map(Item::Key).chain(std::iter::once(Item::Look)).collect(),
+                },
+            ],
+        },
+    );
     // Tested options this layout does not name: under "Other" in the first tab.
     let other: Vec<Item> = (0..s.opts.len())
         .filter(|&o| !placed[o] && s.opts[o].def.page == Page::Picture)
@@ -248,6 +287,8 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
+        Item::KeysPage => Some((super::keys::PAGES.len(), s.menu.look.keys_page)),
+        Item::RunHeld => Some((2, usize::from(!mouse::run_held()))),
         _ => None,
     }
 }
@@ -285,7 +326,13 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart | Item::Export | Item::Import => {}
+        Item::KeysPage => s.menu.look.keys_page = to,
+        Item::RunHeld => {
+            if (to == 0) != mouse::run_held() {
+                note_saved(s, mouse::set_run_held(to == 0), None);
+            }
+        }
+        Item::Restart | Item::Key(_) | Item::Look | Item::ResetKeys | Item::Export | Item::Import => {}
     }
 }
 
@@ -299,6 +346,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     let list = rows(&tabs[tab]);
     let at = s.menu.look.row[tab].min(list.len().saturating_sub(1));
     let armed = s.menu.note.as_deref() == Some(t("look.restart.again"));
+    let keys_armed = s.menu.note.as_deref() == Some(t("keys.reset.again"));
     s.menu.note = None;
     // Reset the tab? Yes or no, nothing else.
     if s.menu.look.ask_reset {
@@ -309,6 +357,10 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 {
                     menu::change(s, o, None);
                 }
+            }
+            if list.iter().any(|i| matches!(i, Item::Key(_))) {
+                let done = Some(t("keys.reset.done").to_owned());
+                note_saved(s, mouse::reset_keys(), done);
             }
             s.menu.look.ask_reset = false;
         } else if act & BACK != 0 {
@@ -411,7 +463,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(&Item::Start(i)) => {
                 let n = super::extra::STARTS[i].values.len();
                 let now = super::extra::current(s, i);
-                let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+                let to = if act & RESET != 0 { super::extra::default_of(&super::extra::STARTS[i]) } else if back { (now + n - 1) % n } else { (now + 1) % n };
                 super::extra::set(s, i, to);
             }
             Some(Item::See) => {
@@ -432,6 +484,41 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::switch_console(s);
                 }
             }
+            Some(&Item::Key(a)) => {
+                if act & RESET != 0 {
+                    let done = Some(larp_core::i18n::format("keys.bound", &[&action_label(a), &keys_text(a.control)]));
+                    note_saved(s, mouse::default_control(a.control), done);
+                } else if act & CONFIRM != 0 {
+                    wait_for_key(s, a, false);
+                } else if !super::keys::MORE.iter().any(|m| std::ptr::eq(m, a)) {
+                    // On a page's row, left and right turn the page, as on its first row.
+                    let n = super::keys::PAGES.len();
+                    let now = s.menu.look.keys_page;
+                    s.menu.look.keys_page = if back { (now + n - 1) % n } else { (now + 1) % n };
+                }
+            }
+            Some(Item::KeysPage) => {
+                let n = super::keys::PAGES.len();
+                let now = s.menu.look.keys_page;
+                s.menu.look.keys_page = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
+            }
+            Some(Item::RunHeld) => {
+                let held = if act & RESET != 0 { true } else { !mouse::run_held() };
+                if held != mouse::run_held() {
+                    note_saved(s, mouse::set_run_held(held), None);
+                }
+            }
+            Some(Item::ResetKeys) => {
+                if act & CONFIRM != 0 {
+                    if !keys_armed {
+                        s.menu.note = Some(t("keys.reset.again").to_owned());
+                    } else {
+                        let done = Some(t("keys.reset.done").to_owned());
+                        note_saved(s, mouse::reset_keys(), done);
+                    }
+                }
+            }
+            Some(Item::Look) => {}
             Some(Item::KeyboardDriving) => {
                 let now = usize::from(mouse::keyboard_driving_wanted());
                 let to = if act & RESET != 0 { 0 } else { 1 - now };
@@ -453,6 +540,69 @@ pub(super) fn act_on(s: &mut State, act: u32) {
         }
     } else if act & BACK != 0 {
         menu::close(s);
+    }
+}
+
+/// `result`'s note: `done` when saved (if any), else why the file was not written.
+fn note_saved(s: &mut State, result: Result<std::path::PathBuf, String>, done: Option<String>) {
+    match result {
+        Ok(_) => {
+            if done.is_some() {
+                s.menu.note = done;
+            }
+        }
+        Err(e) => s.menu.note = Some(larp_core::i18n::format("keys.not_saved", &[&e])),
+    }
+}
+
+/// An action's words as its row shows them: "Loadout (hold)".
+pub(super) fn action_label(a: &super::keys::Action) -> String {
+    if a.hold { larp_core::i18n::format("keys.hold", &[&t(a.what)]) } else { t(a.what).to_owned() }
+}
+
+/// The keys of a row of the controls, as the list shows them.
+pub(super) fn keys_text(control: &str) -> String {
+    let keys = mouse::control_keys(control);
+    if keys.is_empty() {
+        t("keys.none").to_owned()
+    } else {
+        keys.iter().map(|&vk| mouse::key_name(vk).to_uppercase()).collect::<Vec<_>>().join(", ")
+    }
+}
+
+/// Waits for the next key or mouse button for `a`'s row: in its place, or added (`add`).
+fn wait_for_key(s: &mut State, a: &'static super::keys::Action, add: bool) {
+    let Some(control_idx) = mouse::CONTROLS.iter().position(|m| m.key == a.control) else { return };
+    mouse::set_capturing_rebind(true);
+    s.menu.rebind = Some(menu::Rebind { control_idx, wait_release: true, add, label: Some(action_label(a)) });
+    let key = if add { "keys.wait.add" } else { "keys.wait" };
+    s.menu.note = Some(larp_core::i18n::format(key, &[&action_label(a)]));
+}
+
+/// The row picked, if it is a key's.
+fn picked_key(s: &State) -> Option<&'static super::keys::Action> {
+    let tabs = tabs(s);
+    let tab = s.menu.look.tab.min(tabs.len() - 1);
+    let list = rows(&tabs[tab]);
+    let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
+    match list.get(at) {
+        Some(&Item::Key(a)) => Some(a),
+        _ => None,
+    }
+}
+
+/// Insert on a key's row: one more key for it.
+pub(super) fn insert(s: &mut State) {
+    if let Some(a) = picked_key(s) {
+        wait_for_key(s, a, true);
+    }
+}
+
+/// Delete on a key's row: no key for it.
+pub(super) fn delete(s: &mut State) {
+    if let Some(a) = picked_key(s) {
+        let done = Some(larp_core::i18n::format("keys.cleared", &[&action_label(a)]));
+        note_saved(s, mouse::clear_control(a.control), done);
     }
 }
 
@@ -607,6 +757,56 @@ fn view(s: &State) -> View {
                         pending,
                     }
                 }
+                Item::KeysPage => {
+                    let names: Vec<String> = super::keys::PAGES.iter().map(|p| t(p.name).to_owned()).collect();
+                    Line::Row {
+                        label: t("keys.page.label").to_owned(),
+                        value: names[s.menu.look.keys_page.min(names.len() - 1)].clone(),
+                        values: names,
+                        control: Control::Choice,
+                        dim: false,
+                        pending: false,
+                    }
+                }
+                Item::Key(a) => {
+                    let keys = keys_text(a.control);
+                    let waiting = s.menu.rebind.as_ref().is_some_and(|r| mouse::CONTROLS[r.control_idx].key == a.control) && n - 1 == at;
+                    Line::Row {
+                        label: action_label(a),
+                        value: if waiting { "…".to_owned() } else { keys.clone() },
+                        values: vec![if waiting { "…".to_owned() } else { keys }],
+                        control: Control::Choice,
+                        dim: mouse::control_keys(a.control).is_empty(),
+                        pending: false,
+                    }
+                }
+                Item::Look => Line::Row {
+                    label: t("keys.look.label").to_owned(),
+                    value: t("keys.look.value").to_owned(),
+                    values: vec![t("keys.look.value").to_owned()],
+                    control: Control::Choice,
+                    dim: true,
+                    pending: false,
+                },
+                Item::RunHeld => {
+                    let words = [t("keys.run_held.hold").to_owned(), t("keys.run_held.toggle").to_owned()];
+                    Line::Row {
+                        label: t("keys.run_held.label").to_owned(),
+                        value: words[usize::from(!mouse::run_held())].clone(),
+                        values: words.to_vec(),
+                        control: Control::Choice,
+                        dim: false,
+                        pending: false,
+                    }
+                }
+                Item::ResetKeys => Line::Row {
+                    label: t("keys.reset.label").to_owned(),
+                    value: t("keys.reset.value").to_owned(),
+                    values: vec![t("keys.reset.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
                 Item::Text => Line::Row {
                     label: t("look.text.label").to_owned(),
                     value: t(text_size(s).1).to_owned(),
@@ -732,6 +932,48 @@ fn view(s: &State) -> View {
             ],
             Vec::new(),
         ),
+        Some(Item::KeysPage) => (
+            t("keys.page.label").to_owned(),
+            t("keys.page.about").to_owned(),
+            super::keys::PAGES.iter().enumerate().map(|(i, p)| (t(p.name).to_owned(), i == s.menu.look.keys_page)).collect(),
+            Vec::new(),
+        ),
+        Some(&Item::Key(a)) => {
+            let default = mouse::default_text(a.control);
+            let mut notes = vec![format!("	{}", t("keys.row.mouse"))];
+            let others = super::keys::elsewhere(a.control, Some(a), mouse::keyboard_driving_wanted());
+            if !others.is_empty() {
+                notes.push(t("keys.row.shared").to_owned());
+                // One line a page: "Land / water vehicles: Handbrake".
+                let mut lines: Vec<(&str, Vec<String>)> = Vec::new();
+                for (page, other) in others {
+                    match lines.iter_mut().find(|(p, _)| *p == page) {
+                        Some((_, acts)) => acts.push(action_label(other)),
+                        None => lines.push((page, vec![action_label(other)])),
+                    }
+                }
+                for (page, acts) in lines {
+                    notes.push(format!("	{}", larp_core::i18n::format("keys.row.page_line", &[&t(page), &acts.join(", ")])));
+                }
+            }
+            (
+                action_label(a),
+                larp_core::i18n::format("keys.row.about", &[&default.to_uppercase()]),
+                Vec::new(),
+                notes,
+            )
+        }
+        Some(Item::Look) => (t("keys.look.label").to_owned(), t("look.start.sensitivity.about").to_owned(), Vec::new(), Vec::new()),
+        Some(Item::RunHeld) => (
+            t("keys.run_held.label").to_owned(),
+            t("keys.run_held.about").to_owned(),
+            vec![
+                (t("keys.run_held.hold").to_owned(), mouse::run_held()),
+                (t("keys.run_held.toggle").to_owned(), !mouse::run_held()),
+            ],
+            Vec::new(),
+        ),
+        Some(Item::ResetKeys) => (t("keys.reset.label").to_owned(), t("keys.reset.about").to_owned(), Vec::new(), Vec::new()),
         Some(Item::Text) => (
             t("look.text.label").to_owned(),
             t("look.text.about").to_owned(),
@@ -1754,14 +1996,11 @@ mod tests {
     fn controls_tab_includes_keyboard_driving_toggle() {
         let controls = LAYOUT
             .iter()
-            .find(|(tab, _)| *tab == "look.tab.controls")
-            .expect("controls tab");
-        assert!(
-            controls
-                .1
-                .iter()
-                .any(|(_, items)| items.contains(&"*keyboard_driving"))
-        );
+            .find(|(tab, _)| *tab == "keys.tab.mouse")
+            .expect("mouse and keyboard tab");
+        for row in ["*keyboard_driving", "*run_held", "*reset_keys", "*more0", "*more1", "*more2"] {
+            assert!(controls.1.iter().any(|(_, items)| items.contains(&row)), "{row}");
+        }
     }
 
     fn sample(ask_reset: bool) -> View {

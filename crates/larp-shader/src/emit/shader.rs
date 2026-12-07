@@ -1333,6 +1333,48 @@ mod tests {
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
     }
+
+    /// A load at `offset` through a root SRV, made by [`Shader::op`]
+    /// (`clamped`: false) or with the clamp written out (true): DXIL
+    /// opcode 40, `UMin` (`binary.i32`; 38 would be the signed `IMin`),
+    /// of the offset and 0x7fff_ffc0.
+    fn root_load(offset: u32, clamped: bool) -> Vec<u8> {
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        let b = s.entry;
+        let h = s.root_srv_handle(0);
+        let (undef, mask, four) = (s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4));
+        let (i32t, res_ret) = (s.t.i32, s.t.res_ret);
+        let off = s.m.i32(offset);
+        if clamped {
+            let last = s.m.i32(0x7fff_ffc0);
+            let off = slow_op(&mut s, b, "binary.i32", Attr::ReadNone, i32t, 40, &[off, last]);
+            slow_op(&mut s, b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h, off, undef, mask, four]);
+        } else {
+            s.op(b, "rawBufferLoad.i32", Attr::ReadOnly, res_ret, 139, &[h, off, undef, mask, four]);
+        }
+        s.m.terminate(b, Term::Ret);
+        s.finish()
+    }
+
+    /// An offset with bit 31 set (one that wrapped below 0, say) through a
+    /// root view: the clamp is an unsigned min, which bounds it to
+    /// 0x7fff_ffc0, where a signed one would keep it (negative, it is
+    /// below the bound), and it stays on an AMD host too (a root view has
+    /// no bounds of its own).
+    #[test]
+    fn a_root_offset_with_bit_31_set_is_bounded_unsigned() {
+        let offset = 0x8000_0010u32;
+        assert_eq!(offset.min(0x7fff_ffc0), 0x7fff_ffc0, "UMin bounds it");
+        assert!((offset as i32).min(0x7fff_ffc0) < 0, "IMin would not");
+        let _lock = crate::emit::VENDOR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let vendor = crate::emit::host_vendor();
+        for host in [0, 0x10de, 0x1002] {
+            crate::emit::set_host_vendor(host);
+            assert_eq!(root_load(offset, false), root_load(offset, true), "vendor {host:#06x}");
+        }
+        crate::emit::set_host_vendor(vendor);
+    }
 }
 
 #[cfg(test)]

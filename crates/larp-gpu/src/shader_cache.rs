@@ -47,9 +47,19 @@ pub(crate) fn counts() -> (u64, u64) {
 /// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, and every
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
-fn build() -> &'static [u8; 32] {
+///
+/// Kept once the host's vendor is known (`larp_shader::emit::host_vendor`),
+/// which decides `LARP_RAW_CLAMP` when it is unset. Making the key makes
+/// the host first ([`build_key`], `probe_view_limit`), which sets it; where
+/// no host can be made the key is made again at each call, never kept with
+/// the clamp of no adapter.
+fn build() -> [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
-    BUILD.get_or_init(|| {
+    if let Some(build) = BUILD.get() {
+        return *build;
+    }
+    let build = build_key();
+    if larp_shader::emit::host_vendor() != 0 {
         let limit = larp_shader::emit::loop_limit();
         if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::info!(
@@ -57,6 +67,15 @@ fn build() -> &'static [u8; 32] {
                 "LARP_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
+        let _ = BUILD.set(build);
+    }
+    build
+}
+
+/// [`build`]'s key as the settings stand now.
+fn build_key() -> [u8; 32] {
+    {
+        let limit = larp_shader::emit::loop_limit();
         let mut hash = blake3::Hasher::new();
         for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
             hash.update(&(source.len() as u64).to_le_bytes());
@@ -78,6 +97,7 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::host_uses_wave32()),
             u8::from(larp_shader::emit::raw_clamp()),
         ]);
+        hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -92,7 +112,7 @@ fn build() -> &'static [u8; 32] {
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
         *hash.finalize().as_bytes()
-    })
+    }
 }
 
 /// The translation of a console shader container, from the cache when
@@ -119,7 +139,7 @@ fn translation(
         Some(cache) => cached(
             cache,
             id,
-            build(),
+            &build(),
             larp_shader::emit::host_uses_wave32(),
             larp_shader::emit::differs_by_diagnostics(container),
             &larp_shader::emit::rules_for(container),
@@ -422,6 +442,32 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     })
 }
 
+/// Unset, `LARP_RAW_CLAMP` follows the host's vendor, and so does the
+/// build key: an AMD and an NVIDIA host never share translations. Making
+/// the key makes the host first (`probe_view_limit`), which sets the
+/// vendor, so the key kept is the host's own.
+#[cfg(test)]
+#[test]
+fn the_build_key_follows_the_host_vendor() {
+    if std::env::var_os("LARP_RAW_CLAMP").is_some() {
+        return;
+    }
+    let kept = build();
+    let vendor = larp_shader::emit::host_vendor();
+    if vendor != 0 {
+        assert_eq!(kept, build_key(), "the key kept is the host's ({vendor:#06x})");
+    }
+    larp_shader::emit::set_host_vendor(0x1002);
+    let amd = build_key();
+    larp_shader::emit::set_host_vendor(0x10de);
+    let nvidia = build_key();
+    larp_shader::emit::set_host_vendor(vendor);
+    assert_ne!(amd, nvidia, "AMD (no clamp) and NVIDIA (clamp) keys");
+    if vendor != 0 {
+        assert_eq!(kept, if vendor == 0x1002 { amd } else { nvidia }, "{vendor:#06x}");
+    }
+}
+
 #[cfg(test)]
 #[path = "../../larp-shader/tests/page_boundaries/dispatch.rs"]
 mod page_boundary;
@@ -444,7 +490,7 @@ fn page_boundary_shader_cache_replays_dispatch() {
         cached(
             cache,
             "shader.dxil",
-            build,
+            &build,
             emit::host_uses_wave32(),
             emit::differs_by_diagnostics(container),
             &emit::rules_for(container),

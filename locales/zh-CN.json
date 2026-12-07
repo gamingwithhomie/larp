@@ -481,6 +481,21 @@
         "status.taken_next_start": "将在下次启动时生效。",
         "status.texture_drop_inactive": "未生效：当前版本未接管游戏的纹理分级选择",
         "status.upscaler_missing": "{0} 不可用：{1}。",
-        "status.waits_frame_reset": "等待游戏帧重置。"
+        "status.waits_frame_reset": "等待游戏帧重置。",
+        "keymap_page.help": "Enter 或单击：更改按键 · 左/右：选择按键 1 或 2 · Delete 或右键：清除",
+        "keymap_page.key.down": "下",
+        "keymap_page.key.left": "左",
+        "keymap_page.key.left_click": "左键",
+        "keymap_page.key.middle_click": "中键",
+        "keymap_page.key.mouse4": "鼠标键 4",
+        "keymap_page.key.mouse5": "鼠标键 5",
+        "keymap_page.key.r_ctrl": "右 Ctrl",
+        "keymap_page.key.r_shift": "右 Shift",
+        "keymap_page.key.right": "右",
+        "keymap_page.key.right_click": "右键",
+        "keymap_page.key.space": "空格",
+        "keymap_page.key.up": "上",
+        "keymap_page.key.wheel_down": "滚轮向下",
+        "keymap_page.key.wheel_up": "滚轮向上"
     }
 }

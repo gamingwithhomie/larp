@@ -478,6 +478,21 @@
         "status.taken_next_start": "Taken at the next start.",
         "status.texture_drop_inactive": "not in effect: the title's band choice is not the layer's on this build",
         "status.upscaler_missing": "{0} not there: {1}.",
-        "status.waits_frame_reset": "Waits for the title's frame reset."
+        "status.waits_frame_reset": "Waits for the title's frame reset.",
+        "keymap_page.help": "Enter or click: change the key · Left/Right: choose key 1 or 2 · Delete or right click: clear",
+        "keymap_page.key.down": "Down",
+        "keymap_page.key.left": "Left",
+        "keymap_page.key.left_click": "Left click",
+        "keymap_page.key.middle_click": "Middle click",
+        "keymap_page.key.mouse4": "Mouse 4",
+        "keymap_page.key.mouse5": "Mouse 5",
+        "keymap_page.key.r_ctrl": "R Ctrl",
+        "keymap_page.key.r_shift": "R Shift",
+        "keymap_page.key.right": "Right",
+        "keymap_page.key.right_click": "Right click",
+        "keymap_page.key.space": "Space",
+        "keymap_page.key.up": "Up",
+        "keymap_page.key.wheel_down": "Wheel down",
+        "keymap_page.key.wheel_up": "Wheel up"
     }
 }

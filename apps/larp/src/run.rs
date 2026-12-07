@@ -331,6 +331,11 @@ pub fn run(
             )
         };
     }
+    // The keyboard in the title's settings: the Controls tab's cells with the
+    // keys and a key-mapping page (`LARP_KEYMAP_SCREEN=1`; off by default;
+    // experimental; build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::keymapscreen::install(image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());

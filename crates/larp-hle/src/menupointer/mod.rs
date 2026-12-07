@@ -1846,6 +1846,13 @@ unsafe fn install_class(base: usize, name: &str, vtable: usize, first: [usize; 3
         if VirtualProtect(page as _, bytes, PAGE_EXECUTE_READ, &mut old) == 0 {
             return;
         }
+        // The thunks were written as data: the instruction cache must see
+        // them before any vtable points at them.
+        // SAFETY: a flush of our own finished page.
+        if windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache(windows_sys::Win32::System::Threading::GetCurrentProcess(), page as _, bytes) == 0 {
+            tracing::warn!("menu pointer: the thunks' instruction cache could not be flushed: no hook");
+            return;
+        }
         let mut written = 0;
         for (i, &(slot, _)) in slots.iter().enumerate() {
             let at = base + vtable + slot * 8;

@@ -46,10 +46,37 @@ const PREF_AUTO: u8 = 0;
 const PREF_ON: u8 = 1;
 const PREF_OFF: u8 = 2;
 
+/// Tracks whether this module seeded `SPEAKER_MODE_RVA` with `MODE_7_1_4` so it
+/// can restore the prior value on activation failure or on a subsequent
+/// non-7.1.4 reinitialization (e.g. switching to a stereo-only device or when
+/// `force_stereo` is set), without clobbering a mode the title itself wrote.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SeededMode {
+    previous: Option<u32>,
+}
+
+impl SeededMode {
+    const fn new() -> Self {
+        Self { previous: None }
+    }
+
+    fn restore_if_owned<R, W>(&mut self, mut read_mode: R, mut write_mode: W)
+    where
+        R: FnMut() -> u32,
+        W: FnMut(u32),
+    {
+        if let Some(prev) = self.previous.take()
+            && read_mode() == MODE_7_1_4
+        {
+            write_mode(prev);
+        }
+    }
+}
+
 static PREF: AtomicU8 = AtomicU8::new(PREF_AUTO);
 static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-static INIT_LOCK: Mutex<()> = Mutex::new(());
+static INIT_STATE: Mutex<SeededMode> = Mutex::new(SeededMode::new());
 static STATUS: Mutex<String> = Mutex::new(String::new());
 
 /// Sets the Dolby Atmos preference from settings (`None` -> auto, `0` -> off, `1` -> auto, `2` -> force).
@@ -93,13 +120,70 @@ fn effective_pref() -> u8 {
     PREF.load(Ordering::Acquire)
 }
 
-fn should_unlock_714(pref: u8, host_static_mask: u32, host_max_dynamic: u32) -> bool {
+fn should_unlock_714(
+    pref: u8,
+    host_static_mask: u32,
+    host_max_dynamic: u32,
+    force_stereo: bool,
+) -> bool {
+    if force_stereo {
+        return false;
+    }
     let supports_714 = (host_static_mask & MASK_7_1_4) == MASK_7_1_4;
     match pref {
         PREF_OFF => false,
         PREF_ON => supports_714,
         _ => supports_714 && host_max_dynamic > 0,
     }
+}
+
+/// Core spatial-audio init orchestration (shared by the live hook and unit tests).
+///
+/// Returns `(result, used_714)` where `used_714` is `true` only when the
+/// channel-count override remained active for the succeeding call.
+fn run_spatial_init<S, R, W, F>(
+    seeded: &mut SeededMode,
+    want_714: bool,
+    mut set_override: S,
+    mut read_mode: R,
+    mut write_mode: W,
+    mut invoke_original: F,
+) -> (u8, bool)
+where
+    S: FnMut(bool) -> bool,
+    R: FnMut() -> u32,
+    W: FnMut(u32),
+    F: FnMut() -> u8,
+{
+    let patched = if want_714 {
+        if set_override(true) {
+            let cur = read_mode();
+            if cur == 0 {
+                write_mode(MODE_7_1_4);
+                seeded.previous = Some(0);
+            } else if cur != MODE_7_1_4 {
+                // Title wrote a non-default speaker mode of its own: release ownership.
+                seeded.previous = None;
+            }
+            true
+        } else {
+            seeded.restore_if_owned(&mut read_mode, &mut write_mode);
+            false
+        }
+    } else {
+        set_override(false);
+        seeded.restore_if_owned(&mut read_mode, &mut write_mode);
+        false
+    };
+
+    let result = invoke_original();
+    if result == 0 && patched {
+        set_override(false);
+        seeded.restore_if_owned(&mut read_mode, &mut write_mode);
+        return (invoke_original(), false);
+    }
+
+    (result, patched && result != 0)
 }
 
 fn format_summary(ok: bool, active_mode: u32, active_ch: u32, max_dyn: u32) -> String {
@@ -225,7 +309,7 @@ unsafe extern "system" fn hook_spatial_init(
     device_changed: u32,
     config: *const c_void,
 ) -> u8 {
-    let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut seeded = INIT_STATE.lock().unwrap_or_else(|e| e.into_inner());
     let base = IMAGE_BASE.load(Ordering::Acquire);
     let orig_addr = ORIGINAL.load(Ordering::Acquire);
     // SAFETY: `orig_addr` was written by `detour::detour` before the hook was reachable.
@@ -233,46 +317,30 @@ unsafe extern "system" fn hook_spatial_init(
 
     let pref = effective_pref();
     let (mask, max_dyn) = unsafe { probe_spatial_caps(device) };
-    let want_714 = should_unlock_714(pref, mask, max_dyn);
+    // SAFETY: title global inside the mapped image.
+    let force_stereo = unsafe { std::ptr::read_volatile((base + FORCE_STEREO_RVA) as *const u8) != 0 };
+    let want_714 = should_unlock_714(pref, mask, max_dyn, force_stereo);
 
-    let mut seeded = false;
-    let patched = if want_714 {
-        let ok = unsafe { set_channel_override(base, true) };
-        if ok {
-            // SAFETY: title globals inside the mapped image.
-            unsafe {
-                let force_stereo = std::ptr::read_volatile((base + FORCE_STEREO_RVA) as *const u8);
-                let mode_ptr = (base + SPEAKER_MODE_RVA) as *mut u32;
-                if force_stereo == 0 && std::ptr::read_volatile(mode_ptr) == 0 {
-                    std::ptr::write_volatile(mode_ptr, MODE_7_1_4);
-                    seeded = true;
-                }
+    let mode_ptr = (base + SPEAKER_MODE_RVA) as *mut u32;
+    let mut attempts = 0u32;
+    let (result, atmos_7_1_4) = run_spatial_init(
+        &mut seeded,
+        want_714,
+        |enable| unsafe { set_channel_override(base, enable) },
+        || unsafe { std::ptr::read_volatile(mode_ptr) },
+        |mode| unsafe { std::ptr::write_volatile(mode_ptr, mode) },
+        || {
+            attempts += 1;
+            if attempts == 2 {
+                tracing::warn!(
+                    mask = format_args!("{mask:#x}"),
+                    max_dyn,
+                    "spatial audio: 7.1.4 stream init failed, falling back to title default"
+                );
             }
-        }
-        ok
-    } else {
-        unsafe { set_channel_override(base, false) };
-        false
-    };
-
-    let mut result = unsafe { original(this, device, headphones, device_changed, config) };
-
-    // Safety fallback: if 7.1.4 stream activation failed on an exotic driver,
-    // restore original code and retry cleanly so audio never goes silent.
-    if result == 0 && patched {
-        tracing::warn!(
-            mask = format_args!("{mask:#x}"),
-            max_dyn,
-            "spatial audio: 7.1.4 stream init failed, falling back to title default"
-        );
-        unsafe {
-            set_channel_override(base, false);
-            if seeded {
-                std::ptr::write_volatile((base + SPEAKER_MODE_RVA) as *mut u32, 0);
-            }
-        }
-        result = unsafe { original(this, device, headphones, device_changed, config) };
-    }
+            unsafe { original(this, device, headphones, device_changed, config) }
+        },
+    );
 
     let (active_mode, active_ch) = unsafe {
         (
@@ -290,7 +358,8 @@ unsafe extern "system" fn hook_spatial_init(
         channels = active_ch,
         host_static_mask = format_args!("{mask:#x}"),
         host_max_dynamic = max_dyn,
-        atmos_7_1_4 = patched && result != 0,
+        force_stereo,
+        atmos_7_1_4,
         "spatial audio: {summary}"
     );
     result
@@ -340,9 +409,11 @@ pub fn install(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::{
-        MASK_7_1_4, MODE_7_1_4, PREF_AUTO, PREF_OFF, PREF_ON, format_summary, parse_pref,
-        should_unlock_714,
+        MASK_7_1_4, MODE_7_1_4, PREF_AUTO, PREF_OFF, PREF_ON, SeededMode, format_summary,
+        parse_pref, run_spatial_init, should_unlock_714,
     };
 
     #[test]
@@ -365,23 +436,176 @@ mod tests {
     }
 
     #[test]
-    fn unlocks_714_only_when_policy_and_host_capabilities_match() {
+    fn unlocks_714_only_when_policy_host_caps_and_force_stereo_allow() {
         let stereo_only = 0x00006;
         let atmos_mask = 0xFFFFE; // superset of 0x01FFE
 
         // Off never unlocks, even when host supports 7.1.4 + dynamic objects.
-        assert!(!should_unlock_714(PREF_OFF, atmos_mask, 128));
+        assert!(!should_unlock_714(PREF_OFF, atmos_mask, 128, false));
+
+        // Force-stereo always blocks 7.1.4 regardless of preference or host caps.
+        assert!(!should_unlock_714(PREF_AUTO, atmos_mask, 128, true));
+        assert!(!should_unlock_714(PREF_ON, atmos_mask, 128, true));
 
         // Auto requires both full 7.1.4 static bed and dynamic object support (> 0).
-        assert!(should_unlock_714(PREF_AUTO, MASK_7_1_4, 128));
-        assert!(should_unlock_714(PREF_AUTO, atmos_mask, 128));
-        assert!(!should_unlock_714(PREF_AUTO, MASK_7_1_4, 0));
-        assert!(!should_unlock_714(PREF_AUTO, stereo_only, 128));
+        assert!(should_unlock_714(PREF_AUTO, MASK_7_1_4, 128, false));
+        assert!(should_unlock_714(PREF_AUTO, atmos_mask, 128, false));
+        assert!(!should_unlock_714(PREF_AUTO, MASK_7_1_4, 0, false));
+        assert!(!should_unlock_714(PREF_AUTO, stereo_only, 128, false));
 
         // On (force) unlocks whenever the endpoint advertises the 7.1.4 bed.
-        assert!(should_unlock_714(PREF_ON, MASK_7_1_4, 0));
-        assert!(should_unlock_714(PREF_ON, atmos_mask, 128));
-        assert!(!should_unlock_714(PREF_ON, stereo_only, 128));
+        assert!(should_unlock_714(PREF_ON, MASK_7_1_4, 0, false));
+        assert!(should_unlock_714(PREF_ON, atmos_mask, 128, false));
+        assert!(!should_unlock_714(PREF_ON, stereo_only, 128, false));
+    }
+
+    #[test]
+    fn force_stereo_leaves_channel_read_instruction_and_mode_intact() {
+        let mut seeded = SeededMode::new();
+        let override_enabled = Cell::new(false);
+        let speaker_mode = Cell::new(0u32);
+        let mut seen_during_init = None;
+
+        let want = should_unlock_714(PREF_ON, 0xFFFFE, 128, true);
+        let (res, used_714) = run_spatial_init(
+            &mut seeded,
+            want,
+            |enable| {
+                override_enabled.set(enable);
+                true
+            },
+            || speaker_mode.get(),
+            |m| speaker_mode.set(m),
+            || {
+                seen_during_init = Some((override_enabled.get(), speaker_mode.get()));
+                1
+            },
+        );
+
+        assert_eq!(res, 1);
+        assert!(!used_714);
+        assert_eq!(seen_during_init, Some((false, 0)));
+        assert!(!override_enabled.get());
+        assert_eq!(speaker_mode.get(), 0);
+        assert_eq!(seeded.previous, None);
+    }
+
+    #[test]
+    fn switching_from_supported_to_unsupported_device_restores_seeded_mode() {
+        let mut seeded = SeededMode::new();
+        let override_enabled = Cell::new(false);
+        let speaker_mode = Cell::new(0u32);
+
+        // 1. First init on a 7.1.4-capable device: NOPs channel read and seeds mode 10.
+        let want1 = should_unlock_714(PREF_AUTO, 0xFFFFE, 128, false);
+        let (res1, used1) = run_spatial_init(
+            &mut seeded,
+            want1,
+            |enable| {
+                override_enabled.set(enable);
+                true
+            },
+            || speaker_mode.get(),
+            |m| speaker_mode.set(m),
+            || {
+                assert!(override_enabled.get());
+                assert_eq!(speaker_mode.get(), MODE_7_1_4);
+                1
+            },
+        );
+        assert_eq!((res1, used1), (1, true));
+        assert_eq!(seeded.previous, Some(0));
+
+        // 2. Subsequent device-change init on a stereo-only endpoint: must restore
+        //    both the 5-byte channel-read instruction and the seeded mode back to 0.
+        let want2 = should_unlock_714(PREF_AUTO, 0x00006, 0, false);
+        let (res2, used2) = run_spatial_init(
+            &mut seeded,
+            want2,
+            |enable| {
+                override_enabled.set(enable);
+                true
+            },
+            || speaker_mode.get(),
+            |m| speaker_mode.set(m),
+            || {
+                assert!(!override_enabled.get());
+                assert_eq!(speaker_mode.get(), 0);
+                1
+            },
+        );
+        assert_eq!((res2, used2), (1, false));
+        assert!(!override_enabled.get());
+        assert_eq!(speaker_mode.get(), 0);
+        assert_eq!(seeded.previous, None);
+    }
+
+    #[test]
+    fn unsupported_reinit_preserves_title_owned_speaker_mode() {
+        let mut seeded = SeededMode::new();
+        let override_enabled = Cell::new(false);
+        let speaker_mode = Cell::new(0u32);
+
+        // First init seeds mode 10, then the title later changes the global to mode 5.
+        let _ = run_spatial_init(
+            &mut seeded,
+            true,
+            |enable| {
+                override_enabled.set(enable);
+                true
+            },
+            || speaker_mode.get(),
+            |m| speaker_mode.set(m),
+            || 1,
+        );
+        assert_eq!(speaker_mode.get(), MODE_7_1_4);
+        speaker_mode.set(5);
+
+        // Switching to a non-7.1.4 device restores the instruction but keeps mode 5.
+        let (res, used) = run_spatial_init(
+            &mut seeded,
+            false,
+            |enable| {
+                override_enabled.set(enable);
+                true
+            },
+            || speaker_mode.get(),
+            |m| speaker_mode.set(m),
+            || 1,
+        );
+        assert_eq!((res, used), (1, false));
+        assert!(!override_enabled.get());
+        assert_eq!(speaker_mode.get(), 5);
+        assert_eq!(seeded.previous, None);
+    }
+
+    #[test]
+    fn failed_714_init_restores_instruction_and_mode_before_retry() {
+        let mut seeded = SeededMode::new();
+        let override_enabled = Cell::new(false);
+        let speaker_mode = Cell::new(0u32);
+        let mut calls = Vec::new();
+
+        let (res, used) = run_spatial_init(
+            &mut seeded,
+            true,
+            |enable| {
+                override_enabled.set(enable);
+                true
+            },
+            || speaker_mode.get(),
+            |m| speaker_mode.set(m),
+            || {
+                calls.push((override_enabled.get(), speaker_mode.get()));
+                if calls.len() == 1 { 0 } else { 1 }
+            },
+        );
+
+        assert_eq!((res, used), (1, false));
+        assert_eq!(calls, vec![(true, MODE_7_1_4), (false, 0)]);
+        assert!(!override_enabled.get());
+        assert_eq!(speaker_mode.get(), 0);
+        assert_eq!(seeded.previous, None);
     }
 
     #[test]

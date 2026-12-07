@@ -159,7 +159,10 @@ fn await_persistence(store: &Store, blob: &[u8]) {
         std::thread::sleep(Duration::from_millis(5));
     }
     let bytes = [header(blob).as_slice(), blob].concat();
-    assert!(fs::read(&path).is_ok_and(|actual| actual == bytes), "entry did not reach disk: {path:?}");
+    assert!(
+        fs::read(&path).is_ok_and(|actual| actual == bytes),
+        "entry did not reach disk: {path:?}"
+    );
 }
 
 #[test]

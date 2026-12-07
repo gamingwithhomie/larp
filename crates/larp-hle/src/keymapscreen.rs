@@ -1,4 +1,4 @@
-//! The keyboard in the title's own settings screen (part K3;
+//! The keyboard in the title's own settings screen (parts K3 and K4;
 //! build 1.0.2.1, RVAs from
 //! the preferred base `0x140000000`). Off by default:
 //! `LARP_KEYMAP_SCREEN=log` (the hooks log, nothing changes) or
@@ -19,6 +19,33 @@
 //!   `0x238fd00` (the model's rebuild) and `0x23accd0` (the focused preview
 //!   row, event `0xC1008322`); the 3-second tap/hold alternation
 //!   `0x238fbc0` takes the next entry of the cell.
+//! - K4, a tab. `0x23a5490` (screen open) calls `0x23a5590(provider)` once
+//!   (`0x23a551c`), which registers the tabs with `0x23a5790(provider, &id,
+//!   name, text, style)`. `0x239d470(list = provider + 0x1008, &tab)` builds
+//!   a tab's list: the walk of the settings tree, then, for Controls and
+//!   Account only, rows made in code: `0x239e120(list, &{text, order})`
+//!   finds or adds a section (`list + 0x218` capacity, `+0x21c` count,
+//!   `+0x220` sections of 0x20 bytes `{capacity, count, rows*, text,
+//!   order}`), `0x239e1f0(section, text, context, selected)` takes a row
+//!   from the rows' pool `[0x75277b8]` (empty when its free head is
+//!   `0x1fffe`: `int3`), builds a preview row (`0x239fbf0`: type
+//!   `RadioToggle` `0x99337444`, `+0x48` kind 1, `+0x4c` context), calls
+//!   its vtable `+0x38` and `+0x40` and appends it; `0x239c710(section)`
+//!   counts the visible rows. The list ends with `0x230f020(list, rows - 1
+//!   (+1 below 2))` (`0x239dc4f`) and `0x5a0eca0(list + 0x228, rows made in
+//!   code, 0)` (`0x239dc63`).
+//! - `0x239fb60(row, label, description)` builds a `GeneralInfo` row
+//!   (`0x19dc391b`, the prefab `settings_list_item_value`, vtable
+//!   `0x61c5fb0`): the title makes this class in code itself (`0x239f930`,
+//!   and `0x239e2f0` before it turns it into a button). Label `+0x1c`,
+//!   description `+0x20`, info box `+0x24`, type `+0x34`, visibility
+//!   `+0x38`. `+0x48`/`+0x4c` are only read by `0x23acd20` (kind 1 =
+//!   preview row): our rows write a kind of ours there.
+//! - The focused row: `provider + 0x1b70` (index), `0x239c580(list, index,
+//!   &row, ..)` gives the row (`0x23acd20`, `0x23a70b0`). The screen's update
+//!   `0x2350ff0(screen)` runs every frame while the settings are open
+//!   (`provider` = `screen + 0x80`); `0x239d1b0(provider)` rebuilds the
+//!   current tab (what the title does on a tab change).
 //! - Texts: `0x37580d0(&db, key, raw, &found)` is the text databases'
 //!   lookup; its two callers `0xc3f5fb` (text objects) and `0x375d28c`.
 //!   Entries are 16 bytes `{vtable, char*}` (class learnt from a found
@@ -42,13 +69,34 @@
 //!   keys, else the keys of the bindings on that pad button in the preview
 //!   context's group; without it the keys the virtual pad binds to that
 //!   button (`controls.ini`): what really does it.
+//! - K4: the page's list (call sites `0x239dc4f`/`0x239dc63`) gets one
+//!   section and one `GeneralInfo` row per named binding of `crate::keymap`,
+//!   made by the title's functions above. The row's
+//!   label says the action and its two keys; its description the details.
+//!   The frame hook (`0x2350ff0`) follows the focused row. The page only
+//!   shows the keys: the title's own navigation moves through it.
 //! - Every read of the title's memory goes through `crate::memcheck`.
+//! - The page (as the classic PC layout: its Controls list's `keyMapping` item, a
+//!   `kSettingDisplay_Button` whose `transition` `to_input_mappings` opens
+//!   `input_mappings_flow`): a native `Button` row ("Mouse e teclado")
+//!   (the title's `0x239fa00`, prefab `settings_list_item_value_link`) at
+//!   the end of the Controls tab's tree section, above "PRÉVIA" (made at
+//!   `0x239d6f7`), its `Transition` our link. Its activation's `FlowOp`
+//!   sends the link at `0x230bbba`: we take it and the screen's next update
+//!   rebuilds the tab by the title's `0x239d1b0`, whose list build
+//!   (`0x239d3de`) takes our id while the page is open: the list is the
+//!   page's rows. The screen's `back` link on the page goes back to the
+//!   Controls tab. Each row: the action (its id made readable), then on the
+//!   next line its two keys.
 //! - K3 with the keyboard (as the classic PC layout's prompts): each cell shows the main
 //!   key of the action the title labels there, as that key's own icon (the
 //!   input icons' draw `0x2a52d80` gets a copy of the list with
 //!   `Main_Button_<0x100 + VK>` in place of the cell's pad icon) beside the
 //!   title's text; without a key icon, "<short key> — <text>" and no pad
 //!   icon. Key names by the keyboard layout (`GetKeyNameTextW`).
+//! - The settings rows' pool `[0x75277b8]` is made (`0x5b03840`, at start)
+//!   with room for every binding: the game config's size (80/96/128) asked
+//!   at `0x5b03878` is raised to 640 while the tab is on.
 //!
 //! Hook patterns as `crate::menumappings` (code bytes of build 1.0.2.1
 //! compared before anything is written or called, the `gs:[0x58]` reads the
@@ -59,7 +107,7 @@
 //! the detour's jump are compared). GPL-3.0, like the other input modules.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -105,10 +153,160 @@ const PROBE_TEXT_KEY: u32 = 0xc399_a717;
 /// bytes of these functions: compared from here on.
 const DETOURED_FROM: usize = 6;
 
+/// The end of `0x239d470`: `0x230f020(list, count)` and
+/// `0x5a0eca0(list + 0x228, rows made in code, 0)`.
+const COUNT_SITE: usize = 0x0239_dc4f;
+const COUNT_SITE_CODE: [u8; 5] = [0xe8, 0xcc, 0x13, 0xf7, 0xff];
+const SET_COUNT: usize = 0x0230_f020;
+const SET_COUNT_CODE: [u8; 0x10] = [
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x30, 0x89, 0xd6, 0x48, 0x89, 0xcf, 0xe8, 0x4f, 0xaa, 0x89,
+];
+const SYNTH_SITE: usize = 0x0239_dc63;
+const SYNTH_SITE_CODE: [u8; 5] = [0xe8, 0x38, 0x10, 0x67, 0x03];
+const SET_SYNTH: usize = 0x05a0_eca0;
+const SET_SYNTH_CODE: [u8; 5] = [0xe9, 0x0b, 0x00, 0x00, 0x00];
+
+/// The list's rows made in code.
+const ADD_SECTION: usize = 0x0239_e120;
+const ADD_SECTION_CODE: [u8; 0x10] = [
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x85, 0xd2, 0x74, 0x0b, 0x48, 0x89, 0xd0, 0x8b,
+];
+const ADD_PREVIEW_ROW: usize = 0x0239_e1f0;
+const ADD_PREVIEW_ROW_CODE: [u8; 0x20] = [
+    0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce, 0x48, 0x8b, 0x0d,
+    0xb4, 0x95, 0x18, 0x05, 0x49, 0xbb, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x48, 0x8b,
+];
+const GENERAL_INFO: usize = 0x0239_fb60;
+const GENERAL_INFO_CODE: [u8; 0x10] = [
+    0x56, 0x48, 0x83, 0xec, 0x30, 0x45, 0x89, 0xc1, 0x41, 0x89, 0xd0, 0xba, 0x1b, 0x39, 0xdc, 0x19,
+];
+const COUNT_VISIBLE: usize = 0x0239_c710;
+const COUNT_VISIBLE_CODE: [u8; 0x10] = [
+    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x8b, 0x59, 0x04, 0x48, 0x89,
+];
+const ROW_AT: usize = 0x0239_c580;
+const ROW_AT_CODE: [u8; 0x10] = [
+    0x56, 0x57, 0x48, 0x81, 0xec, 0x98, 0x00, 0x00, 0x00, 0x48, 0x8b, 0x84, 0x24, 0xd0, 0x00, 0x00,
+];
+const BUILD_TAB: usize = 0x0239_d1b0;
+const BUILD_TAB_CODE: [u8; 0x10] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0x08,
+];
+/// `0x239d470(list, &tab)` (maybe detoured by another module: compared
+/// from byte 6) and its call in the tab rebuild `0x239d1b0` (`0x239d3de`):
+/// with the page open the Controls tab's list is built with our id.
+const LIST_BUILD: usize = 0x0239_d470;
+const LIST_BUILD_CODE: [u8; 0x20] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0xb8,
+    0x01, 0x00, 0x00, 0x44, 0x8b, 0xa1, 0x1c, 0x02, 0x00, 0x00, 0x48, 0x89, 0xd3, 0x48, 0x89, 0xce,
+];
+const TAB_BUILD_SITE: usize = 0x0239_d3de;
+const TAB_BUILD_SITE_CODE: [u8; 5] = [0xe8, 0x8d, 0x00, 0x00, 0x00];
+
+/// The settings list's `Button` row (type `0xb45c2d5a` = joaat("Button"), the
+/// prefab `settings_list_item_value_link`, whose `selectableFlowControl` takes
+/// its `FlowOp.Link` from the row's `Transition`): `0x239fa00(row)` builds it
+/// (the title's account row, `0x239f9c0` in `0x239d470`'s
+/// Account branch, before its own subclass), vtable `0x61c5da0`, the link at
+/// `+0x48` (`joaat("rsg_account_link")` there, a key of `settings_flow`'s
+/// `SettingsScene` link map).
+const BUTTON_CTOR: usize = 0x0239_fa00;
+const BUTTON_CTOR_CODE: [u8; 0x20] = [
+    0x56, 0x48, 0x83, 0xec, 0x60, 0xb0, 0x01, 0x48, 0x8d, 0x54, 0x24, 0x5c, 0x41, 0xb8, 0xf6, 0x87,
+    0xbb, 0xac, 0x45, 0x31, 0xc9, 0x48, 0x89, 0xce, 0xc7, 0x44, 0x24, 0x48, 0x11, 0xc2, 0x25, 0x2c,
+];
+const BUTTON_VTABLE: usize = 0x061c_5da0;
+const TYPE_BUTTON: u32 = 0xb45c_2d5a;
+const BUTTON_TRANSITION: usize = 0x48;
+/// A row's label, description and info box (`0x239ef50`, the rows' base).
+const ROW_LABEL: usize = 0x1c;
+const ROW_DESCRIPTION: usize = 0x20;
+/// The right panel of our rows: none (`0`, what the title's `Button`
+/// constructor `0x239fa00` gives): the panel shows the row's title and
+/// description only. The `GeneralInfo` rows' own `info_box_info_callout`
+/// (`0xc958c72f`, `0x239fb60`) waits for a picture: an empty black box in
+/// a run.
+const INFO_BOX_NONE: u32 = 0;
+/// The row's lock (`0x239ee60`): `+0x38` = 1 (locked, `Enabled` = `+0x38 !=
+/// 1` published by `0x239eec0`, the prefab's lock icon and a grey "select")
+/// when the user check `[0xaad3ce0]->vt+0xf8(+0x42)` equals `+0x43` and the
+/// check of `+0x40` differs from `+0x41`. `0x239fa00` gives the Account
+/// row's checks (`0x1f`, 1, `0x22`, 1): locked in a run (its select
+/// activations returned 0 in the trace). The `GeneralInfo` and preview rows
+/// (`0x239e760`) have 0, 0, 0, 0: never locked.
+const ROW_LOCK_CHECKS: usize = 0x40;
+/// The button's label: the title's own "Mouse e teclado" (`Settings`
+/// database, every language; `0x88c15863`), one line wide; ours if absent.
+const BUTTON_TITLE_TEXT: u32 = 0x88c1_5863;
+/// Our button's link: no flow of the title has it; [`link_site`] takes it.
+const PAGE_LINK: u32 = joaat("larp_to_keymapping");
 /// The screen's `back` link (`back` hotkey, `FlowOp.Link`).
 const BACK_LINK: u32 = 0x3741_8674;
 const _: () = assert!(joaat("back") == BACK_LINK);
+const BUTTON_TEXT: u32 = joaat("LARP_KM_BUTTON");
+const BUTTON_DESC: u32 = joaat("LARP_KM_BUTTON_DESC");
 
+/// An activation's operation list `0x230bb90` sends its `FlowOp`'s link by
+/// `0x4043390(flow context, link)` at `0x230bbba` (the trace:
+/// `to_settings`, `back`, `exit_to_game` came from there). `0x4043390` may
+/// be hooked at its entry by `crate::uitrace` (compared from byte 6).
+const LINK_SITE: usize = 0x0230_bbba;
+const LINK_SITE_CODE: [u8; 5] = [0xe8, 0xd1, 0x77, 0xd3, 0x01];
+const FLOW_LINK: usize = 0x0404_3390;
+const FLOW_LINK_CODE: [u8; 0x10] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x89, 0xd6, 0x48, 0x89, 0xcf, 0xe8, 0x50, 0xd4, 0xd9, 0x01];
+
+/// The rows' pool (pointer) and its free head's "empty" value.
+const ROW_POOL: usize = 0x0752_77b8;
+const POOL_EMPTY: u32 = 0x1fffe;
+
+/// `0x2350ff0(screen)`: the settings screen's update (detoured).
+const SCREEN_UPDATE: usize = 0x0235_0ff0;
+const SCREEN_UPDATE_PROLOGUE: [u8; 9] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x48];
+const SCREEN_UPDATE_CODE: [u8; 0x10] = [
+    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x48, 0x48, 0x89, 0xce, 0xe8, 0x4f, 0x8a, 0xe8,
+];
+
+/// The rows' pool's size: `0x5b03840` (the pool's creation, at start) asks
+/// the game config's pool table `0x50cef40(table, buckets, 0xb74ae5dd,
+/// default)` twice; the second call (`0x5b03878`) gives the size (the
+/// title's own `gameconfig` has 80, 96 and 128 for it; elements of 0x90
+/// bytes). The page needs a row per binding: the size asked is at least
+/// [`ROW_POOL_WANTED`] while the keyboard tab is on.
+const POOL_SIZE_SITE: usize = 0x05b0_3878;
+const POOL_SIZE_SITE_CODE: [u8; 5] = [0xe8, 0xc3, 0xb6, 0x5c, 0xff];
+const POOL_SIZE_LOOKUP: usize = 0x050c_ef40;
+const POOL_SIZE_LOOKUP_CODE: [u8; 0x10] = [
+    0x85, 0xd2, 0x74, 0x2a, 0x41, 0x89, 0xd2, 0x44, 0x89, 0xc0, 0x31, 0xd2, 0x41, 0xf7, 0xf2, 0x48,
+];
+const POOL_SIZE_HASH: u32 = 0xb74a_e5dd;
+const ROW_POOL_WANTED: u32 = 640;
+
+/// Offsets: the provider in the screen, the list in the provider, the
+/// list's tab, the focused row's index.
+const SCREEN_PROVIDER: usize = 0x80;
+const PROVIDER_LIST: usize = 0x1008;
+const LIST_TAB: usize = 0x22c;
+const PROVIDER_FOCUSED: usize = 0x1b70;
+/// A list's sections (`0x239e120`: count `+0x21c`, array `+0x220` of 0x20
+/// bytes `{capacity, count, rows*, text, order}`).
+const LIST_SECTION_COUNT: usize = 0x21c;
+const LIST_SECTIONS: usize = 0x220;
+const SECTION_SIZE: usize = 0x20;
+/// A row's kind and value (read by `0x23acd20` only), and our kind.
+const ROW_KIND: usize = 0x48;
+const ROW_VALUE: usize = 0x4c;
+const KIND_OURS: u32 = 0x4b4d_0001;
+/// The classes a row of ours is checked against before anything is
+/// written in it: the preview row `0x239e1f0` makes (`0x239fbf0`), the
+/// `GeneralInfo` row `0x239fb60` makes (type id at `+0x34`).
+const PREVIEW_ROW_VTABLE: usize = 0x061c_6460;
+const GENERAL_INFO_VTABLE: usize = 0x061c_5fb0;
+const ROW_TYPE: usize = 0x34;
+const TYPE_GENERAL_INFO: u32 = 0x19dc_391b;
+/// The rows' pool's element size (`pool + 8`): the title writes up to
+/// `+0x54` of its rows (`0x239e2f0`); ours up to `+0x4f`.
+const POOL_ELEMENT: usize = 0x8;
+const POOL_ELEMENT_MIN: u32 = 0x58;
 /// The cells: 18 of 0x3c bytes from the model's start (`0x238fd00`).
 const CELL_SIZE: usize = 0x3c;
 const CELLS_IN_MODEL: usize = 18;
@@ -117,12 +315,30 @@ const CELL_COUNT: usize = 4;
 const CELL_ENTRIES: usize = 8;
 const CELL_MAX: usize = 5;
 
+/// Our tab: id, name, text, style `DEFAULT`.
+const TAB_ID: u32 = joaat("larp_keymapping");
 const STYLE_DEFAULT: u32 = 0xe4df_46d5;
 const _: () = assert!(joaat("DEFAULT") == STYLE_DEFAULT);
 
 // ---------------------------------------------------------------------------
 // The rows: the bindings of `crate::keymap` (step N3), section by section.
 // ---------------------------------------------------------------------------
+
+/// The `crate::keymap` groups the page shows (the context an action shows
+/// under). The group `Outros` (actions of no menu context, mostly without a
+/// name) is left out unless `LARP_KEYMAP_SCREEN_ALL=1`.
+const GROUPS: [&str; 10] = [
+    "OnFoot",
+    "InVehicle",
+    "InteractionLockOn",
+    "PARACHUTE",
+    "FrontendMenu",
+    "GameMenu",
+    "map",
+    "InspectItem",
+    "DocumentMenus",
+    "MinigameFishing",
+];
 
 /// The title's languages (`data/lang/<name>_final.rpf`): English, Brazilian
 /// Portuguese, French, German, Italian, Spanish, Mexican Spanish, Japanese,
@@ -134,6 +350,35 @@ const LANG_PT: usize = 1;
 /// Mexican Spanish takes Spanish; Italian, Japanese and Korean, which the
 /// layer has no catalog for, English.
 const LOCALE_OF: [&str; 13] = ["en", "pt-BR", "fr", "de", "en", "es", "es", "en", "en", "zh-CN", "zh-TW", "pl", "ru"];
+/// The language probes: `hash_exact` of the title's own word of its
+/// `Display` tab (`0xc399a717`) and of its "Default" (`0x91eee565`, which
+/// tells Spanish from Mexican Spanish) in each language, in [`LANGS`]' order.
+/// Only hashes: no word of the title is kept here.
+const PROBE_DISPLAY: [u32; 13] = [0x8cb118f1, 0xf8eec510, 0x0f9c6a2f, 0x7c7b5391, 0x65fe0ec2, 0x674dc6fd, 0x674dc6fd, 0xd057be03, 0x69d17db8, 0xe9b3a9ec, 0xbe69f038, 0x4ff9965d, 0x085a2d01];
+const PROBE_DEFAULT: [u32; 13] = [0x3c5fe332, 0xb9361175, 0xec0da0c9, 0x8c36cf96, 0xf1c3555a, 0x8bba1725, 0x1727d947, 0xf78cc546, 0x4c1f8e38, 0x6545da9f, 0xf935ec08, 0xace218e3, 0xbf1770e0];
+
+/// A row of the page: a binding of `crate::keymap`.
+#[derive(Clone)]
+struct Row {
+    /// `INPUT_JUMP`, `INPUT_MOVE_UD:UP`.
+    id: String,
+    /// Its section ([`SECTIONS`]).
+    group: String,
+}
+
+/// The rows of the last build (the row's value in the title's row is the
+/// index here; the same order every build).
+static ROWS: Mutex<Vec<Row>> = Mutex::new(Vec::new());
+
+/// The rows the page shows: the named bindings of the groups shown, in one
+/// section.
+fn page_rows() -> Vec<Row> {
+    let (all, _) = snapshot();
+    all.iter()
+        .filter(|b| GROUPS.contains(&b.group.as_str()) && !b.action.starts_with("0x"))
+        .map(|b| Row { id: b.id.clone(), group: "teclado".to_owned() })
+        .collect()
+}
 
 /// The game's language: an index of [`LANGS`] (not known yet: the layer's
 /// language, Portuguese or English).
@@ -154,6 +399,43 @@ fn lang() -> usize {
 /// known yet.
 static TITLE_LANGUAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// The title's "Default" of the settings (`0x91eee565`): its word differs
+/// between Spanish and Mexican Spanish, which share the `Display` tab's.
+const PROBE_DEFAULT_KEY: u32 = 0x91ee_e565;
+
+/// Learns the title's language from its own text of the `Display` tab
+/// (`0xc399a717`) compared with that text's hash in each of its 13
+/// languages ([`PROBE_DISPLAY`]; Spanish and Mexican Spanish told apart by
+/// [`PROBE_DEFAULT_KEY`], [`PROBE_DEFAULT`]). A text of no known language: English.
+/// UI thread (the title's text lookup).
+fn learn_title_language() {
+    if TITLE_LANGUAGE.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    // SAFETY: the UI thread.
+    let Some(display_word) = (unsafe { title_text(PROBE_TEXT_KEY) }) else { return };
+    let probe = |hashes: &[u32; 13], word: &str| -> Vec<usize> {
+        let h = joaat_exact(word.trim());
+        hashes.iter().enumerate().filter(|&(_, &x)| x == h).map(|(i, _)| i).collect()
+    };
+    let mut found = probe(&PROBE_DISPLAY, &display_word);
+    let mut default_word = None;
+    if found.len() > 1 {
+        // SAFETY: the UI thread.
+        default_word = unsafe { title_text(PROBE_DEFAULT_KEY) };
+        let by_default = default_word.as_deref().map_or_else(Vec::new, |w| probe(&PROBE_DEFAULT, w));
+        found.retain(|i| by_default.contains(i));
+    }
+    let index = found.first().copied().unwrap_or(LANG_EN);
+    TITLE_LANGUAGE.store(index as u8 + 1, Ordering::Release);
+    tracing::info!(
+        display_text = %display_word,
+        default_text = ?default_word,
+        language = LANGS[index],
+        known = !found.is_empty(),
+        "keymap screen: the title's language read from its own text of the Display tab (the page's names, descriptions and help follow it; English where it has none)"
+    );
+}
 /// Our text `keymap_page.<key>` (`locales/*.json`) in the game's language
 /// ([`LOCALE_OF`]); not known yet, the layer's.
 fn say(key: &str) -> String {
@@ -163,6 +445,23 @@ fn say(key: &str) -> String {
     };
     let key = format!("keymap_page.{key}");
     larp_core::i18n::lookup_for(tag, &key).map_or(key, str::to_owned)
+}
+
+/// An action's name made readable: `INPUT_VEH_CINEMATIC_UP_ONLY` ->
+/// "Veh cinematic up only", a direction in brackets.
+fn pretty(id: &str) -> String {
+    let (action, dir) = id.split_once(':').map_or((id, None), |(a, d)| (a, Some(d)));
+    let mut s = action.trim_start_matches("INPUT_").replace('_', " ").to_lowercase();
+    if let Some(first) = s.get(0..1) {
+        s = first.to_uppercase() + &s[1..];
+    }
+    match dir {
+        Some("UP") => s + &say("dir.up"),
+        Some("DOWN") => s + &say("dir.down"),
+        Some("LEFT") => s + &say("dir.left"),
+        Some("RIGHT") => s + &say("dir.right"),
+        _ => s,
+    }
 }
 
 /// A key's name as the page shows it (`KEY_*` = the virtual key, `MOUSE_*`).
@@ -231,6 +530,12 @@ fn layout_key_name(vk: u8) -> Option<String> {
     (n > 0).then(|| String::from_utf16_lossy(&buffer[..n as usize]).to_uppercase()).filter(|t| !t.trim().is_empty())
 }
 
+/// The keys of a slot pair, "R / Mouse 4", with "—" for an empty slot.
+fn keys_text(keys: [Option<u32>; 2]) -> String {
+    let one = |k: Option<u32>| k.map_or_else(|| "—".to_owned(), key_name);
+    if keys[1].is_none() { one(keys[0]) } else { format!("{} / {}", one(keys[0]), one(keys[1])) }
+}
+
 /// `crate::keymap::bindings()`, kept for a moment (the page reads it for
 /// every row) and dropped at each change of ours.
 struct Snapshot {
@@ -252,6 +557,19 @@ fn snapshot() -> (Arc<Vec<crate::keymap::Binding>>, Arc<HashMap<String, usize>>)
     let by_id = Arc::new(all.iter().enumerate().map(|(i, b)| (b.id.clone(), i)).collect::<HashMap<_, _>>());
     *s = Some(Snapshot { at: Instant::now(), all: all.clone(), by_id: by_id.clone() });
     (all, by_id)
+}
+
+fn binding(id: &str) -> Option<crate::keymap::Binding> {
+    let (all, by_id) = snapshot();
+    by_id.get(id).map(|&i| all[i].clone())
+}
+
+fn row_id(i: usize) -> Option<String> {
+    ROWS.lock().unwrap_or_else(|e| e.into_inner()).get(i).map(|r| r.id.clone())
+}
+
+fn keys_of(i: usize) -> [Option<u32>; 2] {
+    row_id(i).and_then(|id| binding(&id)).map_or([None, None], |b| b.keys)
 }
 
 // ---------------------------------------------------------------------------
@@ -280,9 +598,29 @@ fn sub_switch(var: &str) -> bool {
 }
 static CELLS: LazyLock<bool> = LazyLock::new(|| sub_switch("LARP_KEYMAP_CELLS"));
 
+/// The keyboard page (K4, as the classic PC layout): a native `Button` row "Mapeamento do
+/// teclado" in the title's Controls tab ("ESQUEMA DE CONTROLE"), above
+/// "PRÉVIA", opens the page (`LARP_KEYMAP_ROWS=0` leaves it out).
+static TAB_ON: LazyLock<bool> = LazyLock::new(|| sub_switch("LARP_KEYMAP_ROWS"));
+
+/// The Controls list was built with our button.
+static ROWS_IN_CONTROLS: AtomicBool = AtomicBool::new(false);
+/// The page is open: the Controls tab's list is built with [`TAB_ID`]
+/// (`0x239d3de`). Opened by our button's link, closed by `back`, by another
+/// tab, and when the screen opens again.
+static PAGE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Asked by [`link_site`] (inside an activation), done by the screen's next
+/// update: open, close.
+static PAGE_OPEN: AtomicBool = AtomicBool::new(false);
+static PAGE_CLOSE: AtomicBool = AtomicBool::new(false);
+
+/// The tab the screen shows (its id).
+static CURRENT_TAB: AtomicU32 = AtomicU32::new(0);
+
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static ORIGINAL_FILL_CELL: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_SCREEN_UPDATE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_ICON_DRAW: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_ICON_NUMBER: AtomicUsize = AtomicUsize::new(0);
 /// `0x27f6c70(n)`: the icon numbers an inline `~INPUT_<n>~` token may name
@@ -302,6 +640,15 @@ const ICON_DRAW_CODE: [u8; 0x13] = [
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0xe8,
     0x00, 0x00, 0x00,
 ];
+
+/// Our tab is the one shown, and the action of the
+/// focused row (-1: none of ours).
+static TAB_SHOWN: AtomicBool = AtomicBool::new(false);
+static FOCUSED: AtomicI64 = AtomicI64::new(NONE);
+/// No row of ours is focused.
+const NONE: i64 = -1;
+/// The tab is to be rebuilt by the screen's next update.
+static REBUILD: AtomicBool = AtomicBool::new(false);
 
 fn base() -> usize {
     BASE.load(Ordering::Acquire)
@@ -785,6 +1132,7 @@ const CELL_ICONS: [u32; CELLS_IN_MODEL] = [39, 38, 35, 37, 34, 36, 4, 5, 6, 7, 3
 const CELL_CURRENT: usize = 0x34;
 /// The Controls tab is the one shown (the screen's update).
 static CONTROLS_SHOWN: AtomicBool = AtomicBool::new(false);
+const CONTROLS_TAB: u32 = 0x1b24_3adf;
 /// The title's last input (`[0xab7b114]`, `{param << 8 | device}`).
 const LAST_INPUT_FRAME: usize = 0x0ab7_b114;
 
@@ -913,6 +1261,659 @@ unsafe extern "C" fn icon_draw_hook(
 }
 
 // ---------------------------------------------------------------------------
+// K4: the tab and its rows.
+// ---------------------------------------------------------------------------
+
+type SetCountFn = unsafe extern "C" fn(usize, u32) -> u64;
+type SetSynthFn = unsafe extern "C" fn(usize, u32, u32) -> u64;
+type AddSectionFn = unsafe extern "C" fn(usize, *const [u32; 2]) -> usize;
+type AddPreviewRowFn = unsafe extern "C" fn(usize, u32, u32, u32) -> u64;
+type GeneralInfoFn = unsafe extern "C" fn(usize, u32, u32) -> usize;
+type RowCallFn = unsafe extern "C" fn(usize) -> u64;
+type CountVisibleFn = unsafe extern "C" fn(usize) -> i32;
+type RowAtFn = unsafe extern "C" fn(usize, u32, *mut usize, *mut u64, *mut u32) -> u8;
+type BuildTabFn = unsafe extern "C" fn(usize) -> u64;
+type ScreenUpdateFn = unsafe extern "C" fn(usize) -> u64;
+
+/// What the last build of our list made (the count for `0x5a0eca0`).
+static BUILT_VISIBLE: AtomicU32 = AtomicU32::new(u32::MAX);
+static BUILDS: AtomicU64 = AtomicU64::new(0);
+
+fn row_key(i: u32) -> u32 {
+    joaat(&format!("larp_km_row_{i}"))
+}
+fn desc_key(i: u32) -> u32 {
+    joaat(&format!("larp_km_desc_{i}"))
+}
+fn section_key(g: &str) -> u32 {
+    joaat(&format!("larp_km_section_{g}"))
+}
+
+/// An action's name: its id made readable.
+fn action_label(id: &str) -> String {
+    pretty(id)
+}
+
+/// A row's label in the current state.
+fn row_words(i: u32) -> String {
+    let i = i as usize;
+    let Some(id) = row_id(i) else { return String::new() };
+    let label = action_label(&id);
+    let k = keys_of(i);
+    // The action's name, then on the next line the two keys.
+    let cell = |slot: usize| k[slot].map_or_else(|| "—".to_owned(), key_name);
+    format!("{label}~n~{}   ·   {}", cell(0), cell(1))
+}
+
+fn desc_words(i: u32) -> String {
+    let Some(b) = row_id(i as usize).and_then(|id| binding(&id)) else { return String::new() };
+    let one = |k: Option<u32>| k.map_or_else(|| "—".to_owned(), key_name);
+    let dflt = keys_text(b.defaults);
+    // In the game's language (English where it has none): the keys and
+    // where the action works.
+    // "Key 1" in English and pt-BR; a language without our word: "1".
+    let key_word = |n: u32| {
+        if matches!(lang(), LANG_EN | LANG_PT) || TITLE_LANGUAGE.load(Ordering::Acquire) == 0 { format!("{} {n}", say("key")) } else { n.to_string() }
+    };
+    format!(
+        "{}: {} · {}: {} · {}: {}~n~{}",
+        key_word(1),
+        one(b.keys[0]),
+        key_word(2),
+        one(b.keys[1]),
+        say("default"),
+        dflt,
+        if crate::keymap::live() { String::new() } else { say("native_off") }
+    )
+}
+
+/// Our texts of a row, again, without a rebuild of the tab (the slot's
+/// selection and the focus: the text objects read our entries' words).
+fn refresh_text(i: u32) {
+    // SAFETY: existing entries only (no lookup).
+    unsafe {
+        set_text(row_key(i), &row_words(i), false);
+    }
+}
+
+/// The rows' pool has a free element.
+fn pool_has_room() -> bool {
+    // SAFETY: every address here is the title's image or an object read out
+    // of it (its globals, its live UI objects), read through
+    // `crate::memcheck`'s checked copies; no Rust value owns that memory.
+    unsafe {
+        peek::<usize>(base() + ROW_POOL).and_then(|pool| peek::<u32>(pool + 0x20)).is_some_and(|head| head != POOL_EMPTY)
+    }
+}
+
+fn pool_used() -> u32 {
+    // SAFETY: every address here is the title's image or an object read out
+    // of it (its globals, its live UI objects), read through
+    // `crate::memcheck`'s checked copies; no Rust value owns that memory.
+    unsafe {
+        peek::<usize>(base() + ROW_POOL).and_then(|pool| peek::<u32>(pool + 0x10)).unwrap_or(0)
+    }
+}
+
+/// Our sections and rows into `list` (the title's functions); the rows
+/// the list shows (a section counts 2, as the title counts its own), the
+/// visible rows and the rows made.
+///
+/// # Safety
+/// `list` is the list `0x239d470` is building, on the UI thread.
+unsafe fn build_rows(list: usize) -> (u32, u32, u32) {
+    // SAFETY: the title's own arguments of this call (or the caller's promise)
+    // and objects read out of them or of its image, read through
+    // `crate::memcheck`'s checked copies, on the title's thread.
+    unsafe {
+        let base = base();
+        // SAFETY: the title's functions (bytes compared at install).
+        let (add_section, add_row, general_info, count_visible) = {
+            (
+                std::mem::transmute::<usize, AddSectionFn>(base + ADD_SECTION),
+                std::mem::transmute::<usize, AddPreviewRowFn>(base + ADD_PREVIEW_ROW),
+                std::mem::transmute::<usize, GeneralInfoFn>(base + GENERAL_INFO),
+                std::mem::transmute::<usize, CountVisibleFn>(base + COUNT_VISIBLE),
+            )
+        };
+        let element = peek::<usize>(base + ROW_POOL).and_then(|pool| peek::<u32>(pool + POOL_ELEMENT)).unwrap_or(0);
+        if element < POOL_ELEMENT_MIN {
+            if say_once("pool element") {
+                tracing::warn!(element, "keymap screen: K4 the rows' pool is not laid out as build 1.0.2.1's (element size): no rows");
+            }
+            return (0, 0, 0);
+        }
+        let rows = page_rows();
+        *ROWS.lock().unwrap_or_else(|e| e.into_inner()) = rows.clone();
+        // Sections in the rows' order, then the defaults row.
+        let mut sections: Vec<(String, Vec<u32>)> = Vec::new();
+        for (i, r) in rows.iter().enumerate() {
+            match sections.last_mut() {
+                Some((g, list)) if *g == r.group => list.push(i as u32),
+                _ => sections.push((r.group.clone(), vec![i as u32])),
+            }
+        }
+        let mut shown = 0u32;
+        let mut visible_rows = 0u32;
+        let mut made = 0u32;
+        'sections: for (order, (g, members)) in sections.iter().enumerate() {
+            // The section's title: the title's own text where it has one (the
+            // Controls tab's preview contexts, its Camera tab), else ours.
+            let key = section_text_key(g);
+            let id = [key, order as u32];
+            // SAFETY: the title's function with the list it is building.
+            let section = add_section(list, &id);
+            if section == 0 {
+                continue;
+            }
+            let mut stop = false;
+            for &i in members {
+                if !pool_has_room() {
+                    if say_once("pool full") {
+                        tracing::warn!(made, used = pool_used(), "keymap screen: K4 the rows' pool is full: the page stops here");
+                    }
+                    stop = true;
+                    break;
+                }
+                // SAFETY: the UI thread.
+                {
+                    set_text(row_key(i), &row_words(i), true);
+                    set_text(desc_key(i), &desc_words(i), true);
+                }
+                if LABEL_LINES.fetch_add(1, Ordering::Relaxed) < 4 {
+                    tracing::info!(
+                        "keymap screen: K4 row label built: {:?}",
+                        row_words(i)
+                    );
+                }
+                // SAFETY: the section the title just gave; the row is the
+                // section's last after the call (`{capacity, count, rows*}`).
+                // SAFETY: the title's function with the section it just gave.
+                add_row(section, row_key(i), 0, 0);
+                let n = peek::<u32>(section + 4).unwrap_or(0) as usize;
+                let rows_at = peek::<usize>(section + 8).unwrap_or(0);
+                let row = if n == 0 || rows_at == 0 { 0 } else { peek::<usize>(rows_at + (n - 1) * 8).unwrap_or(0) };
+                let element = element as usize;
+                if row == 0 || element == 0 || peek::<usize>(row) != Some(base + PREVIEW_ROW_VTABLE) {
+                    if say_once("not a preview row") {
+                        tracing::warn!(row = format_args!("{row:#x}"), "keymap screen: K4 the section's last row is not the preview row 0x239e1f0 makes: left as it is, no more rows");
+                    }
+                    stop = true;
+                    break;
+                }
+                // A row of the title's pool it just built; made again in place
+                // as a `GeneralInfo` row by the title's constructor, its
+                // vtable's `+0x38` and `+0x40` called as the title does after
+                // building one.
+                {
+                    general_info(row, row_key(i), desc_key(i));
+                    let vt = peek::<usize>(row).unwrap_or(0);
+                    if vt != base + GENERAL_INFO_VTABLE || peek::<u32>(row + ROW_TYPE) != Some(TYPE_GENERAL_INFO) {
+                        if say_once("not general info") {
+                            tracing::warn!(row = format_args!("{row:#x}"), "keymap screen: K4 0x239fb60 did not make a GeneralInfo row: no more rows");
+                        }
+                        stop = true;
+                        break;
+                    }
+                    std::mem::transmute::<usize, RowCallFn>(((vt + 0x38) as *const usize).read())(row);
+                    std::mem::transmute::<usize, RowCallFn>(((vt + 0x40) as *const usize).read())(row);
+                }
+                // Our kind where only `0x23acd20` reads; the panel: title and
+                // description, no picture box (guarded writes of `u32` fields
+                // of the row just built; any `u32` is a valid value of them).
+                let written = crate::memcheck::write(row + ROW_KIND, KIND_OURS)
+                    && crate::memcheck::write(row + ROW_VALUE, i)
+                    && crate::memcheck::write(row + ROW_INFO_BOX, INFO_BOX_NONE);
+                if !written {
+                    if say_once("row not written") {
+                        tracing::warn!(row = format_args!("{row:#x}"), "keymap screen: K4 a row could not be written: no more rows");
+                    }
+                    stop = true;
+                    break;
+                }
+                made += 1;
+            }
+            // SAFETY: the section, counted as the title counts its own.
+            let visible = count_visible(section).max(0) as u32;
+            visible_rows += visible;
+            shown += 2 + visible;
+            if stop {
+                break 'sections;
+            }
+        }
+        (shown, visible_rows, made)
+    }
+}
+
+static LABEL_LINES: AtomicU64 = AtomicU64::new(0);
+
+/// A section's text key: the title's own (looked up: it has the words) or
+/// ours with our words. UI thread.
+fn section_text_key(g: &str) -> u32 {
+    // SAFETY: the UI thread.
+    unsafe { set_text(section_key(g), &say("section_header").to_uppercase(), true) };
+    section_key(g)
+}
+
+/// `0x239d470`'s Controls branch: `0x239e120(list, &{0x20718561 "PRÉVIA",
+/// ..})` at `0x239d6f7`, the section of the 8 preview rows.
+const PREVIEW_SECTION_SITE: usize = 0x0239_d6f7;
+const PREVIEW_SECTION_SITE_CODE: [u8; 5] = [0xe8, 0x24, 0x0a, 0x00, 0x00];
+const PREVIEW_SECTION_TEXT: u32 = 0x2071_8561;
+/// A row's info box (`0x239ef50`).
+const ROW_INFO_BOX: usize = 0x24;
+
+/// What the Controls list got of ours in this build (shown, visible, made).
+static CONTROLS_ADDED: Mutex<Option<(u32, u32, u32)>> = Mutex::new(None);
+static BUTTON_LINES: AtomicU64 = AtomicU64::new(0);
+
+type ButtonCtorFn = unsafe extern "C" fn(usize) -> usize;
+
+/// Our `Button` row "Mapeamento do teclado" at the end of the list's last
+/// section (the Controls tab's "ESQUEMA DE CONTROLE" of the settings tree),
+/// right above "PRÉVIA": a row of the title's pool (`0x239e1f0`) built again
+/// in place by the title's `Button` constructor `0x239fa00`, its label,
+/// description and info box ours, its `Transition` our link ([`PAGE_LINK`]).
+/// The rows the list shows more (shown, visible, made).
+///
+/// # Safety
+/// `list` is the list `0x239d470` is building, on the UI thread.
+unsafe fn add_button(list: usize) -> (u32, u32, u32) {
+    // SAFETY: the title's own arguments of this call (or the caller's promise)
+    // and objects read out of them or of its image, read through
+    // `crate::memcheck`'s checked copies, on the title's thread.
+    unsafe {
+        let base = base();
+        learn_title_language();
+        // The label: the title's own "Mouse e teclado" (one line; its
+        // "Mapeamento do teclado" took two), else ours. The description: ours.
+        // SAFETY: the UI thread.
+        let label = {
+            set_text(BUTTON_DESC, &say("button_desc"), true);
+            if title_text(BUTTON_TITLE_TEXT).is_some() {
+                BUTTON_TITLE_TEXT
+            } else {
+                set_text(BUTTON_TEXT, &say("button"), true);
+                BUTTON_TEXT
+            }
+        };
+        let count = peek::<u32>(list + LIST_SECTION_COUNT).unwrap_or(0) as usize;
+        let sections = peek::<usize>(list + LIST_SECTIONS).unwrap_or(0);
+        let mut shown = 0;
+        let section = if count == 0 || sections == 0 || count > 64 || peek::<u32>(sections + (count - 1) * SECTION_SIZE).is_none() {
+            // No section of the tree: one of ours.
+            // SAFETY: the UI thread.
+            let key = {
+                set_text(section_key("teclado"), &say("section_header"), true);
+                section_key("teclado")
+            };
+            shown += 2;
+            // SAFETY: the title's function with the list it is building.
+            std::mem::transmute::<usize, AddSectionFn>(base + ADD_SECTION)(list, &[key, 0])
+        } else {
+            sections + (count - 1) * SECTION_SIZE
+        };
+        if section == 0 || !pool_has_room() {
+            return (0, 0, 0);
+        }
+        // SAFETY: the title's function with a section of the list it is building.
+        std::mem::transmute::<usize, AddPreviewRowFn>(base + ADD_PREVIEW_ROW)(section, BUTTON_TEXT, 0, 0);
+        let n = peek::<u32>(section + 4).unwrap_or(0) as usize;
+        let rows_at = peek::<usize>(section + 8).unwrap_or(0);
+        let row = if n == 0 || rows_at == 0 { 0 } else { peek::<usize>(rows_at + (n - 1) * 8).unwrap_or(0) };
+        let element = peek::<usize>(base + ROW_POOL).and_then(|pool| peek::<u32>(pool + POOL_ELEMENT)).unwrap_or(0) as usize;
+        if row == 0 || element < POOL_ELEMENT_MIN as usize || peek::<usize>(row) != Some(base + PREVIEW_ROW_VTABLE) {
+            if say_once("button not a preview row") {
+                tracing::warn!(row = format_args!("{row:#x}"), "keymap screen: K4 the button's row is not the preview row 0x239e1f0 makes: left as it is");
+            }
+            return (shown, 1, 0);
+        }
+        // SAFETY: a row of the title's pool it just built (class checked, the
+        // pool's element holds the `Button` class, 0x58 bytes), built again by
+        // the title's `Button` constructor; its vtable's `+0x38`/`+0x40` called
+        // as the title does after building a row (`0x239e2f0`).
+        {
+            std::mem::transmute::<usize, ButtonCtorFn>(base + BUTTON_CTOR)(row);
+            let vt = peek::<usize>(row).unwrap_or(0);
+            if vt != base + BUTTON_VTABLE || peek::<u32>(row + ROW_TYPE) != Some(TYPE_BUTTON) {
+                if say_once("not a button") {
+                    tracing::warn!(row = format_args!("{row:#x}"), "keymap screen: K4 0x239fa00 did not make a Button row");
+                }
+                return (shown, 1, 0);
+            }
+            // Guarded writes of `u32` fields of the row the title's `Button`
+            // constructor just built (any `u32` is a valid value of them).
+            let written = crate::memcheck::write(row + ROW_LABEL, label)
+                && crate::memcheck::write(row + ROW_DESCRIPTION, BUTTON_DESC)
+                && crate::memcheck::write(row + ROW_INFO_BOX, INFO_BOX_NONE)
+                && crate::memcheck::write(row + ROW_LOCK_CHECKS, 0u32)
+                && crate::memcheck::write(row + BUTTON_TRANSITION, PAGE_LINK);
+            if !written {
+                tracing::warn!(row = format_args!("{row:#x}"), "keymap screen: K4 the button's row could not be written: left as the title made it");
+                return (shown, 1, 0);
+            }
+            std::mem::transmute::<usize, RowCallFn>(((vt + 0x38) as *const usize).read())(row);
+            std::mem::transmute::<usize, RowCallFn>(((vt + 0x40) as *const usize).read())(row);
+        }
+        if BUTTON_LINES.fetch_add(1, Ordering::Relaxed) < 3 {
+            tracing::info!(
+                row = format_args!("{row:#x}"),
+                label = format_args!("{label:#010x}"),
+                state = peek::<u8>(row + 0x38).unwrap_or(0xff),
+                enabled = peek::<u8>(row + 0x39).unwrap_or(0xff),
+                section_index = count.saturating_sub(1),
+                link = format_args!("{PAGE_LINK:#010x}"),
+                "keymap screen: K4 button put in the Controls tab above PRÉVIA: the title's Button row (0x239fa00, vtable 0x61c5da0), Transition = our link, lock checks 0 (unlocked), no picture box"
+            );
+        }
+        (shown + 1, 1, 1)
+    }
+}
+
+/// At `0x239d6f7`: in the Controls tab, our button goes in first, so it
+/// comes before the title's "PRÉVIA" (after its "ESQUEMA DE CONTROLE"
+/// section of the tree); then the title's call. As the classic PC layout: only while the
+/// keyboard or mouse is in use (`LARP_KEYMAP_BUTTON=sempre`: always).
+unsafe extern "C" fn preview_section_site(list: usize, id: *const [u32; 2]) -> usize {
+    // SAFETY: the title's own arguments of this call (or the caller's promise)
+    // and objects read out of them or of its image, read through
+    // `crate::memcheck`'s checked copies, on the title's thread.
+    unsafe {
+        let base = base();
+        let ours = *TAB_ON
+            && ACTIVE.load(Ordering::Acquire)
+            && list != 0
+            && peek::<u32>(list + LIST_TAB) == Some(CONTROLS_TAB)
+            && peek::<u32>(id as usize) == Some(PREVIEW_SECTION_TEXT);
+        ROWS_IN_CONTROLS.store(ours, Ordering::Release);
+        if ours {
+            // SAFETY: the list `0x239d470` is building, on its thread.
+            let added = add_button(list);
+            *CONTROLS_ADDED.lock().unwrap_or_else(|e| e.into_inner()) = Some(added);
+        }
+        // SAFETY: the title's function with its caller's arguments.
+        std::mem::transmute::<usize, AddSectionFn>(base + ADD_SECTION)(list, id)
+    }
+}
+
+/// At `0x239dc4f`: for our tab, our rows before the title sets the count.
+unsafe extern "C" fn count_site(list: usize, count: u32) -> u64 {
+    // SAFETY: the title's own arguments of this call (or the caller's promise)
+    // and objects read out of them or of its image, read through
+    // `crate::memcheck`'s checked copies, on the title's thread.
+    unsafe {
+        let base = base();
+        let mut count = count;
+        let controls_added = CONTROLS_ADDED.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((shown, visible, made)) = controls_added
+            && peek::<u32>(list + LIST_TAB) == Some(CONTROLS_TAB)
+        {
+            // The title's count is its rows (preset, "PRÉVIA" and its 8) minus
+            // one; ours (sections count 2 each) are added to it.
+            let before = count;
+            let title_rows = if count == 0 { 0 } else { count + 1 };
+            let total = title_rows + shown;
+            count = total.saturating_sub(1) + u32::from(total < 2);
+            BUILT_VISIBLE.store(visible, Ordering::Release);
+            let build = BUILDS.fetch_add(1, Ordering::Relaxed) + 1;
+            if build <= 3 || build % 20 == 0 {
+                tracing::info!(
+                    build,
+                    rows = made,
+                    visible,
+                    count_before = before,
+                    count,
+                    pool_used = pool_used(),
+                    keymap_live = crate::keymap::live(),
+                    "keymap screen: K4 the Controls tab's count with our button (0x230f020, 0x5a0eca0)"
+                );
+            }
+        } else if PAGE_ACTIVE.load(Ordering::Acquire)
+            && ACTIVE.load(Ordering::Acquire)
+            && list != 0
+            // SAFETY: the list being built (its tab id).
+            && peek::<u32>(list + LIST_TAB) == Some(TAB_ID)
+        {
+            // SAFETY: the list `0x239d470` is building, on its thread.
+            let (shown, visible, made) = build_rows(list);
+            // The title's own sum for this tab is 0 (no tree node has its id).
+            let before = count;
+            count = shown.saturating_sub(1) + u32::from(shown < 2);
+            BUILT_VISIBLE.store(visible, Ordering::Release);
+            let build = BUILDS.fetch_add(1, Ordering::Relaxed) + 1;
+            let sections = peek::<u32>(list + LIST_SECTION_COUNT).unwrap_or(0);
+            if build <= 3 || build % 20 == 0 {
+                tracing::info!(
+                    build,
+                    sections,
+                    rows = made,
+                    visible,
+                    count_before = before,
+                    count,
+                    pool_used = pool_used(),
+                    keymap_live = crate::keymap::live(),
+                    "keymap screen: K4 list of the keyboard page built: sections (subheaders) and GeneralInfo rows by the title's 0x239e120/0x239e1f0/0x239fb60"
+                );
+            }
+        } else {
+            BUILT_VISIBLE.store(u32::MAX, Ordering::Release);
+        }
+        // SAFETY: the title's function with its caller's list.
+        std::mem::transmute::<usize, SetCountFn>(base + SET_COUNT)(list, count)
+    }
+}
+
+/// At `0x239dc63`: our tab's rows made in code, as the title passes its own.
+unsafe extern "C" fn synth_site(at: usize, rows: u32, zero: u32) -> u64 {
+    let ours = BUILT_VISIBLE.swap(u32::MAX, Ordering::AcqRel);
+    let rows = if ours != u32::MAX { rows + ours } else { rows };
+    // SAFETY: the title's function with its caller's arguments.
+    unsafe { std::mem::transmute::<usize, SetSynthFn>(base() + SET_SYNTH)(at, rows, zero) }
+}
+
+type FlowLinkFn = unsafe extern "C" fn(usize, u32) -> u8;
+type ListBuildFn = unsafe extern "C" fn(usize, *const u32) -> u64;
+
+/// At `0x230bbba` (an activation's `FlowOp` sends its link): our button's
+/// link opens the page, and the screen's `back` while the page is shown
+/// closes it (back to the Controls tab, as the classic PC layout's page goes back to its
+/// list); both done by the screen's next update. Any other link goes to the
+/// title's `0x4043390`.
+unsafe extern "C" fn link_site(ctx: usize, link: u32) -> u8 {
+    if ACTIVE.load(Ordering::Acquire) {
+        if link == PAGE_LINK {
+            PAGE_OPEN.store(true, Ordering::Release);
+            tracing::info!(link = format_args!("{link:#010x}"), "keymap screen: K4 the button's link (FlowOp at 0x230bbba): the page opens");
+            return 1;
+        }
+        if link == BACK_LINK
+            && PAGE_ACTIVE.load(Ordering::Acquire)
+            && TAB_SHOWN.load(Ordering::Acquire)
+        {
+            PAGE_CLOSE.store(true, Ordering::Release);
+            tracing::info!("keymap screen: K4 back on the page (FlowOp link back at 0x230bbba): back to the Controls tab, the settings stay open");
+            return 1;
+        }
+    }
+    // SAFETY: the title's function (or the detour in front of it) with its
+    // caller's arguments.
+    unsafe { std::mem::transmute::<usize, FlowLinkFn>(base() + FLOW_LINK)(ctx, link) }
+}
+
+/// At `0x239d3de` (the tab rebuild `0x239d1b0` builds the current tab's
+/// list): with the page open, the Controls tab's list is built with our id
+/// ([`count_site`] puts the page's sections and rows in it). The title's
+/// own layout of the tab (`CONTROLS`) stays.
+unsafe extern "C" fn tab_build_site(list: usize, tab: *const u32) -> u64 {
+    // SAFETY: the title's own arguments of this call (or the caller's promise)
+    // and objects read out of them or of its image, read through
+    // `crate::memcheck`'s checked copies, on the title's thread.
+    unsafe {
+        let ours = PAGE_ACTIVE.load(Ordering::Acquire) && ACTIVE.load(Ordering::Acquire) && peek::<u32>(tab as usize) == Some(CONTROLS_TAB);
+        let id = TAB_ID;
+        let arg = if ours { &id as *const u32 } else { tab };
+        // SAFETY: the title's function (or the detour in front of it) with its
+        // caller's list and a tab id it reads.
+        std::mem::transmute::<usize, ListBuildFn>(base() + LIST_BUILD)(list, arg)
+    }
+}
+
+static LAST_FOCUSED: AtomicI64 = AtomicI64::new(-2);
+
+/// In place of `0x2350ff0`: the title's update, then the focused row of our
+/// tab and a rebuild asked for.
+unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
+    // SAFETY: the title's own arguments of this call (or the caller's promise)
+    // and objects read out of them or of its image, read through
+    // `crate::memcheck`'s checked copies, on the title's thread.
+    unsafe {
+        let original = ORIGINAL_SCREEN_UPDATE.load(Ordering::Acquire);
+        // SAFETY: the detour stored the copy before the hook could be reached.
+        let r = std::mem::transmute::<usize, ScreenUpdateFn>(original)(screen);
+        if screen == 0 || !ACTIVE.load(Ordering::Acquire) || !*TAB_ON {
+            return r;
+        }
+        let base = base();
+        let provider = screen + SCREEN_PROVIDER;
+        let list = provider + PROVIDER_LIST;
+        // The screen's provider and list (fields the title reads the same way).
+        let (Some(mut tab), Some(mut index)) = (peek::<u32>(list + LIST_TAB), peek::<u32>(provider + PROVIDER_FOCUSED)) else { return r };
+        // The page: opened by our button's link, closed by `back` ([`link_site`]),
+        // and left when the screen shows another tab (LB/RB).
+        if PAGE_ACTIVE.load(Ordering::Acquire) && tab != TAB_ID && tab != CONTROLS_TAB {
+            PAGE_ACTIVE.store(false, Ordering::Release);
+            tracing::info!(tab = format_args!("{tab:#010x}"), "keymap screen: K4 page left: the screen shows another tab");
+        }
+        let open = PAGE_OPEN.swap(false, Ordering::AcqRel);
+        let close = PAGE_CLOSE.swap(false, Ordering::AcqRel);
+        if (open && tab == CONTROLS_TAB && !PAGE_ACTIVE.load(Ordering::Acquire)) || (close && PAGE_ACTIVE.load(Ordering::Acquire)) {
+            PAGE_ACTIVE.store(open, Ordering::Release);
+            REBUILD.store(false, Ordering::Release);
+            // SAFETY: the title's rebuild of the current tab (Controls), with its
+            // provider, on the UI thread inside the screen's update; its list
+            // build at `0x239d3de` takes our id while the page is open.
+            std::mem::transmute::<usize, BuildTabFn>(base + BUILD_TAB)(provider);
+            let after = peek::<u32>(list + LIST_TAB).unwrap_or(0);
+            tracing::info!(
+                list_tab = format_args!("{after:#010x}"),
+                focused = peek::<u32>(provider + PROVIDER_FOCUSED).unwrap_or(u32::MAX),
+                rows = ROWS.lock().unwrap_or_else(|e| e.into_inner()).len(),
+                "keymap screen: K4 page {} by the title's 0x239d1b0 ({})",
+                if open { "opened" } else { "closed" },
+                if open { "the Controls tab's list built with our id" } else { "the Controls tab again, with the button" }
+            );
+            tab = after;
+            index = peek::<u32>(provider + PROVIDER_FOCUSED).unwrap_or(index);
+        }
+        let controls = tab == CONTROLS_TAB;
+        CURRENT_TAB.store(tab, Ordering::Release);
+        // The page keeps the Controls tab's preview on the right (its layout is
+        // the tab's): its cells keep the keys' icons too (a run: with the
+        // page open they showed the pad's LB, D-pad and B again).
+        CONTROLS_SHOWN.store(controls || (tab == TAB_ID && PAGE_ACTIVE.load(Ordering::Acquire)), Ordering::Release);
+        let shown = tab == TAB_ID;
+        if TAB_SHOWN.swap(shown, Ordering::AcqRel) != shown {
+            tracing::info!(shown, "keymap screen: K4 the keyboard page is {}", if shown { "shown" } else { "left" });
+        }
+        if !shown {
+            FOCUSED.store(NONE, Ordering::Release);
+            if controls && REBUILD.swap(false, Ordering::AcqRel) {
+                // SAFETY: the title's rebuild of the current tab, with its
+                // provider, on the UI thread inside the screen's update.
+                std::mem::transmute::<usize, BuildTabFn>(base + BUILD_TAB)(provider);
+            }
+            return r;
+        }
+        if REBUILD.swap(false, Ordering::AcqRel) {
+            // SAFETY: the title's rebuild of the current tab, with its provider,
+            // on the UI thread inside the screen's update.
+            std::mem::transmute::<usize, BuildTabFn>(base + BUILD_TAB)(provider);
+            // The list's index is not written back (a run: a stale index left
+            // the page's focus on another row than the title's).
+            let after = peek::<u32>(provider + PROVIDER_FOCUSED).unwrap_or(u32::MAX);
+            if say_once("rebuild") || after != index {
+                tracing::info!(focused_before = index, focused_after = after, "keymap screen: K4 the tab was rebuilt by the title's 0x239d1b0 (focus kept if both are equal)");
+            }
+        }
+        let mut row = 0usize;
+        let mut a = 0u64;
+        let mut b = 0u32;
+        // SAFETY: the title's lookup of a list row by index, as `0x23acd20`.
+        let found = std::mem::transmute::<usize, RowAtFn>(base + ROW_AT)(list, index, &mut row, &mut a, &mut b) != 0;
+        let focused = if found
+            && row != 0
+            && peek::<usize>(row) == Some(base + GENERAL_INFO_VTABLE)
+            && peek::<u32>(row + ROW_KIND) == Some(KIND_OURS)
+        {
+            peek::<u32>(row + ROW_VALUE).map_or(NONE, i64::from)
+        } else {
+            NONE
+        };
+        FOCUSED.store(focused, Ordering::Release);
+        let before_focus = LAST_FOCUSED.swap(focused, Ordering::Relaxed);
+        if before_focus != focused {
+            if before_focus >= 0 {
+                refresh_text(before_focus as u32);
+            }
+            if focused >= 0 {
+                refresh_text(focused as u32);
+            }
+        }
+        if before_focus != focused && focused != NONE {
+            let what = row_id(focused as usize).unwrap_or_default();
+            tracing::info!(index, row = what, "keymap screen: K4 focused row");
+        }
+        r
+    }
+}
+
+type PoolSizeFn = unsafe extern "C" fn(usize, u32, u32, u32) -> u32;
+
+/// At `0x5b03878`: the rows' pool's size from the game config, at least
+/// [`ROW_POOL_WANTED`] (the title's own pool, made bigger at its creation)
+/// while the keyboard rows are on (they do not fit in the config's 80 next
+/// to another list).
+unsafe extern "C" fn pool_size_site(table: usize, buckets: u32, hash: u32, default: u32) -> u32 {
+    // SAFETY: the title's lookup with its caller's arguments.
+    let size = unsafe { std::mem::transmute::<usize, PoolSizeFn>(base() + POOL_SIZE_LOOKUP)(table, buckets, hash, default) };
+    if hash != POOL_SIZE_HASH || size >= ROW_POOL_WANTED {
+        return size;
+    }
+    let because: Vec<&str> = [
+        ("LARP_KEYMAP_ROWS", *TAB_ON),
+        ("LARP_KEYMAP_SCREEN", *MODE != Mode::Off),
+    ]
+    .into_iter()
+    .filter_map(|(var, on)| on.then_some(var))
+    .collect();
+    if because.is_empty() {
+        return size;
+    }
+    tracing::info!("pool for settings rows: config={size} size={ROW_POOL_WANTED} because={}", because.join(","));
+    ROW_POOL_WANTED
+}
+
+/// The value of one of our rows (a list row object of the title's), for
+/// [`click`]; `None` for any other row (class and kind checked).
+///
+/// # Safety
+/// `row`: title memory (or 0) that no Rust value owns
+/// or borrows, of objects alive for the call (on the UI thread), as
+/// `crate::memcheck::read` requires.
+pub unsafe fn row_of(row: usize) -> Option<u32> {
+    // SAFETY: `row` as the caller promised (# Safety);
+    // every other address is the title's image or an object read out of it,
+    // read through `crate::memcheck`'s checked copies.
+    unsafe {
+        let base = base();
+        if base == 0 || peek::<usize>(row)? != base + GENERAL_INFO_VTABLE || peek::<u32>(row + ROW_KIND)? != KIND_OURS {
+            return None;
+        }
+        peek::<u32>(row + ROW_VALUE)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Install.
 // ---------------------------------------------------------------------------
 
@@ -950,18 +1951,45 @@ pub unsafe fn install(base: usize) {
     if mode == Mode::Off {
         return;
     }
-    let exact: [(&str, usize, &[u8]); 7] = [
+    let exact: [(&str, usize, &[u8]); 12] = [
         ("2390070 (fill a cell)", FILL_CELL, &FILL_CELL_CODE),
         ("238faa0 (set a cell)", SET_CELL, &SET_CELL_CODE),
         ("c3f5fb (text lookup call)", TEXT_SITE_A, &TEXT_SITE_A_CODE),
         ("375d28c (text lookup call)", TEXT_SITE_B, &TEXT_SITE_B_CODE),
+        ("239dc4f (list count call)", COUNT_SITE, &COUNT_SITE_CODE),
+        ("230f020 (list count)", SET_COUNT, &SET_COUNT_CODE),
+        ("239dc63 (rows made in code call)", SYNTH_SITE, &SYNTH_SITE_CODE),
+        ("5a0eca0 (rows made in code)", SET_SYNTH, &SET_SYNTH_CODE),
+        ("239e120 (add a section)", ADD_SECTION, &ADD_SECTION_CODE),
+        ("239e1f0 (add a row)", ADD_PREVIEW_ROW, &ADD_PREVIEW_ROW_CODE),
+        ("239fb60 (GeneralInfo row)", GENERAL_INFO, &GENERAL_INFO_CODE),
+        ("239c710 (visible rows)", COUNT_VISIBLE, &COUNT_VISIBLE_CODE),
+    ];
+    let more: [(&str, usize, &[u8]); 9] = [
+        ("239c580 (row by index)", ROW_AT, &ROW_AT_CODE),
+        ("239d1b0 (build the current tab)", BUILD_TAB, &BUILD_TAB_CODE),
+        ("2350ff0 (settings screen update)", SCREEN_UPDATE, &SCREEN_UPDATE_CODE),
+        ("5b03878 (rows' pool size call)", POOL_SIZE_SITE, &POOL_SIZE_SITE_CODE),
+        ("50cef40 (pool size lookup)", POOL_SIZE_LOOKUP, &POOL_SIZE_LOOKUP_CODE),
         ("2a52d80 (input icons' draw)", ICON_DRAW, &ICON_DRAW_CODE),
+        ("239d6f7 (PRÉVIA section call)", PREVIEW_SECTION_SITE, &PREVIEW_SECTION_SITE_CODE),
         ("27f6c70 (icon number check)", ICON_NUMBER, &ICON_NUMBER_CODE),
         ("1d87266 (its one call)", ICON_NUMBER_CALL, &ICON_NUMBER_CALL_CODE),
     ];
-    let detoured: [(&str, usize, &[u8]); 1] = [("37580d0 (text lookup)", TEXT_LOOKUP, &TEXT_LOOKUP_CODE)];
+    let page: [(&str, usize, &[u8]); 3] = [
+        ("239fa00 (Button row)", BUTTON_CTOR, &BUTTON_CTOR_CODE),
+        ("230bbba (FlowOp link call)", LINK_SITE, &LINK_SITE_CODE),
+        ("239d3de (tab list build call)", TAB_BUILD_SITE, &TAB_BUILD_SITE_CODE),
+    ];
+    let detoured: [(&str, usize, &[u8]); 3] = [
+        ("37580d0 (text lookup)", TEXT_LOOKUP, &TEXT_LOOKUP_CODE),
+        ("4043390 (flow link)", FLOW_LINK, &FLOW_LINK_CODE),
+        ("239d470 (build a list)", LIST_BUILD, &LIST_BUILD_CODE),
+    ];
     let bad = exact
         .iter()
+        .chain(more.iter())
+        .chain(page.iter())
         .find(|&&(_, rva, code)| !bytes_match(base, rva, code))
         .or_else(|| detoured.iter().find(|&&(_, rva, code)| !function_matches(base, rva, code)));
     if let Some(&(what, rva, _)) = bad {
@@ -972,15 +2000,34 @@ pub unsafe fn install(base: usize) {
         );
         return;
     }
+    // The Button constructor's own vtable (its `lea rax, [rip + ..]` at
+    // `0x239fa45`, 7 bytes) is the one this module checks rows against.
+    // SAFETY: inside the image (the ctor's bytes were compared above).
+    let button_vt = unsafe { ((base + 0x0239_fa48) as *const i32).read_unaligned() };
+    if (0x0239_fa4c_i64 + i64::from(button_vt)) as usize != BUTTON_VTABLE {
+        tracing::warn!("keymap screen: the Button row's vtable is not build 1.0.2.1's: no hooks");
+        return;
+    }
+    if ROW_POOL + 8 > image_size(base) {
+        tracing::warn!("keymap screen: the image is too small for build 1.0.2.1: no hooks");
+        return;
+    }
     BASE.store(base, Ordering::Release);
     LazyLock::force(&CELLS);
+    LazyLock::force(&TAB_ON);
     let mnk = crate::modules::gameinput::mouse::mnk_enabled();
 
     // Call sites (the calls go on to the title's function, or to the
     // detour another module put in front of it).
-    let sites: [(&str, usize, &[u8; 5], usize); 2] = [
+    let sites: [(&str, usize, &[u8; 5], usize); 8] = [
+        ("230bbba (FlowOp link call)", LINK_SITE, &LINK_SITE_CODE, link_site as *const () as usize),
+        ("239d3de (tab list build call)", TAB_BUILD_SITE, &TAB_BUILD_SITE_CODE, tab_build_site as *const () as usize),
+        ("5b03878 (rows' pool size call)", POOL_SIZE_SITE, &POOL_SIZE_SITE_CODE, pool_size_site as *const () as usize),
         ("c3f5fb (text lookup call)", TEXT_SITE_A, &TEXT_SITE_A_CODE, text_site as *const () as usize),
         ("375d28c (text lookup call)", TEXT_SITE_B, &TEXT_SITE_B_CODE, text_site as *const () as usize),
+        ("239d6f7 (PRÉVIA section call)", PREVIEW_SECTION_SITE, &PREVIEW_SECTION_SITE_CODE, preview_section_site as *const () as usize),
+        ("239dc4f (list count call)", COUNT_SITE, &COUNT_SITE_CODE, count_site as *const () as usize),
+        ("239dc63 (rows made in code call)", SYNTH_SITE, &SYNTH_SITE_CODE, synth_site as *const () as usize),
     ];
     for (what, rva, old, hook) in sites {
         // SAFETY: the caller's promise; a direct call whose bytes were compared.
@@ -989,10 +2036,11 @@ pub unsafe fn install(base: usize) {
             return;
         }
     }
-    let detours: [(&str, usize, &[u8], usize, &AtomicUsize); 3] = [
+    let detours: [(&str, usize, &[u8], usize, &AtomicUsize); 4] = [
         ("27f6c70 (icon number check)", ICON_NUMBER, &ICON_NUMBER_PROLOGUE, icon_number_hook as *const () as usize, &ORIGINAL_ICON_NUMBER),
         ("2a52d80 (input icons' draw)", ICON_DRAW, &ICON_DRAW_PROLOGUE, icon_draw_hook as *const () as usize, &ORIGINAL_ICON_DRAW),
         ("2390070 (fill a cell)", FILL_CELL, &FILL_CELL_PROLOGUE, fill_cell_hook as *const () as usize, &ORIGINAL_FILL_CELL),
+        ("2350ff0 (settings screen update)", SCREEN_UPDATE, &SCREEN_UPDATE_PROLOGUE, screen_update_hook as *const () as usize, &ORIGINAL_SCREEN_UPDATE),
     ];
     for (what, rva, prologue, hook, original) in detours {
         // SAFETY: the caller's promise; whole instructions without branches
@@ -1002,15 +2050,17 @@ pub unsafe fn install(base: usize) {
             return;
         }
     }
-    // With `log` the hooks only log: K3 shows the texts it would give.
+    // With `log` the hooks only log: K3 shows the texts it would give, K4
+    // registers nothing.
     let on = mode == Mode::On;
     ACTIVE.store(true, Ordering::Release);
     tracing::info!(
         mode = ?mode,
         cells = on && *CELLS && mnk,
+        button = on && *TAB_ON,
         keyboard_and_mouse = mnk,
         keymap = crate::keymap::requested(),
-        "keymap screen: hooks placed (K3 cells of the Controls tab; build 1.0.2.1)"
+        "keymap screen: hooks placed (K3 cells of the Controls tab, K4 button and keyboard page; build 1.0.2.1)"
     );
     if on && *CELLS && !mnk {
         tracing::info!("keymap screen: K3 off: LARP_CONTROLS=pad (the cells keep the pad)");
@@ -1041,4 +2091,11 @@ mod tests {
         }
     }
 
+    #[test]
+    fn links_are_the_titles_hashes() {
+        assert_eq!(BACK_LINK, joaat("back"));
+        assert_eq!(TYPE_BUTTON, joaat_exact("Button"));
+        assert_eq!(TYPE_GENERAL_INFO, joaat_exact("GeneralInfo"));
+        assert_ne!(PAGE_LINK, BACK_LINK);
+    }
 }

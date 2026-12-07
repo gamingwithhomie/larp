@@ -479,7 +479,15 @@
         "status.texture_drop_inactive": "not in effect: the title's band choice is not the layer's on this build",
         "status.upscaler_missing": "{0} not there: {1}.",
         "status.waits_frame_reset": "Waits for the title's frame reset.",
+        "keymap_page.button": "Keyboard and mouse",
+        "keymap_page.button_desc": "Customize keyboard and mouse mapping.",
+        "keymap_page.default": "Default",
+        "keymap_page.dir.down": " (down)",
+        "keymap_page.dir.left": " (left)",
+        "keymap_page.dir.right": " (right)",
+        "keymap_page.dir.up": " (up)",
         "keymap_page.help": "Enter or click: change the key · Left/Right: choose key 1 or 2 · Delete or right click: clear",
+        "keymap_page.key": "Key",
         "keymap_page.key.down": "Down",
         "keymap_page.key.left": "Left",
         "keymap_page.key.left_click": "Left click",
@@ -493,6 +501,8 @@
         "keymap_page.key.space": "Space",
         "keymap_page.key.up": "Up",
         "keymap_page.key.wheel_down": "Wheel down",
-        "keymap_page.key.wheel_up": "Wheel up"
+        "keymap_page.key.wheel_up": "Wheel up",
+        "keymap_page.native_off": "   (native keymap off: LARP_NATIVE_KEYMAP=1)",
+        "keymap_page.section_header": "KEYBOARD AND MOUSE"
     }
 }

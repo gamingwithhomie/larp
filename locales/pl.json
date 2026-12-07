@@ -478,7 +478,15 @@
         "status.texture_drop_inactive": "nieaktywne: w tej wersji gry wybór pasma tekstur nie jest przejmowany przez warstwę",
         "status.upscaler_missing": "{0} niedostępny: {1}.",
         "status.waits_frame_reset": "Oczekuje na reset klatki gry.",
+        "keymap_page.button": "Klawiatura i mysz",
+        "keymap_page.button_desc": "Dostosuj przypisanie klawiatury i myszy.",
+        "keymap_page.default": "Domyślny",
+        "keymap_page.dir.down": " (dół)",
+        "keymap_page.dir.left": " (lewo)",
+        "keymap_page.dir.right": " (prawo)",
+        "keymap_page.dir.up": " (góra)",
         "keymap_page.help": "Enter lub kliknięcie: zmień klawisz · Lewo/Prawo: wybierz klawisz 1 lub 2 · Delete lub prawy przycisk: wyczyść",
+        "keymap_page.key": "Klawisz",
         "keymap_page.key.down": "W dół",
         "keymap_page.key.left": "W lewo",
         "keymap_page.key.left_click": "Lewy przycisk",
@@ -492,6 +500,8 @@
         "keymap_page.key.space": "Spacja",
         "keymap_page.key.up": "W górę",
         "keymap_page.key.wheel_down": "Kółko w dół",
-        "keymap_page.key.wheel_up": "Kółko w górę"
+        "keymap_page.key.wheel_up": "Kółko w górę",
+        "keymap_page.native_off": "   (natywne przypisanie wyłączone: LARP_NATIVE_KEYMAP=1)",
+        "keymap_page.section_header": "KLAWIATURA I MYSZ"
     }
 }

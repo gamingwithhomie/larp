@@ -287,6 +287,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        Target::World(_) => None,
         Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
@@ -335,6 +336,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::World(what) => crate::world::from_menu(what, value),
         Target::Language => {
             const LANG_TAGS: [&str; 10] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru"];
@@ -351,6 +353,14 @@ fn ours(target: Target, value: Option<f64>) {
 fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
+    }
+    if let Target::World(what) = target {
+        if what == larp_game::settings::World::Spawn {
+            return larp_game::vehicles::by_model(text).map_or(text, |v| v.name).to_owned();
+        }
+        if let Some(shown) = larp_core::i18n::lookup(&format!("menu.world.{text}")) {
+            return shown.to_owned();
+        }
     }
     let key = match text {
         "off" => Some("menu.choice.off"),
@@ -388,6 +398,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
+        Target::World(_) => crate::world::status(),
         Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
@@ -585,7 +596,10 @@ pub fn load(path: PathBuf) {
     }
     for o in &mut opts {
         o.running = o.wanted;
-        if o.def.target != Target::Language || o.written().is_some() {
+        if !o.def.target.kept() {
+            o.wanted = None;
+            o.running = None;
+        } else if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
         }
     }
@@ -809,6 +823,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::World(_)
             | Target::Language => None,
         }
     }
@@ -855,6 +870,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::World(_)
             | Target::Language => {}
         }
     }

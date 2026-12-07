@@ -309,6 +309,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                     .map(|c| c.value)
             }
         }
+        Target::DolbyAtmos => match text.trim() {
+            "0" => Some(0.0),
+            "1" => Some(1.0),
+            "2" | "7.1.4" | "force" => Some(2.0),
+            t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+        },
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
@@ -351,6 +357,7 @@ fn ours(target: Target, value: Option<f64>) {
             };
             larp_core::i18n::set_language(tag);
         }
+        Target::DolbyAtmos => crate::atmos::set_mode(value),
         Target::Field { .. } | Target::OutputSize { .. } => {}
     }
 }
@@ -395,6 +402,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
+        Target::DolbyAtmos => crate::atmos::status(),
         Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
@@ -895,7 +903,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
-            | Target::Language => None,
+            | Target::Language
+            | Target::DolbyAtmos => None,
         }
     }
 }
@@ -941,7 +950,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
-            | Target::Language => {}
+            | Target::Language
+            | Target::DolbyAtmos => {}
         }
     }
 }

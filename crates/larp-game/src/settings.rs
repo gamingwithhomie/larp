@@ -60,6 +60,8 @@ pub enum Target {
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
+    /// Dolby Atmos / Windows Spatial Sound 7.1.4 bed unlock (`larp_hle::atmos`): 0 off, 1 auto, 2 on.
+    DolbyAtmos,
     /// A size, two u32 fields of the title's settings block: the width at
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
@@ -86,6 +88,7 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::DolbyAtmos => Some("auto (7.1.4)"),
         }
     }
 
@@ -106,7 +109,8 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
-            | Target::Language => false,
+            | Target::Language
+            | Target::DolbyAtmos => false,
         }
     }
 }
@@ -459,6 +463,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_FIRST_PERSON"),
+    },
+    Setting {
+        key: "dolby_atmos",
+        page: Page::Picture,
+        label: "Dolby Atmos 7.1.4",
+        about: "Unlock the title's native 12-channel 7.1.4 spatial audio bed when Dolby Atmos, DTS:X or Windows Sonic is active in Windows.",
+        target: Target::DolbyAtmos,
+        choices: &[c("off", 0.0), c("auto", 1.0), c("on", 2.0)],
+        when: When::Start("the spatial audio stream is configured when the audio device initializes"),
+        env: Some("LARP_DOLBY_ATMOS"),
     },
     Setting {
         key: "scaling_mode",

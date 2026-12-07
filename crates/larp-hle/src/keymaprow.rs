@@ -820,12 +820,41 @@ pub(crate) unsafe fn adopt_row(row: usize) {
 }
 
 /// The menu pointer's look: the focused item's rect and the top widget's
-/// (any stage; reads nothing).
+/// (any stage; reads nothing), for the wide page's check
+/// (`crate::keymapscreen`).
 pub(crate) fn note_focus_rect(item: [f32; 4], canvas: [f32; 4]) {
     if !(item[2].is_finite() && canvas[2].is_finite() && item[2] > 0.0 && canvas[2] > 0.0) {
         return;
     }
-    *FOCUS_WIDTH.lock().unwrap_or_else(|e| e.into_inner()) = Some((item[2] / canvas[2], Instant::now()));
+    let noted = FocusWidth {
+        share: item[2] / canvas[2],
+        at: Instant::now(),
+        controls: crate::keymapscreen::controls_tab_shown(),
+    };
+    *FOCUS_WIDTH.lock().unwrap_or_else(|e| e.into_inner()) = Some(noted);
+}
+
+// ---------------------------------------------------------------------------
+// The focused row's width (the menu pointer's looks), for the wide page.
+// ---------------------------------------------------------------------------
+
+/// A focused item's width as a share of the screen's top widget, noted by the
+/// menu pointer's look on the focused screen: when, and whether the settings
+/// screen showed the Controls tab (or the page) then.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FocusWidth {
+    pub(crate) share: f32,
+    pub(crate) at: Instant,
+    pub(crate) controls: bool,
+}
+
+/// The last focused item's width (the wide page compares the Controls tab's
+/// row with its own).
+static FOCUS_WIDTH: Mutex<Option<FocusWidth>> = Mutex::new(None);
+
+/// The last noted width.
+pub(crate) fn focus_width() -> Option<FocusWidth> {
+    *FOCUS_WIDTH.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// A row of the page: the title's `GeneralInfo` class (our prefab is laid

@@ -1100,18 +1100,78 @@ static OWN_TAB: LazyLock<bool> =
 /// right and a narrow list), registered last, selected by the button and
 /// left by `back`. Needs the page's rows (`LARP_KEYMAP_ROWS`, the button).
 /// Falls back to the page inside the Controls tab for the session when our
-/// tab or the Controls tab is not in the provider's vector ([`WIDE_OFF`]).
+/// tab or the Controls tab is not in the provider's vector, or when the
+/// menu pointer measures the focused row no wider on our tab than in the
+/// Controls tab ([`wide_verdict`], [`WIDE_OFF`]).
 static WIDE: LazyLock<bool> =
     LazyLock::new(|| wide_wanted(*MODE == Mode::On, *TAB_ON, *OWN_TAB, larp_core::switch::on("LARP_KEYMAP_WIDE")));
 /// The wide page gave up for this session (our tab or the Controls tab not
-/// found when it opened).
+/// found when it opened, or its row not wider).
 static WIDE_OFF: AtomicBool = AtomicBool::new(false);
-/// The wide page is the one shown: the Controls tab's index to go back to.
+/// The wide page is the one shown: the Controls tab's index to go back to,
+/// the focused row's width before (the Controls tab's), when it opened, and
+/// whether its row was checked.
 static WIDE_NOW: Mutex<Option<WidePage>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug)]
 struct WidePage {
     back_to: u32,
+    width_before: Option<f32>,
+    since: Instant,
+    decided: bool,
+}
+
+/// The Controls tab's row width counts for the check only this fresh when
+/// the wide page opens.
+const WIDE_BEFORE_MAX_AGE: Duration = Duration::from_secs(2);
+/// A width noted this long after the switch is the rebuilt list's.
+const WIDE_AFTER_SETTLE: Duration = Duration::from_millis(300);
+/// The check is made this long after the switch, or given up after the next.
+const WIDE_DECIDE_AFTER: Duration = Duration::from_millis(1_500);
+const WIDE_GIVE_UP_AFTER: Duration = Duration::from_secs(3);
+
+/// The width before the switch: (share, its age at the switch, noted while
+/// the Controls tab was shown). Another screen's row, or an old one, does not
+/// count.
+fn wide_before(noted: Option<(f32, Duration, bool)>) -> Option<f32> {
+    noted.filter(|&(_, age, controls)| controls && age <= WIDE_BEFORE_MAX_AGE).map(|(w, _, _)| w)
+}
+
+/// The width after the switch: (share, how long after the switch it was
+/// noted, `None` if before it, noted while the page was shown).
+fn wide_after(noted: Option<(f32, Option<Duration>, bool)>) -> Option<f32> {
+    noted
+        .filter(|&(_, after, page)| page && after.is_some_and(|d| d >= WIDE_AFTER_SETTLE))
+        .map(|(w, _, _)| w)
+}
+
+/// The focused row is wider on our tab than in the Controls tab (by more
+/// than a tenth): the wide page is kept.
+fn wider(before: f32, after: f32) -> bool {
+    after > before * 1.1
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WideVerdict {
+    Wait,
+    Wider,
+    NotWider,
+    Unmeasured,
+}
+
+/// The wide page's check, `elapsed` after the switch.
+fn wide_verdict(before: Option<f32>, after: Option<f32>, elapsed: Duration) -> WideVerdict {
+    match (before, after) {
+        (Some(b), Some(a)) if elapsed > WIDE_DECIDE_AFTER => {
+            if wider(b, a) {
+                WideVerdict::Wider
+            } else {
+                WideVerdict::NotWider
+            }
+        }
+        _ if elapsed > WIDE_GIVE_UP_AFTER => WideVerdict::Unmeasured,
+        _ => WideVerdict::Wait,
+    }
 }
 
 /// The wide page is wanted: `LARP_KEYMAP_SCREEN=1`, the page's rows on (the
@@ -3124,8 +3184,13 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
             if open && wide_on() {
                 match (tab_index(provider, CONTROLS_TAB), tab_index(provider, TAB_ID)) {
                     (Some(back_to), Some(ours)) if set_current_tab(provider, ours) => {
-                        *WIDE_NOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(WidePage { back_to });
-                        tracing::info!(back_to, ours, "keymap screen: wide page: our DEFAULT-layout tab made current (provider +0x1b6c), then the title's rebuild");
+                        let since = Instant::now();
+                        let noted = crate::keymaprow::focus_width()
+                            .map(|f| (f.share, since.saturating_duration_since(f.at), f.controls));
+                        let width_before = wide_before(noted);
+                        *WIDE_NOW.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(WidePage { back_to, width_before, since, decided: false });
+                        tracing::info!(back_to, ours, width_before = ?width_before, "keymap screen: wide page: our DEFAULT-layout tab made current (provider +0x1b6c), then the title's rebuild");
                     }
                     (controls, ours) => {
                         WIDE_OFF.store(true, Ordering::Release);
@@ -3190,6 +3255,40 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
                 std::mem::transmute::<usize, BuildTabFn>(base + BUILD_TAB)(provider);
             }
             return r;
+        }
+        // The wide page: its focused row must be wider than the Controls tab's
+        // (the menu pointer's looks measure both), else the page goes back
+        // into the Controls tab for the session.
+        let verdict = {
+            let mut now = WIDE_NOW.lock().unwrap_or_else(|e| e.into_inner());
+            match now.as_mut() {
+                Some(w) if !w.decided => {
+                    let noted = crate::keymaprow::focus_width()
+                        .map(|f| (f.share, f.at.checked_duration_since(w.since), f.controls));
+                    let after = wide_after(noted);
+                    let v = wide_verdict(w.width_before, after, w.since.elapsed());
+                    w.decided = v != WideVerdict::Wait;
+                    Some((v, w.width_before, after))
+                }
+                _ => None,
+            }
+        };
+        match verdict {
+            Some((WideVerdict::Wider, before, after)) => tracing::info!(width_before = ?before, width_after = ?after, "keymap screen: wide page ok: the focused row is wider on our DEFAULT-layout tab (share of the screen)"),
+            Some((WideVerdict::NotWider, before, after)) => {
+                WIDE_OFF.store(true, Ordering::Release);
+                if let Some(w) = WIDE_NOW.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    && !set_current_tab(provider, w.back_to)
+                {
+                    tracing::warn!(back_to = w.back_to, "keymap screen: wide page: the Controls tab could not be made current again (provider +0x1b6c); the title's rebuild decides");
+                }
+                // SAFETY: the title's rebuild of the current tab (Controls again;
+                // the page stays open: its list is built with our id there).
+                std::mem::transmute::<usize, BuildTabFn>(base + BUILD_TAB)(provider);
+                tracing::warn!(width_before = ?before, width_after = ?after, "keymap screen: wide page not wider (share of the screen): back to the page inside the Controls tab for this session");
+            }
+            Some((WideVerdict::Unmeasured, before, after)) => tracing::info!(width_before = ?before, width_after = ?after, "keymap screen: wide page: the row widths could not both be measured (menu pointer looks, the Controls tab's at most 2 s old): kept, not verified"),
+            _ => {}
         }
         if RESTORE_PENDING.swap(false, Ordering::AcqRel) && !RESTORED_WHILE_INERT.load(Ordering::Acquire) && *RESTORE {
             restore_all("the warning's INPUT_FEED_MESSAGE_ACCEPT key (yes) pressed while it was on top");
@@ -3598,6 +3697,12 @@ unsafe fn sync_restore_hotkey(base: usize, screen: usize) {
 }
 
 /// The menu pointer's look on the focused screen (any thread; a store).
+/// The settings screen shows the Controls tab, or the page on our tab (the
+/// menu pointer's look notes it with the focused row's width).
+pub(crate) fn controls_tab_shown() -> bool {
+    controls_shown()
+}
+
 pub(crate) fn note_ui_widget(widget: usize) {
     if TAB_SHOWN.load(Ordering::Acquire) {
         UI_WIDGET.store(widget, Ordering::Release);
@@ -5042,6 +5147,39 @@ mod tests {
         assert_eq!(hotkey_wanted(true, true), 1);
         assert_eq!(hotkey_wanted(true, false), 0);
         assert_eq!(hotkey_wanted(false, true), 0);
+    }
+
+    #[test]
+    fn wide_page_falls_back_unless_wider() {
+        assert!(wider(0.30, 0.45));
+        assert!(!wider(0.30, 0.32));
+        assert!(!wider(0.45, 0.30));
+    }
+
+    #[test]
+    fn the_wide_check_takes_fresh_widths_of_both_tabs() {
+        let ms = Duration::from_millis;
+        // Before: the Controls tab's row, at most 2 s old; another screen's
+        // row or an older one does not count.
+        assert_eq!(wide_before(Some((0.30, ms(200), true))), Some(0.30));
+        assert_eq!(wide_before(Some((0.30, ms(200), false))), None);
+        assert_eq!(wide_before(Some((0.30, ms(2_001), true))), None);
+        assert_eq!(wide_before(None), None);
+        // After: noted on the page, 300 ms or more after the switch.
+        assert_eq!(wide_after(Some((0.45, Some(ms(400)), true))), Some(0.45));
+        assert_eq!(wide_after(Some((0.45, Some(ms(100)), true))), None);
+        assert_eq!(wide_after(Some((0.45, None, true))), None);
+        assert_eq!(wide_after(Some((0.45, Some(ms(400)), false))), None);
+        // The verdict: wait, then wider or not, or kept unmeasured.
+        assert_eq!(wide_verdict(Some(0.30), Some(0.45), ms(1_000)), WideVerdict::Wait);
+        assert_eq!(wide_verdict(Some(0.30), Some(0.45), ms(1_600)), WideVerdict::Wider);
+        assert_eq!(wide_verdict(Some(0.30), Some(0.32), ms(1_600)), WideVerdict::NotWider);
+        assert_eq!(wide_verdict(None, Some(0.45), ms(2_000)), WideVerdict::Wait);
+        assert_eq!(wide_verdict(None, Some(0.45), ms(3_100)), WideVerdict::Unmeasured);
+        assert_eq!(wide_verdict(Some(0.30), None, ms(3_100)), WideVerdict::Unmeasured);
+        // A stale "before" (another screen's row) never decides the fallback.
+        let stale = wide_before(Some((0.60, ms(5_000), true)));
+        assert_eq!(wide_verdict(stale, Some(0.45), ms(3_100)), WideVerdict::Unmeasured);
     }
 
     #[test]

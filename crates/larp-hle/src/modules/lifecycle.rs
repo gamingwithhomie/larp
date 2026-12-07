@@ -164,7 +164,7 @@ pub extern "system" fn CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
-    hook(hwnd);
+    hook(hwnd, parent.is_null() && style & wm::WS_CHILD == 0);
     hwnd
 }
 
@@ -190,7 +190,7 @@ pub extern "system" fn CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
-    hook(hwnd);
+    hook(hwnd, parent.is_null() && style & wm::WS_CHILD == 0);
     hwnd
 }
 
@@ -233,9 +233,12 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
 }
 
 /// Puts our procedure in front of the title's.
-fn hook(hwnd: HWND) {
+fn hook(hwnd: HWND, top_level: bool) {
     if hwnd.is_null() {
         return;
+    }
+    if top_level {
+        super::gameinput::mouse::use_window_keyboard_layout(hwnd);
     }
     // SAFETY: a window this thread just created. The title's procedure is
     // stored before ours can run.
@@ -298,6 +301,11 @@ extern "system" fn window_proc(
         super::theme::apply_for_setting(hwnd, lparam);
     }
     if message == wm::WM_SETFOCUS {
+        // Retry if there was no layout for the title window when it was created.
+        // SAFETY: the window procedure received `hwnd` from the system.
+        if unsafe { wm::GetAncestor(hwnd, wm::GA_ROOT) } == hwnd {
+            super::gameinput::mouse::use_window_keyboard_layout(hwnd);
+        }
         detach_ime(hwnd);
     }
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {

@@ -760,7 +760,25 @@ struct LiveStore {
     keyboard_driving: bool,
     enabled: bool,
     profile: Profile,
-    layout: KeyboardLayout,
+    window_layout: Option<KeyboardLayout>,
+}
+
+impl LiveStore {
+    fn preset_layout(&self) -> KeyboardLayout {
+        self.window_layout.unwrap_or(KeyboardLayout::Standard)
+    }
+
+    #[cfg(windows)]
+    fn set_window_layout(&mut self, layout: KeyboardLayout) -> bool {
+        let previous = self.preset_layout();
+        self.window_layout = Some(layout);
+        if layout == previous || self.profile == Profile::Custom {
+            return false;
+        }
+        apply_profile_to(&mut self.raw_text, &mut self.entries, self.profile, layout);
+        self.bindings = Arc::new(build_bindings(&self.entries));
+        true
+    }
 }
 
 fn default_controls_save_path() -> PathBuf {
@@ -1076,8 +1094,8 @@ fn store() -> &'static Mutex<LiveStore> {
         {
             enabled = !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"));
         }
-        let layout = KeyboardLayout::active();
-        let profile = load_profile(&mut raw_text, &mut custom, layout);
+        // The title window will supply the layout for the built-in presets.
+        let profile = load_profile(&mut raw_text, &mut custom, KeyboardLayout::Standard);
         let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
         let keyboard_driving = if let Some(v) = custom.get("keyboard_driving") {
             on_off(v)
@@ -1174,7 +1192,7 @@ fn store() -> &'static Mutex<LiveStore> {
             keyboard_driving,
             enabled,
             profile,
-            layout,
+            window_layout: None,
         };
         sync_atomics(&live);
         Mutex::new(live)
@@ -1443,7 +1461,8 @@ impl ControlsImport {
 pub(crate) fn import_controls(c: &ControlsImport) -> Result<PathBuf, String> {
     mutate_and_save(|s| {
         if let Some(p) = c.profile {
-            apply_profile_to(&mut s.raw_text, &mut s.entries, p, s.layout);
+            let layout = s.preset_layout();
+            apply_profile_to(&mut s.raw_text, &mut s.entries, p, layout);
             s.profile = p;
         }
         if let Some(on) = c.enabled
@@ -1566,29 +1585,27 @@ impl KeyboardLayout {
         }
     }
 
-    fn active() -> Self {
-        #[cfg(windows)]
-        {
-            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-                GetKeyboardLayout, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW,
-            };
+    #[cfg(windows)]
+    fn for_window(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<(Self, u32)> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetKeyboardLayout, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
-            // SAFETY: the layout handle comes from Windows and both calls take
-            // values only. These scan codes are the physical WASD positions.
-            unsafe {
-                let layout = GetKeyboardLayout(0);
-                if layout.is_null() {
-                    return Self::Standard;
-                }
-                Self::from_movement_keys(
-                    [0x11, 0x1e, 0x1f, 0x20]
-                        .map(|scan| MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK_EX, layout)),
-                )
+        // SAFETY: these queries take handles by value. The optional process ID is unused.
+        unsafe {
+            let thread = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+            if thread == 0 {
+                return None;
             }
-        }
-        #[cfg(not(windows))]
-        {
-            Self::Standard
+            let layout = GetKeyboardLayout(thread);
+            if layout.is_null() {
+                return None;
+            }
+            // These scan codes are the physical WASD positions.
+            let keys = [0x11, 0x1e, 0x1f, 0x20]
+                .map(|scan| MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK_EX, layout));
+            Some((Self::from_movement_keys(keys), thread))
         }
     }
 
@@ -1888,7 +1905,8 @@ pub(crate) fn profile() -> Profile {
 /// Switches to profile `p` and saves `controls.ini`.
 pub(crate) fn set_profile(p: Profile) -> Result<PathBuf, String> {
     mutate_and_save(|s| {
-        apply_profile_to(&mut s.raw_text, &mut s.entries, p, s.layout);
+        let layout = s.preset_layout();
+        apply_profile_to(&mut s.raw_text, &mut s.entries, p, layout);
         s.profile = p;
     })
 }
@@ -1923,18 +1941,38 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
         s.wheel_invert = false;
         s.vehicle_auto_center = AutoCenterMode::On;
         s.enabled = controls_mode() != ControlsMode::Pad;
-        apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Classic, s.layout);
+        let layout = s.preset_layout();
+        apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Classic, layout);
         s.profile = Profile::Classic;
     })
 }
 
-/// The keys mouse & keyboard binds to each gamepad control (`controls.ini`,
-/// or the defaults), first choice first: what the key-cap prompts show
-/// (`larp_game::prompts::use_bound_keys`). The right stick's directions are
-/// the mouse and are left out, so their prompts keep the stick's picture.
-pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
-    let cfg = load_config();
-    bound_keys_of(&cfg)
+/// Resolves the built-in presets from the thread that owns the title's window.
+#[cfg(windows)]
+pub(crate) fn use_window_keyboard_layout(hwnd: windows_sys::Win32::Foundation::HWND) {
+    let mut store = store().lock().unwrap_or_else(|e| e.into_inner());
+    if store.window_layout.is_some() {
+        return;
+    }
+    let Some((layout, window_thread)) = KeyboardLayout::for_window(hwnd) else {
+        return;
+    };
+    if store.set_window_layout(layout) {
+        CONFIG_REV.fetch_add(1, Ordering::Release);
+    }
+    tracing::info!(?layout, window_thread, "mouse & keyboard: title window layout");
+}
+
+/// The keys mouse & keyboard binds to each gamepad control, first choice first.
+/// A built-in preset needs the title's keyboard layout before drawing key caps.
+/// The right stick uses the mouse and its prompts keep the stick's picture.
+pub fn bound_keys() -> Option<Vec<(larp_core::pad::PadControl, Vec<u8>)>> {
+    let store = store().lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(windows)]
+    if store.window_layout.is_none() && store.profile != Profile::Custom {
+        return None;
+    }
+    Some(bound_keys_of(&store.bindings))
 }
 
 fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
@@ -3283,6 +3321,54 @@ mod tests {
         assert_eq!(load_profile(&mut text, &mut entries, KeyboardLayout::Azerty), Profile::Custom);
         assert_eq!(text, before);
         assert_eq!(entries, parse_ini_text(before));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn title_window_layout_rebuilds_presets_and_keeps_custom_bindings() {
+        for profile in [Profile::Classic, Profile::Modern, Profile::Custom] {
+            let mut raw_text = "profile = custom\nmove_up = K\n".to_owned();
+            let mut entries = parse_ini_text(&raw_text);
+            if profile != Profile::Custom {
+                apply_profile_to(&mut raw_text, &mut entries, profile, KeyboardLayout::Standard);
+            }
+            assert_eq!(load_profile(&mut raw_text, &mut entries, KeyboardLayout::Standard), profile);
+            let mut store = LiveStore {
+                path: PathBuf::new(),
+                raw_text,
+                bindings: Arc::new(build_bindings(&entries)),
+                entries,
+                sens: 1.0,
+                invert_y: false,
+                wheel_invert: false,
+                vehicle_auto_center: AutoCenterMode::On,
+                keyboard_driving: true,
+                enabled: true,
+                profile,
+                window_layout: None,
+            };
+            let previous = Arc::clone(&store.bindings);
+            let updated = store.set_window_layout(KeyboardLayout::Azerty);
+            assert_eq!(store.preset_layout(), KeyboardLayout::Azerty);
+            assert_eq!(store.profile, profile);
+            if profile == Profile::Custom {
+                assert!(!updated);
+                assert!(Arc::ptr_eq(&previous, &store.bindings));
+                assert_eq!(store.raw_text, "profile = custom\nmove_up = K\n");
+                assert_eq!(store.bindings.move_up, b'K');
+            } else {
+                assert!(updated);
+                assert_eq!(previous.move_up, b'W');
+                assert_eq!(store.bindings.move_up, b'Z');
+                assert_eq!(store.bindings.left_trigger_vk, b'W');
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn invalid_window_has_no_keyboard_layout() {
+        assert_eq!(KeyboardLayout::for_window(std::ptr::null_mut()), None);
     }
 
     #[test]

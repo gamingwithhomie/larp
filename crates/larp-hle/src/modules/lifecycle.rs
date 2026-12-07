@@ -709,17 +709,36 @@ mod tests {
     #[test]
     fn wm_close_prefers_recorded_presentation_window() {
         let owner = Window::new(std::ptr::null_mut(), wm::WS_OVERLAPPED);
-        let presentation = Window::new(owner.0, wm::WS_POPUP);
-        let helper = Window::new(owner.0, wm::WS_POPUP);
+        let presentation = Window::new(owner.0, wm::WS_POPUP); // owned top-level, not a child
+        let helper = Window::new(owner.0, wm::WS_POPUP); // owned top-level helper
+        let secondary = Window::new(std::ptr::null_mut(), wm::WS_OVERLAPPED); // unowned top-level helper
         let child = Window::new(owner.0, wm::WS_CHILD);
 
+        // SAFETY: all windows are live; `GetParent` and `GetAncestor` only read User32 ancestry.
+        assert!(unsafe { wm::GetParent(presentation.0) } == owner.0);
+        assert!(unsafe { wm::GetAncestor(presentation.0, wm::GA_ROOT) == presentation.0 });
+        assert!(unsafe { wm::GetAncestor(helper.0, wm::GA_ROOT) == helper.0 });
+        assert!(unsafe { wm::GetAncestor(secondary.0, wm::GA_ROOT) == secondary.0 });
+        assert!(unsafe { wm::GetAncestor(child.0, wm::GA_ROOT) == owner.0 });
+        assert!(!unsafe { wm::GetAncestor(child.0, wm::GA_ROOT) == child.0 });
+
+        assert!(is_top_level_window(presentation.0));
+        assert!(is_top_level_window(helper.0));
+        assert!(is_top_level_window(secondary.0));
+        assert!(!is_top_level_window(child.0));
+
         let no_presentation = std::ptr::null_mut();
+        // Before first presentation, any top-level window can close the title; children cannot.
         assert!(wm_close_target_for(owner.0, no_presentation));
+        assert!(wm_close_target_for(presentation.0, no_presentation));
         assert!(wm_close_target_for(helper.0, no_presentation));
+        assert!(wm_close_target_for(secondary.0, no_presentation));
         assert!(!wm_close_target_for(child.0, no_presentation));
 
+        // Once the presentation HWND is recorded, it is the only window that ends the title.
         assert!(wm_close_target_for(presentation.0, presentation.0));
         assert!(!wm_close_target_for(helper.0, presentation.0));
+        assert!(!wm_close_target_for(secondary.0, presentation.0));
         assert!(!wm_close_target_for(owner.0, presentation.0));
         assert!(!wm_close_target_for(child.0, presentation.0));
     }

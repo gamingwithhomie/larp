@@ -68,6 +68,12 @@ static TABLE: LazyLock<HashMap<u32, Context>> = LazyLock::new(|| {
     out
 });
 
+/// The context has `action` as its own.
+#[cfg(any(test, feature = "diagnostics"))]
+pub(crate) fn owns(context_hash: u32, action: u32) -> bool {
+    context(context_hash).is_some_and(|c| c.actions.contains(&action))
+}
+
 pub fn context(hash: u32) -> Option<&'static Context> {
     TABLE.get(&hash)
 }

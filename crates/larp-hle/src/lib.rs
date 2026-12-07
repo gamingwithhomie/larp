@@ -42,6 +42,8 @@ pub mod inputnames;
 mod registry;
 pub mod rainrange;
 pub mod keymap;
+#[cfg(any(test, feature = "diagnostics"))]
+pub mod keyautotest;
 pub mod namehash;
 pub mod runtime;
 pub mod input_state;

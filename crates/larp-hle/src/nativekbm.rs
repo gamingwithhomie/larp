@@ -507,6 +507,11 @@ unsafe extern "C" fn tick_hook() {
     if crate::actionprobe::active() {
         crate::actionprobe::tick();
     }
+    // The key self-test (`diagnostics` builds only).
+    #[cfg(feature = "diagnostics")]
+    if crate::keyautotest::requested() {
+        crate::keyautotest::tick();
+    }
     let original = ORIGINAL_TICK.load(Ordering::Acquire);
     if crate::menumappings::recompile_pending() {
         // `keymap::apply`: compiled before the title's update, the mapper's

@@ -1569,6 +1569,17 @@ const JOB_RETURN: usize = 0x247_9F21;
 const JOB_CALL_AT: usize = 0x247_9F1C;
 const CREATE_AT: usize = 0x247_9760;
 
+/// The title image's base once a creation on its pipeline job has been seen
+/// ([`on_title_pso_job`]); 0 until then. Once set, the per-call module lookups
+/// become a plain compare of the captured return addresses.
+static TITLE_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether one of the return addresses `frames` is the title job's
+/// ([`JOB_RETURN`]) in an image at `base`.
+fn job_return_in(frames: &[usize], base: usize) -> bool {
+    frames.iter().any(|&f| f == base.wrapping_add(JOB_RETURN))
+}
+
 #[inline(never)]
 fn on_title_pso_job() -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
@@ -1580,6 +1591,13 @@ fn on_title_pso_job() -> bool {
     let mut frames = [std::ptr::null_mut(); 24];
     // SAFETY: room for the frames asked for.
     let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+    // Once the title's base is known, compare the captured return addresses
+    // with the job's directly, with no per-frame module lookup.
+    let known = TITLE_BASE.load(Ordering::Relaxed);
+    if known != 0 {
+        let addresses: [usize; 24] = std::array::from_fn(|i| frames[i] as usize);
+        return job_return_in(&addresses[..n as usize], known) && CHECKED.get().copied().unwrap_or(false);
+    }
     // SAFETY: our own executable's handle.
     let ours = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;
     for &f in &frames[..n as usize] {
@@ -1603,6 +1621,7 @@ fn on_title_pso_job() -> bool {
             let target = (base + JOB_RETURN).wrapping_add_signed(rel as isize);
             let ok = op == 0xE8 && target == base + CREATE_AT;
             if ok {
+                TITLE_BASE.store(base, Ordering::Relaxed);
                 tracing::info!("pipelines (LARP_PSO_TITLE_JOBS): in-play creations on the title's pipeline jobs are made before they return");
             } else {
                 tracing::warn!(op, target = target.wrapping_sub(base), "pipelines (LARP_PSO_TITLE_JOBS): the title's pipeline job is not where this build expects it; off");

@@ -2085,7 +2085,9 @@ unsafe fn requested_adapter_device(requested: &str) -> Option<ID3D12Device> {
                 continue;
             };
             let name = String::from_utf16_lossy(&desc.Description);
-            let name = name.trim_end_matches(' ');
+            // `Description` is padded with NULs (written as an escape: a raw
+            // NUL in the source makes tools take the file for binary).
+            let name = name.trim_end_matches('\0');
             if software_adapter(&desc) || !adapter_matches(requested, index, name) {
                 continue;
             }

@@ -93,6 +93,25 @@ fn adapter_desc(device: &ID3D12Device) -> windows::core::Result<DXGI_ADAPTER_DES
     }
 }
 
+/// Whether `device` has D3D12 enhanced barriers through `ID3D12Device10`,
+/// which the runtime's device must have (`larp-gpu` host): the adapter
+/// choice here is the runtime's, so the checks run on the game's card.
+fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+    // SAFETY: writes `options` of the given size.
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS12,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )?;
+    }
+    if !options.EnhancedBarriersSupported.as_bool() {
+        return Err(windows::core::Error::new(DXGI_ERROR_UNSUPPORTED, "no D3D12 enhanced barriers"));
+    }
+    device.cast::<ID3D12Device10>().map(drop)
+}
+
 fn shader_model(device: &ID3D12Device) -> windows::core::Result<D3D_SHADER_MODEL> {
     highest_shader_model(device, D3D_SHADER_MODEL_6_6)
 }
@@ -129,8 +148,9 @@ fn highest_shader_model(
 /// An explicit DXGI index or name in `LARP_D3D12_ADAPTER` takes priority
 /// (`default`: DXGI's default); one that names no adapter is said and
 /// passed over, as the runtime does (`larp-gpu` `host`).
-/// Otherwise prefer a high-performance SM 6.6 adapter, then try DXGI's
-/// default if there is no suitable enumerated adapter.
+/// Otherwise the runtime's choice (#852): the first high-performance adapter
+/// with enhanced barriers, else DXGI's default. `Host::new` then refuses a
+/// device below SM 6.6.
 pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
     let requested = std::env::var("LARP_D3D12_ADAPTER").unwrap_or_default();
     let requested = requested.trim();
@@ -158,7 +178,7 @@ pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
                     if !software(&desc)
                         && adapter_matches(requested, index, name.trim_end_matches('\0'))
                     {
-                        match create(Some(&adapter)) {
+                        match create(Some(&adapter)).and_then(|device| enhanced_barriers(&device).map(|()| device)) {
                             Ok(device) => return Ok(device),
                             Err(e) => eprintln!("LARP_D3D12_ADAPTER={requested}: its adapter made no device ({e})"),
                         }
@@ -181,7 +201,7 @@ pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
                 };
                 if adapter.GetDesc1().is_ok_and(|desc| !software(&desc))
                     && let Ok(device) = create(Some(&adapter))
-                    && shader_model(&device).is_ok_and(|sm| sm.0 >= D3D_SHADER_MODEL_6_6.0)
+                    && enhanced_barriers(&device).is_ok()
                 {
                     return Ok(device);
                 }

@@ -226,9 +226,13 @@ pub(crate) fn host_queries() -> bool {
     let Some(host) = crate::host::host_if_initialized() else {
         return true;
     };
-    *QUERIES.get_or_init(|| {
-        crate::host::raytracing_tier(&host.device).is_none_or(|tier| tier >= D3D12_RAYTRACING_TIER_1_1.0)
-    })
+    *QUERIES.get_or_init(|| queries_at(crate::host::raytracing_tier(&host.device)))
+}
+
+/// Whether a device of ray-tracing tier `tier` runs ray queries (tier 1.1); a tier that can't
+/// be read counts as one that does.
+pub(crate) fn queries_at(tier: Option<i32>) -> bool {
+    tier.is_none_or(|tier| tier >= D3D12_RAYTRACING_TIER_1_1.0)
 }
 
 /// [`Ready`] if it is made, without making it.

@@ -45,6 +45,18 @@ pub struct SectionInfo {
     pub characteristics: u32,
 }
 
+impl SectionInfo {
+    /// The section's size in the mapped image: `VirtualSize`, or `SizeOfRawData`
+    /// when the linker left `VirtualSize` zero (the rule
+    /// [`ImageInfo::rva_to_file_offset`] also applies to its file-backed extent).
+    pub fn mapped_size(&self) -> u32 {
+        match self.virtual_size {
+            0 => self.file_size,
+            virtual_size => virtual_size,
+        }
+    }
+}
+
 /// One imported DLL and the functions taken from it.
 #[derive(Debug, Clone)]
 pub struct ImportModule {
@@ -143,18 +155,22 @@ impl ImageInfo {
             )));
         }
 
-        let sections = file
-            .section_table()
-            .iter()
-            .map(|s| SectionInfo {
+        let size_of_image = opt.size_of_image();
+        let mut sections = Vec::new();
+        for s in file.section_table().iter() {
+            let section = SectionInfo {
                 name: String::from_utf8_lossy(s.raw_name()).into_owned(),
                 rva: s.virtual_address.get(LE),
                 virtual_size: s.virtual_size.get(LE),
                 file_offset: s.pointer_to_raw_data.get(LE),
                 file_size: s.size_of_raw_data.get(LE),
                 characteristics: s.characteristics.get(LE).0,
-            })
-            .collect();
+            };
+            // Header values are untrusted: reject an impossible layout before a
+            // caller maps memory the image does not declare.
+            check_section(&section, size_of_image)?;
+            sections.push(section);
+        }
 
         let dir_present = |index: usize| {
             file.data_directory(index)
@@ -162,12 +178,12 @@ impl ImageInfo {
         };
 
         let imports = match file.import_table()? {
-            Some(table) => parse_imports(&table, opt.size_of_image())?,
+            Some(table) => parse_imports(&table, size_of_image)?,
             None => Vec::new(),
         };
-        let delay_imports = parse_delay_imports(&file, opt.size_of_image())?;
+        let delay_imports = parse_delay_imports(&file, size_of_image)?;
         let exports = parse_exports(&file)?;
-        let tls = parse_tls(&file, data, opt.image_base(), opt.size_of_image())?;
+        let tls = parse_tls(&file, data, opt.image_base(), size_of_image)?;
         let codeview = file.pdb_info()?.map(|cv| CodeViewInfo {
             pdb_path: String::from_utf8_lossy(cv.path()).into_owned(),
             guid: cv.guid(),
@@ -181,7 +197,7 @@ impl ImageInfo {
             subsystem: opt.subsystem().0,
             dll_characteristics: opt.dll_characteristics().0,
             image_base: opt.image_base(),
-            size_of_image: opt.size_of_image(),
+            size_of_image,
             entry_rva: opt.address_of_entry_point(),
             stack_reserve: opt.size_of_stack_reserve(),
             stack_commit: opt.size_of_stack_commit(),
@@ -238,6 +254,28 @@ impl ImageInfo {
 
 fn has_flag(value: u16, flag: u16) -> bool {
     value & flag != 0
+}
+
+/// Rejects a section whose mapped range leaves the image. `VirtualAddress` and
+/// the size are untrusted header values: their sum must not wrap, and the
+/// section must end inside `SizeOfImage`.
+fn check_section(section: &SectionInfo, size_of_image: u32) -> Result<(), PeError> {
+    let end = section
+        .rva
+        .checked_add(section.mapped_size())
+        .ok_or_else(|| {
+            PeError::Malformed(format!(
+                "section {:?} at {:#x} wraps past the address space",
+                section.name, section.rva
+            ))
+        })?;
+    if end > size_of_image {
+        return Err(PeError::Malformed(format!(
+            "section {:?} ends at {end:#x}, past the image size {size_of_image:#x}",
+            section.name
+        )));
+    }
+    Ok(())
 }
 
 fn utf8(bytes: &[u8]) -> String {
@@ -450,7 +488,7 @@ mod tests {
         // Section header at 0x188: one ".tls" section, RVA 0x1000, file 0x200.
         let sh = 0x188;
         data[sh..sh + 4].copy_from_slice(b".tls");
-        data[sh + 8..sh + 12].copy_from_slice(&0x2000u32.to_le_bytes()); // VirtualSize
+        data[sh + 8..sh + 12].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualSize
         data[sh + 12..sh + 16].copy_from_slice(&0x1000u32.to_le_bytes()); // VirtualAddress
         data[sh + 16..sh + 20].copy_from_slice(&0x200u32.to_le_bytes()); // SizeOfRawData
         data[sh + 20..sh + 24].copy_from_slice(&0x200u32.to_le_bytes()); // PointerToRawData
@@ -482,5 +520,65 @@ mod tests {
         let info = ImageInfo::parse(&data).expect("in-image callback RVA must parse");
         let tls = info.tls.expect("TLS directory present");
         assert_eq!(tls.callback_rvas, vec![0x1200]);
+    }
+
+    /// The fixture's one section spans exactly the image: RVA `0x1000`,
+    /// `VirtualSize` `0x1000`, `SizeOfImage` `0x2000`.
+    #[test]
+    fn section_ending_at_the_image_size_parses() {
+        let data = build_pe_with_tls_callback(IMAGE_BASE + 0x1200);
+        let info = ImageInfo::parse(&data).expect("a section inside the image must parse");
+        assert_eq!(info.sections[0].mapped_size(), 0x1000);
+    }
+
+    /// The fixture's single section header lives at file offset `0x188`.
+    fn with_section_size(mut data: Vec<u8>, virtual_size: u32) -> Vec<u8> {
+        data[0x188 + 8..0x188 + 12].copy_from_slice(&virtual_size.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn section_past_the_image_size_is_rejected() {
+        // [0x1000, 0x2001) leaves the image, which ends at 0x2000.
+        let data = with_section_size(build_pe_with_tls_callback(IMAGE_BASE + 0x1200), 0x1001);
+        let err =
+            ImageInfo::parse(&data).expect_err("a section past size_of_image must be rejected");
+        assert!(
+            matches!(err, PeError::Malformed(_)),
+            "expected Malformed, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn section_whose_end_wraps_is_rejected() {
+        let mut data = with_section_size(build_pe_with_tls_callback(IMAGE_BASE + 0x1200), 0x2000);
+        data[0x188 + 12..0x188 + 16].copy_from_slice(&0xFFFF_F000u32.to_le_bytes()); // VirtualAddress
+        let err =
+            ImageInfo::parse(&data).expect_err("a section end that wraps u32 must be rejected");
+        assert!(
+            matches!(err, PeError::Malformed(_)),
+            "expected Malformed, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn mapped_size_falls_back_to_the_raw_size() {
+        let section = SectionInfo {
+            name: ".text".into(),
+            rva: 0x1000,
+            virtual_size: 0,
+            file_offset: 0x200,
+            file_size: 0x200,
+            characteristics: 0,
+        };
+        assert_eq!(section.mapped_size(), 0x200);
+        assert_eq!(
+            SectionInfo {
+                virtual_size: 0x1000,
+                ..section
+            }
+            .mapped_size(),
+            0x1000
+        );
     }
 }

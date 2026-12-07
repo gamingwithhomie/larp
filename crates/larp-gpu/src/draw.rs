@@ -1721,15 +1721,17 @@ struct Span<T> {
     to: std::collections::BTreeMap<u64, u32>,
 }
 
+type FlatSpans<T> = std::sync::Arc<Vec<(std::sync::Arc<T>, u64, u64)>>;
+
 struct SpanSet<T> {
     spans: crate::host::FastMap<usize, Span<T>>,
-    flat: Vec<(std::sync::Arc<T>, u64, u64)>,
+    flat: Option<FlatSpans<T>>,
     dirty: bool,
 }
 
 impl<T> Default for SpanSet<T> {
     fn default() -> Self {
-        Self { spans: Default::default(), flat: Vec::new(), dirty: false }
+        Self { spans: Default::default(), flat: None, dirty: false }
     }
 }
 
@@ -1760,25 +1762,36 @@ impl<T> SpanSet<T> {
         }
         if span.from.is_empty() {
             self.spans.remove(&key);
-            // Drop any cached `Arc<T>` immediately so removed shadows are not
-            // retained until the next pass.
-            self.flat.clear();
+            // Drop any cached `Arc<T>` immediately when no active pass holds
+            // the snapshot (preserving capacity for reuse); otherwise detach
+            // cleanly so in-flight batches keep their snapshot untouched.
+            if let Some(flat) = self.flat.as_mut().and_then(std::sync::Arc::get_mut) {
+                flat.clear();
+            } else {
+                self.flat = None;
+            }
         }
         self.dirty = true;
         true
     }
 
-    fn sync_flat(&mut self) -> &[(std::sync::Arc<T>, u64, u64)] {
-        if self.dirty {
-            self.flat.clear();
-            self.flat.extend(
-                self.spans
-                    .values()
-                    .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?))),
-            );
+    fn snapshot(&mut self) -> FlatSpans<T> {
+        if self.dirty || self.flat.is_none() {
+            let iter = self
+                .spans
+                .values()
+                .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)));
+            if let Some(flat) = self.flat.as_mut().and_then(std::sync::Arc::get_mut) {
+                flat.clear();
+                flat.extend(iter);
+            } else {
+                let mut vec = Vec::with_capacity(self.spans.len());
+                vec.extend(iter);
+                self.flat = Some(std::sync::Arc::new(vec));
+            }
             self.dirty = false;
         }
-        &self.flat
+        std::sync::Arc::clone(self.flat.as_ref().expect("snapshot populated"))
     }
 
     #[cfg(test)]
@@ -4023,7 +4036,8 @@ impl State {
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
-        let flat = picks.spans.sync_flat();
+        let flat = picks.spans.snapshot();
+        drop(kept);
         let spans_len = flat.len();
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
@@ -4037,7 +4051,7 @@ impl State {
         let whole = whole_guard.get_or_insert_with(Default::default);
         let mut held_fallback = false;
         list.defer_refresh_batch(|batch| {
-            for (shadow, from, to) in flat {
+            for (shadow, from, to) in flat.iter() {
                 if shadow.unwatched() {
                     // By the copy's number: a copy made where one let go was
                     // (`shadow::let_go_idle`) has never been refreshed.
@@ -4065,30 +4079,26 @@ impl State {
         });
         drop(whole_guard);
         if held_fallback {
-            for (shadow, from, to) in flat {
+            for (shadow, from, to) in flat.iter() {
                 if shadow.only_held() && (cfg!(feature = "diagnostics") || shadow.fed() || shadow.has_uploaded()) {
                     shadow.owned_use(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
                 }
             }
         }
-        static LOGGED: AtomicU64 = AtomicU64::new(0);
-        // The first pass and every growth of the set by half.
-        let seen = LOGGED.load(Ordering::Relaxed);
-        let log_mb = (u64::from(views) > seen + seen / 2).then(|| {
-            LOGGED.store(u64::from(views), Ordering::Relaxed);
-            flat.iter().map(|s| s.2 - s.1).sum::<u64>() >> 20
-        });
-        drop(kept);
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans_len as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-        if let Some(mb) = log_mb {
+        static LOGGED: AtomicU64 = AtomicU64::new(0);
+        // The first pass and every growth of the set by half.
+        let seen = LOGGED.load(Ordering::Relaxed);
+        if u64::from(views) > seen + seen / 2 {
+            LOGGED.store(u64::from(views), Ordering::Relaxed);
             tracing::debug!(
                 slots = slots.len(),
                 views,
                 copies = spans_len,
-                mb,
+                mb = flat.iter().map(|s| s.2 - s.1).sum::<u64>() >> 20,
                 ms = started.elapsed().as_millis(),
                 "buffer views picked by index: those of the heap made ready"
             );
@@ -8065,7 +8075,7 @@ mod hud_scissors_reuse_tests {
 #[cfg(test)]
 mod span_set_tests {
     use super::SpanSet;
-    use std::sync::Arc;
+    use std::sync::{Arc, Barrier, Mutex};
 
     #[test]
     fn span_set_invalidates_and_drops_removed_arc_immediately() {
@@ -8075,35 +8085,84 @@ mod span_set_tests {
 
         set.add(&a, 100, 200);
         assert!(set.is_dirty());
-        assert_eq!(set.sync_flat(), &[(Arc::clone(&a), 100, 200)]);
+        assert_eq!(&*set.snapshot(), &[(Arc::clone(&a), 100, 200)]);
         assert!(!set.is_dirty());
 
         set.add(&a, 50, 300);
         assert!(set.is_dirty());
-        assert_eq!(set.sync_flat(), &[(Arc::clone(&a), 50, 300)]);
+        assert_eq!(&*set.snapshot(), &[(Arc::clone(&a), 50, 300)]);
         assert!(!set.is_dirty());
 
         set.add(&b, 0, 64);
         assert!(set.is_dirty());
-        let flat = set.sync_flat();
+        let flat = set.snapshot();
         assert_eq!(flat.len(), 2);
         assert!(flat.iter().any(|(s, f, t)| Arc::ptr_eq(s, &a) && *f == 50 && *t == 300));
         assert!(flat.iter().any(|(s, f, t)| Arc::ptr_eq(s, &b) && *f == 0 && *t == 64));
+        drop(flat);
 
         assert!(set.remove(&a, 50, 300));
         assert!(set.is_dirty());
-        let flat = set.sync_flat();
+        let flat = set.snapshot();
         assert_eq!(flat.len(), 2);
         assert!(flat.iter().any(|(s, f, t)| Arc::ptr_eq(s, &a) && *f == 100 && *t == 200));
+        drop(flat);
 
         assert!(set.remove(&a, 100, 200));
         assert!(set.is_dirty());
         assert_eq!(Arc::strong_count(&a), 1);
 
-        let flat = set.sync_flat();
-        assert_eq!(flat.len(), 1);
-        assert!(Arc::ptr_eq(&flat[0].0, &b));
-        assert_eq!((flat[0].1, flat[0].2), (0, 64));
+        let held_snap = set.snapshot();
+        assert_eq!(held_snap.len(), 1);
+        assert!(Arc::ptr_eq(&held_snap[0].0, &b));
+        assert_eq!((held_snap[0].1, held_snap[0].2), (0, 64));
+
+        // While a consumer still holds an earlier `Arc` snapshot, removing `b`
+        // detaches cleanly without disturbing `held_snap`.
+        assert!(set.remove(&b, 0, 64));
+        assert_eq!(held_snap.len(), 1);
+        assert!(Arc::ptr_eq(&held_snap[0].0, &b));
+        assert!(set.snapshot().is_empty());
+        assert_eq!(Arc::strong_count(&b), 2);
+        drop(held_snap);
+        assert_eq!(Arc::strong_count(&b), 1);
+    }
+
+    #[test]
+    fn heap_picks_released_before_deferred_batch_allows_concurrent_recorder() {
+        let shadow = Arc::new(7u64);
+        let mut set = SpanSet::default();
+        set.add(&shadow, 0, 4096);
+        let heap_picks = Arc::new(Mutex::new(set));
+        let in_batch = Arc::new(Barrier::new(2));
+        let verified_free = Arc::new(Barrier::new(2));
+
+        std::thread::scope(|scope| {
+            let hp_main = Arc::clone(&heap_picks);
+            let ib_main = Arc::clone(&in_batch);
+            let vf_main = Arc::clone(&verified_free);
+            scope.spawn(move || {
+                let snap = {
+                    let mut kept = hp_main.lock().unwrap();
+                    kept.snapshot()
+                };
+                // Wait inside the deferred refresh window until the sibling thread
+                // confirms `HEAP_PICKS` can be acquired without blocking.
+                ib_main.wait();
+                vf_main.wait();
+                assert_eq!(snap.len(), 1);
+                assert_eq!((snap[0].1, snap[0].2), (0, 4096));
+            });
+
+            in_batch.wait();
+            let mut guard = heap_picks
+                .try_lock()
+                .expect("HEAP_PICKS must already be released before building deferred batch");
+            let peer_snap = guard.snapshot();
+            assert_eq!(peer_snap.len(), 1);
+            drop(guard);
+            verified_free.wait();
+        });
     }
 
     #[test]
@@ -8114,8 +8173,8 @@ mod span_set_tests {
         use std::time::Instant;
 
         // Heap-pass SpanSet flatten: 6,400 distinct copies over 200 passes,
-        // comparing baseline per-pass Vec rebuild against both steady-state cache hit
-        // and dirty-rebuild after a single add+remove mutation per pass.
+        // comparing baseline per-pass Vec rebuild against both steady-state Arc snapshot
+        // hit and dirty-rebuild after a single add+remove mutation per pass.
         const COPIES: u64 = 6_400;
         const PASSES: u64 = 200;
         struct RawSpan {
@@ -8139,7 +8198,7 @@ mod span_set_tests {
             tm.insert(to + 64, 1);
             raw_map.insert(Arc::as_ptr(s) as usize, RawSpan { shadow: Arc::clone(s), from: fm, to: tm });
         }
-        assert_eq!(span_set.sync_flat().len(), COPIES as usize);
+        assert_eq!(span_set.snapshot().len(), COPIES as usize);
 
         let ts_before = Instant::now();
         let mut sum_before = 0u64;
@@ -8157,9 +8216,9 @@ mod span_set_tests {
         let ts_steady = Instant::now();
         let mut sum_steady = 0u64;
         for _ in 0..PASSES {
-            let flat = span_set.sync_flat();
+            let flat = span_set.snapshot();
             sum_steady = sum_steady.wrapping_add(flat.len() as u64);
-            black_box(flat);
+            black_box(&flat);
         }
         let spans_steady_ns = ts_steady.elapsed().as_nanos() as f64;
         black_box(sum_steady);
@@ -8169,9 +8228,9 @@ mod span_set_tests {
         for _ in 0..PASSES {
             span_set.add(&shadows[0], 0, 512);
             span_set.remove(&shadows[0], 0, 512);
-            let flat = span_set.sync_flat();
+            let flat = span_set.snapshot();
             sum_dirty = sum_dirty.wrapping_add(flat.len() as u64);
-            black_box(flat);
+            black_box(&flat);
         }
         let spans_dirty_ns = ts_dirty.elapsed().as_nanos() as f64;
         black_box(sum_dirty);
@@ -8186,6 +8245,176 @@ mod span_set_tests {
             spans_dirty_ns / 1e6,
             (spans_dirty_ns / 1e3) / PASSES as f64,
             spans_before_ns / spans_dirty_ns.max(1.0),
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_heap_pass_lock_wait_p95_ab() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        // Multi-recording-thread A/B (4 recording threads x 80 frames, 6,400 tracked
+        // copies per pass):
+        // - A (hold_across_batch = true, old f95b52a scope): keeps `HEAP_PICKS` locked
+        //   while building `WHOLE` and `defer_refresh_batch` across all 6,400 spans.
+        // - B (hold_across_batch = false, snapshot scope): clones the `Arc` snapshot,
+        //   drops `HEAP_PICKS`, then builds `WHOLE` and `defer_refresh_batch`.
+        const THREADS: usize = 4;
+        const FRAMES: usize = 80;
+        const COPIES: usize = 6_400;
+        const PEER_LOCK_OPS_PER_FRAME: usize = 8;
+
+        struct SimList {
+            refreshed: crate::host::FastMap<(usize, usize, usize), ()>,
+            steps: Vec<(Arc<u64>, usize, usize)>,
+        }
+
+        impl SimList {
+            fn with_capacity(n: usize) -> Self {
+                Self { refreshed: Default::default(), steps: Vec::with_capacity(n) }
+            }
+
+            fn record_batch(&mut self, flat: &[(Arc<u64>, u64, u64)], whole: &Mutex<crate::host::FastMap<usize, u64>>, frame: u64) {
+                self.refreshed.clear();
+                self.steps.clear();
+                let mut wg = whole.lock().unwrap();
+                for (shadow, from, to) in flat {
+                    let key = Arc::as_ptr(shadow) as usize;
+                    wg.entry(key).and_modify(|last| *last = frame).or_insert(frame);
+                    let len = (to - from) as usize;
+                    let addr = *from as usize;
+                    if self.refreshed.insert((key, addr, len), ()).is_none() {
+                        self.steps.push((Arc::clone(shadow), addr, len));
+                    }
+                }
+                black_box(self.steps.len());
+            }
+        }
+
+        struct RunMetrics {
+            lock_wait_avg_us: f64,
+            lock_wait_p95_us: f64,
+            lock_wait_total_ms: f64,
+            frame_avg_ms: f64,
+            frame_p95_ms: f64,
+        }
+
+        fn percentile(sorted: &[f64], p: f64) -> f64 {
+            if sorted.is_empty() {
+                return 0.0;
+            }
+            let idx = (((sorted.len() - 1) as f64) * p).round() as usize;
+            sorted[idx.min(sorted.len() - 1)]
+        }
+
+        fn run_ab(hold_across_batch: bool) -> RunMetrics {
+            let mut set = SpanSet::default();
+            for i in 0..COPIES {
+                let s = Arc::new(i as u64);
+                let from = (i as u64) * 64;
+                set.add(&s, from, from + 256);
+            }
+            let _ = set.snapshot();
+            let heap_picks = Arc::new(Mutex::new(set));
+            let whole = Arc::new(Mutex::new(crate::host::FastMap::<usize, u64>::default()));
+            let start_barrier = Arc::new(Barrier::new(THREADS));
+            let end_barrier = Arc::new(Barrier::new(THREADS));
+            let frame_durations_ms = Arc::new(Mutex::new(Vec::<f64>::with_capacity(FRAMES)));
+            let all_waits_us = Arc::new(Mutex::new(Vec::<f64>::with_capacity(FRAMES * THREADS * PEER_LOCK_OPS_PER_FRAME)));
+
+            std::thread::scope(|scope| {
+                for tid in 0..THREADS {
+                    let hp = Arc::clone(&heap_picks);
+                    let wh = Arc::clone(&whole);
+                    let sb = Arc::clone(&start_barrier);
+                    let eb = Arc::clone(&end_barrier);
+                    let fds = Arc::clone(&frame_durations_ms);
+                    let aw = Arc::clone(&all_waits_us);
+                    scope.spawn(move || {
+                        let mut sim_list = SimList::with_capacity(COPIES);
+                        let mut local_waits = Vec::<f64>::with_capacity(FRAMES * PEER_LOCK_OPS_PER_FRAME);
+                        for frame in 0..FRAMES as u64 {
+                            sb.wait();
+                            let frame_t0 = Instant::now();
+                            if tid == 0 {
+                                let t_lock = Instant::now();
+                                let mut kept = hp.lock().unwrap();
+                                local_waits.push(t_lock.elapsed().as_nanos() as f64 / 1e3);
+                                let snap = kept.snapshot();
+                                if hold_across_batch {
+                                    sim_list.record_batch(&snap, &wh, frame);
+                                    drop(kept);
+                                } else {
+                                    drop(kept);
+                                    sim_list.record_batch(&snap, &wh, frame);
+                                }
+                            } else {
+                                for step in 0..PEER_LOCK_OPS_PER_FRAME {
+                                    // Unrelated draw recording + shared `HEAP_PICKS` lookup.
+                                    let t_lock = Instant::now();
+                                    let mut kept = hp.lock().unwrap();
+                                    local_waits.push(t_lock.elapsed().as_nanos() as f64 / 1e3);
+                                    let snap = kept.snapshot();
+                                    black_box((snap.len(), step));
+                                    drop(kept);
+                                    let work_t0 = Instant::now();
+                                    let mut acc = frame.wrapping_add(step as u64);
+                                    for j in 0..200u64 {
+                                        acc = acc.wrapping_mul(6364136223846793005).wrapping_add(j);
+                                    }
+                                    black_box((acc, work_t0.elapsed()));
+                                }
+                            }
+                            eb.wait();
+                            if tid == 0 {
+                                let ms = frame_t0.elapsed().as_secs_f64() * 1e3;
+                                fds.lock().unwrap().push(ms);
+                            }
+                        }
+                        aw.lock().unwrap().extend_from_slice(&local_waits);
+                    });
+                }
+            });
+
+            let mut waits = all_waits_us.lock().unwrap().clone();
+            waits.sort_by(f64::total_cmp);
+            let mut frames = frame_durations_ms.lock().unwrap().clone();
+            frames.sort_by(f64::total_cmp);
+            let wait_sum_us: f64 = waits.iter().sum();
+            let frame_sum_ms: f64 = frames.iter().sum();
+            RunMetrics {
+                lock_wait_avg_us: wait_sum_us / (waits.len().max(1) as f64),
+                lock_wait_p95_us: percentile(&waits, 0.95),
+                lock_wait_total_ms: wait_sum_us / 1e3,
+                frame_avg_ms: frame_sum_ms / (frames.len().max(1) as f64),
+                frame_p95_ms: percentile(&frames, 0.95),
+            }
+        }
+
+        // Warm-up one frame pair so allocator/thread scheduling settles before A/B.
+        black_box(Duration::from_nanos(1));
+        let before = run_ab(true);
+        let after = run_ab(false);
+
+        println!(
+            "heap_pass_lock_wait_p95_ab ({THREADS}T x {FRAMES} frames x {COPIES} copies): \
+             A[lock_across_batch] wait_avg={:.2} us wait_p95={:.2} us wait_total={:.2} ms frame_avg={:.3} ms frame_p95={:.3} ms | \
+             B[snapshot_release] wait_avg={:.2} us wait_p95={:.2} us wait_total={:.2} ms frame_avg={:.3} ms frame_p95={:.3} ms | \
+             speedup wait_p95={:.2}x wait_total={:.2}x frame_p95={:.2}x",
+            before.lock_wait_avg_us,
+            before.lock_wait_p95_us,
+            before.lock_wait_total_ms,
+            before.frame_avg_ms,
+            before.frame_p95_ms,
+            after.lock_wait_avg_us,
+            after.lock_wait_p95_us,
+            after.lock_wait_total_ms,
+            after.frame_avg_ms,
+            after.frame_p95_ms,
+            before.lock_wait_p95_us / after.lock_wait_p95_us.max(0.01),
+            before.lock_wait_total_ms / after.lock_wait_total_ms.max(0.001),
+            before.frame_p95_ms / after.frame_p95_ms.max(0.001),
         );
     }
 }

@@ -149,7 +149,8 @@ fn lookup_in(selected: &'static Catalog, key: &str) -> Option<&'static str> {
     selected.message(key).or_else(|| CATALOGS[ENGLISH].message(key))
 }
 
-fn format_template(mut message: &str, args: &[&dyn Display]) -> String {
+/// Formats positional placeholders in a message template.
+pub fn format_template(mut message: &str, args: &[&dyn Display]) -> String {
     use std::fmt::Write;
 
     let mut out = String::with_capacity(message.len());

@@ -359,7 +359,7 @@ pub(crate) struct Picture {
 /// over the picture by how much of each of the picture's they cover, so
 /// text keeps its shape at a scale that is not whole; at a whole scale
 /// every pixel is covered wholly or not at all.
-fn raster(panel: &Panel, look: Look) -> Picture {
+fn raster(panel: &Panel, look: Look, system_font: bool) -> Picture {
     let (w, h) = size(panel, &look);
     let px = |v: u32| look.px(v);
     let (width, height) = (px(w).max(1), px(h).max(1));
@@ -447,6 +447,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         y += rh;
     }
     let is_zh_tw = larp_core::i18n::language() == "zh-TW";
+    let system_font = cfg!(windows) && system_font;
     for (column, top, big, text, colour) in texts {
         let mut col = column;
         for c in text.chars() {
@@ -458,7 +459,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 col += cw;
                 continue;
             }
-            if c.is_ascii() {
+            if c.is_ascii() && !system_font {
                 let glyph = font::glyph(c);
                 let left = look.margin + col * CELL_W + big;
                 // The picture's pixels for one of the glyph's.
@@ -1004,13 +1005,13 @@ mod copy {
                 Place::Middle => {
                     let s = scale(panel, width, height);
                     (s > 0).then_some(())?;
-                    (raster(panel, Look::menu(s)), 0)
+                    (raster(panel, Look::menu(s), larp_core::i18n::language() == "ru"), 0)
                 }
                 Place::Corner | Place::Top => {
                     let look = Look::corner(corner_scale(height));
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
-                    (raster(panel, look), look.px(CORNER_INSET))
+                    (raster(panel, look, false), look.px(CORNER_INSET))
                 }
             };
             Some((squeeze(picture, fx, fy), inset))

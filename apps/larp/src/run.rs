@@ -287,6 +287,12 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::promptprobe::install(image.base()) };
+    // What rebuilds the prompts after the device in use changes
+    // (`LARP_PROMPT_REFRESH_PROBE=1`, log only; `diagnostics` builds; build
+    // 1.0.2.1 only), before the title runs.
+    #[cfg(feature = "diagnostics")]
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::promptrefresh::install(image.base()) };
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::promptroute::install(image.base()) };
     // The title's device in use follows the last device with real input

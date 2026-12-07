@@ -7,15 +7,17 @@
 //!   index equal to the count of names seen so far brings a new name right
 //!   after the mark (`u16` length, then its bytes);
 //! - kind 0, an element: `u32` 0, `u16` attribute count, the attributes, then
-//!   its children and text up to `ff ff`;
+//!   its content up to `ff ff`: children and texts, in any order;
 //! - kinds 1 to 4, a value node `<x value=".."/>` without `ff ff`: 1 an
 //!   `i64`, 2 `True`, 3 `False`, 4 an `f64`;
 //! - an attribute: a mark of kind 6 (a string: `u16` length, bytes), or of
 //!   kinds 1 to 4 as above;
-//! - `fd ff`, `u32` length, bytes: an element's text (with its final NUL).
+//! - `fd ff`, `u32` length, bytes: a text of the element (with its final NUL).
 //!
-//! [`decode`] and [`encode`] keep every kind as read, so a document comes
-//! back byte for byte; [`Node`] gives what a patch needs to find and change
+//! [`decode`] and [`encode`] keep every kind as read and an element's content
+//! in its order ([`Node::Text`] among the children), so a document comes back
+//! byte for byte; names and string attributes must be UTF-8
+//! ([`Error::BadUtf8`]). [`Node`] gives what a patch needs to find and change
 //! elements.
 
 /// A node of the tree.
@@ -25,15 +27,17 @@ pub enum Node {
     Int(String, i64),
     Bool(String, bool),
     Float(String, f64),
+    /// A text of the element, as stored (its final NUL included), where it
+    /// stood among the children.
+    Text(Vec<u8>),
 }
 
-/// An element: its name, attributes, text (as stored, NUL included) and
-/// children.
+/// An element: its name, attributes and content (children and texts, in
+/// their order).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Element {
     pub name: String,
     pub attributes: Vec<(String, Attribute)>,
-    pub text: Option<Vec<u8>>,
     pub children: Vec<Node>,
 }
 
@@ -58,12 +62,13 @@ const TEXT: u16 = 0xfffd;
 const MOST_NAMES: usize = 0x1000;
 
 impl Node {
-    /// The node's name.
+    /// The node's name (a text has none: empty).
     #[must_use]
     pub fn name(&self) -> &str {
         match self {
             Node::Element(e) => &e.name,
             Node::Int(n, _) | Node::Bool(n, _) | Node::Float(n, _) => n,
+            Node::Text(_) => "",
         }
     }
 }
@@ -74,7 +79,7 @@ impl Element {
     pub fn with_text(name: &str, text: &str) -> Element {
         let mut bytes = text.as_bytes().to_vec();
         bytes.push(0);
-        Element { name: name.to_owned(), text: Some(bytes), ..Element::default() }
+        Element { name: name.to_owned(), children: vec![Node::Text(bytes)], ..Element::default() }
     }
 
     /// An element with `name` and `children`.
@@ -83,10 +88,18 @@ impl Element {
         Element { name: name.to_owned(), children, ..Element::default() }
     }
 
-    /// The text, without its final NUL, when it is UTF-8.
+    /// The element's only text, without its final NUL, when it has exactly
+    /// one and it is UTF-8.
     #[must_use]
     pub fn text_str(&self) -> Option<&str> {
-        let bytes = self.text.as_deref()?;
+        let mut texts = self.children.iter().filter_map(|n| match n {
+            Node::Text(t) => Some(t.as_slice()),
+            _ => None,
+        });
+        let bytes = texts.next()?;
+        if texts.next().is_some() {
+            return None;
+        }
         std::str::from_utf8(bytes.strip_suffix(&[0]).unwrap_or(bytes)).ok()
     }
 
@@ -116,6 +129,8 @@ pub enum Error {
     BadName(usize),
     BadKind(u16, usize),
     BadElement(usize),
+    /// A name or a string attribute that is not UTF-8.
+    BadUtf8(usize),
     Trailing(usize),
 }
 
@@ -127,6 +142,7 @@ impl std::fmt::Display for Error {
             Error::BadName(at) => write!(f, "a name index out of order at {at:#x}"),
             Error::BadKind(kind, at) => write!(f, "node kind {kind} at {at:#x}"),
             Error::BadElement(at) => write!(f, "an element without its zero word at {at:#x}"),
+            Error::BadUtf8(at) => write!(f, "a name or string that is not UTF-8 at {at:#x}"),
             Error::Trailing(n) => write!(f, "{n} bytes after the root"),
         }
     }
@@ -158,10 +174,16 @@ impl Reader<'_> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().map_err(|_| Error::Truncated(self.at))?))
     }
 
+    /// `n` bytes of UTF-8 (a name or a string attribute).
+    fn utf8(&mut self, n: usize) -> Result<String, Error> {
+        let at = self.at;
+        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| Error::BadUtf8(at))
+    }
+
     fn name(&mut self, index: usize) -> Result<String, Error> {
         if index == self.names.len() {
             let n = usize::from(self.u16()?);
-            let name = String::from_utf8_lossy(self.take(n)?).into_owned();
+            let name = self.utf8(n)?;
             self.names.push(name);
         }
         self.names.get(index).cloned().ok_or(Error::BadName(self.at))
@@ -192,7 +214,7 @@ impl Reader<'_> {
             let value = match kind {
                 STRING => {
                     let n = usize::from(self.u16()?);
-                    Attribute::Str(String::from_utf8_lossy(self.take(n)?).into_owned())
+                    Attribute::Str(self.utf8(n)?)
                 }
                 INT => Attribute::Int(self.u64()? as i64),
                 TRUE => Attribute::Bool(true),
@@ -207,7 +229,7 @@ impl Reader<'_> {
                 END => return Ok(Node::Element(element)),
                 TEXT => {
                     let n = self.u32()? as usize;
-                    element.text = Some(self.take(n)?.to_vec());
+                    element.children.push(Node::Text(self.take(n)?.to_vec()));
                 }
                 mark => element.children.push(self.node(mark, depth + 1)?),
             }
@@ -251,6 +273,11 @@ impl Writer {
                 self.name_mark(FLOAT, n)?;
                 self.out.extend(v.to_bits().to_le_bytes());
             }
+            Node::Text(text) => {
+                self.out.extend(TEXT.to_le_bytes());
+                self.out.extend(u32::try_from(text.len()).ok()?.to_le_bytes());
+                self.out.extend(text);
+            }
             Node::Element(e) => {
                 self.name_mark(ELEMENT, &e.name)?;
                 self.out.extend(0u32.to_le_bytes());
@@ -272,11 +299,6 @@ impl Writer {
                             self.out.extend(v.to_bits().to_le_bytes());
                         }
                     }
-                }
-                if let Some(text) = &e.text {
-                    self.out.extend(TEXT.to_le_bytes());
-                    self.out.extend(u32::try_from(text.len()).ok()?.to_le_bytes());
-                    self.out.extend(text);
                 }
                 for child in &e.children {
                     self.node(child)?;
@@ -390,5 +412,42 @@ mod tests {
         assert!(matches!(decode(b"RBF0\xfb\xff\x01\x00\x05\x00"), Err(Error::BadName(_))));
         // An unknown kind (7).
         assert!(matches!(decode(b"RBF0\xfb\xff\x01\x00\x00\x70\x01\x00a"), Err(Error::BadKind(7, _))));
+    }
+
+    /// An element `e` (name index 0) with `content` between its attribute
+    /// count and its end.
+    fn element_with(content: &[u8]) -> Vec<u8> {
+        [b"RBF0\xfb\xff\x01\x00\x00\x00\x01\x00e\x00\x00\x00\x00\x00\x00".as_slice(), content, b"\xff\xff"].concat()
+    }
+
+    #[test]
+    fn a_text_after_a_child_stays_after_it() {
+        // A child `c` (index 1, no content), then a text "t".
+        let bytes = element_with(b"\x01\x00\x01\x00c\x00\x00\x00\x00\x00\x00\xff\xff\xfd\xff\x02\x00\x00\x00t\x00");
+        let root = decode(&bytes).unwrap();
+        assert_eq!(root.children.len(), 2);
+        assert_eq!(root.children[0].name(), "c");
+        assert_eq!(root.children[1], Node::Text(b"t\x00".to_vec()));
+        assert_eq!(encode(&root).unwrap(), bytes);
+    }
+
+    #[test]
+    fn repeated_texts_all_come_back() {
+        let bytes = element_with(b"\xfd\xff\x02\x00\x00\x00a\x00\xfd\xff\x02\x00\x00\x00b\x00");
+        let root = decode(&bytes).unwrap();
+        assert_eq!(root.children, vec![Node::Text(b"a\x00".to_vec()), Node::Text(b"b\x00".to_vec())]);
+        // Two texts: no single one to give.
+        assert_eq!(root.text_str(), None);
+        assert_eq!(encode(&root).unwrap(), bytes);
+    }
+
+    #[test]
+    fn names_and_strings_must_be_utf8() {
+        // A name with a byte that is not UTF-8.
+        let bad_name = b"RBF0\xfb\xff\x01\x00\x00\x00\x01\x00\xff\x00\x00\x00\x00\x00\x00\xff\xff";
+        assert!(matches!(decode(bad_name), Err(Error::BadUtf8(_))));
+        // A string attribute `s` (index 1) whose value is not UTF-8.
+        let bad_string = b"RBF0\xfb\xff\x01\x00\x00\x00\x01\x00e\x00\x00\x00\x00\x01\x00\x01\x60\x01\x00s\x01\x00\xfe\xff\xff";
+        assert!(matches!(decode(bad_string), Err(Error::BadUtf8(_))));
     }
 }

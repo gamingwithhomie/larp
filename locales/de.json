@@ -482,6 +482,7 @@
         "status.texture_drop_inactive": "nicht aktiv: Stufenwahl des Titels in diesem Build nicht ersetzt",
         "status.upscaler_missing": "{0} nicht verfügbar: {1}.",
         "status.waits_frame_reset": "Wartet auf Frame-Reset des Titels.",
+        "keymap_page.another_action": "eine andere Aktion",
         "keymap_page.button": "Tastatur und Maus",
         "keymap_page.button_desc": "Tastatur- und Mausbelegung anpassen.",
         "keymap_page.default": "Standard",

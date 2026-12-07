@@ -479,6 +479,7 @@
         "status.texture_drop_inactive": "not in effect: the title's band choice is not the layer's on this build",
         "status.upscaler_missing": "{0} not there: {1}.",
         "status.waits_frame_reset": "Waits for the title's frame reset.",
+        "keymap_page.another_action": "another action",
         "keymap_page.button": "Keyboard and mouse",
         "keymap_page.button_desc": "Customize keyboard and mouse mapping.",
         "keymap_page.default": "Default",

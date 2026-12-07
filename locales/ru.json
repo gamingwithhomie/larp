@@ -476,6 +476,7 @@
     "status.texture_drop_inactive": "не действует: выбор уровня текстур игры не совпал в этом билде",
     "status.upscaler_missing": "{0} не найден: {1}.",
     "status.waits_frame_reset": "Ожидает сброса кадра игрой.",
+        "keymap_page.another_action": "другое действие",
         "keymap_page.button": "Клавиатура и мышь",
         "keymap_page.button_desc": "Настройте назначение клавиатуры и мыши.",
         "keymap_page.default": "По умолчанию",

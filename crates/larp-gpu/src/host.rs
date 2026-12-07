@@ -6942,6 +6942,24 @@ pub(crate) fn settle_for_suspend() {
     settle_now(WHY_SYNC);
 }
 
+/// `LARP_SETTLE_AT_PRESENT` (#433, black textures on Windows NVIDIA): when
+/// on, every flight in the air is settled at the end of each present, so
+/// the next frame is not prepared while the last frame's flights run.
+/// Within a frame late submission stays on, which costs far less than
+/// `LARP_GPU_TIMING=1`'s wait for every list.
+pub(crate) fn settle_at_present() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_SETTLE_AT_PRESENT");
+        if on {
+            tracing::info!("late submission: every flight is settled at each present (LARP_SETTLE_AT_PRESENT)");
+        }
+        on
+    }) {
+        settle_now(WHY_SYNC);
+    }
+}
+
 /// For tests: marks the line as being landed (a settle then waits), or
 /// done and tells the waiters, as the thread that lands flights does. The
 /// line is the process's: a settle in another test running meanwhile waits

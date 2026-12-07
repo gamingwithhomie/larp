@@ -502,6 +502,7 @@
         "keymap_page.key.wheel_down": "Kółko w dół",
         "keymap_page.key.wheel_up": "Kółko w górę",
         "keymap_page.native_off": "   (natywne przypisanie wyłączone: LARP_NATIVE_KEYMAP=1)",
+        "keymap_page.press_key": "Naciśnij klawisz  (Esc: anuluj)",
         "keymap_page.same_key_as": "Ten sam klawisz co",
         "keymap_page.section.a_pe": "Pieszo",
         "keymap_page.section.aeronaves": "Statki powietrzne",
@@ -523,6 +524,8 @@
         "keymap_page.section.veiculo": "Pojazdy lądowe i wodne",
         "keymap_page.section_header": "KLAWIATURA I MYSZ",
         "keymap_page.title": "Przypisanie klawiszy",
+        "keymap_page.use_here": "Enter: użyj tutaj  Esc: anuluj",
+        "keymap_page.used_by": "jest używany przez",
         "keymap_page.use_here_short": "Enter: użyj tutaj · Esc: anuluj",
         "keymap_page.backspace_default": "Backspace: domyślny",
         "keymap_page.help_short": "Enter/kliknięcie: zmień · ←/→: klawisz 1 lub 2 · Delete/prawy przycisk: wyczyść"

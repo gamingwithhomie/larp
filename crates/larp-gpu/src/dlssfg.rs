@@ -2142,6 +2142,16 @@ pub(crate) fn present(
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
     let frame_ms = p.step.as_secs_f32() * 1000.0;
+    if p.step > Duration::from_millis(100) {
+        tracing::info!(
+            frame_ms,
+            reset,
+            anew = p.anew,
+            inputs_reset = inputs.reset,
+            has_earlier = p.earlier.is_some(),
+            "frame generation: long present interval before generation"
+        );
+    }
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };

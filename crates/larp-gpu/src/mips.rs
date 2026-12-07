@@ -1797,6 +1797,7 @@ pub(crate) fn submission() {
     with_mips(|m| m.store.trim());
 }
 
+
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
 /// answered from the store is still read and detiled as before, and the
 /// hash of each piece it detiles is compared with the hash of what filled

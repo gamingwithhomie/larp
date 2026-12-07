@@ -504,6 +504,26 @@
         "keymap_page.key.wheel_down": "Rueda abajo",
         "keymap_page.key.wheel_up": "Rueda arriba",
         "keymap_page.native_off": "   (mapa nativo desactivado: LARP_NATIVE_KEYMAP=1)",
-        "keymap_page.section_header": "TECLADO Y RATÓN"
+        "keymap_page.same_key_as": "Misma tecla que",
+        "keymap_page.section.a_pe": "A pie",
+        "keymap_page.section.aeronaves": "Aeronaves",
+        "keymap_page.section.bicicletas": "Bicicletas",
+        "keymap_page.section.camera": "Cámara",
+        "keymap_page.section.camera_celular": "Cámara del móvil",
+        "keymap_page.section.combate": "Combate",
+        "keymap_page.section.corpo_a_corpo": "Cuerpo a cuerpo",
+        "keymap_page.section.geral": "General",
+        "keymap_page.section.gestos": "Gestos",
+        "keymap_page.section.hud": "HUD",
+        "keymap_page.section.inventario": "Inventario",
+        "keymap_page.section.menus": "Menús del juego",
+        "keymap_page.section.minijogos": "Minijuegos",
+        "keymap_page.section.modo_foto": "Modo foto",
+        "keymap_page.section.nadar": "Natación",
+        "keymap_page.section.outros": "Otros",
+        "keymap_page.section.paraquedas": "Paracaídas",
+        "keymap_page.section.veiculo": "Vehículos terrestres y acuáticos",
+        "keymap_page.section_header": "TECLADO Y RATÓN",
+        "keymap_page.title": "Asignación de teclas"
     }
 }

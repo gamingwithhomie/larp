@@ -502,6 +502,26 @@
         "keymap_page.key.wheel_down": "Kółko w dół",
         "keymap_page.key.wheel_up": "Kółko w górę",
         "keymap_page.native_off": "   (natywne przypisanie wyłączone: LARP_NATIVE_KEYMAP=1)",
-        "keymap_page.section_header": "KLAWIATURA I MYSZ"
+        "keymap_page.same_key_as": "Ten sam klawisz co",
+        "keymap_page.section.a_pe": "Pieszo",
+        "keymap_page.section.aeronaves": "Statki powietrzne",
+        "keymap_page.section.bicicletas": "Rowery",
+        "keymap_page.section.camera": "Kamera",
+        "keymap_page.section.camera_celular": "Aparat w telefonie",
+        "keymap_page.section.combate": "Walka",
+        "keymap_page.section.corpo_a_corpo": "Walka wręcz",
+        "keymap_page.section.geral": "Ogólne",
+        "keymap_page.section.gestos": "Gesty",
+        "keymap_page.section.hud": "HUD",
+        "keymap_page.section.inventario": "Ekwipunek",
+        "keymap_page.section.menus": "Menu gry",
+        "keymap_page.section.minijogos": "Minigry",
+        "keymap_page.section.modo_foto": "Tryb fotograficzny",
+        "keymap_page.section.nadar": "Pływanie",
+        "keymap_page.section.outros": "Inne",
+        "keymap_page.section.paraquedas": "Spadochron",
+        "keymap_page.section.veiculo": "Pojazdy lądowe i wodne",
+        "keymap_page.section_header": "KLAWIATURA I MYSZ",
+        "keymap_page.title": "Przypisanie klawiszy"
     }
 }

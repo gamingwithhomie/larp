@@ -506,6 +506,26 @@
         "keymap_page.key.wheel_down": "Mausrad runter",
         "keymap_page.key.wheel_up": "Mausrad hoch",
         "keymap_page.native_off": "   (native Tastenbelegung aus: LARP_NATIVE_KEYMAP=1)",
-        "keymap_page.section_header": "TASTATUR UND MAUS"
+        "keymap_page.same_key_as": "Gleiche Taste wie",
+        "keymap_page.section.a_pe": "Zu Fuß",
+        "keymap_page.section.aeronaves": "Luftfahrzeuge",
+        "keymap_page.section.bicicletas": "Fahrräder",
+        "keymap_page.section.camera": "Kamera",
+        "keymap_page.section.camera_celular": "Handykamera",
+        "keymap_page.section.combate": "Kampf",
+        "keymap_page.section.corpo_a_corpo": "Nahkampf",
+        "keymap_page.section.geral": "Allgemein",
+        "keymap_page.section.gestos": "Gesten",
+        "keymap_page.section.hud": "HUD",
+        "keymap_page.section.inventario": "Inventar",
+        "keymap_page.section.menus": "Spielmenüs",
+        "keymap_page.section.minijogos": "Minispiele",
+        "keymap_page.section.modo_foto": "Fotomodus",
+        "keymap_page.section.nadar": "Schwimmen",
+        "keymap_page.section.outros": "Sonstiges",
+        "keymap_page.section.paraquedas": "Fallschirm",
+        "keymap_page.section.veiculo": "Land- und Wasserfahrzeuge",
+        "keymap_page.section_header": "TASTATUR UND MAUS",
+        "keymap_page.title": "Tastaturbelegung"
     }
 }

@@ -500,6 +500,26 @@
         "keymap_page.key.wheel_down": "Колесо вниз",
         "keymap_page.key.wheel_up": "Колесо вверх",
         "keymap_page.native_off": "   (встроенная раскладка выключена: LARP_NATIVE_KEYMAP=1)",
-        "keymap_page.section_header": "КЛАВИАТУРА И МЫШЬ"
+        "keymap_page.same_key_as": "Та же клавиша, что у",
+        "keymap_page.section.a_pe": "Пешком",
+        "keymap_page.section.aeronaves": "Воздушный транспорт",
+        "keymap_page.section.bicicletas": "Велосипеды",
+        "keymap_page.section.camera": "Камера",
+        "keymap_page.section.camera_celular": "Камера телефона",
+        "keymap_page.section.combate": "Бой",
+        "keymap_page.section.corpo_a_corpo": "Ближний бой",
+        "keymap_page.section.geral": "Общее",
+        "keymap_page.section.gestos": "Жесты",
+        "keymap_page.section.hud": "Интерфейс",
+        "keymap_page.section.inventario": "Инвентарь",
+        "keymap_page.section.menus": "Игровые меню",
+        "keymap_page.section.minijogos": "Мини-игры",
+        "keymap_page.section.modo_foto": "Фоторежим",
+        "keymap_page.section.nadar": "Плавание",
+        "keymap_page.section.outros": "Прочее",
+        "keymap_page.section.paraquedas": "Парашют",
+        "keymap_page.section.veiculo": "Наземный и водный транспорт",
+        "keymap_page.section_header": "КЛАВИАТУРА И МЫШЬ",
+        "keymap_page.title": "Назначение клавиш"
   }
 }

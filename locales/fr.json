@@ -506,6 +506,26 @@
         "keymap_page.key.wheel_down": "Molette bas",
         "keymap_page.key.wheel_up": "Molette haut",
         "keymap_page.native_off": "   (affectation native désactivée : LARP_NATIVE_KEYMAP=1)",
-        "keymap_page.section_header": "CLAVIER ET SOURIS"
+        "keymap_page.same_key_as": "Même touche que",
+        "keymap_page.section.a_pe": "À pied",
+        "keymap_page.section.aeronaves": "Aéronefs",
+        "keymap_page.section.bicicletas": "Vélos",
+        "keymap_page.section.camera": "Caméra",
+        "keymap_page.section.camera_celular": "Appareil photo du téléphone",
+        "keymap_page.section.combate": "Combat",
+        "keymap_page.section.corpo_a_corpo": "Corps à corps",
+        "keymap_page.section.geral": "Général",
+        "keymap_page.section.gestos": "Gestes",
+        "keymap_page.section.hud": "ATH",
+        "keymap_page.section.inventario": "Inventaire",
+        "keymap_page.section.menus": "Menus du jeu",
+        "keymap_page.section.minijogos": "Mini-jeux",
+        "keymap_page.section.modo_foto": "Mode photo",
+        "keymap_page.section.nadar": "Natation",
+        "keymap_page.section.outros": "Autres",
+        "keymap_page.section.paraquedas": "Parachute",
+        "keymap_page.section.veiculo": "Véhicules terrestres et nautiques",
+        "keymap_page.section_header": "CLAVIER ET SOURIS",
+        "keymap_page.title": "Affectation des touches"
     }
 }

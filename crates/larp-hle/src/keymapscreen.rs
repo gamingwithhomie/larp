@@ -2427,6 +2427,53 @@ unsafe fn build_rows(list: usize) -> (u32, u32, u32) {
             drop(texts);
             // SAFETY: the UI thread.
             *RESTORE_WORDS.lock().unwrap_or_else(|e| e.into_inner()) = title_text(RESTORE_ALL_TEXT);
+            // Where each row's name and description come from in the game's
+            // language (the fallbacks of `PageEntry::pick`), for the logs.
+            let texts = TITLE_TEXTS.lock().unwrap_or_else(|e| e.into_inner());
+            let mine = |ours: &[&str; 2]| match lang() {
+                LANG_EN => !ours[0].is_empty(),
+                LANG_PT => !ours[1].is_empty(),
+                _ => false,
+            };
+            let (mut n_label, mut n_ours, mut n_title, mut n_english, mut n_id) = (0, 0, 0, 0, 0);
+            let (mut d_ours, mut d_title, mut d_english, mut d_none) = (0, 0, 0, 0);
+            for (&id, e) in PAGE.iter() {
+                let title = texts.get(id);
+                if labels.contains_key(id) {
+                    n_label += 1;
+                } else if mine(&e.names) {
+                    n_ours += 1;
+                } else if title.is_some_and(|t| t.0.is_some()) {
+                    n_title += 1;
+                } else if !e.names[0].is_empty() {
+                    n_english += 1;
+                } else {
+                    n_id += 1;
+                }
+                if mine(&e.descs) {
+                    d_ours += 1;
+                } else if title.is_some_and(|t| t.1.is_some()) {
+                    d_title += 1;
+                } else if !e.descs[0].is_empty() {
+                    d_english += 1;
+                } else {
+                    d_none += 1;
+                }
+            }
+            drop(texts);
+            tracing::info!(
+                language = LANGS[lang()],
+                names_title_label = n_label,
+                names_ours = n_ours,
+                names_title_text = n_title,
+                names_english = n_english,
+                names_id = n_id,
+                descriptions_ours = d_ours,
+                descriptions_title_phrase = d_title,
+                descriptions_english = d_english,
+                descriptions_none = d_none,
+                "keymap screen: K4 where the page's names and descriptions come from in the game's language (ours in English and pt-BR; else the title's own, else English)"
+            );
             let ours = PAGE.values().filter(|e| e.title_key.is_none()).count();
             tracing::info!(
                 title_names = labels.len(),
@@ -4068,10 +4115,12 @@ fn page_inert() -> bool {
     let inert = TAB_SHOWN.load(Ordering::Acquire) && top != FRONTEND_MENU;
     let was = INERT_TOP.swap(if inert { top } else { 0 }, Ordering::AcqRel);
     if inert && was == 0 {
+        crate::keymaprow::inert_changed(true);
         RESTORED_WHILE_INERT.store(false, Ordering::Release);
         WARNING_ANSWER.store(0, Ordering::Release);
         tracing::info!(top = %crate::contextprobe::context_label(top), "keymap screen: K4 page inert: another screen is on top (its keys are its own)");
     } else if !inert && was != 0 {
+        crate::keymaprow::inert_changed(false);
         // The answer by the warning's own actions (a run: Enter = yes did
         // not reach the restore state's enter on the wide tab): yes and no
         // restore yet = every key back to its default here.

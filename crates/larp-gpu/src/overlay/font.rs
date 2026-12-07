@@ -307,7 +307,10 @@ mod windows_gdi {
         static LATIN: OnceLock<Vec<u16>> = OnceLock::new();
         static CJK_SC: OnceLock<Vec<u16>> = OnceLock::new();
         static CJK_TC: OnceLock<Vec<u16>> = OnceLock::new();
-        if larp_core::i18n::char_width(c) == 2 {
+        static KOREAN: OnceLock<Vec<u16>> = OnceLock::new();
+        if matches!(c as u32, 0xAC00..=0xD7A3 | 0x1100..=0x11FF | 0x3130..=0x318F) {
+            KOREAN.get_or_init(|| installed(&["Malgun Gothic", "Gulim", "Noto Sans CJK KR"]))
+        } else if larp_core::i18n::char_width(c) == 2 {
             if traditional_cjk {
                 CJK_TC.get_or_init(|| installed(&["Microsoft JhengHei UI", "Microsoft JhengHei", "Microsoft YaHei UI"]))
             } else {

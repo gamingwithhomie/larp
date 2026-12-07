@@ -475,7 +475,7 @@ enum Line {
 /// painting (at the present) needs nothing of it.
 #[derive(Clone)]
 struct View {
-    chinese: bool,
+    face_override: Option<&'static str>,
     title: String,
     tabs: Vec<String>,
     tab: usize,
@@ -507,8 +507,8 @@ struct Words {
     no: String,
 }
 
-fn upper(text: &str, chinese: bool) -> String {
-    if chinese { text.to_owned() } else { text.to_uppercase() }
+fn upper(text: &str, preserve_case: bool) -> String {
+    if preserve_case { text.to_owned() } else { text.to_uppercase() }
 }
 
 /// The sizes of the new look's text: kept value, message key, scale (as Darner's).
@@ -542,7 +542,12 @@ fn console_name(series_s: bool) -> &'static str {
 }
 
 fn view(s: &State) -> View {
-    let chinese = larp_core::i18n::language().starts_with("zh");
+    let face_override = match larp_core::i18n::language() {
+        "ko" => Some(KOREAN_FACE),
+        "zh-CN" | "zh-TW" => Some(CHINESE_FACE),
+        _ => None,
+    };
+    let preserve_case = face_override.is_some();
     let tabs = tabs(s);
     let tab = s.menu.look.tab.min(tabs.len() - 1);
     let list = rows(&tabs[tab]);
@@ -554,7 +559,7 @@ fn view(s: &State) -> View {
     let mut n = 0;
     let mut pending_any = false;
     for section in &tabs[tab].sections {
-        lines.push(Line::Heading(upper(t(section.title), chinese)));
+        lines.push(Line::Heading(upper(t(section.title), preserve_case)));
         for item in &section.items {
             if n == at {
                 picked = lines.len();
@@ -859,13 +864,13 @@ fn view(s: &State) -> View {
         None => None,
     };
     View {
-        chinese,
+        face_override,
         title: t("look.title").to_owned(),
-        tabs: tabs.iter().map(|t_| upper(t(t_.name), chinese)).collect(),
+        tabs: tabs.iter().map(|t_| upper(t(t_.name), preserve_case)).collect(),
         tab,
         lines,
         picked,
-        help_title: upper(&help_title, chinese),
+        help_title: upper(&help_title, preserve_case),
         help_text,
         options,
         choosing: s.menu.look.choosing,
@@ -878,16 +883,16 @@ fn view(s: &State) -> View {
         words: Words {
             options: t("look.options").to_owned(),
             buttons: [
-                (upper(t("look.foot.reset_all"), chinese), 'Y'),
-                (upper(t("look.foot.reset_default"), chinese), 'X'),
-                (upper(t("look.foot.switch_tab"), chinese), 'T'),
-                (upper(t("look.foot.select"), chinese), 'A'),
-                (upper(t("look.foot.back"), chinese), 'B'),
+                (upper(t("look.foot.reset_all"), preserve_case), 'Y'),
+                (upper(t("look.foot.reset_default"), preserve_case), 'X'),
+                (upper(t("look.foot.switch_tab"), preserve_case), 'T'),
+                (upper(t("look.foot.select"), preserve_case), 'A'),
+                (upper(t("look.foot.back"), preserve_case), 'B'),
             ],
-            reset_title: upper(t("look.reset.title"), chinese),
+            reset_title: upper(t("look.reset.title"), preserve_case),
             reset_text: t("look.reset.text").to_owned(),
-            yes: upper(t("look.reset.yes"), chinese),
-            no: upper(t("look.reset.no"), chinese),
+            yes: upper(t("look.reset.yes"), preserve_case),
+            no: upper(t("look.reset.no"), preserve_case),
         },
     }
 }
@@ -992,6 +997,7 @@ const DIM: Rgb = (0xB8, 0x9C, 0xC0);
 const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
 const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
 const BODY_FACE: &str = "Verdana";
+const KOREAN_FACE: &str = "Malgun Gothic";
 const CHINESE_FACE: &str = "Microsoft YaHei UI";
 
 #[repr(C)]
@@ -1076,11 +1082,11 @@ struct Canvas {
     w: i32,
     h: i32,
     fonts: HashMap<Font, *mut c_void>,
-    chinese: bool,
+    face_override: Option<&'static str>,
 }
 
 impl Canvas {
-    fn new(w: u32, h: u32, chinese: bool) -> Option<Canvas> {
+    fn new(w: u32, h: u32, face_override: Option<&'static str>) -> Option<Canvas> {
         let info = BitmapInfo {
             header: BitmapInfoHeader {
                 size: size_of::<BitmapInfoHeader>() as u32,
@@ -1111,7 +1117,7 @@ impl Canvas {
             }
             let old = SelectObject(dc, bitmap);
             SetBkMode(dc, TRANSPARENT);
-            Some(Canvas { dc, bitmap, old, bits: bits.cast(), w: w as i32, h: h as i32, fonts: HashMap::new(), chinese })
+            Some(Canvas { dc, bitmap, old, bits: bits.cast(), w: w as i32, h: h as i32, fonts: HashMap::new(), face_override })
         }
     }
 
@@ -1125,7 +1131,7 @@ impl Canvas {
     }
 
     fn font(&mut self, (face, px, weight): Font) -> *mut c_void {
-        let face = if self.chinese { CHINESE_FACE } else { face };
+        let face = self.face_override.unwrap_or(face);
         *self.fonts.entry((face, px, weight)).or_insert_with(|| {
             let name: Vec<u16> = face.encode_utf16().chain([0]).collect();
             // SAFETY: a font of our own, deleted in `drop`.
@@ -1182,7 +1188,8 @@ impl Canvas {
     fn wrap(&mut self, text: &str, font: Font, room: f32) -> Vec<String> {
         let mut lines = Vec::new();
         let mut line = String::new();
-        let cjk = text.chars().any(|c| larp_core::i18n::char_width(c) > 1);
+        let cjk = self.face_override != Some(KOREAN_FACE)
+            && text.chars().any(|c| larp_core::i18n::char_width(c) > 1);
         let pieces: Vec<String> =
             if cjk { text.chars().map(String::from).collect() } else { text.split_whitespace().map(|w| format!("{w} ")).collect() };
         for p in pieces {
@@ -1454,7 +1461,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     if w < 64 || h < 36 {
         return None;
     }
-    let mut c = Canvas::new(w, h, v.chinese)?;
+    let mut c = Canvas::new(w, h, v.face_override)?;
     let k = (w as f32 / 1920.0).min(h as f32 / 1080.0);
     let geo = Geo { k, ox: (w as f32 - 1920.0 * k) / 2.0, oy: (h as f32 - 1080.0 * k) / 2.0, text: v.text };
     // The background: the plum gradient (darkest bottom left, lightest top right), see-through.
@@ -1772,7 +1779,7 @@ mod tests {
             pending: true,
         };
         View {
-            chinese: false,
+            face_override: None,
             title: "LARP SETTINGS".into(),
             tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
             tab: 5,

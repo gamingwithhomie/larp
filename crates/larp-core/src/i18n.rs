@@ -215,6 +215,8 @@ mod tests {
         assert_eq!(language_tag("fr-CA"), Some("fr"));
         assert_eq!(language_tag("es-ES"), Some("es"));
         assert_eq!(language_tag("es_MX.UTF-8"), Some("es"));
+        assert_eq!(language_tag("ko_KR.UTF-8"), Some("ko"));
+        assert_eq!(language_name("ko"), Some("한국어"));
         assert_eq!(language_tag("pl-PL"), Some("pl"));
         assert_eq!(language_tag("pt"), Some("pt-BR"));
         assert_eq!(language_tag("pt-BR"), Some("pt-BR"));
@@ -260,6 +262,7 @@ mod tests {
 
     #[test]
     fn display_width_counts_cjk_double_and_latin_single() {
+        assert_eq!(display_width("한국어 HDR"), 10);
         assert_eq!(display_width("Settings"), 8);
         assert_eq!(display_width("Français / Türkçe / Łódź"), 24);
         assert_eq!(display_width("设置 Settings"), 13);
@@ -283,7 +286,7 @@ mod tests {
     #[test]
     fn every_catalog_is_sorted_unique_complete_and_keeps_english_placeholders() {
         let english = &CATALOGS[ENGLISH];
-        assert_eq!(CATALOGS.len(), 10, "expected 10 bundled languages");
+        assert_eq!(CATALOGS.len(), 11, "expected 11 bundled languages");
         let mut seen_names = Vec::<&str>::new();
         for locale in CATALOGS {
             for id in std::iter::once(locale.tag).chain(locale.aliases.iter().copied()) {

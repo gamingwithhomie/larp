@@ -343,8 +343,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Language => {
-            const LANG_TAGS: [&str; 10] =
-                ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru"];
+            const LANG_TAGS: [&str; 11] =
+                ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "ko"];
             let tag = match value {
                 Some(v) if v >= 0.0 => LANG_TAGS.get(v as usize).copied(),
                 _ => None,
@@ -1047,6 +1047,17 @@ mod tests {
     use super::{
         Opt, Pick, State, applying, env, file, get, legacy_ui_size, menu, parse, put, state,
     };
+
+    #[test]
+    fn korean_menu_choice_keeps_its_saved_tag() {
+        let language = SETTINGS.iter().find(|s| s.target == Target::Language).unwrap();
+        let index = parse(language, "ko").flatten().expect("saved Korean choice");
+        let choice = language.choices[index];
+        assert_eq!(choice.value, 10.0);
+        let russian = parse(language, "ru").flatten().expect("saved Russian choice");
+        assert_eq!(language.choices[russian].value, 9.0);
+        assert_eq!(super::display_choice(Target::Language, choice.text), "한국어");
+    }
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {

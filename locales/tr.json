@@ -479,7 +479,15 @@
         "status.texture_drop_inactive": "etkin değil: bu sürümde oyunun doku seviye seçimi devralınmadı",
         "status.upscaler_missing": "{0} kullanılamıyor: {1}.",
         "status.waits_frame_reset": "Oyunun kare sıfırlaması bekleniyor.",
+        "keymap_page.button": "Klavye ve fare",
+        "keymap_page.button_desc": "Klavye ve fare atamasını özelleştirin.",
+        "keymap_page.default": "Varsayılan",
+        "keymap_page.dir.down": " (aşağı)",
+        "keymap_page.dir.left": " (sol)",
+        "keymap_page.dir.right": " (sağ)",
+        "keymap_page.dir.up": " (yukarı)",
         "keymap_page.help": "Enter veya tıklama: tuşu değiştir · Sol/Sağ: 1. veya 2. tuşu seç · Delete veya sağ tık: temizle",
+        "keymap_page.key": "Tuş",
         "keymap_page.key.down": "Aşağı",
         "keymap_page.key.left": "Sol",
         "keymap_page.key.left_click": "Sol tık",
@@ -493,6 +501,8 @@
         "keymap_page.key.space": "Boşluk",
         "keymap_page.key.up": "Yukarı",
         "keymap_page.key.wheel_down": "Tekerlek aşağı",
-        "keymap_page.key.wheel_up": "Tekerlek yukarı"
+        "keymap_page.key.wheel_up": "Tekerlek yukarı",
+        "keymap_page.native_off": "   (yerel tuş eşlemesi kapalı: LARP_NATIVE_KEYMAP=1)",
+        "keymap_page.section_header": "KLAVYE VE FARE"
     }
 }

@@ -480,7 +480,15 @@
         "status.texture_drop_inactive": "sin efecto: la elección de banda del juego no es la de la capa en esta versión",
         "status.upscaler_missing": "{0} no está: {1}.",
         "status.waits_frame_reset": "Espera al reinicio de fotograma del juego.",
+        "keymap_page.button": "Teclado y ratón",
+        "keymap_page.button_desc": "Personaliza la asignación del teclado y el ratón.",
+        "keymap_page.default": "Predeterminada",
+        "keymap_page.dir.down": " (abajo)",
+        "keymap_page.dir.left": " (izquierda)",
+        "keymap_page.dir.right": " (derecha)",
+        "keymap_page.dir.up": " (arriba)",
         "keymap_page.help": "Enter o clic: cambiar la tecla · Izquierda/Derecha: elegir la tecla 1 o 2 · Supr o clic derecho: borrar",
+        "keymap_page.key": "Tecla",
         "keymap_page.key.down": "Abajo",
         "keymap_page.key.left": "Izquierda",
         "keymap_page.key.left_click": "Clic izquierdo",
@@ -494,6 +502,8 @@
         "keymap_page.key.space": "Espacio",
         "keymap_page.key.up": "Arriba",
         "keymap_page.key.wheel_down": "Rueda abajo",
-        "keymap_page.key.wheel_up": "Rueda arriba"
+        "keymap_page.key.wheel_up": "Rueda arriba",
+        "keymap_page.native_off": "   (mapa nativo desactivado: LARP_NATIVE_KEYMAP=1)",
+        "keymap_page.section_header": "TECLADO Y RATÓN"
     }
 }

@@ -476,7 +476,15 @@
     "status.texture_drop_inactive": "не действует: выбор уровня текстур игры не совпал в этом билде",
     "status.upscaler_missing": "{0} не найден: {1}.",
     "status.waits_frame_reset": "Ожидает сброса кадра игрой.",
+        "keymap_page.button": "Клавиатура и мышь",
+        "keymap_page.button_desc": "Настройте назначение клавиатуры и мыши.",
+        "keymap_page.default": "По умолчанию",
+        "keymap_page.dir.down": " (вниз)",
+        "keymap_page.dir.left": " (влево)",
+        "keymap_page.dir.right": " (вправо)",
+        "keymap_page.dir.up": " (вверх)",
         "keymap_page.help": "Enter или щелчок: сменить клавишу · Влево/Вправо: выбрать клавишу 1 или 2 · Delete или правый щелчок: очистить",
+        "keymap_page.key": "Клавиша",
         "keymap_page.key.down": "Вниз",
         "keymap_page.key.left": "Влево",
         "keymap_page.key.left_click": "Левая кнопка",
@@ -490,6 +498,8 @@
         "keymap_page.key.space": "Пробел",
         "keymap_page.key.up": "Вверх",
         "keymap_page.key.wheel_down": "Колесо вниз",
-        "keymap_page.key.wheel_up": "Колесо вверх"
+        "keymap_page.key.wheel_up": "Колесо вверх",
+        "keymap_page.native_off": "   (встроенная раскладка выключена: LARP_NATIVE_KEYMAP=1)",
+        "keymap_page.section_header": "КЛАВИАТУРА И МЫШЬ"
   }
 }

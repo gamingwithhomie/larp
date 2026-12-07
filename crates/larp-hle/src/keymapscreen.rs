@@ -6,8 +6,7 @@
 //! sections and its rows are the title's objects, made by the title's own
 //! functions; only their texts are ours.
 //!
-//! Read from the 1.0.2.1 binary for this module (decompilations of this
-//! session, `docs\mapeamento-teclado.md`):
+//! Read from the 1.0.2.1 binary for this module:
 //! - K3, the Controls tab's 18 cells. `0x2390070(model, context entry, PAD_*,
 //!   &cell)` fills one cell: the label of the pad source in the layout's
 //!   context (`inputs`, then `holdInputs`), through `0x2390250` (label ->
@@ -133,7 +132,13 @@
 //!   input icons' draw `0x2a52d80` gets a copy of the list with
 //!   `Main_Button_<0x100 + VK>` in place of the cell's pad icon) beside the
 //!   title's text; without a key icon, "<short key> — <text>" and no pad
-//!   icon. Key names by the keyboard layout (`GetKeyNameTextW`).
+//!   icon. Key names by the keyboard layout (`GetKeyNameTextW`). Only while
+//!   the Controls tab is the one shown: the settings screen's update
+//!   `0x2350ff0` (detoured) reads the tab of its list (`screen + 0x80` the
+//!   provider, `+ 0x1008` its list, `+ 0x22c` the tab), and the flag lapses
+//!   when that update stops running (the screen closed).
+//! - K3 follows the keyboard+mouse setting as it is now (`controls.ini`,
+//!   also changed in game), not as it was at start.
 //! - The settings rows' pool `[0x75277b8]` is made (`0x5b03840`, at start)
 //!   with room for every binding: the game config's size (80/96/128) asked
 //!   at `0x5b03878` is raised to 640 while the tab is on.
@@ -141,10 +146,16 @@
 //! Hook patterns as `crate::menumappings` (code bytes of build 1.0.2.1
 //! compared before anything is written or called, the `gs:[0x58]` reads the
 //! loader rewrites left out; another build gets no hook and a warning).
-//! Install after another module: it compares the bytes of
-//! `0xc3f5f0`, which this module patches, and detours `0x23a5590`,
-//! `0x23a5790` and `0x37580d0`, which this module calls (their bytes after
-//! the detour's jump are compared). GPL-3.0, like the other input modules.
+//! What is compared and placed: the two calls of the text lookup
+//! `0x37580d0` (`0xc3f5fb`, `0x375d28c`) are patched; `0x27f6c70`,
+//! `0x2a52d80`, `0x2390070` and `0x2350ff0` are detoured; `0x37580d0` and
+//! `0x238faa0` are called (`0x37580d0` may carry another module's detour:
+//! its bytes after the jump are compared). The page (K4) patches more
+//! calls and detours more functions, each in `install`'s lists and
+//! compared the same way. Install before
+//! `crate::promptrelayout::install_icon_draws`: this module then owns the
+//! detour of `0x2a52d80`, and its hook notes the draws for it.
+//! GPL-3.0, like the other input modules.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -1382,6 +1393,14 @@ fn leak_words(words: &str) -> usize {
     std::ffi::CString::new(words.replace('\0', "")).map_or(0, |c| c.into_raw() as usize)
 }
 
+/// Our words at `at` (a string [`leak_words`] made, never freed) are
+/// `words` already: no new string for the same words.
+fn same_words(at: usize, words: &str) -> bool {
+    // SAFETY: `at` is 0 or a pointer [`leak_words`] gave (`CString::into_raw`,
+    // kept for good).
+    at != 0 && unsafe { std::ffi::CStr::from_ptr(at as *const std::ffi::c_char) }.to_bytes() == words.replace('\0', "").as_bytes()
+}
+
 /// Sets the words of our key `key`. Making a new entry needs the class
 /// (`learn`: on the UI thread); an existing one only gets new words.
 ///
@@ -1390,10 +1409,13 @@ fn leak_words(words: &str) -> usize {
 unsafe fn set_text(key: u32, words: &str, learn: bool) -> bool {
     let entries = ENTRIES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&entry) = entries.get(&key) {
-        let new = leak_words(words);
-        if new != 0 {
-            // SAFETY: our entry; the words pointer is one aligned word.
-            unsafe { (*((entry + 8) as *const AtomicUsize)).store(new, Ordering::Release) };
+        // SAFETY: our entry; the words pointer is one aligned word.
+        let slot = unsafe { &*((entry + 8) as *const AtomicUsize) };
+        if !same_words(slot.load(Ordering::Acquire), words) {
+            let new = leak_words(words);
+            if new != 0 {
+                slot.store(new, Ordering::Release);
+            }
         }
         return true;
     }
@@ -1404,6 +1426,9 @@ unsafe fn set_text(key: u32, words: &str, learn: bool) -> bool {
     // SAFETY: the caller's.
     let Some(vt) = (unsafe { learn_entry_class() }) else { return false };
     let words_at = leak_words(words);
+    if words_at == 0 {
+        return false;
+    }
     let entry = Box::leak(Box::new([AtomicUsize::new(vt), AtomicUsize::new(words_at)])) as *mut _ as usize;
     ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).insert(key, entry);
     true
@@ -1730,9 +1755,23 @@ static CELLS_NOW: Mutex<[Option<CellInfo>; CELLS_IN_MODEL]> = Mutex::new([None; 
 const CELL_ICONS: [u32; CELLS_IN_MODEL] = [39, 38, 35, 37, 34, 36, 4, 5, 6, 7, 33, 30, 32, 31, 17, 16, 26, 25];
 /// A cell's current entry (`0x238fbc0` alternates it, `+0x34`).
 const CELL_CURRENT: usize = 0x34;
-/// The Controls tab is the one shown (the screen's update).
+/// The Controls tab is the one shown (the screen's update), and the frame
+/// of that update: the flag counts only while the update runs.
 static CONTROLS_SHOWN: AtomicBool = AtomicBool::new(false);
+static CONTROLS_FRAME: AtomicU64 = AtomicU64::new(0);
 const CONTROLS_TAB: u32 = 0x1b24_3adf;
+/// Frames the flag outlives the screen's last update.
+const CONTROLS_FRAMES: u64 = 4;
+
+/// The Controls tab was shown by the screen's update of this frame or of
+/// one of the last few.
+fn controls_shown() -> bool {
+    CONTROLS_SHOWN.load(Ordering::Acquire) && controls_fresh(CONTROLS_FRAME.load(Ordering::Acquire), larp_gpu::frame::current())
+}
+
+fn controls_fresh(updated: u64, now: u64) -> bool {
+    now.saturating_sub(updated) <= CONTROLS_FRAMES
+}
 /// The title's last input (`[0xab7b114]`, `{param << 8 | device}`).
 const LAST_INPUT_FRAME: usize = 0x0ab7_b114;
 
@@ -1790,7 +1829,9 @@ unsafe extern "C" fn icon_number_hook(n: u32) -> u8 {
     let original = ORIGINAL_ICON_NUMBER.load(Ordering::Acquire);
     // SAFETY: the detour stored the copy before the hook could be reached.
     let title = unsafe { std::mem::transmute::<usize, IconNumberFn>(original)(n) };
-    if title & 1 != 0 || !ACTIVE.load(Ordering::Acquire) {
+    // The cells (K3) and the page's rows ([`key_token`]) name key icons; in
+    // `log` mode neither is on.
+    if title & 1 != 0 || !ACTIVE.load(Ordering::Acquire) || !(k3_live() || *TAB_ON || *OWN_TAB) {
         return title;
     }
     let Some(param) = icon_param(n) else { return title };
@@ -1840,7 +1881,7 @@ unsafe extern "C" fn icon_draw_hook(
         crate::promptrelayout::note_icon_draw();
         // SAFETY: the detour stored the copy before the hook could be reached.
         let call = |l: usize| { std::mem::transmute::<usize, IconDrawFn>(original)(a, l, c, d, e, f, g, h, i, j, k) };
-        if !k3_live() || !CONTROLS_SHOWN.load(Ordering::Acquire) || list == 0 || !key_icons_on() {
+        if !k3_live() || !controls_shown() || list == 0 || !key_icons_on() {
             return call(list);
         }
         let mut copy = [0u8; ICON_LIST_SIZE];
@@ -2940,7 +2981,14 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
         let original = ORIGINAL_SCREEN_UPDATE.load(Ordering::Acquire);
         // SAFETY: the detour stored the copy before the hook could be reached.
         let r = std::mem::transmute::<usize, ScreenUpdateFn>(original)(screen);
-        if screen == 0 || !ACTIVE.load(Ordering::Acquire) || !(*TAB_ON || *OWN_TAB) {
+        if screen == 0 || !ACTIVE.load(Ordering::Acquire) {
+            return r;
+        }
+        if !(*TAB_ON || *OWN_TAB) {
+            // No page: only whether the Controls tab is shown, for the cells' icons.
+            let tab = peek::<u32>(screen + SCREEN_PROVIDER + PROVIDER_LIST + LIST_TAB);
+            CONTROLS_SHOWN.store(tab == Some(CONTROLS_TAB), Ordering::Release);
+            CONTROLS_FRAME.store(larp_gpu::frame::current(), Ordering::Release);
             return r;
         }
         let base = base();
@@ -3005,6 +3053,7 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
         // the tab's): its cells keep the keys' icons too (a run: with the
         // page open they showed the pad's LB, D-pad and B again).
         CONTROLS_SHOWN.store(controls || (tab == TAB_ID && PAGE_ACTIVE.load(Ordering::Acquire)), Ordering::Release);
+        CONTROLS_FRAME.store(larp_gpu::frame::current(), Ordering::Release);
         // The Controls tab follows the device, as the classic PC layout's button: with the
         // keyboard or mouse, without it with the pad (a rebuild once the change
         // held for half a second, never during a capture).
@@ -4528,7 +4577,8 @@ pub unsafe fn install(base: usize) {
     if on && *CELLS && !mnk {
         tracing::info!("keymap screen: K3 off: LARP_CONTROLS=pad (the cells keep the pad)");
     }
-    K3_LIVE.store(on && *CELLS && mnk, Ordering::Release);
+    // The setting itself is read again each time ([`k3_live`]).
+    K3_LIVE.store(on && *CELLS, Ordering::Release);
     if on && (*TAB_ON || *OWN_TAB) {
         // The native row of the page (`LARP_KEYMAP_ROW_STAGE`), its hooks
         // after this module's.
@@ -4537,11 +4587,13 @@ pub unsafe fn install(base: usize) {
     }
 }
 
-/// K3 rewrites (not only logs) the cells.
+/// K3 rewrites (not only logs) the cells: `LARP_KEYMAP_SCREEN=1` and the
+/// cells on at install, and keyboard+mouse on now (`controls.ini` can turn
+/// it off in game).
 static K3_LIVE: AtomicBool = AtomicBool::new(false);
 
 fn k3_live() -> bool {
-    K3_LIVE.load(Ordering::Acquire)
+    K3_LIVE.load(Ordering::Acquire) && crate::modules::gameinput::mouse::mnk_enabled()
 }
 
 #[cfg(test)]
@@ -4565,6 +4617,24 @@ mod tests {
         // 600 ms without a row, or another screen on top: dropped.
         assert_eq!(pending_click_step(NONE, 4, false, ms(601), false), PendingStep::Drop);
         assert_eq!(pending_click_step(7, 4, false, ms(50), true), PendingStep::Drop);
+    }
+
+    #[test]
+    fn the_controls_flag_lapses_when_the_screen_stops_updating() {
+        assert!(controls_fresh(100, 100));
+        assert!(controls_fresh(100, 100 + CONTROLS_FRAMES));
+        assert!(!controls_fresh(100, 101 + CONTROLS_FRAMES));
+        assert!(controls_fresh(100, 99));
+    }
+
+    #[test]
+    fn the_same_words_are_not_made_again() {
+        let at = leak_words("Space — Jump");
+        assert!(same_words(at, "Space — Jump"));
+        assert!(!same_words(at, "Space — Sprint"));
+        assert!(!same_words(0, "Space — Jump"));
+        // SAFETY: made by `leak_words` just above, freed once here.
+        drop(unsafe { std::ffi::CString::from_raw(at as *mut std::ffi::c_char) });
     }
 
     #[test]

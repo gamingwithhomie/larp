@@ -252,9 +252,14 @@ struct ActionNow {
     bindings: Vec<BindingNow>,
 }
 
+/// How far an analog value may move and still count as unchanged: 2% of full
+/// scale, the jitter of a resting stick. A change from or to exactly zero is
+/// always a change (the action starts or stops).
+const VALUE_NOISE: f32 = 0.02;
+
 impl ActionNow {
     fn same(&self, b: &Self) -> bool {
-        let near = |x: f32, y: f32| (x - y).abs() < 0.02 || (x == 0.0) == (y == 0.0) && (x - y).abs() < 0.2;
+        let near = |x: f32, y: f32| (x == 0.0) == (y == 0.0) && (x - y).abs() < VALUE_NOISE;
         self.flags & 3 == b.flags & 3
             && near(self.value, b.value)
             && near(self.other, b.other)
@@ -793,5 +798,20 @@ mod tests {
         let c = ActionNow { flags: 3, value: 0.0, other: 0.0, bindings: Vec::new() };
         assert!(a.same(&b));
         assert!(!a.same(&c));
+    }
+
+    /// Only jitter below [`VALUE_NOISE`] is filtered: a real move of an axis
+    /// fed by the mouse is logged, and so is a start or stop at zero.
+    #[test]
+    fn a_real_axis_move_is_a_change() {
+        let at = |value| ActionNow { flags: 2, value, other: 0.0, bindings: Vec::new() };
+        assert!(!at(0.10).same(&at(0.25)), "0.10 -> 0.25");
+        assert!(!at(0.10).same(&at(0.29)), "0.10 -> 0.29");
+        assert!(!at(0.10).same(&at(0.13)), "just above the noise");
+        assert!(at(0.10).same(&at(0.11)), "jitter below the noise");
+        assert!(!at(0.0).same(&at(0.01)), "a start from zero");
+        assert!(!at(-0.01).same(&at(0.0)), "a stop at zero");
+        let other = |other| ActionNow { flags: 2, value: 0.0, other, bindings: Vec::new() };
+        assert!(!other(0.10).same(&other(0.25)), "the other axis too");
     }
 }

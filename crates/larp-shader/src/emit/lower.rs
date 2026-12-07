@@ -15896,14 +15896,13 @@ mod int_image_load_tests {
         // Two nested loops, each with a conditional exit and a back edge.
         // The inner back edge targets word 1; the outer back edge targets word 0.
         let body = [
-            s_mov_b32(0, 0x80), // s0 = 0
-            s_mov_b32(1, 0x81), // s1 = 1
-            0xBF06_0100, // s_cmp_eq_u32 s0, s1: define SCC for the inner branch
+            0xBF06_0908, // s_cmp_eq_u32 s8, s9: outer-loop header
+            0xBF06_0908, // s_cmp_eq_u32 s8, s9: inner-loop header
             0xBF84_0001, // s_cbranch_scc0 +1: leave the inner loop
-            0xBF82_FFFC, // s_branch -4: inner back edge
-            0xBF06_0100, // s_cmp_eq_u32 s0, s1: define SCC for the outer branch
+            0xBF82_FFFD, // s_branch -3: inner back edge to word 1
+            0xBF06_0908, // s_cmp_eq_u32 s8, s9: outer-loop exit condition
             0xBF84_0001, // s_cbranch_scc0 +1: leave the outer loop
-            0xBF82_FFF8, // s_branch -8: outer back edge
+            0xBF82_FFF9, // s_branch -7: outer back edge to word 0
         ];
         let dxil = emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), &body);
         super::super::set_test_loop_budget(previous);

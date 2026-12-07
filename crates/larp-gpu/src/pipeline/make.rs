@@ -192,7 +192,10 @@ impl Pending {
         let world = !compute
             && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
         let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
-        let warming = self.needs_blob_only(keep_resident);
+        // With `blobs::precompile` (once per driver on NVIDIA) none is
+        // passed over: each is created and, unless kept (quad mask variants
+        // and drawn ones are), let go below.
+        let warming = self.needs_blob_only(keep_resident) && !super::blobs::precompile();
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature.
@@ -1658,11 +1661,13 @@ fn progress() {
             let of = made + waiting;
             let compiled = super::blobs::MADE.load(Ordering::Relaxed).saturating_sub(batch_made_from);
             let loaded = super::blobs::LOADED.load(Ordering::Relaxed).saturating_sub(batch_loaded_from);
-            let loading_cache = loaded > 0 && loaded >= compiled;
+            // The once-per-driver pass is shown as the one-time compile.
+            let loading_cache = loaded > 0 && loaded >= compiled && !(HOLD.load(Ordering::Relaxed) && super::blobs::precompile());
             let hold = HOLD.load(Ordering::Relaxed);
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
+                    super::blobs::precompile_done();
                     note_hold_ended();
                     HOLD.store(false, Ordering::Relaxed);
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();

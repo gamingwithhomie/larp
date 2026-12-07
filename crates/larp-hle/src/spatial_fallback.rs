@@ -12,7 +12,11 @@
 //!
 //! Failure path (`ret == 0`):
 //! 1. Probes the failed `IMMDevice` to emit one structured `tracing::warn!`
-//!    naming the exact failing COM step and `HRESULT`.
+//!    naming the failing read-only COM step and `HRESULT` when
+//!    `Activate(ISpatialAudioClient)`, `GetSupportedAudioObjectFormatEnumerator`,
+//!    `GetCount`, `GetFormat(0)`, or `IsAudioObjectFormatSupported` fails, or
+//!    explicitly notes that failure occurred later during stream activation
+//!    (`hresult = unavailable`) when all read-only probes succeed.
 //! 2. If the device passed `Activate(ISpatialAudioClient)` and reported
 //!    `GetCount() > 0`, retries once on the same device with `*force_stereo = 1`
 //!    (restoring the previous byte on failure).
@@ -208,6 +212,50 @@ unsafe extern "system" fn hook_spatial_init(
     }
 }
 
+/// Outcome of the read-only `ISpatialAudioClient` diagnostic probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpatialStep {
+    ActivateFailed(u32),
+    EnumeratorFailed(u32),
+    GetCountFailed(u32),
+    EmptyFormats,
+    GetFormatFailed(u32),
+    FormatUnsupported(u32),
+    PostFormatStage { format_count: u32 },
+}
+
+impl SpatialStep {
+    /// Returns `(failing_step, optional_hresult, spatial_format_count)`.
+    /// `None` for `optional_hresult` means all read-only COM probes succeeded and
+    /// failure occurred in a later unprobed stage (e.g. `ActivateSpatialAudioStream`).
+    fn summary(&self) -> (&'static str, Option<u32>, u32) {
+        match *self {
+            Self::ActivateFailed(hr) => ("Activate(ISpatialAudioClient)", Some(hr), 0),
+            Self::EnumeratorFailed(hr) => ("GetSupportedAudioObjectFormatEnumerator", Some(hr), 0),
+            Self::GetCountFailed(hr) => ("IAudioFormatEnumerator::GetCount", Some(hr), 0),
+            Self::EmptyFormats => ("IAudioFormatEnumerator::GetCount(0)", None, 0),
+            Self::GetFormatFailed(hr) => ("IAudioFormatEnumerator::GetFormat(0)", Some(hr), 0),
+            Self::FormatUnsupported(hr) => ("ISpatialAudioClient::IsAudioObjectFormatSupported", Some(hr), 0),
+            Self::PostFormatStage { format_count } => (
+                "ActivateSpatialAudioStream or post-format setup (exact step/HRESULT unavailable)",
+                None,
+                format_count,
+            ),
+        }
+    }
+
+    fn ready(&self) -> bool {
+        matches!(self, Self::PostFormatStage { format_count } if *format_count > 0)
+    }
+
+    fn format_count(&self) -> u32 {
+        match *self {
+            Self::PostFormatStage { format_count } => format_count,
+            _ => 0,
+        }
+    }
+}
+
 #[cfg(windows)]
 mod win_probe {
     use std::ffi::c_void;
@@ -225,8 +273,8 @@ mod win_probe {
     use windows::core::{GUID, Interface};
 
     use super::{
-        CandidateInfo, FORCE_STEREO_ADDR, SpatialInitFn, headphones_flag_for_form_factor,
-        rank_fallback_candidates, retry_with_force_stereo,
+        CandidateInfo, FORCE_STEREO_ADDR, SpatialInitFn, SpatialStep,
+        headphones_flag_for_form_factor, rank_fallback_candidates, retry_with_force_stereo,
     };
 
     /// `PKEY_Device_FriendlyName`.
@@ -247,45 +295,6 @@ mod win_probe {
         sample_rate: u32,
         bits_per_sample: u16,
         format_tag: u16,
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    enum SpatialStep {
-        ActivateFailed(u32),
-        EnumeratorFailed(u32),
-        GetCountFailed(u32),
-        Ok { format_count: u32 },
-    }
-
-    impl SpatialStep {
-        fn summary(&self) -> (&'static str, u32, u32) {
-            match *self {
-                Self::ActivateFailed(hr) => ("Activate(ISpatialAudioClient)", hr, 0),
-                Self::EnumeratorFailed(hr) => {
-                    ("GetSupportedAudioObjectFormatEnumerator", hr, 0)
-                }
-                Self::GetCountFailed(hr) => ("IAudioFormatEnumerator::GetCount", hr, 0),
-                Self::Ok { format_count: 0 } => {
-                    ("IAudioFormatEnumerator::GetCount(0)", 0, 0)
-                }
-                Self::Ok { format_count } => (
-                    "IsAudioObjectFormatSupported/ActivateSpatialAudioStream",
-                    0,
-                    format_count,
-                ),
-            }
-        }
-
-        fn ready(&self) -> bool {
-            matches!(self, Self::Ok { format_count } if *format_count > 0)
-        }
-
-        fn format_count(&self) -> u32 {
-            match *self {
-                Self::Ok { format_count } => format_count,
-                _ => 0,
-            }
-        }
     }
 
     struct DeviceProbe {
@@ -365,7 +374,25 @@ mod win_probe {
                     Err(e) => SpatialStep::EnumeratorFailed(e.code().0 as u32),
                     Ok(enumerator) => match enumerator.GetCount() {
                         Err(e) => SpatialStep::GetCountFailed(e.code().0 as u32),
-                        Ok(format_count) => SpatialStep::Ok { format_count },
+                        Ok(0) => SpatialStep::EmptyFormats,
+                        Ok(format_count) => match enumerator.GetFormat(0) {
+                            Err(e) => SpatialStep::GetFormatFailed(e.code().0 as u32),
+                            Ok(fmt) => {
+                                let support = if fmt.is_null() {
+                                    Err(windows::core::Error::from(
+                                        windows::Win32::Foundation::E_POINTER,
+                                    ))
+                                } else {
+                                    let res = client.IsAudioObjectFormatSupported(fmt);
+                                    CoTaskMemFree(Some(fmt.cast()));
+                                    res
+                                };
+                                match support {
+                                    Err(e) => SpatialStep::FormatUnsupported(e.code().0 as u32),
+                                    Ok(()) => SpatialStep::PostFormatStage { format_count },
+                                }
+                            }
+                        },
                     },
                 },
             }
@@ -411,13 +438,17 @@ mod win_probe {
                 ),
                 None => "unavailable".to_string(),
             };
+            let hr_desc = match hr {
+                Some(code) => format!("0x{code:08x}"),
+                None => "unavailable".to_string(),
+            };
             tracing::warn!(
                 endpoint = probe.friendly_name.as_deref().unwrap_or("<unknown>"),
                 endpoint_id = probe.id.as_deref().unwrap_or("<unknown>"),
                 form_factor = ?probe.form_factor,
                 mix_format = %mix_desc,
                 failing_step,
-                hresult = %format_args!("0x{hr:08x}"),
+                hresult = %hr_desc,
                 spatial_formats = fmt_count,
                 "audio: spatial init failed on default endpoint"
             );
@@ -634,5 +665,31 @@ mod tests {
         // Null pointer is a safe no-op.
         let r_null = unsafe { retry_with_force_stereo(std::ptr::null_mut(), || 1) };
         assert_eq!(r_null, 0);
+    }
+
+    #[test]
+    fn spatial_step_summary_never_reports_fake_zero_hresult_for_post_format_stage() {
+        assert_eq!(
+            SpatialStep::ActivateFailed(0x8889_0008).summary(),
+            ("Activate(ISpatialAudioClient)", Some(0x8889_0008), 0)
+        );
+        assert_eq!(
+            SpatialStep::GetFormatFailed(0x8007_0057).summary(),
+            ("IAudioFormatEnumerator::GetFormat(0)", Some(0x8007_0057), 0)
+        );
+        assert_eq!(
+            SpatialStep::FormatUnsupported(0x8889_0008).summary(),
+            ("ISpatialAudioClient::IsAudioObjectFormatSupported", Some(0x8889_0008), 0)
+        );
+        assert_eq!(
+            SpatialStep::EmptyFormats.summary(),
+            ("IAudioFormatEnumerator::GetCount(0)", None, 0)
+        );
+        let (step, hr, count) = SpatialStep::PostFormatStage { format_count: 4 }.summary();
+        assert_eq!(hr, None);
+        assert_eq!(count, 4);
+        assert!(step.contains("unavailable"));
+        assert!(SpatialStep::PostFormatStage { format_count: 4 }.ready());
+        assert!(!SpatialStep::EmptyFormats.ready());
     }
 }

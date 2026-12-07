@@ -499,6 +499,11 @@ unsafe extern "C" fn tick_hook() {
         native_tick();
         crate::mouselook::tick();
     }
+    // The prompt probe (`diagnostics` builds only).
+    #[cfg(feature = "diagnostics")]
+    if crate::promptprobe::active() {
+        crate::promptprobe::tick();
+    }
     if crate::playerstate::active() {
         crate::playerstate::tick();
     }

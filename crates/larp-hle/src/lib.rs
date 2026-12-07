@@ -52,6 +52,8 @@ pub mod menumappings;
 pub mod inputrules;
 pub mod vehicle;
 pub mod playerstate;
+#[cfg(any(test, feature = "diagnostics"))]
+pub mod promptprobe;
 pub mod promptroute;
 pub mod actionnames;
 pub mod contextprobe;

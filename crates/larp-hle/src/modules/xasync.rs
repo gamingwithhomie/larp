@@ -107,256 +107,18 @@ impl TermCallback {
     }
 }
 
-/// Tracks one outstanding piece of work belonging to a [`Queue`].
-///
-/// Created atomically while checking `!terminated`, and dropped only after
-/// the callback has returned (or been rejected before `submit` succeeded).
-struct WorkGuard(Arc<Queue>);
-
-impl Drop for WorkGuard {
-    fn drop(&mut self) {
-        let dispatch = {
-            let mut term = lock(&self.0.term);
-            term.outstanding -= 1;
-            if term.outstanding == 0 {
-                self.0.term_cv.notify_all();
-                self.0.take_ready_termination_callbacks(&mut term)
-            } else {
-                None
-            }
-        };
-        if let Some((callbacks, guard)) = dispatch {
-            Queue::spawn_termination_callbacks(callbacks, guard);
-        }
-    }
-}
-
-/// Tracks one executing termination callback so `XTaskQueueTerminate(wait=true)`
-/// returns only after termination callbacks have finished.
-struct RunningCallbackGuard(Arc<Queue>);
-
-impl Drop for RunningCallbackGuard {
-    fn drop(&mut self) {
-        let mut term = lock(&self.0.term);
-        term.running_callbacks -= 1;
-        if term.running_callbacks == 0 {
-            self.0.term_cv.notify_all();
-        }
-    }
-}
-
-/// A task bound to the [`Queue`] it was submitted through.
-struct ScheduledTask {
-    task: Task,
-    work: WorkGuard,
-}
-
-impl ScheduledTask {
-    fn belongs_to(&self, queue: &Arc<Queue>) -> bool {
-        Arc::ptr_eq(&self.work.0, queue)
-    }
-
-    fn is_canceled(&self) -> bool {
-        self.work.0.is_terminated()
-    }
-
-    fn run(self, canceled: bool) {
-        let Self { task, work } = self;
-        task.run(canceled);
-        drop(work);
-    }
-}
-
-fn drain_queue_tasks(
-    deque: &mut VecDeque<ScheduledTask>,
-    queue: &Arc<Queue>,
-) -> Vec<ScheduledTask> {
-    let mut removed = Vec::new();
-    let len = deque.len();
-    for _ in 0..len {
-        if let Some(task) = deque.pop_front() {
-            if task.belongs_to(queue) {
-                removed.push(task);
-            } else {
-                deque.push_back(task);
-            }
-        }
-    }
-    removed
-}
-
-struct Port {
-    mode: Mode,
-    tasks: Mutex<VecDeque<ScheduledTask>>,
-    ready: Condvar,
-}
-
-impl Port {
-    fn new(mode: Mode) -> Arc<Port> {
-        let port = Arc::new(Port {
-            mode,
-            tasks: Mutex::default(),
-            ready: Condvar::new(),
-        });
-        if mode == Mode::Serialized {
-            // The worker ends once it holds the last reference (every queue
-            // using the port is closed) and nothing is left to run.
-            let worker = port.clone();
-            std::thread::spawn(move || {
-                larp_tracy::thread_name("xasync: serialized port");
-                super::placement::title_thread();
-                loop {
-                    match worker.take(1000, || false) {
-                        Some(task) => {
-                            let canceled = task.is_canceled();
-                            task.run(canceled);
-                        }
-                        None if Arc::strong_count(&worker) == 1 => break,
-                        None => {}
-                    }
-                }
-            });
-        }
-        port
-    }
-
-    fn submit(&self, task: ScheduledTask) -> Result<(), ScheduledTask> {
-        match self.mode {
-            Mode::Immediate => {
-                if task.is_canceled() {
-                    return Err(task);
-                }
-                task.run(false);
-                Ok(())
-            }
-            Mode::ThreadPool => POOL.submit(task),
-            Mode::Manual | Mode::Serialized => {
-                let mut tasks = lock(&self.tasks);
-                if task.is_canceled() {
-                    return Err(task);
-                }
-                tasks.push_back(task);
-                drop(tasks);
-                self.ready.notify_one();
-                Ok(())
-            }
-        }
-    }
-
-    fn drain_for(&self, queue: &Arc<Queue>) -> Vec<ScheduledTask> {
-        let mut tasks = lock(&self.tasks);
-        let removed = drain_queue_tasks(&mut tasks, queue);
-        drop(tasks);
-        // Dispatches waiting on this queue end: nothing more will come.
-        // (Those of other queues on the port see theirs is open and wait
-        // on.) After the lock above, so none misses both flag and wake.
-        self.ready.notify_all();
-        removed
-    }
-
-    /// The next queued task, waiting up to `timeout_ms`, or until `ended`
-    /// (checked whenever the port is woken) says no task will come.
-    fn take(&self, timeout_ms: u32, ended: impl Fn() -> bool) -> Option<ScheduledTask> {
-        let waiting = |t: &mut VecDeque<ScheduledTask>| t.is_empty() && !ended();
-        let tasks = lock(&self.tasks);
-        let mut tasks = if timeout_ms == INFINITE {
-            self.ready
-                .wait_while(tasks, waiting)
-                .unwrap_or_else(|e| e.into_inner())
-        } else {
-            let timeout = Duration::from_millis(timeout_ms.into());
-            self.ready
-                .wait_timeout_while(tasks, timeout, waiting)
-                .unwrap_or_else(|e| e.into_inner())
-                .0
-        };
-        if ended() {
-            return None;
-        }
-        tasks.pop_front()
-    }
-}
-
-/// The thread pool behind thread-pool ports: idle workers are reused, and a
-/// new one starts whenever more tasks wait than workers idle, so a callback
-/// that blocks on another never starves it. Workers stay for reuse.
-struct Pool {
-    /// Queued tasks and the number of idle workers.
-    state: Mutex<(VecDeque<ScheduledTask>, usize)>,
-    ready: Condvar,
-}
-
-static POOL: Pool = Pool {
-    state: Mutex::new((VecDeque::new(), 0)),
-    ready: Condvar::new(),
-};
-
-impl Pool {
-    fn submit(&'static self, task: ScheduledTask) -> Result<(), ScheduledTask> {
-        let mut state = lock(&self.state);
-        if task.is_canceled() {
-            return Err(task);
-        }
-        state.0.push_back(task);
-        if state.0.len() > state.1 {
-            std::thread::spawn(move || {
-                larp_tracy::thread_name("xasync: worker");
-                super::placement::title_thread();
-                self.work()
-            });
-        } else {
-            self.ready.notify_one();
-        }
-        Ok(())
-    }
-
-    fn drain_for(&self, queue: &Arc<Queue>) -> Vec<ScheduledTask> {
-        let mut state = lock(&self.state);
-        drain_queue_tasks(&mut state.0, queue)
-    }
-
-    fn work(&self) {
-        let mut state = lock(&self.state);
-        loop {
-            while state.0.is_empty() {
-                state.1 += 1;
-                state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
-                state.1 -= 1;
-            }
-            let task = state.0.pop_front();
-            drop(state);
-            if let Some(task) = task {
-                let canceled = task.is_canceled();
-                task.run(canceled);
-            }
-            state = lock(&self.state);
-        }
-    }
-}
-
-#[derive(Default)]
-struct TermState {
-    terminated: bool,
-    outstanding: usize,
-    pending_callbacks: Vec<TermCallback>,
-    running_callbacks: usize,
-}
-
-/// A queue handle is `Arc::into_raw` of this; duplicating and closing a
-/// handle add and drop a reference.
-pub struct Queue {
-    ports: [Arc<Port>; 2],
-    monitors: Mutex<Vec<(u64, usize, usize)>>,
+/// Per-queue termination and outstanding-work state owned independently of
+/// [`Queue`] and [`Port`] so queued [`ScheduledTask`]s never form a strong
+/// reference cycle back to their `Queue`.
+struct QueueAccounting {
     terminated: AtomicBool,
     term: Mutex<TermState>,
     term_cv: Condvar,
 }
 
-impl Queue {
-    fn new(ports: [Arc<Port>; 2]) -> Arc<Queue> {
-        Arc::new(Queue {
-            ports,
-            monitors: Mutex::default(),
+impl QueueAccounting {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
             terminated: AtomicBool::new(false),
             term: Mutex::default(),
             term_cv: Condvar::new(),
@@ -429,12 +191,270 @@ impl Queue {
             }
         });
     }
+}
+
+/// Tracks one outstanding piece of work belonging to a [`Queue`].
+///
+/// Created atomically while checking `!terminated`, and dropped only after
+/// the callback has returned (or been rejected before `submit` succeeded).
+struct WorkGuard(Arc<QueueAccounting>);
+
+impl Drop for WorkGuard {
+    fn drop(&mut self) {
+        let dispatch = {
+            let mut term = lock(&self.0.term);
+            term.outstanding -= 1;
+            if term.outstanding == 0 {
+                self.0.term_cv.notify_all();
+                self.0.take_ready_termination_callbacks(&mut term)
+            } else {
+                None
+            }
+        };
+        if let Some((callbacks, guard)) = dispatch {
+            QueueAccounting::spawn_termination_callbacks(callbacks, guard);
+        }
+    }
+}
+
+/// Tracks one executing termination callback so `XTaskQueueTerminate(wait=true)`
+/// returns only after termination callbacks have finished.
+struct RunningCallbackGuard(Arc<QueueAccounting>);
+
+impl Drop for RunningCallbackGuard {
+    fn drop(&mut self) {
+        let mut term = lock(&self.0.term);
+        term.running_callbacks -= 1;
+        if term.running_callbacks == 0 {
+            self.0.term_cv.notify_all();
+        }
+    }
+}
+
+/// A task bound to the [`Queue`] it was submitted through via its independent
+/// [`QueueAccounting`] token.
+struct ScheduledTask {
+    task: Task,
+    work: WorkGuard,
+}
+
+impl ScheduledTask {
+    fn belongs_to(&self, accounting: &Arc<QueueAccounting>) -> bool {
+        Arc::ptr_eq(&self.work.0, accounting)
+    }
+
+    fn is_canceled(&self) -> bool {
+        self.work.0.is_terminated()
+    }
+
+    fn run(self, canceled: bool) {
+        let Self { task, work } = self;
+        task.run(canceled);
+        drop(work);
+    }
+}
+
+fn drain_queue_tasks(
+    deque: &mut VecDeque<ScheduledTask>,
+    accounting: &Arc<QueueAccounting>,
+) -> Vec<ScheduledTask> {
+    let mut removed = Vec::new();
+    let len = deque.len();
+    for _ in 0..len {
+        if let Some(task) = deque.pop_front() {
+            if task.belongs_to(accounting) {
+                removed.push(task);
+            } else {
+                deque.push_back(task);
+            }
+        }
+    }
+    removed
+}
+
+struct Port {
+    mode: Mode,
+    tasks: Mutex<VecDeque<ScheduledTask>>,
+    ready: Condvar,
+}
+
+impl Port {
+    fn new(mode: Mode) -> Arc<Port> {
+        let port = Arc::new(Port {
+            mode,
+            tasks: Mutex::default(),
+            ready: Condvar::new(),
+        });
+        if mode == Mode::Serialized {
+            // The worker ends once it holds the last reference (every queue
+            // using the port is closed) and nothing is left to run.
+            let worker = port.clone();
+            std::thread::spawn(move || {
+                larp_tracy::thread_name("xasync: serialized port");
+                super::placement::title_thread();
+                loop {
+                    match worker.take(1000, || false) {
+                        Some(task) => {
+                            let canceled = task.is_canceled();
+                            task.run(canceled);
+                        }
+                        None if Arc::strong_count(&worker) == 1 => break,
+                        None => {}
+                    }
+                }
+            });
+        }
+        port
+    }
+
+    fn submit(&self, task: ScheduledTask) -> Result<(), ScheduledTask> {
+        match self.mode {
+            Mode::Immediate => {
+                if task.is_canceled() {
+                    return Err(task);
+                }
+                task.run(false);
+                Ok(())
+            }
+            Mode::ThreadPool => POOL.submit(task),
+            Mode::Manual | Mode::Serialized => {
+                let mut tasks = lock(&self.tasks);
+                if task.is_canceled() {
+                    return Err(task);
+                }
+                tasks.push_back(task);
+                drop(tasks);
+                self.ready.notify_one();
+                Ok(())
+            }
+        }
+    }
+
+    fn drain_for(&self, accounting: &Arc<QueueAccounting>) -> Vec<ScheduledTask> {
+        let mut tasks = lock(&self.tasks);
+        let removed = drain_queue_tasks(&mut tasks, accounting);
+        drop(tasks);
+        // Dispatches waiting on this queue end: nothing more will come.
+        // (Those of other queues on the port see theirs is open and wait
+        // on.) After the lock above, so none misses both flag and wake.
+        self.ready.notify_all();
+        removed
+    }
+
+    /// The next queued task, waiting up to `timeout_ms`, or until `ended`
+    /// (checked whenever the port is woken) says no task will come.
+    fn take(&self, timeout_ms: u32, ended: impl Fn() -> bool) -> Option<ScheduledTask> {
+        let waiting = |t: &mut VecDeque<ScheduledTask>| t.is_empty() && !ended();
+        let tasks = lock(&self.tasks);
+        let mut tasks = if timeout_ms == INFINITE {
+            self.ready
+                .wait_while(tasks, waiting)
+                .unwrap_or_else(|e| e.into_inner())
+        } else {
+            let timeout = Duration::from_millis(timeout_ms.into());
+            self.ready
+                .wait_timeout_while(tasks, timeout, waiting)
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+        };
+        if ended() {
+            return None;
+        }
+        tasks.pop_front()
+    }
+}
+
+/// The thread pool behind thread-pool ports: idle workers are reused, and a
+/// new one starts whenever more tasks wait than workers idle, so a callback
+/// that blocks on another never starves it. Workers stay for reuse.
+struct Pool {
+    /// Queued tasks and the number of idle workers.
+    state: Mutex<(VecDeque<ScheduledTask>, usize)>,
+    ready: Condvar,
+}
+
+static POOL: Pool = Pool {
+    state: Mutex::new((VecDeque::new(), 0)),
+    ready: Condvar::new(),
+};
+
+impl Pool {
+    fn submit(&'static self, task: ScheduledTask) -> Result<(), ScheduledTask> {
+        let mut state = lock(&self.state);
+        if task.is_canceled() {
+            return Err(task);
+        }
+        state.0.push_back(task);
+        if state.0.len() > state.1 {
+            std::thread::spawn(move || {
+                larp_tracy::thread_name("xasync: worker");
+                super::placement::title_thread();
+                self.work()
+            });
+        } else {
+            self.ready.notify_one();
+        }
+        Ok(())
+    }
+
+    fn drain_for(&self, accounting: &Arc<QueueAccounting>) -> Vec<ScheduledTask> {
+        let mut state = lock(&self.state);
+        drain_queue_tasks(&mut state.0, accounting)
+    }
+
+    fn work(&self) {
+        let mut state = lock(&self.state);
+        loop {
+            while state.0.is_empty() {
+                state.1 += 1;
+                state = self.ready.wait(state).unwrap_or_else(|e| e.into_inner());
+                state.1 -= 1;
+            }
+            let task = state.0.pop_front();
+            drop(state);
+            if let Some(task) = task {
+                let canceled = task.is_canceled();
+                task.run(canceled);
+            }
+            state = lock(&self.state);
+        }
+    }
+}
+
+#[derive(Default)]
+struct TermState {
+    terminated: bool,
+    outstanding: usize,
+    pending_callbacks: Vec<TermCallback>,
+    running_callbacks: usize,
+}
+
+/// A queue handle is `Arc::into_raw` of this; duplicating and closing a
+/// handle add and drop a reference.
+pub struct Queue {
+    ports: [Arc<Port>; 2],
+    monitors: Mutex<Vec<(u64, usize, usize)>>,
+    accounting: Arc<QueueAccounting>,
+}
+
+impl Queue {
+    fn new(ports: [Arc<Port>; 2]) -> Arc<Queue> {
+        Arc::new(Queue {
+            ports,
+            monitors: Mutex::default(),
+            accounting: QueueAccounting::new(),
+        })
+    }
+
+    fn is_terminated(&self) -> bool {
+        self.accounting.is_terminated()
+    }
 
     fn submit(self: &Arc<Self>, port: u32, delay_ms: u32, task: Task) -> HRESULT {
         if port > COMPLETION {
             return E_INVALIDARG;
         }
-        let Some(work) = self.try_acquire_work() else {
+        let Some(work) = self.accounting.try_acquire_work() else {
             return E_ABORT;
         };
         let scheduled = ScheduledTask { task, work };
@@ -449,7 +469,7 @@ impl Queue {
             std::thread::spawn(move || {
                 // (It delivers: the title's monitor callbacks, and an immediate port's task.)
                 super::placement::title_thread();
-                if queue.wait_delay(deadline) {
+                if queue.accounting.wait_delay(deadline) {
                     scheduled.run(true);
                 } else if let Err(scheduled) = queue.deliver(port, scheduled) {
                     scheduled.run(true);
@@ -472,17 +492,17 @@ impl Queue {
         Ok(())
     }
 
-    fn drain_pending_tasks(self: &Arc<Self>) -> Vec<ScheduledTask> {
+    fn drain_pending_tasks(&self) -> Vec<ScheduledTask> {
         let mut pending = Vec::new();
         let mut uses_pool = false;
         for port in &self.ports {
             if port.mode == Mode::ThreadPool {
                 uses_pool = true;
             }
-            pending.extend(port.drain_for(self));
+            pending.extend(port.drain_for(&self.accounting));
         }
         if uses_pool {
-            pending.extend(POOL.drain_for(self));
+            pending.extend(POOL.drain_for(&self.accounting));
         }
         pending
     }
@@ -638,16 +658,17 @@ pub fn XTaskQueueTerminate(
         return E_INVALIDARG;
     };
     let mut term_cb = callback.map(|cb| TermCallback::new(context, cb));
+    let accounting = Arc::clone(&queue.accounting);
     {
-        let mut term = lock(&queue.term);
+        let mut term = lock(&accounting.term);
         term.terminated = true;
-        queue.terminated.store(true, Ordering::Release);
+        accounting.terminated.store(true, Ordering::Release);
         if !wait
             && let Some(cb) = term_cb.take()
         {
             term.pending_callbacks.push(cb);
         }
-        queue.term_cv.notify_all();
+        accounting.term_cv.notify_all();
     }
     let pending = queue.drain_pending_tasks();
     if !wait {
@@ -660,17 +681,17 @@ pub fn XTaskQueueTerminate(
                 }
             });
         }
-        queue.dispatch_pending_termination_callbacks();
+        accounting.dispatch_pending_termination_callbacks();
         return S_OK;
     }
 
     for task in pending {
         task.run(true);
     }
-    queue.dispatch_pending_termination_callbacks();
+    accounting.dispatch_pending_termination_callbacks();
     let sync_cb = {
-        let term = lock(&queue.term);
-        let mut term = queue
+        let term = lock(&accounting.term);
+        let mut term = accounting
             .term_cv
             .wait_while(term, |t| {
                 t.outstanding > 0 || t.running_callbacks > 0 || !t.pending_callbacks.is_empty()
@@ -678,7 +699,7 @@ pub fn XTaskQueueTerminate(
             .unwrap_or_else(|e| e.into_inner());
         term_cb.map(|cb| {
             term.running_callbacks += 1;
-            (cb, RunningCallbackGuard(Arc::clone(&queue)))
+            (cb, RunningCallbackGuard(Arc::clone(&accounting)))
         })
     };
     if let Some((cb, guard)) = sync_cb {
@@ -1994,5 +2015,162 @@ mod tests {
 
         XTaskQueueCloseHandle(ser_comp_q);
         XTaskQueueCloseHandle(ser_base);
+    }
+
+    #[test]
+    fn closing_last_handle_with_queued_work_does_not_leak_queue() {
+        extern "system" fn noop_cb(_ctx: *mut c_void, _canceled: bool) {}
+
+        // 1. Manual queue closed without terminating or draining queued tasks:
+        //    Queue, its Port, and QueueAccounting must all be freed immediately.
+        let q = Queue::new([Port::new(Mode::Manual), Port::new(Mode::Manual)]);
+        let weak_q = Arc::downgrade(&q);
+        let weak_port = Arc::downgrade(&q.ports[WORK as usize]);
+        let weak_acc = Arc::downgrade(&q.accounting);
+        let handle = Arc::into_raw(q);
+
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(handle, WORK, 0, std::ptr::null_mut(), Some(noop_cb)),
+            S_OK
+        );
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(handle, WORK, 0, std::ptr::null_mut(), Some(noop_cb)),
+            S_OK
+        );
+        XTaskQueueCloseHandle(handle);
+
+        assert!(
+            weak_q.upgrade().is_none(),
+            "closing the last handle with queued manual tasks must not leak Queue"
+        );
+        assert!(
+            weak_port.upgrade().is_none(),
+            "closing the last handle with queued manual tasks must not leak Port"
+        );
+        assert!(
+            weak_acc.upgrade().is_none(),
+            "closing the last handle with queued manual tasks must not leak QueueAccounting"
+        );
+
+        // 2. Serialized queue closed without terminating while a task is in flight
+        //    and another is queued behind it: Queue drops immediately (no cycle),
+        //    and QueueAccounting drops once the queued work completes.
+        struct SerCloseCtx {
+            entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            second_done_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        }
+        extern "system" fn ser_block(ctx: *mut c_void, _canceled: bool) {
+            let ctx = unsafe { &*ctx.cast::<SerCloseCtx>() };
+            if let Some(tx) = lock(&ctx.entered_tx).take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = lock(&ctx.release_rx).take() {
+                let _ = rx.recv();
+            }
+        }
+        extern "system" fn ser_second(ctx: *mut c_void, _canceled: bool) {
+            let ctx = unsafe { &*ctx.cast::<SerCloseCtx>() };
+            if let Some(tx) = lock(&ctx.second_done_tx).take() {
+                let _ = tx.send(());
+            }
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (second_done_tx, second_done_rx) = std::sync::mpsc::channel();
+        let ser_ctx = Box::new(SerCloseCtx {
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+            second_done_tx: Mutex::new(Some(second_done_tx)),
+        });
+        let raw_ser = (&*ser_ctx as *const SerCloseCtx).cast_mut().cast();
+
+        let ser_q = Queue::new([Port::new(Mode::Serialized), Port::new(Mode::Manual)]);
+        let weak_ser_q = Arc::downgrade(&ser_q);
+        let weak_ser_acc = Arc::downgrade(&ser_q.accounting);
+        let ser_handle = Arc::into_raw(ser_q);
+
+        assert_eq!(XTaskQueueSubmitDelayedCallback(ser_handle, WORK, 0, raw_ser, Some(ser_block)), S_OK);
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(XTaskQueueSubmitDelayedCallback(ser_handle, WORK, 0, raw_ser, Some(ser_second)), S_OK);
+
+        // Close the final handle while task 1 is in flight and task 2 is queued.
+        XTaskQueueCloseHandle(ser_handle);
+        assert!(
+            weak_ser_q.upgrade().is_none(),
+            "closing the last handle with queued serialized tasks must free Queue immediately"
+        );
+
+        release_tx.send(()).unwrap();
+        second_done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while weak_ser_acc.upgrade().is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            weak_ser_acc.upgrade().is_none(),
+            "QueueAccounting must drop once the serialized worker finishes queued tasks"
+        );
+    }
+
+    #[test]
+    fn terminate_wait_false_then_close_still_runs_callback_and_frees_state() {
+        struct CloseAfterTermCtx {
+            entered_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            release_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            term_tx: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+        }
+        extern "system" fn in_flight(ctx: *mut c_void, _canceled: bool) {
+            let ctx = unsafe { &*ctx.cast::<CloseAfterTermCtx>() };
+            if let Some(tx) = lock(&ctx.entered_tx).take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = lock(&ctx.release_rx).take() {
+                let _ = rx.recv();
+            }
+        }
+        extern "system" fn term_cb(ctx: *mut c_void) {
+            let ctx = unsafe { &*ctx.cast::<CloseAfterTermCtx>() };
+            if let Some(tx) = lock(&ctx.term_tx).take() {
+                let _ = tx.send(());
+            }
+        }
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (term_tx, term_rx) = std::sync::mpsc::channel();
+        let ctx = Box::new(CloseAfterTermCtx {
+            entered_tx: Mutex::new(Some(entered_tx)),
+            release_rx: Mutex::new(Some(release_rx)),
+            term_tx: Mutex::new(Some(term_tx)),
+        });
+        let raw_ctx = (&*ctx as *const CloseAfterTermCtx).cast_mut().cast();
+
+        let q = Queue::new([Port::new(Mode::ThreadPool), Port::new(Mode::ThreadPool)]);
+        let weak_q = Arc::downgrade(&q);
+        let weak_acc = Arc::downgrade(&q.accounting);
+        let handle = Arc::into_raw(q);
+
+        assert_eq!(XTaskQueueSubmitDelayedCallback(handle, WORK, 0, raw_ctx, Some(in_flight)), S_OK);
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        assert_eq!(XTaskQueueTerminate(handle, false, raw_ctx, Some(term_cb)), S_OK);
+        XTaskQueueCloseHandle(handle);
+        assert!(
+            weak_q.upgrade().is_none(),
+            "Queue must drop immediately when closed after wait=false terminate"
+        );
+
+        release_tx.send(()).unwrap();
+        term_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while weak_acc.upgrade().is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            weak_acc.upgrade().is_none(),
+            "QueueAccounting must drop once the async termination callback finishes"
+        );
     }
 }

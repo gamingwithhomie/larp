@@ -451,8 +451,8 @@ pub(crate) fn module() -> HleModule {
 mod erase_tests {
     use super::*;
     use windows_sys::Win32::Graphics::Gdi::{
-        COLOR_WINDOW, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
-        GetPixel, PatBlt, ReleaseDC, SelectObject, WHITENESS,
+        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetPixel,
+        GetStockObject, PatBlt, ReleaseDC, SelectObject, WHITE_BRUSH, WHITENESS,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
@@ -466,9 +466,11 @@ mod erase_tests {
         unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }
     }
 
-    /// A title window whose class erases with `COLOR_WINDOW + 1` (white)
-    /// is erased black once our procedure is in front of the title's; the
-    /// title's procedure alone would paint the class's brush.
+    /// A title window whose class erases with a white brush (as
+    /// `COLOR_WINDOW + 1` is in the light theme), made through the layer's
+    /// `CreateWindowExW` so `hook` puts our procedure in front of the
+    /// title's, is erased black; the title's procedure alone would paint
+    /// the class's brush.
     #[test]
     fn a_title_window_with_a_white_class_brush_is_erased_black() {
         // SAFETY: a class and a hidden window of this test's thread, a
@@ -480,12 +482,12 @@ mod erase_tests {
                 cbSize: size_of::<wm::WNDCLASSEXW>() as u32,
                 lpfnWndProc: Some(default_proc),
                 hInstance: instance,
-                hbrBackground: (COLOR_WINDOW + 1) as usize as _,
+                hbrBackground: GetStockObject(WHITE_BRUSH),
                 lpszClassName: class_name,
                 ..std::mem::zeroed()
             };
             assert_ne!(wm::RegisterClassExW(&class), 0);
-            let hwnd = CreateWindowExW(
+            let hwnd = super::CreateWindowExW(
                 0,
                 class_name,
                 w!("larp test"),
@@ -500,13 +502,22 @@ mod erase_tests {
                 std::ptr::null(),
             );
             assert!(!hwnd.is_null());
+            assert_eq!(
+                wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC),
+                window_proc as *const () as isize,
+                "the layer's CreateWindowExW hooked the window"
+            );
+            let title = wm::GetPropW(hwnd, TITLE_PROC);
+            assert_eq!(
+                title as usize, default_proc as *const () as usize,
+                "the title's own procedure is kept for forwarding"
+            );
             let screen = GetDC(hwnd);
             let dc = CreateCompatibleDC(screen);
             let bitmap = CreateCompatibleBitmap(screen, 96, 72);
             let old = SelectObject(dc, bitmap);
 
             assert_ne!(PatBlt(dc, 0, 0, 96, 72, WHITENESS), 0);
-            let title = wm::GetPropW(hwnd, TITLE_PROC);
             let title = std::mem::transmute::<*mut c_void, wm::WNDPROC>(title);
             assert_ne!(
                 wm::CallWindowProcW(title, hwnd, wm::WM_ERASEBKGND, dc as usize, 0),

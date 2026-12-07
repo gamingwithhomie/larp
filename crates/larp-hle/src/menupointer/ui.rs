@@ -133,9 +133,26 @@ pub unsafe fn readable(at: u64, len: usize) -> bool {
         if (at >> 47) != 0 {
             return false;
         }
-        // SAFETY: the caller's promise, forwarded.
-        crate::memcheck::readable(at as usize, len)
+        guarded_probe(at as usize, len)
     }
+}
+
+/// Advisory, as `crate::memcheck::readable`, but answered by two one-byte
+/// guarded copies (its first and last byte): `crate::memcheck` keeps the
+/// guarded reads' answers for the heap too (200 ms), while a raw
+/// `crate::memcheck::readable` asks the kernel again for every heap object.
+/// A walk of the UI tree makes thousands of these checks: raw, they cost
+/// ~0.5 ms each in the title's big pools (a 13 s frame on the Terms screen).
+///
+/// # Safety
+/// As [`readable`]: `at` is title memory no Rust value owns or borrows.
+unsafe fn guarded_probe(at: usize, len: usize) -> bool {
+    let Some(last) = at.checked_add(len.max(1) - 1) else {
+        return false;
+    };
+    // SAFETY: one-byte guarded copies of the title's memory (the caller's
+    // promise) into locals; a page gone fails the copy instead of faulting.
+    unsafe { crate::memcheck::read::<u8>(at).is_some() && crate::memcheck::read::<u8>(last).is_some() }
 }
 
 /// The title image's ranges (absolute): the whole image, `.text`, `.rdata`.
@@ -1039,6 +1056,22 @@ mod tests {
             let list3: Box<[u64; 2]> = Box::new([data.as_ptr() as u64, MAX_BEHAVIOURS + 1]);
             let w3 = widget_with(list3.as_ptr() as u64);
             assert!(behaviour_list(&f.s, w3.as_ptr() as u64).is_none());
+        }
+    }
+
+    /// The probe answers as the raw check did: an object of ours is readable,
+    /// an address with nothing mapped is not, a range that ends past the
+    /// address space is not.
+    #[test]
+    fn readable_is_a_guarded_probe() {
+        // SAFETY: this test's own box (initialized, owned here, not borrowed
+        // during the reads), and addresses the probe refuses before any read.
+        unsafe {
+            let obj = Box::new([0u64; 8]);
+            assert!(readable(obj.as_ptr() as u64, 64));
+            assert!(!readable(0x10, 8));
+            assert!(!readable(1 << 47, 8));
+            assert!(!guarded_probe(usize::MAX - 2, 8));
         }
     }
 

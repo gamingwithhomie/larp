@@ -274,6 +274,18 @@ RUN_ARGS=("run" "$GAME_EXE_WIN")
 if [[ "$DRY_RUN" -eq 0 ]]; then
   RUN_ARGS+=("--execute")
 fi
+# A cap on the card memory larp goes by, in MB (larp run --card-budget), below what the driver reports. On Windows,
+# WDDM pages video memory out to system RAM when a process asks for more than the card holds; NVIDIA's Linux driver
+# does not fall back to system RAM: past the card's memory the device is lost (Xid 13, Xid 109) instead of slowing
+# down. The cap keeps larp under the line, with room left for what else holds the card (a desktop: up to ~0.9 GB).
+# linux/session.sh sets its own (LARP_SESSION_CARD_BUDGET), the desktop's memory being the game's there.
+if [[ -n "${LARP_CARD_BUDGET:-}" ]]; then
+  if [[ ! "$LARP_CARD_BUDGET" =~ ^[1-9][0-9]{0,6}$ ]]; then
+    printf 'error: LARP_CARD_BUDGET=%s is not a number of MB (as 5600).\n' "$LARP_CARD_BUDGET" >&2
+    exit 1
+  fi
+  RUN_ARGS+=("--card-budget" "$LARP_CARD_BUDGET")
+fi
 RUN_ARGS+=("${PASS_ARGS[@]}")
 
 if [[ "$PRINT_ENV" -eq 1 ]]; then
@@ -294,6 +306,7 @@ LARP_FRAME_GENERATION:        ${LARP_FRAME_GENERATION:-}
 LARP_FRAME_GENERATOR:         ${LARP_FRAME_GENERATOR:-}
 LARP_REFLEX:                  ${LARP_REFLEX:-}
 LARP_DISPLAY_MODE:            ${LARP_DISPLAY_MODE:-}
+LARP_CARD_BUDGET:             ${LARP_CARD_BUDGET:-}
 LARP_PRELOAD_THREADS:         $LARP_PRELOAD_THREADS
 LARP_DSTORAGE_WORKERS:        $LARP_DSTORAGE_WORKERS
 LARP_EXE_WIN:                 $LARP_EXE_WIN

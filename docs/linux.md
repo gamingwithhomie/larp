@@ -107,6 +107,32 @@ Once configured, you can start the game simply with:
 
 ---
 
+## Card memory on 8 GB cards (`LARP_CARD_BUDGET`) and a session without a desktop
+
+**Why cap the card's memory.** On Windows, WDDM pages video memory out to system RAM when a process asks for more than the card holds: the game slows down, but it keeps running. NVIDIA's Linux driver does not fall back to system RAM. Once the card's memory is exhausted, the device is lost: Xid 13 (a shader read unmapped memory) or Xid 109 (the card hung) in `journalctl -k`, and the game ends. An 8 GB card runs this title close to that line, and the desktop holds part of the card too. So `LARP_CARD_BUDGET=<MB>` gives larp a lower budget than the driver reports (`larp run --card-budget`), and larp keeps its streaming and caches under it. Measured on an RTX 3060 Ti (8 GB) beside GNOME:
+- 6400 lost the card (Xid 109, Xid 13);
+- 5600 hung it after 11 minutes;
+- 4800 ran for 8 minutes with no Xid.
+
+**A session without a desktop (`linux/session.sh`).** A desktop's compositor and clients hold card memory: GNOME or KDE up to about 400 MB, and up to 0.9 GB measured with GNOME at 4K. On an 8 GB card that is the margin. `linux/session.sh` runs the game alone: gamescope directly on the card (DRM backend, no desktop behind it), the user's PipeWire for sound, and `linux/run.sh` inside it. When the game ends, the session ends. Without the desktop, the cap can be raised by the desktop's share with `LARP_SESSION_CARD_BUDGET` (in place of `LARP_CARD_BUDGET`; `none` removes it).
+
+- From a text console (Ctrl+Alt+F3, log in): `linux/session.sh [run.sh arguments]`
+- From the display manager's session menu (GDM's gear, SDDM's session list): `linux/session.sh --desktop-entry | sudo tee /usr/share/wayland-sessions/larp.desktop`
+
+Settings, from the environment or `linux.env`:
+
+| Variable | Meaning |
+|---|---|
+| `LARP_SESSION_CARD_BUDGET` | MB of the card larp uses in the session (`none`: no cap); unset keeps `LARP_CARD_BUDGET` |
+| `LARP_SESSION_WIDTH` / `LARP_SESSION_HEIGHT` | the screen mode (gamescope `-W`/`-H`); default: the screen's own |
+| `LARP_SESSION_GAME_WIDTH` / `LARP_SESSION_GAME_HEIGHT` | the size gamescope gives the game (`-w`/`-h`), scaled to the screen |
+| `LARP_SESSION_REFRESH` | a frame rate cap (gamescope `-r`) |
+| `LARP_SESSION_GAMESCOPE` | more gamescope arguments (e.g. `--adaptive-sync`) |
+| `LARP_SESSION_SCANOUT` | `1` allows direct scan-out; the default `0` makes gamescope compose every frame (`--force-composition`), because with scan-out the picture glitched on NVIDIA 620.73 |
+| `LARP_SESSION_WSI` | `0` presents through Xwayland instead of gamescope's Vulkan layer |
+
+The session's own log is `$LARP_LINUX_DATA/session-<date>.log`; the game's is still `play.log`. `linux/session.sh --print-command` shows the gamescope command without running it.
+
 ## First-Run Shader Pre-Warming & Controls
 
 - **Two-stage pipeline pre-warming**: on a cold first launch, `larp` pre-warms roughly `~60,000` startup pipelines while holding title input on the landing screen (`Compiling pipelines` bar at the top). Press **Cross (`X`) / `A` / `Enter`** after input unlocks to start loading, which triggers a second render-phase batch (`~23,500` pipelines). Both batches cache to disk for fast subsequent launches.

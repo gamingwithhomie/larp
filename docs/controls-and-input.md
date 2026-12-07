@@ -33,7 +33,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Look Behind** | `C` | Right Stick Click (`R3`) |
 | **Focus / Special** | `CapsLock` *(default; configurable as `focus` in `controls.ini`)* | Left + Right Stick Click (`LS+RS`) |
 | **Phone / D-Pad** | `T` for phone, arrow keys for D-pad | D-Pad Up / Down / Left / Right |
-| **Map** | `M` or `V` | View |
+| **Map** | `M` | View |
 | **Pause** | `Esc` or `P` | Menu |
 | **Larp Settings Menu** | **`F10`** | — |
 | **Larp Performance Overlay** | **`F9`** | — |

@@ -3,7 +3,8 @@
 //!
 //! The user puts the character where the group's contexts are on (on foot
 //! in the open, in a parked car, the map open, the pause menu, a
-//! confirmation window) and presses F12. Then, one key at a time, for each
+//! confirmation window) and presses F12 (or creates the file
+//! `autotest-start` in the data folder). Then, one key at a time, for each
 //! binding of the table (`crate::keymap`, the keys in use) whose context is
 //! on now:
 //! 1. a short baseline: which actions are already non-zero (noise);
@@ -28,16 +29,20 @@
 //!
 //! Keys whose live bindings include a harmful action (detonate, drop the
 //! weapon, attack...) are skipped unless `LARP_KEY_AUTOTEST_ALL=1`. Keys that
-//! open something (pause, map, wheels, leaving the car...) go last. F12
-//! during a test stops it (partial report).
+//! open something (pause, map, wheels, leaving the car...) go last; when the
+//! contexts do not come back after a key, the test stops and asks (in the
+//! log) for the character to be put back and F12 again. F12 during a test
+//! stops it (partial report).
 //!
-//! Report: in the log, tab-separated (columns in [`HEADER`]).
+//! Report: `<LARP_DATA_DIR or %LOCALAPPDATA%\larp\data>\autotest-<group>-<date>.tsv`
+//! (columns in [`HEADER`]).
 //!
 //! Needs `LARP_NATIVE_KBM=1`, `LARP_NATIVE_KEYMAP=1` (the keys by action) and
 //! `LARP_ACTION_PROBE=1` (its reads, placed after its build check). Nothing
 //! of the title's is written; every read of its heap is `crate::memcheck`'s.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
@@ -53,12 +58,16 @@ const WARNING_CONTEXT: u32 = 0xd60d_9673;
 const BASELINE_MS: u64 = 350;
 /// After the last release (a tap's action fires on the release).
 const SETTLE_MS: u64 = 700;
+/// After a key that changed the contexts, how long they get to come back.
+const RETURN_MS: u64 = 2500;
 /// A tap's down time (the key stays down at least one device update).
 const TAP_MS: u32 = 80;
 /// A hold's time past the sequence's.
 const HOLD_MARGIN_MS: u32 = 300;
 /// An unknown "hold, then more" sequence.
 const LONG_HOLD_MS: u32 = 600;
+const FILE_CHECK_US: u64 = 1_000_000;
+const TRIGGER_FILE: &str = "autotest-start";
 
 /// The report's columns (one row per binding and key).
 const HEADER: &str = "key\texpected_action\tfired\tother_actions\tcontext\tnote\tresult\taction_hash\ttable_group\tsame_key\tsequence\tpress\theld_ms\tvalue";
@@ -698,6 +707,7 @@ enum Stage {
     Baseline,
     Pressing,
     Settling,
+    Returning,
 }
 
 enum Phase {
@@ -706,6 +716,8 @@ enum Phase {
     /// Waiting for F12 (or the file).
     Armed,
     Item { at: usize, stage: Stage, since: Instant },
+    /// The contexts changed: waiting for F12 to go on at `at`.
+    Paused { at: usize },
 }
 
 struct Run {
@@ -716,7 +728,9 @@ struct Run {
     /// The table's actions on each key (any group): `(action, param, name)`.
     on_key: HashMap<u32, Vec<(u32, u32, String)>>,
     rec: Records,
+    start_tops: Vec<u32>,
     started: Instant,
+    pauses: u32,
 }
 
 struct State {
@@ -724,6 +738,7 @@ struct State {
     run: Option<Run>,
     win: Window,
     buf: Vec<u8>,
+    last_file_check_us: u64,
     warned: bool,
 }
 
@@ -733,9 +748,24 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
         run: None,
         win: Window::default(),
         buf: Vec::new(),
+        last_file_check_us: 0,
         warned: false,
     })
 });
+
+fn now_us() -> u64 {
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+    START.elapsed().as_micros() as u64
+}
+
+/// The data folder (`LARP_DATA_DIR`, else `%LOCALAPPDATA%\larp\data`): the
+/// report and the trigger file, never the game's folder.
+fn data_dir() -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os("LARP_DATA_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(d));
+    }
+    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("larp").join("data"))
+}
 
 /// The mapper's tick (`crate::nativekbm`, before the title's update).
 pub fn tick() {
@@ -753,11 +783,23 @@ pub fn tick() {
         take_trigger();
         return;
     }
-    let trigger = take_trigger();
+    // The trigger file, once a second.
+    let now = now_us();
+    let mut file_trigger = false;
+    if now.saturating_sub(state.last_file_check_us) >= FILE_CHECK_US {
+        state.last_file_check_us = now;
+        if let Some(path) = data_dir().map(|d| d.join(TRIGGER_FILE))
+            && path.exists()
+        {
+            let _ = std::fs::remove_file(&path);
+            file_trigger = true;
+        }
+    }
+    let trigger = take_trigger() || file_trigger;
     let report = crate::input_state::with_mapper_lock(|| state.step(group, trigger)).flatten();
     drop(state);
     if let Some(report) = report {
-        log_report(group, &report);
+        write_report(group, &report);
     }
 }
 
@@ -766,6 +808,7 @@ struct Report {
     lines: Vec<String>,
     counts: Vec<(&'static str, usize)>,
     seconds: u64,
+    pauses: u32,
 }
 
 impl State {
@@ -787,6 +830,20 @@ impl State {
                 if trigger {
                     self.start(group);
                     return self.next_item(0);
+                }
+                None
+            }
+            Phase::Paused { at } => {
+                if trigger {
+                    if let Some(run) = self.run.as_mut() {
+                        run.start_tops = actionprobe::context_tops();
+                        tracing::info!(
+                            item = at,
+                            tops = %tops_label(&run.start_tops),
+                            "autotest: going on (these contexts are the reference from now on)"
+                        );
+                    }
+                    return self.next_item(at);
                 }
                 None
             }
@@ -829,7 +886,7 @@ impl State {
             .map(|it| BASELINE_MS + u64::from(it.press.total_ms()) + SETTLE_MS + 150)
             .sum::<u64>()
             / 1000;
-        let tops = actionprobe::context_tops();
+        let start_tops = actionprobe::context_tops();
         tracing::info!(
             group = group.name(),
             bindings = rows.len(),
@@ -837,7 +894,7 @@ impl State {
             about_s = seconds,
             all = *ALL_KEYS,
             records = rec.count,
-            tops = %tops_label(&tops),
+            tops = %tops_label(&start_tops),
             frame = larp_gpu::frame::current(),
             "autotest: started (F12 again stops it)"
         );
@@ -848,7 +905,9 @@ impl State {
             items,
             on_key,
             rec,
+            start_tops,
             started: Instant::now(),
+            pauses: 0,
         });
     }
 
@@ -960,7 +1019,37 @@ impl State {
                     return None;
                 }
                 self.evaluate(at);
-                self.next_item(at + 1)
+                let run = self.run.as_ref()?;
+                if actionprobe::context_tops() == run.start_tops {
+                    return self.next_item(at + 1);
+                }
+                self.phase = Phase::Item {
+                    at,
+                    stage: Stage::Returning,
+                    since: Instant::now(),
+                };
+                None
+            }
+            Stage::Returning => {
+                let run = self.run.as_mut()?;
+                let tops = actionprobe::context_tops();
+                if tops == run.start_tops {
+                    return self.next_item(at + 1);
+                }
+                if elapsed >= RETURN_MS {
+                    run.pauses += 1;
+                    let item = &run.items[at];
+                    tracing::warn!(
+                        key = %key_label(item.key),
+                        actions = %item.rows.iter().map(|&r| run.rows[r].b.id.as_str()).collect::<Vec<_>>().join(","),
+                        before = %tops_label(&run.start_tops),
+                        now = %tops_label(&tops),
+                        left = run.items.len() - at - 1,
+                        "autotest: PAUSED: the contexts changed after this key and did not come back: put the character back where it was (close what opened) and press F12 to go on"
+                    );
+                    self.phase = Phase::Paused { at: at + 1 };
+                }
+                None
             }
         }
     }
@@ -1082,7 +1171,7 @@ impl State {
     fn finish(&mut self, how: &str) -> Report {
         self.phase = Phase::Armed;
         let Some(run) = self.run.take() else {
-            return Report { lines: Vec::new(), counts: Vec::new(), seconds: 0 };
+            return Report { lines: Vec::new(), counts: Vec::new(), seconds: 0, pauses: 0 };
         };
         let mut counts: Vec<(&'static str, usize)> = Vec::new();
         let mut lines = Vec::new();
@@ -1124,11 +1213,12 @@ impl State {
             group = run.group.name(),
             how,
             seconds,
+            pauses = run.pauses,
             counts = %counts.iter().map(|(r, n)| format!("{r}={n}")).collect::<Vec<_>>().join(" "),
             frame = larp_gpu::frame::current(),
             "autotest: finished (F12 runs it again; report below)"
         );
-        Report { lines, counts, seconds }
+        Report { lines, counts, seconds, pauses: run.pauses }
     }
 }
 
@@ -1215,17 +1305,43 @@ fn cell(s: &str) -> String {
     s.replace(['\t', '\r', '\n'], " ")
 }
 
-/// The report in the log: the header, then one line per binding and key.
-fn log_report(group: Group, report: &Report) {
-    tracing::info!(
-        group = group.name(),
-        seconds = report.seconds,
-        all_keys = *ALL_KEYS,
-        counts = %report.counts.iter().map(|(r, n)| format!("{r}:{n}")).collect::<Vec<_>>().join(","),
-        "autotest: report (tab-separated): {HEADER}"
+fn local_stamp() -> (String, String) {
+    let mut t = windows_sys::Win32::Foundation::SYSTEMTIME::default();
+    // SAFETY: a SYSTEMTIME of ours.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t) };
+    let date = format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay);
+    let time = (t.wHour, t.wMinute, t.wSecond);
+    (
+        format!("{date}_{:02}{:02}{:02}", time.0, time.1, time.2),
+        format!("{date}T{:02}:{:02}:{:02}", time.0, time.1, time.2),
+    )
+}
+
+fn write_report(group: Group, report: &Report) {
+    if report.lines.is_empty() {
+        return;
+    }
+    let Some(dir) = data_dir() else {
+        tracing::warn!("autotest: no LARP_DATA_DIR nor LOCALAPPDATA: report not written");
+        return;
+    };
+    let (stamp, when) = local_stamp();
+    let path = dir.join(format!("autotest-{}-{stamp}.tsv", group.name()));
+    let mut text = format!(
+        "# autotest group={} date={when} seconds={} pauses={} all_keys={} counts={}\n{HEADER}\n",
+        group.name(),
+        report.seconds,
+        report.pauses,
+        u8::from(*ALL_KEYS),
+        report.counts.iter().map(|(r, n)| format!("{r}:{n}")).collect::<Vec<_>>().join(",")
     );
-    for line in &report.lines {
-        tracing::info!("autotest: report row: {line}");
+    for l in &report.lines {
+        text.push_str(l);
+        text.push('\n');
+    }
+    match std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, text)) {
+        Ok(()) => tracing::info!(path = %path.display(), rows = report.lines.len(), "autotest: report written"),
+        Err(e) => tracing::warn!(path = %path.display(), error = %e, "autotest: report not written"),
     }
 }
 

@@ -40,6 +40,7 @@ pub mod inputnames;
 mod registry;
 pub mod rainrange;
 pub mod keymap;
+pub mod keymapscreen;
 pub mod namehash;
 pub mod runtime;
 pub mod input_state;

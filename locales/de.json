@@ -481,6 +481,21 @@
         "status.taken_next_start": "Wird beim nächsten Start übernommen.",
         "status.texture_drop_inactive": "nicht aktiv: Stufenwahl des Titels in diesem Build nicht ersetzt",
         "status.upscaler_missing": "{0} nicht verfügbar: {1}.",
-        "status.waits_frame_reset": "Wartet auf Frame-Reset des Titels."
+        "status.waits_frame_reset": "Wartet auf Frame-Reset des Titels.",
+        "keymap_page.help": "Enter oder Klick: Taste ändern · Links/Rechts: Taste 1 oder 2 wählen · Entf oder Rechtsklick: löschen",
+        "keymap_page.key.down": "Runter",
+        "keymap_page.key.left": "Links",
+        "keymap_page.key.left_click": "Linksklick",
+        "keymap_page.key.middle_click": "Mittelklick",
+        "keymap_page.key.mouse4": "Maustaste 4",
+        "keymap_page.key.mouse5": "Maustaste 5",
+        "keymap_page.key.r_ctrl": "Strg rechts",
+        "keymap_page.key.r_shift": "Umschalt rechts",
+        "keymap_page.key.right": "Rechts",
+        "keymap_page.key.right_click": "Rechtsklick",
+        "keymap_page.key.space": "Leertaste",
+        "keymap_page.key.up": "Hoch",
+        "keymap_page.key.wheel_down": "Mausrad runter",
+        "keymap_page.key.wheel_up": "Mausrad hoch"
     }
 }

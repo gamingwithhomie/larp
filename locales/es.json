@@ -479,6 +479,21 @@
         "status.taken_next_start": "Se aplica en el próximo inicio.",
         "status.texture_drop_inactive": "sin efecto: la elección de banda del juego no es la de la capa en esta versión",
         "status.upscaler_missing": "{0} no está: {1}.",
-        "status.waits_frame_reset": "Espera al reinicio de fotograma del juego."
+        "status.waits_frame_reset": "Espera al reinicio de fotograma del juego.",
+        "keymap_page.help": "Enter o clic: cambiar la tecla · Izquierda/Derecha: elegir la tecla 1 o 2 · Supr o clic derecho: borrar",
+        "keymap_page.key.down": "Abajo",
+        "keymap_page.key.left": "Izquierda",
+        "keymap_page.key.left_click": "Clic izquierdo",
+        "keymap_page.key.middle_click": "Clic central",
+        "keymap_page.key.mouse4": "Ratón 4",
+        "keymap_page.key.mouse5": "Ratón 5",
+        "keymap_page.key.r_ctrl": "Ctrl der.",
+        "keymap_page.key.r_shift": "Mayús der.",
+        "keymap_page.key.right": "Derecha",
+        "keymap_page.key.right_click": "Clic derecho",
+        "keymap_page.key.space": "Espacio",
+        "keymap_page.key.up": "Arriba",
+        "keymap_page.key.wheel_down": "Rueda abajo",
+        "keymap_page.key.wheel_up": "Rueda arriba"
     }
 }

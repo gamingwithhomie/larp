@@ -477,6 +477,21 @@
         "status.taken_next_start": "Aplicado na próxima inicialização.",
         "status.texture_drop_inactive": "sem efeito: a escolha de banda do jogo não é a da camada nesta build",
         "status.upscaler_missing": "{0} ausente: {1}.",
-        "status.waits_frame_reset": "Aguardando a reinicialização de quadros do jogo."
+        "status.waits_frame_reset": "Aguardando a reinicialização de quadros do jogo.",
+        "keymap_page.help": "Enter ou clique: trocar a tecla · Setas: escolher a tecla 1 ou 2 · Delete ou botão direito: apagar",
+        "keymap_page.key.down": "Seta baixo",
+        "keymap_page.key.left": "Seta esq.",
+        "keymap_page.key.left_click": "Botão esq.",
+        "keymap_page.key.middle_click": "Botão meio",
+        "keymap_page.key.mouse4": "Botão 4",
+        "keymap_page.key.mouse5": "Botão 5",
+        "keymap_page.key.r_ctrl": "Ctrl dir.",
+        "keymap_page.key.r_shift": "Shift dir.",
+        "keymap_page.key.right": "Seta dir.",
+        "keymap_page.key.right_click": "Botão dir.",
+        "keymap_page.key.space": "Espaço",
+        "keymap_page.key.up": "Seta cima",
+        "keymap_page.key.wheel_down": "Roda baixo",
+        "keymap_page.key.wheel_up": "Roda cima"
     }
 }

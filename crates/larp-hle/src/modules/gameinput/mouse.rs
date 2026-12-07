@@ -83,6 +83,16 @@ static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
 /// left mouse button also presses X (melee). Needs the weapon read
 /// (`crate::vehicle::is_unarmed`, build 1.0.2.1).
 static LMB_MELEE: AtomicBool = AtomicBool::new(false);
+/// `scroll_scope_zoom` in `controls.ini` (off by default): while aiming on foot
+/// (`LT` held, outside vehicles, wheels, and the world map), mouse wheel up/down
+/// sends D-Pad Up/Down (scope zoom) instead of D-Pad Left/Right.
+static SCROLL_SCOPE_ZOOM: AtomicBool = AtomicBool::new(false);
+
+fn scroll_scope_zoom_from_ini(custom: &HashMap<String, String>) -> bool {
+    custom
+        .get("scroll_scope_zoom")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"))
+}
 /// `ads_sensitivity` / `LARP_ADS_SENS` (1.0 by default: no change): the look
 /// sensitivity multiplier while aiming a weapon on foot (stick and direct camera).
 static ADS_SENS_BITS: AtomicU32 = AtomicU32::new(0);
@@ -1159,6 +1169,7 @@ fn store() -> &'static Mutex<LiveStore> {
             .get("lmb_melee")
             .map(|v| on_off(v))
             .unwrap_or_else(|| std::env::var("LARP_LMB_MELEE").is_ok_and(|v| on_off(v.trim())));
+        let scroll_scope_zoom = scroll_scope_zoom_from_ini(&custom);
         let ads_sens = custom
             .get("ads_sensitivity")
             .and_then(|v| v.parse::<f32>().ok())
@@ -1187,13 +1198,15 @@ fn store() -> &'static Mutex<LiveStore> {
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
         DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
         LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
+        SCROLL_SCOPE_ZOOM.store(scroll_scope_zoom, Ordering::Relaxed);
         ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
 
         let bindings = Arc::new(build_bindings(&custom));
-        if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() {
+        if lmb_melee || scroll_scope_zoom || ads_sens != 1.0 || !bindings.walk_vks.is_empty() {
             tracing::info!(
                 lmb_melee,
+                scroll_scope_zoom,
                 ads_sensitivity = ads_sens,
                 walk_keys = ?bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>(),
                 walk_scale,
@@ -3188,6 +3201,19 @@ fn stronger(key: f32, mouse: f32) -> f32 {
     if mouse.abs() > key.abs() { mouse } else { key }
 }
 
+/// Maps an accumulated mouse wheel delta to a D-pad button bit. Normally
+/// scrolls D-Pad Left / Right; when `scope_zoom` is active (aiming on foot
+/// with `scroll_scope_zoom = 1` in `controls.ini`), scrolls D-Pad Up / Down.
+fn wheel_button_for(wheel: i32, scope_zoom: bool) -> u32 {
+    if wheel > 0 {
+        if scope_zoom { UP } else { LEFT }
+    } else if wheel < 0 {
+        if scope_zoom { DOWN } else { RIGHT }
+    } else {
+        0
+    }
+}
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
@@ -3221,7 +3247,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     // Where the player sits, read only when a seat feature is on.
     let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
-    let seat = if !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any()) {
+    let scroll_zoom_on = SCROLL_SCOPE_ZOOM.load(Ordering::Relaxed);
+    let seat = if !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any() || scroll_zoom_on) {
         crate::vehicle::seat()
     } else {
         crate::vehicle::Seat::None
@@ -3258,13 +3285,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
     };
 
-    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
-    if wheel > 0 {
-        buttons |= LEFT;
-    } else if wheel < 0 {
-        buttons |= RIGHT;
-    }
-
     // Triggers: a mouse-button bind (e.g. `rt = Mouse4`) is read from the
     // mouse buttons; the hard LMB/RMB claims only stand while that trigger
     // is not itself bound to a mouse button, so rebinding a trigger frees
@@ -3280,6 +3300,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
     let mut left_trigger = bound_trigger(cfg.left_trigger_vk, MB_RIGHT);
     let mut right_trigger = bound_trigger(cfg.right_trigger_vk, MB_LEFT);
+
+    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+    let scope_zoom = scroll_zoom_on
+        && seat == crate::vehicle::Seat::None
+        && !wheel_open
+        && !map_open
+        && left_trigger > 0.5;
+    buttons |= wheel_button_for(wheel, scope_zoom);
     let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
     let mut left_x = on_any(&cfg.move_right) - on_any(&cfg.move_left);
     if driving {
@@ -5258,5 +5286,22 @@ mod tests {
             MockOsGuard::take_ops(),
             vec![MockOsOp::Unclip, MockOsOp::ShowCursor]
         );
+    }
+
+    #[test]
+    fn wheel_scroll_switches_to_dpad_up_down_only_when_scope_zoom_active() {
+        assert_eq!(wheel_button_for(1, false), LEFT);
+        assert_eq!(wheel_button_for(-1, false), RIGHT);
+        assert_eq!(wheel_button_for(0, false), 0);
+        assert_eq!(wheel_button_for(1, true), UP);
+        assert_eq!(wheel_button_for(-1, true), DOWN);
+        assert_eq!(wheel_button_for(0, true), 0);
+
+        // Verify controls.ini key parsing matches on_off semantics.
+        assert!(scroll_scope_zoom_from_ini(&parse_ini_text("scroll_scope_zoom = 1\n")));
+        assert!(scroll_scope_zoom_from_ini(&parse_ini_text("scroll_scope_zoom = on\n")));
+        assert!(scroll_scope_zoom_from_ini(&parse_ini_text("scroll_scope_zoom = true\n")));
+        assert!(!scroll_scope_zoom_from_ini(&parse_ini_text("scroll_scope_zoom = 0\n")));
+        assert!(!scroll_scope_zoom_from_ini(&parse_ini_text("")));
     }
 }

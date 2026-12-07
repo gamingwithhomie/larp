@@ -2103,7 +2103,7 @@ fn row_words(i: u32) -> String {
                     "{} {} {} — {}",
                     key_name(key),
                     say("used_by"),
-                    action_label(&CONFLICT_WITH.lock().unwrap_or_else(|e| e.into_inner())),
+                    other_label(&CONFLICT_WITH.lock().unwrap_or_else(|e| e.into_inner())),
                     say("use_here")
                 ),
                 COLOR_OFF,

@@ -2100,6 +2100,20 @@ thread_local! {
     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
     /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: [`host_reads_cube_at_level0`] as if the host
+    /// were the Linux/Proton path (`Some(true)`) or not (`Some(false)`),
+    /// whatever the host's own path is.
+    pub(super) static TEST_HOST_CUBE_LOD0: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f` with [`host_reads_cube_at_level0`] as if the host were the
+/// Linux/Proton path (`on`) or not, whatever the host's own path is.
+#[cfg(test)]
+pub(super) fn with_host_cube_lod0<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    let was = TEST_HOST_CUBE_LOD0.replace(Some(on));
+    let r = f();
+    TEST_HOST_CUBE_LOD0.set(was);
+    r
 }
 
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
@@ -2252,6 +2266,17 @@ pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Whether a cube sample reads the base level: the console's cube samples name a bias
+/// or a level, and the reflection maps the title samples have no mips to read, so a
+/// rough reflection reads a level that is not there. On the hosts that show that
+/// (the Linux/Proton path, [`host_reads_cube_at_level0`]) every cube sample reads
+/// level 0 instead: the sample's own bias or level is not used. On the others the
+/// console's own levels are kept, so a cube with mips keeps the level its bias,
+/// level or gradient names.
+fn cube_lod0_applies(kind: u32, op: u32, sample: bool) -> bool {
+    sample && kind == 5 && matches!(op, 60..=63)
+}
+
 /// Whether an instruction of this name samples with implicit derivatives, which the console
 /// takes from the lanes of a quad (in a compute program: [`Lower::quad_lanes`]).
 fn implicit_derivatives(name: &str) -> bool {
@@ -2298,6 +2323,36 @@ pub fn host_uses_wave32() -> bool {
         return wave32;
     }
     HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
+}
+
+/// Whether a cube sample reads the base level on this host.
+///
+/// The console's cube samples name a bias or a level, and the reflection maps
+/// the title samples have one mip: a rough reflection there reads a level that
+/// is not there. The Linux/Proton path (vkd3d-proton) shows that as a red
+/// speckle on mixed reflectivity surfaces, so there a cube sample reads the
+/// base level. Native Windows keeps the console's own levels: a cube with
+/// mips keeps the level its bias or gradient names.
+pub fn host_reads_cube_at_level0() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_CUBE_LOD0.get() {
+        return on;
+    }
+    on_wine()
+}
+
+/// Whether this host runs under Wine (the Linux/Proton path): ntdll exports
+/// `wine_get_version` there and nowhere else.
+fn on_wine() -> bool {
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+        // SAFETY: plain lookups on ntdll, always loaded.
+        unsafe {
+            let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+        }
+    })
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -12904,6 +12959,7 @@ impl<'a> Lower<'a> {
             "image_get_resinfo" => (72, false),
             _ => return Err(name),
         };
+        let cube_lod0 = host_reads_cube_at_level0() && cube_lod0_applies(kind, op, sample);
         if op == 72 {
             // Width, height, depth or layers, levels (per dmask) of the level
             // in the first address: DXIL's dimensions; a channel DXIL leaves
@@ -13150,34 +13206,40 @@ impl<'a> Lower<'a> {
                 // layer). A bias scales both gradients by 2^bias: the level they select is the
                 // one the bias moves to, and their ratio (anisotropy) is kept.
                 60 | 61 if self.s.threads.is_some() && self.s.mesh.is_none() => {
-                    self.cross_lane(false)?;
-                    let bias = if op == 61 { Some(read_bias(self)?) } else { None };
-                    let mut lanes: [Vec<V>; 3] = Default::default();
-                    for (j, &x) in raw.iter().enumerate() {
-                        let r = *regs.get(coord_base + j).ok_or("an image address")?;
-                        let v = inst.read(Reg::V(r)).ok_or("an image address")?;
-                        let q = self.quad_lanes(v, x);
-                        for (l, x) in lanes.iter_mut().zip(q) {
-                            l.push(x);
+                    if cube_lod0 {
+                        args.extend(&os);
+                        args.push(self.s.m.f32(0));
+                        Some(("sampleLevel.f32", 62))
+                    } else {
+                        self.cross_lane(false)?;
+                        let bias = if op == 61 { Some(read_bias(self)?) } else { None };
+                        let mut lanes: [Vec<V>; 3] = Default::default();
+                        for (j, &x) in raw.iter().enumerate() {
+                            let r = *regs.get(coord_base + j).ok_or("an image address")?;
+                            let v = inst.read(Reg::V(r)).ok_or("an image address")?;
+                            let q = self.quad_lanes(v, x);
+                            for (l, x) in lanes.iter_mut().zip(q) {
+                                l.push(x);
+                            }
                         }
-                    }
-                    let [c0, c1, c2] = lanes.map(|raw| make_coords(self, &raw));
-                    let scale = bias.map(|b| self.unary(21, b)); // 2^bias (Exp is base 2)
-                    let mut g = vec![fu; 6];
-                    for k in 0..if kind == 5 { 3 } else { spatial } {
-                        let mut dx = self.s.m.bin(c, Bin::Sub, c1[k], c0[k]);
-                        let mut dy = self.s.m.bin(c, Bin::Sub, c2[k], c0[k]);
-                        if let Some(s) = scale {
-                            dx = self.s.m.bin(c, Bin::Mul, dx, s);
-                            dy = self.s.m.bin(c, Bin::Mul, dy, s);
+                        let [c0, c1, c2] = lanes.map(|raw| make_coords(self, &raw));
+                        let scale = bias.map(|b| self.unary(21, b)); // 2^bias (Exp is base 2)
+                        let mut g = vec![fu; 6];
+                        for k in 0..if kind == 5 { 3 } else { spatial } {
+                            let mut dx = self.s.m.bin(c, Bin::Sub, c1[k], c0[k]);
+                            let mut dy = self.s.m.bin(c, Bin::Sub, c2[k], c0[k]);
+                            if let Some(s) = scale {
+                                dx = self.s.m.bin(c, Bin::Mul, dx, s);
+                                dy = self.s.m.bin(c, Bin::Mul, dy, s);
+                            }
+                            g[k] = dx;
+                            g[3 + k] = dy;
                         }
-                        g[k] = dx;
-                        g[3 + k] = dy;
+                        args.extend(&os);
+                        args.extend(g);
+                        args.push(clamp);
+                        Some(("sampleGrad.f32", 63))
                     }
-                    args.extend(&os);
-                    args.extend(g);
-                    args.push(clamp);
-                    Some(("sampleGrad.f32", 63))
                 }
                 // A vertex or mesh program has no derivatives.
                 // shortcut: such a sample reads level 0 (a bias: that level).
@@ -13188,20 +13250,35 @@ impl<'a> Lower<'a> {
                 }
                 60 => {
                     args.extend(&os);
-                    args.push(clamp);
-                    Some(("sample.f32", 60))
+                    if cube_lod0 {
+                        args.push(self.s.m.f32(0));
+                        Some(("sampleLevel.f32", 62))
+                    } else {
+                        args.push(clamp);
+                        Some(("sample.f32", 60))
+                    }
                 }
                 61 => {
-                    let bias = read_bias(self)?;
                     args.extend(&os);
-                    if self.s.pixel {
-                        args.extend([bias, clamp]);
-                        Some(("sampleBias.f32", 61))
-                    } else {
-                        // As above: the bias is the level.
-                        args.push(bias);
+                    if cube_lod0 {
+                        args.push(self.s.m.f32(0));
                         Some(("sampleLevel.f32", 62))
+                    } else {
+                        let bias = read_bias(self)?;
+                        if self.s.pixel {
+                            args.extend([bias, clamp]);
+                            Some(("sampleBias.f32", 61))
+                        } else {
+                            // As above: the bias is the level.
+                            args.push(bias);
+                            Some(("sampleLevel.f32", 62))
+                        }
                     }
+                }
+                63 if kind == 5 && cube_lod0 => {
+                    args.extend(&os);
+                    args.push(self.s.m.f32(0));
+                    Some(("sampleLevel.f32", 62))
                 }
                 63 if kind == 5 => {
                     // A cube with explicit gradients: the host wants them
@@ -13267,7 +13344,9 @@ impl<'a> Lower<'a> {
                     Some((name, op))
                 }
                 62 => {
-                    let lod = if name == "image_sample_l" {
+                    let lod = if cube_lod0 {
+                        self.s.m.f32(0)
+                    } else if name == "image_sample_l" {
                         let x = addr_packed(self, coord_base, coords)?;
                         to_float(self, x)
                     } else {
@@ -15232,7 +15311,7 @@ fn is_int_only_consumer(u: &Inst, regs: &[Reg]) -> bool {
 }
 
 #[cfg(test)]
-mod int_image_load_tests {
+mod image_tests {
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
@@ -15293,6 +15372,23 @@ mod int_image_load_tests {
             0x3C << 26 | 1 << 18 | (dmask as u32 & 0xF) << 8 | 1 << 3,
             ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
         ]
+    }
+
+    /// MIMG `image_sample_b` of a cube: `vdata` the result, `vaddr` the three face
+    /// coordinates then the bias, `srsrc` the image descriptor and `ssamp` the sampler.
+    const fn image_sample_b_cube(
+        vdata: u8,
+        vaddr: u8,
+        srsrc: u8,
+        ssamp: u8,
+        dmask: u8,
+    ) -> [u32; 2] {
+        let w0 = 0x3C << 26 | 0x25 << 18 | (dmask as u32 & 0xF) << 8 | 3 << 3;
+        let w1 = ((ssamp as u32 >> 2) & 0x1F) << 21
+            | ((srsrc as u32 >> 2) & 0x1F) << 16
+            | (vdata as u32) << 8
+            | vaddr as u32;
+        [w0, w1]
     }
 
     const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
@@ -15397,6 +15493,106 @@ mod int_image_load_tests {
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
         emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
+    }
+
+    /// [`emit_image_load_cs_with`] with a sampler: the cube image is at `s[16:23]`, the
+    /// constant sampler at `s[24:27]`; `body` runs after the sample (and moves its result
+    /// for the store).
+    fn emit_image_sample_cs_with(sample: [u32; 2], body: &[u32], wave64: bool) -> Vec<u8> {
+        // s0..s3: root constants -> v1..v4 (the sample's address: bias, s, t, face)
+        // s4: UAV output table -> s[8:11]
+        // s6: SRV image table  -> s[16:23]
+        let mut words = vec![s_mov_b32(5, 0x80), s_mov_b32(7, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(&s_load_dwordx8(16, 6));
+        for i in 0..4u8 {
+            // s24..s27: an immediate sampler (four zero words)
+            words.push(s_mov_b32(24 + i, 0x80));
+        }
+        for i in 0..4u8 {
+            words.push(vop1(0x001, i + 1, i as u16));
+        }
+        words.extend_from_slice(&sample);
+        words.extend_from_slice(body);
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 9,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 4,
+                    slot: 1,
+                },
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 8,
+                    user_data: 6,
+                    slot: 2,
+                },
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 7 << 1,
+                threads: if wave64 { [64, 1, 1] } else { [32, 1, 1] },
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        lowered.dxil
     }
 
     /// Extract symbol and named-struct strings from a DXIL bitcode stream
@@ -15619,5 +15815,85 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    #[test]
+    fn cube_lod0_applies_only_to_cube_samples() {
+        for op in [60, 61, 62, 63] {
+            assert!(super::cube_lod0_applies(5, op, true), "op {op}");
+        }
+        assert!(!super::cube_lod0_applies(2, 61, true));
+        for op in [64, 65, 66, 72, 73, 81] {
+            assert!(!super::cube_lod0_applies(5, op, true), "op {op}");
+        }
+        assert!(!super::cube_lod0_applies(5, 60, false));
+    }
+
+    #[test]
+    fn cube_sample_reads_level_zero() {
+        let sample = image_sample_b_cube(5, 1, 16, 24, 0xF);
+
+        let names = super::with_host_cube_lod0(true, || {
+            dxil_names(&emit_image_sample_cs_with(
+                sample,
+                &[vop1(0x001, 0, 256 + 5)], // v_mov_b32 v0, v5
+                false,
+            ))
+        });
+        assert!(names.iter().any(|n| n == "dx.op.sampleLevel.f32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.sampleGrad.f32"), "{names:?}");
+
+        // A wave64 program reads level 0 too.
+        let names64 = super::with_host_cube_lod0(true, || {
+            dxil_names(&emit_image_sample_cs_with(
+                sample,
+                &[vop1(0x001, 0, 256 + 5)],
+                true,
+            ))
+        });
+        assert!(names64.iter().any(|n| n == "dx.op.sampleLevel.f32"), "{names64:?}");
+        assert!(!names64.iter().any(|n| n == "dx.op.sampleGrad.f32"), "{names64:?}");
+    }
+
+    /// On the hosts that keep the console's own levels, a cube sample still
+    /// names the level its bias or gradient names: a cube with mips keeps its
+    /// roughness blur, and the read is not forced to the base level.
+    #[test]
+    fn a_cube_sample_keeps_the_console_s_own_level_off_the_linux_path() {
+        let sample = image_sample_b_cube(5, 1, 16, 24, 0xF);
+
+        let names = super::with_host_cube_lod0(false, || {
+            dxil_names(&emit_image_sample_cs_with(
+                sample,
+                &[vop1(0x001, 0, 256 + 5)], // v_mov_b32 v0, v5
+                false,
+            ))
+        });
+        assert!(names.iter().any(|n| n == "dx.op.sampleGrad.f32"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "dx.op.sampleLevel.f32"), "{names:?}");
+
+        // A wave64 program keeps its gradients too.
+        let names64 = super::with_host_cube_lod0(false, || {
+            dxil_names(&emit_image_sample_cs_with(
+                sample,
+                &[vop1(0x001, 0, 256 + 5)],
+                true,
+            ))
+        });
+        assert!(names64.iter().any(|n| n == "dx.op.sampleGrad.f32"), "{names64:?}");
+        assert!(!names64.iter().any(|n| n == "dx.op.sampleLevel.f32"), "{names64:?}");
+    }
+
+    /// The host's own path decides: native Windows keeps the console's levels,
+    /// the Linux/Proton path reads the base level.
+    #[test]
+    fn the_hosts_path_decides_whether_a_cube_sample_reads_the_base_level() {
+        // Native Windows (the tests run there): the console's own levels.
+        if !super::on_wine() {
+            assert!(!super::host_reads_cube_at_level0(), "the console's own levels by default");
+        }
+        // The Linux/Proton path: the base level.
+        assert!(super::with_host_cube_lod0(true, super::host_reads_cube_at_level0));
+        assert!(!super::with_host_cube_lod0(false, super::host_reads_cube_at_level0));
     }
 }

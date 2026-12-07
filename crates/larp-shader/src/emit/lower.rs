@@ -15894,7 +15894,7 @@ mod int_image_load_tests {
     fn nested_loops_share_one_invocation_budget_global() {
         let previous = super::super::set_test_loop_budget(Some(65_536));
         // Two nested loops, each with a conditional exit and a back edge.
-        // The inner back edge targets word 1; the outer back edge targets word 0.
+        // The inner back edge targets word 2; the outer back edge targets word 1.
         let body = [
             0xBF80_0000, // s_nop 0: keep the outer loop header off program entry
             0xBF06_0100, // s_cmp_eq_u32 s0, s1: dynamic root-constant condition

@@ -136,11 +136,15 @@ fn control_rows() -> Vec<ControlRow> {
     rows
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Rebind {
-    control_idx: usize,
+#[derive(Clone, Debug)]
+pub(super) struct Rebind {
+    pub(super) control_idx: usize,
     /// Wait for the Enter/A press that started rebinding to be released first.
-    wait_release: bool,
+    pub(super) wait_release: bool,
+    /// The key is added to the row's keys (Insert), not put in their place.
+    pub(super) add: bool,
+    /// The new look's words for the row (the action on its page), for its notes.
+    pub(super) label: Option<String>,
 }
 
 #[derive(Default)]
@@ -154,7 +158,9 @@ pub(super) struct Menu {
     /// (0 the default on settings pages).
     edit: Option<usize>,
     /// While waiting for the user to press a key to rebind.
-    rebind: Option<Rebind>,
+    pub(super) rebind: Option<Rebind>,
+    /// Insert and Delete as held at the last poll (bits 1 and 2), for their presses.
+    edit_keys: u8,
     /// Ignore navigation keys until the bound key is released after a rebind finishes.
     rebind_swallow: Option<Swallow>,
     /// After the import's file dialog closed: `(started, until)` — the menu and
@@ -207,9 +213,10 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     }
 }
 
-/// Whether the classic panel is shown: it is unless the menu file asks for the new look.
+/// Whether the classic panel is shown: only when the menu file asks for it (the new look,
+/// with the KEYS tab, is the default).
 pub(super) fn classic(s: &State) -> bool {
-    value(s, "style").as_deref() != Some("new")
+    value(s, "style").as_deref() == Some("classic")
 }
 
 /// The console chosen for the next start (true: Series S).
@@ -395,7 +402,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     }
     // While listening for a keybind press, capture the next keyboard key.
     if s.menu.open
-        && let Some(mut rb) = s.menu.rebind
+        && let Some(mut rb) = s.menu.rebind.clone()
     {
         if rb.wait_release {
             let _ = mouse::take_rebind_mouse_vk();
@@ -424,7 +431,9 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             s.menu.rebind_swallow = Some(Swallow::start(held, pad_buttons, raw_vks, now));
             s.menu.held = held;
             let meta = mouse::CONTROLS[rb.control_idx];
-            if vk == 0x1B {
+            if let Some(label) = rb.label.clone() {
+                new_look_key(s, meta.key, &label, vk, rb.add);
+            } else if vk == 0x1B {
                 s.menu.note = Some("Rebind cancelled.".to_owned());
             } else if vk == 0x2E {
                 match mouse::clear_control(meta.key) {
@@ -481,6 +490,19 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 
     let pressed = held & !s.menu.held;
     s.menu.held = held;
+    // Insert and Delete on a key's row of the new look: a key added, the keys taken away.
+    let edit_keys = u8::from(raw_vks.contains(&0x2D)) | (u8::from(raw_vks.contains(&0x2E)) << 1);
+    let edit_pressed = edit_keys & !s.menu.edit_keys;
+    s.menu.edit_keys = edit_keys;
+    if s.menu.open && !classic(s) && edit_pressed != 0 {
+        if edit_pressed & 1 != 0 {
+            super::look::insert(s);
+        } else {
+            super::look::delete(s);
+        }
+        show(s);
+        return true;
+    }
     if pressed & FIRST_PERSON != 0
         && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
     {
@@ -534,6 +556,67 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
     }
     true
+}
+
+/// The key heard for a row of the new look's KEYS tab: Esc leaves it, Delete empties it,
+/// another key takes the row's place or is added to it; the note says what it is now and
+/// what else the key presses.
+fn new_look_key(s: &mut State, control: &str, label: &str, vk: u8, add: bool) {
+    let t = larp_core::i18n::text;
+    let result = match vk {
+        0x1B => {
+            s.menu.note = Some(t("keys.cancelled").to_owned());
+            return;
+        }
+        0x2E => mouse::clear_control(control).map(|_| larp_core::i18n::format("keys.cleared", &[&label])),
+        _ if add => mouse::add_control_key(control, vk).map(|_| String::new()),
+        _ => mouse::rebind_control(control, vk).map(|_| String::new()),
+    };
+    s.menu.note = Some(match result {
+        Ok(note) if !note.is_empty() => note,
+        Ok(_) => {
+            let now = super::look::keys_text(control);
+            let mut note = larp_core::i18n::format("keys.bound", &[&label, &now]);
+            let also: Vec<&str> = mouse::rows_with_key(control, vk)
+                .iter()
+                .filter_map(|k| mouse::CONTROLS.iter().find(|m| m.key == *k).map(|m| m.label))
+                .collect();
+            if !also.is_empty() {
+                note.push(' ');
+                note.push_str(&larp_core::i18n::format("keys.also", &[&mouse::key_name(vk).to_uppercase(), &also.join(", ")]));
+            }
+            println!("controls       {control} -> {now}");
+            note
+        }
+        Err(e) => larp_core::i18n::format("keys.not_saved", &[&e]),
+    });
+}
+
+/// The mouse wheel turned while the menu is open: `delta` as Windows gives it (120 a
+/// notch, up positive). Each notch moves the cursor a row up or down, as the arrows do
+/// (in a list being chosen from, through its values). Nothing while a key is waited for.
+pub fn wheel(delta: i32) {
+    static REST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    let mut guard = state();
+    let Some(s) = guard.as_mut() else { return };
+    if !s.menu.open || s.menu.rebind.is_some() {
+        REST.store(0, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    // Fine-scrolling wheels send less than a notch at a time: kept until it adds up.
+    let total = REST.load(std::sync::atomic::Ordering::Relaxed) + delta;
+    let notches = total / 120;
+    REST.store(total % 120, std::sync::atomic::Ordering::Relaxed);
+    if notches == 0 {
+        return;
+    }
+    let act = if notches > 0 { UP } else { DOWN };
+    for _ in 0..notches.unsigned_abs().min(10) {
+        act_on(s, act);
+    }
+    if s.menu.open {
+        show(s);
+    }
 }
 
 pub(super) fn close(s: &mut State) {
@@ -852,6 +935,8 @@ fn act_on_controls(s: &mut State, act: u32) {
                 s.menu.rebind = Some(Rebind {
                     control_idx,
                     wait_release: true,
+                    add: false,
+                    label: None,
                 });
                 s.menu.note = Some(
                     "Press any keyboard key or Mouse3/4/5 (Esc cancels, Del clears).".to_owned(),

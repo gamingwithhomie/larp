@@ -46,7 +46,20 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "sensitivity",
         store: Store::Controls,
-        values: &[("1", "1"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1.25", "1.25"), ("1.5", "1.5"), ("2", "2"), ("3", "3")],
+        values: &[
+            ("1", "1"),
+            ("0.2", "0.2"),
+            ("0.35", "0.35"),
+            ("0.5", "0.5"),
+            ("0.75", "0.75"),
+            ("1.25", "1.25"),
+            ("1.5", "1.5"),
+            ("2", "2"),
+            ("2.5", "2.5"),
+            ("3", "3"),
+            ("4", "4"),
+            ("5", "5"),
+        ],
         first: Some("LARP_MOUSE_SENS"),
     },
     Start { key: "invert_y", store: Store::Controls, values: OFF_ON, first: Some("LARP_MOUSE_INVERT_Y") },
@@ -292,15 +305,50 @@ pub(super) fn current(s: &State, i: usize) -> usize {
     }
     let kept = match o.store {
         Store::Menu => menu::value(s, o.key),
-        Store::Controls => controls_value(o.key),
+        Store::Controls => live_controls_value(o.key).or_else(|| controls_value(o.key)),
     };
     kept.and_then(|k| o.values.iter().position(|(v, _)| *v == k)).unwrap_or_else(|| default_of(o))
 }
 
-/// The value an option has when the file has none: the first, but for the panels' size, whose
-/// default (100 %) is in the middle so that smaller sizes come before it.
-fn default_of(o: &Start) -> usize {
-    if o.key == "panel_scale" { o.values.iter().position(|(v, _)| *v == "100").unwrap_or(0) } else { 0 }
+/// The value an option has when the file has none, and that Space puts back: the
+/// first, but for a scale whose default is in its middle (sensitivity: 1; the
+/// panels' size: 100 %, so that smaller sizes come before it).
+pub(super) fn default_of(o: &Start) -> usize {
+    let mid = match o.key {
+        "sensitivity" => "1",
+        "panel_scale" => "100",
+        _ => return 0,
+    };
+    o.values.iter().position(|(v, _)| *v == mid).unwrap_or(0)
+}
+
+/// A `controls.ini` row the mouse's live store holds, as the menu's values name it.
+fn live_controls_value(key: &str) -> Option<String> {
+    use crate::modules::gameinput::mouse;
+    let on = |b: bool| if b { "1" } else { "0" }.to_owned();
+    match key {
+        // 1.0 as "1", 0.25 as "0.25": as the values list them.
+        "sensitivity" => Some(format!("{}", (mouse::look_sensitivity() * 100.0).round() / 100.0)),
+        "invert_y" => Some(on(mouse::look_invert_y())),
+        "wheel_invert" => Some(on(mouse::wheel_invert())),
+        "vehicle_auto_center" => Some(mouse::vehicle_auto_center_mode().ini_value().to_owned()),
+        _ => None,
+    }
+}
+
+/// A `controls.ini` row the mouse's live store holds, set there (and so in the file);
+/// `None` for another row.
+fn set_live_controls_value(key: &str, value: &str) -> Option<Result<PathBuf, String>> {
+    use crate::modules::gameinput::mouse;
+    Some(match key {
+        "sensitivity" => mouse::set_sensitivity(value.parse().unwrap_or(1.0)),
+        "invert_y" => mouse::set_invert_y(value == "1"),
+        "wheel_invert" => mouse::set_wheel_invert(value == "1"),
+        "vehicle_auto_center" => {
+            mouse::set_vehicle_auto_center_mode(mouse::AutoCenterMode::parse(value).unwrap_or_default())
+        }
+        _ => return None,
+    })
 }
 
 /// Whether what goes first (the environment, the command line) fixes the option.
@@ -333,8 +381,16 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
     match o.store {
         Store::Menu => menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value)),
         Store::Controls => {
-            if let Err(e) = set_controls_value(o.key, value) {
+            // The mouse's own rows go through its live store, which writes the same
+            // file: at once, and a later key change does not write the old value back.
+            let live = set_live_controls_value(o.key, value);
+            let is_live = live.is_some();
+            if let Err(e) = live.unwrap_or_else(|| set_controls_value(o.key, value).map(|()| PathBuf::new()).map_err(|e| e.to_string())) {
                 println!("settings       menu: controls.ini not written ({e})");
+            }
+            if is_live {
+                println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+                return;
             }
         }
     }

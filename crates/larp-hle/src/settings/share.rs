@@ -315,7 +315,9 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                     Some(m) => plan.controls.vehicle_auto_center = Some(m),
                     None => bad(&mut plan),
                 },
-                key => match mouse::CONTROLS.iter().find(|m| m.key == key) {
+                // A row by its name or an older one (our rows are the pad's names;
+                // `move_up`, `jump`, `enter_vehicle` are theirs as aliases).
+                key => match mouse::CONTROLS.iter().find(|m| m.key == key || m.aliases.contains(&key)) {
                     None => plan.ignored.push(name),
                     Some(m) => match mouse::clean_binding(&l.value) {
                         Some(text) => plan.controls.binds.push((m.key, text)),
@@ -768,7 +770,7 @@ mod tests {
         assert_eq!(c.vehicle_auto_center, Some(AutoCenterMode::Auto));
         assert_eq!(
             c.binds,
-            [("move_up", "Up".to_owned()), ("enter_vehicle", "F, E".to_owned()), ("jump", "none".to_owned())]
+            [("moveup", "Up".to_owned()), ("y", "F, E".to_owned()), ("x", "none".to_owned())]
         );
         assert_eq!(c.keyboard_driving, Some(true));
         assert_eq!(plan.count(), 2 + 3 + 1 + 5 + 3);
@@ -920,7 +922,7 @@ mod tests {
         assert_eq!(planned.starts.len(), 1);
         assert_eq!(STARTS[planned.starts[0].0].values[planned.starts[0].1].0, v1);
         assert_eq!(planned.controls.sensitivity, Some(2.0));
-        assert_eq!(planned.controls.binds, [("move_up", "Down".to_owned())]);
+        assert_eq!(planned.controls.binds, [("moveup", "Down".to_owned())]);
         assert_eq!(planned.count(), 1 + 1 + 1 + 2);
         // A later bad line is the one that counts: the earlier good value is not applied.
         let text = "[larp-settings]\nversion = 1\n[menu]\nsee = 40\nsee = banana\n";

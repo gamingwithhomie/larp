@@ -114,7 +114,7 @@ mod tabs;
 use tabs::*;
 mod map;
 use map::*;
-#[cfg(feature = "diagnostics")]
+#[cfg(any(test, feature = "diagnostics"))]
 mod diag;
 #[cfg(feature = "diagnostics")]
 use diag::*;

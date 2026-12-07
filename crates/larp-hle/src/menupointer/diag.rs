@@ -2,23 +2,48 @@
 
 use super::*;
 
+#[cfg(feature = "diagnostics")]
 pub(super) const MAX_DUMPS: u32 = 40;
+#[cfg(feature = "diagnostics")]
 pub(super) const DUMP_SETTLE_US: u64 = 1_500_000;
+
+/// What a dump shows, as one hash: a dump is written when it changes. Each
+/// screen's nav and focused item, and per item its widget, list index and
+/// rect. A rect counts in sixteenths of the screen's canvas, so a list that
+/// scrolls or an item that moves is a change, but the frames of one
+/// animation step are not (the dumps are limited to `MAX_DUMPS`). Pure: it
+/// reads nothing of the title (an item's visibility, which needs a read, is
+/// in the dump itself).
 pub(super) fn signature(roots: &[Root]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut mix = |v: u64| {
         h ^= v;
         h = h.wrapping_mul(0x100_0000_01b3);
     };
+    let coarse = |v: f32, extent: f32| -> u64 {
+        if v.is_finite() && extent.is_finite() && extent > 0.0 {
+            (v / extent * 16.0).round() as i64 as u64
+        } else {
+            u64::from(v.to_bits())
+        }
+    };
     for r in roots {
         mix(r.nav);
+        mix(r.focused);
+        let (w, hgt) = (r.canvas[2], r.canvas[3]);
         for i in &r.items {
             mix(i.widget);
+            mix(i.index as u64);
+            mix(coarse(i.rect[0] - r.canvas[0], w));
+            mix(coarse(i.rect[1] - r.canvas[1], hgt));
+            mix(coarse(i.rect[2], w));
+            mix(coarse(i.rect[3], hgt));
         }
     }
     h
 }
 
+#[cfg(feature = "diagnostics")]
 /// The navigation tree under `nav`, one line per nav (parent, children,
 /// "has focus", focused item, widget rect).
 ///
@@ -75,6 +100,7 @@ pub(super) unsafe fn log_tree(base: usize, nav: u64, depth: usize, root: u64) {
     }
 }
 
+#[cfg(feature = "diagnostics")]
 /// # Safety
 /// Inside a call of the title on that screen, the calls' bytes matched at install.
 pub(super) unsafe fn dump(base: usize, roots: &[Root], why: &str, thread: u32, mouse: [f32; 2]) {
@@ -191,6 +217,7 @@ pub(super) unsafe fn dump(base: usize, roots: &[Root], why: &str, thread: u32, m
     }
 }
 
+#[cfg(feature = "diagnostics")]
 /// # Safety
 /// Inside a call of the title on a screen, the calls' bytes matched at install.
 pub(super) unsafe fn log_hotkeys(base: usize, canvas: &[f32; 4]) {
@@ -224,5 +251,40 @@ pub(super) unsafe fn log_hotkeys(base: usize, canvas: &[f32; 4]) {
                 "menu pointer: hotkey behaviour on screen (tabs: LB/RB candidates)"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(widget: u64, index: usize, y: f32) -> Item {
+        Item { leaf: 0x10, widget, index, rect: [100.0, y, 400.0, 40.0] }
+    }
+
+    fn screen(focused: u64, second_y: f32) -> Vec<Root> {
+        vec![Root {
+            nav: 0x1000,
+            widget: 0x2000,
+            canvas: [0.0, 0.0, 1920.0, 1080.0],
+            focused,
+            items: vec![item(0xa0, 0, 200.0), item(0xb0, 1, second_y)],
+        }]
+    }
+
+    #[test]
+    fn the_same_tree_with_the_focus_moved_is_a_change() {
+        assert_eq!(signature(&screen(0xa0, 260.0)), signature(&screen(0xa0, 260.0)));
+        assert_ne!(signature(&screen(0xa0, 260.0)), signature(&screen(0xb0, 260.0)));
+    }
+
+    #[test]
+    fn an_index_or_a_moved_rect_is_a_change_an_animation_frame_is_not() {
+        let mut moved_index = screen(0xa0, 260.0);
+        moved_index[0].items[1].index = 5;
+        assert_ne!(signature(&screen(0xa0, 260.0)), signature(&moved_index));
+        // One sixteenth of the canvas' height is 67.5 units.
+        assert_ne!(signature(&screen(0xa0, 260.0)), signature(&screen(0xa0, 400.0)));
+        assert_eq!(signature(&screen(0xa0, 260.0)), signature(&screen(0xa0, 262.0)));
     }
 }

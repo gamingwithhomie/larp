@@ -1574,12 +1574,6 @@ const CREATE_AT: usize = 0x247_9760;
 /// become a plain compare of the captured return addresses.
 static TITLE_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Whether one of the return addresses `frames` is the title job's
-/// ([`JOB_RETURN`]) in an image at `base`.
-fn job_return_in(frames: &[usize], base: usize) -> bool {
-    frames.iter().any(|&f| f == base.wrapping_add(JOB_RETURN))
-}
-
 #[inline(never)]
 fn on_title_pso_job() -> bool {
     use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
@@ -1588,6 +1582,10 @@ fn on_title_pso_job() -> bool {
         GetModuleHandleW,
     };
     static CHECKED: OnceLock<bool> = OnceLock::new();
+    // A failed byte check turns the switch off for the session: no capture.
+    if CHECKED.get() == Some(&false) {
+        return false;
+    }
     let mut frames = [std::ptr::null_mut(); 24];
     // SAFETY: room for the frames asked for.
     let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) };
@@ -1595,8 +1593,8 @@ fn on_title_pso_job() -> bool {
     // with the job's directly, with no per-frame module lookup.
     let known = TITLE_BASE.load(Ordering::Relaxed);
     if known != 0 {
-        let addresses: [usize; 24] = std::array::from_fn(|i| frames[i] as usize);
-        return job_return_in(&addresses[..n as usize], known) && CHECKED.get().copied().unwrap_or(false);
+        let want = known.wrapping_add(JOB_RETURN);
+        return frames[..n as usize].iter().any(|&f| f as usize == want) && CHECKED.get().copied().unwrap_or(false);
     }
     // SAFETY: our own executable's handle.
     let ours = unsafe { GetModuleHandleW(std::ptr::null()) } as usize;

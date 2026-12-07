@@ -324,23 +324,33 @@ const SEQUENCES: &[(u32, Press, &str)] = &[
     (0x45b4_af31, Press::TapHold(400), "DOWN+PRESSED -> RELEASED 150 ms -> DOWN"),
 ];
 
-fn sequence(seq: u32) -> (Press, String) {
+/// How to press for one sequence, and its name; `None`: a sequence the
+/// table does not know, which no press is planned for (a tap could test a
+/// hold, a double press or a mash the wrong way).
+fn sequence(seq: u32) -> (Option<Press>, String) {
     SEQUENCES
         .iter()
         .find(|s| s.0 == seq)
-        .map_or_else(|| (Press::Tap, format!("unknown {seq:#010x}")), |s| (s.1, s.2.to_owned()))
+        .map_or_else(|| (None, format!("unknown {seq:#010x}")), |s| (Some(s.1), s.2.to_owned()))
 }
 
-/// How to press for these sequences (the cheapest that fires one), and
-/// their names.
-fn press_of(seqs: &[u32]) -> (Press, String) {
+/// How to press for these sequences (the cheapest known one: each of the
+/// action's mappings fires it), and their names; `None` when none is known:
+/// the binding is not planned and not pressed.
+fn press_of(seqs: &[u32]) -> (Option<Press>, String) {
     if seqs.is_empty() {
-        return (Press::Tap, "NONZERO (no sequence read)".to_owned());
+        return (Some(Press::Tap), "NONZERO (no sequence read)".to_owned());
     }
-    let all: Vec<(Press, String)> = seqs.iter().map(|&s| sequence(s)).collect();
-    let press = all.iter().map(|a| a.0).min_by_key(|p| (p.total_ms(), *p)).unwrap_or(Press::Tap);
+    let all: Vec<(Option<Press>, String)> = seqs.iter().map(|&s| sequence(s)).collect();
+    let press = all.iter().filter_map(|a| a.0).min_by_key(|p| (p.total_ms(), *p));
     let names: Vec<String> = all.into_iter().map(|a| a.1).collect();
     (press, names.join("; "))
+}
+
+/// The value a row is planned with: the binding's, only when a press is
+/// known for it (`None` counts it as unplanned).
+fn planned_value(value: Option<i8>, press: Option<Press>) -> Option<i8> {
+    press.and(value)
 }
 
 // ---------------------------------------------------------------------------
@@ -389,12 +399,12 @@ fn plan_rows_of(group: Group, all: &[Binding], sel: &Selection) -> (Vec<Row>, Ve
                 Some((s, v)) => (s.clone(), Some(*v)),
                 None => (Vec::new(), None),
             };
-            let (_, names) = press_of(&seqs);
+            let (press, names) = press_of(&seqs);
             rows.push(Row {
                 b: b.clone(),
                 key,
                 param: keymap::mapped_param(b, key),
-                value,
+                value: planned_value(value, press),
                 sequences: names,
             });
         }
@@ -402,7 +412,10 @@ fn plan_rows_of(group: Group, all: &[Binding], sel: &Selection) -> (Vec<Row>, Ve
     let mut items: Vec<Item> = Vec::new();
     for (i, r) in rows.iter().enumerate() {
         let seqs = keymap::planned(&r.b.id).map(|p| p.0).unwrap_or_default();
-        let (press, _) = press_of(&seqs);
+        // A binding with only unknown sequences is not pressed.
+        let Some(press) = press_of(&seqs).0 else {
+            continue;
+        };
         match items.iter_mut().find(|it| it.key == r.key && it.press == press) {
             Some(it) => {
                 it.rows.push(i);
@@ -506,11 +519,31 @@ mod tests {
 
     #[test]
     fn press_takes_the_cheapest_sequence() {
-        assert_eq!(press_of(&[]).0, Press::Tap);
-        assert_eq!(press_of(&[0x3514_be4e]).0, Press::Hold(150));
-        assert_eq!(press_of(&[0x3514_be4e, 0x96d0_4da8]).0, Press::Tap);
-        assert_eq!(press_of(&[0xfbe1_582a]).0, Press::Double(0));
-        assert!(press_of(&[0x1234_5678]).1.starts_with("unknown"));
+        assert_eq!(press_of(&[]).0, Some(Press::Tap));
+        assert_eq!(press_of(&[0x3514_be4e]).0, Some(Press::Hold(150)));
+        assert_eq!(press_of(&[0x3514_be4e, 0x96d0_4da8]).0, Some(Press::Tap));
+        assert_eq!(press_of(&[0xfbe1_582a]).0, Some(Press::Double(0)));
+    }
+
+    /// An unknown sequence is never pressed as a tap: alone, the binding is
+    /// not planned (no press, counted as unplanned).
+    #[test]
+    fn an_unknown_only_sequence_is_not_planned() {
+        let (press, names) = press_of(&[0x1234_5678]);
+        assert_eq!(press, None);
+        assert!(names.starts_with("unknown 0x12345678"));
+        assert_eq!(planned_value(Some(1), press), None);
+    }
+
+    /// With a known sequence beside an unknown one, the known one is pressed
+    /// (each of the action's mappings fires it); the unknown is named.
+    #[test]
+    fn a_mixed_sequence_presses_the_known_one() {
+        let (press, names) = press_of(&[0x1234_5678, 0x3514_be4e]);
+        assert_eq!(press, Some(Press::Hold(150)));
+        assert!(names.contains("unknown 0x12345678"));
+        assert_eq!(planned_value(Some(-1), press), Some(-1));
+        assert_eq!(planned_value(None, press), None);
     }
 
     #[test]

@@ -11,7 +11,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 | **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `larp.exe nv-profile --mb 2048` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `series-s.cmd`, lower `stream_budget`, delete `Larp\cache`. |
 | **`-2005270522`** | `0x887A0006` | `DXGI_ERROR_DEVICE_HUNG` | See section 2A. Include the removal reason and DRED output from `play.log` when reporting the hang. |
 | **`-1073741819`** | `0xC0000005` | Access violation | If `crashes.log` names `amdxc64.dll` during shader compilation on Windows Radeon, see section 2B for the AMD build. |
-| **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops/Dual-GPU:** Force `Larp\bin\larp.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
+| **`-1073740791`** | `0xC0000409` | An `abort()`: either `WaterTarget: no host copy of the texture; stopping` **or** `memory allocation of N bytes failed`. **The exit code alone does not say which** — read the last lines of `play.log` | `WaterTarget` → section C.<br>`memory allocation ... failed` → **section C1** (the process ran out of Windows commit charge). |
 | **`78`** | `0x4E` | larp's own stop: the GPU has no DirectX ray tracing (`host device: unsupported GPU` in `play.log`) | Not supported (see the GTX 10-Series entry in section 4). `LARP_ALLOW_NO_RT=1` runs anyway, expect a crash in 3D scenes. Under Wine/Proton, check `VKD3D_CONFIG` for `nodxr`. |
 | **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `Larp\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
 
@@ -49,6 +49,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   4. If a specific new shader hash still faults on an experimental AMD driver, you can skip it via `$env:LARP_LEAVE_OUT = '<16-char-hex-hash>'`.
 
 ### C. `exit -1073740791` (`WaterTarget: no host copy of the texture; stopping`)
+> This section is the `WaterTarget` abort only. If `play.log` ends with `memory allocation of N bytes failed` instead, go to **section C1** — the exit code is the same and none of the fixes below apply.
 - Also check your Windows **commit limit**: this title allocates far beyond physical RAM. Press `Win+R`, run `SystemPropertiesPerformance.exe` → Advanced → Virtual memory: use **System managed size**, or a custom pagefile of at least **2× your physical RAM**, on an SSD with free space. A small/disabled pagefile on 16–32 GB machines is a known cause of this exit (and of multi-second freezes while Windows expands commit).
 - **Cause:** `larp` could not allocate the host D3D12 texture/readback copy for `WaterTarget` at startup.
 - **Fix 1 (90% of cases — Laptops & Desktop CPUs with iGPUs like Ryzen 7000/9000 or Intel non-F):**
@@ -58,6 +59,22 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   - Use **`series-s.cmd`** (not `series-x.cmd`).
   - Edit `Larp\options.ini` and set `stream_budget = 2000` (or `2500`).
   - Close VRAM-heavy background apps (web browsers, Wallpaper Engine, hardware-accelerated overlays).
+
+### C1. `exit -1073740791` with `memory allocation of N bytes failed`
+- **Not the same as section C.** The exit code is the same because both are an `abort()`, but the cause is different: the process could not get the memory it asked for, because **Windows' commit limit** was reached (physical RAM plus the page file). To tell them apart, search `play.log` for `memory allocation of` — if that line is there, it is this one, whatever else the log says.
+- **The failed size is usually tiny**, which is why this looks like anything but a memory problem: `memory allocation of 17825808 bytes failed` is 17 MiB. It is not that 17 MiB is a lot; it is that there was no room for one more page.
+- **The numbers will look contradictory.** The process can be committing tens of gigabytes while its resident size sits near 10 GB, and Task Manager's per-process **Memory** column shows resident, not commit. Watch the figure the limit counts instead:
+  ```powershell
+  Get-Process larp | Select-Object PrivateMemorySize64        # what it has committed
+  Get-CimInstance Win32_OperatingSystem | Select-Object TotalVirtualMemorySize, FreeVirtualMemory
+  ```
+- **Fix 1 — give the page file a fixed size (the usual fix):**
+  - "System managed" grows on demand, and this exit happens exactly when it cannot grow fast enough. Set a fixed size instead: `SystemPropertiesPerformance.exe` → **Advanced** → **Virtual memory** → **Change**, clear *Automatically manage paging file size for all drives*, pick a drive with free space, and set **both** initial and maximum. Leave the drive room to hold it.
+  - A fixed page file is committed up front, so **Task Manager → Performance → Committed** then shows the real ceiling rather than a number that moves.
+- **Fix 2 — compile fewer pipelines at once.** A run compiling thousands of pipelines can commit far more than the game itself. `LARP_PIPELINE_HOLD=drawn` holds the title only for the pipelines earlier runs' draws asked for; `LARP_PRELOAD_THREADS` (a count, or `low`/`medium`/`high`) and `compile_threads` in `options.ini` lower how many compile together.
+- **Fix 3 — get past one pipeline that never finishes.** A single pipeline can hang the driver's compiler while the layer waits for it, and the commit charge keeps climbing the whole time. `LARP_LEAVE_OUT=<16-char-hex-hash>` skips that pipeline's draws and dispatches (syntax in section B, step 4), at the cost of whatever that shader draws. A build with the compile watchdog names it in `play.log`: `host pipeline: the driver has been compiling this one for too long`.
+- **Fix 4 — close what else is committing.** Browsers, overlay software, emulators and recording tools all count against the same limit.
+- **If this keeps happening with the page file already fixed:** attach `play.log` to an issue. A build with diagnostics prints `committed private regions` each minute, and growth of large `MEM_PRIVATE`/`PAGE_READWRITE` regions that are neither the layer's pools nor the title's accounted memory comes from a loaded DLL — memory the layer cannot free itself, and worth reporting rather than tuning around.
 
 ### D. `Error: no replacement shaders: none of these folders exists`
 - **Cause:** You ran `larp.exe` outside the Larp runtime folder. (A source build run from `target\release\` finds `target\shader-replace` on its own; with a custom `CARGO_TARGET_DIR`, set `LARP_SHADER_REPLACE` to the repository's `target\shader-replace`.)

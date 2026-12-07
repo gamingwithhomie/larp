@@ -373,6 +373,14 @@ static CONFIGURED: LazyLock<u8> = LazyLock::new(|| {
     }
 });
 
+/// `LARP_KEYMAP_ROW_FAIL=1` or `2`: that step fails on purpose, to test the
+/// fallback to the current rows in game (unset or anything else: none).
+static FORCED_FAIL: LazyLock<u8> = LazyLock::new(|| match std::env::var("LARP_KEYMAP_ROW_FAIL").ok().as_deref().map(str::trim) {
+    Some("1") => 1,
+    Some("2") => 2,
+    _ => 0,
+});
+
 /// Installed (the page's module is on and the hooks asked by the stage are in).
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
@@ -526,6 +534,7 @@ pub(crate) unsafe fn install(base: usize) {
         lookup = owns_lookup(),
         original = *ORIGINAL,
         desc_value = *DESC_VALUE,
+        forced_fail = *FORCED_FAIL,
         "keymap row: installed (LARP_KEYMAP_ROW_STAGE): the page runs the steps up to this one"
     );
 }
@@ -559,6 +568,9 @@ static LOADED: AtomicU8 = AtomicU8::new(0);
 /// Our prefabs' objects (kept for the session: the registry holds them).
 static OBJECTS: Mutex<[usize; PREFABS.len()]> = Mutex::new([0; PREFABS.len()]);
 fn step1_load_and_register() -> Result<[usize; PREFABS.len()], RowError> {
+    if *FORCED_FAIL == 1 {
+        return Err(RowError::new(1, "forced by LARP_KEYMAP_ROW_FAIL=1 (a test of the fallback)"));
+    }
     // SAFETY: every address here is the title's image or an object read out
     // of it (its globals, its live UI objects), read through
     // `crate::memcheck`'s checked copies; no Rust value owns that memory.
@@ -568,7 +580,7 @@ fn step1_load_and_register() -> Result<[usize; PREFABS.len()], RowError> {
             return Err(RowError::new(1, "not installed"));
         }
         let registry = peek::<usize>(base + REGISTRY).unwrap_or(0);
-        if registry == 0 || !crate::memcheck::readable(registry, 0x10) {
+        if registry == 0 || !readable(registry, 0x10) {
             return Err(RowError::new(1, "the prefab registry [0x74fa580] is not made yet"));
         }
         // SAFETY: the title's functions (bytes compared at install).
@@ -626,7 +638,7 @@ fn step1_load_and_register() -> Result<[usize; PREFABS.len()], RowError> {
             // The post-load the store runs after placing a load (its slot 7):
             // the structure, and a block whose first word is the object.
             let struct_flags = peek::<u16>(structure + STRUCT_FLAGS).unwrap_or(0);
-            if structure != 0 && crate::memcheck::readable(structure, 0x80) {
+            if structure != 0 && readable(structure, 0x80) {
                 // SAFETY: the title's post-load (bytes compared at install) with
                 // the structure the parser just gave and our info block holding
                 // the object, on the thread that loaded it.
@@ -712,6 +724,24 @@ static LOOKUPS_OURS: AtomicU64 = AtomicU64::new(0);
 
 static ROWS_ADOPTED: AtomicU64 = AtomicU64::new(0);
 
+/// The lookups answered when another screen came on top of the page.
+static LOOKUPS_AT_INERT: AtomicU64 = AtomicU64::new(0);
+
+/// Another screen came on top of the page (`inert`), or went: then the
+/// lookups the row type got meanwhile (none: no list of ours was built).
+pub(crate) fn inert_changed(inert: bool) {
+    let now = LOOKUPS_OURS.load(Ordering::Relaxed);
+    if inert {
+        LOOKUPS_AT_INERT.store(now, Ordering::Relaxed);
+    } else if stage() >= 2 {
+        let meanwhile = now.saturating_sub(LOOKUPS_AT_INERT.load(Ordering::Relaxed));
+        tracing::info!(
+            lookups = meanwhile,
+            "keymap row: while another screen was on top, the list's lookup answered the row type {meanwhile} times (0: no row of ours was built)"
+        );
+    }
+}
+
 type LookupFn = unsafe extern "C" fn(usize, u32, *mut u32, u32);
 /// In place of `0x230eaa0`: our row type gets our prefab, any other key the
 /// title's lookup.
@@ -735,6 +765,9 @@ unsafe extern "C" fn lookup_hook(map: usize, default: u32, out: *mut u32, key: u
 /// or borrows, of objects alive for the call (on the UI thread), as
 /// `crate::memcheck::read` requires.
 unsafe fn step2_adopt(row: usize, st: u8) -> Result<(), RowError> {
+    if *FORCED_FAIL == 2 {
+        return Err(RowError::new(2, "forced by LARP_KEYMAP_ROW_FAIL=2 (a test of the fallback)"));
+    }
     // SAFETY: `row` as the caller promised (# Safety);
     // every other address is the title's image or an object read out of it,
     // read through `crate::memcheck`'s checked copies.
@@ -885,6 +918,24 @@ pub(crate) fn frame() {
         Ok(false) => {}
         Err(e) => fail(&e),
     }
+}
+
+/// Advisory, as `crate::memcheck::readable`, but answered by two one-byte
+/// guarded copies (its first and last byte): `crate::memcheck` keeps the
+/// guarded reads' answers for the heap too (200 ms), while a raw
+/// `crate::memcheck::readable` asks the kernel again for every heap object.
+/// A walk of the UI tree makes thousands of these checks: raw, they cost
+/// ~0.5 ms each in the title's big pools (a 13 s frame on the Terms screen).
+///
+/// # Safety
+/// `at` is title memory no Rust value owns or borrows (as `crate::memcheck::read`).
+unsafe fn readable(at: usize, len: usize) -> bool {
+    let Some(last) = at.checked_add(len.max(1) - 1) else {
+        return false;
+    };
+    // SAFETY: one-byte guarded copies of the title's memory (the caller's
+    // promise) into locals; a page gone fails the copy instead of faulting.
+    unsafe { crate::memcheck::read::<u8>(at).is_some() && crate::memcheck::read::<u8>(last).is_some() }
 }
 
 #[cfg(test)]

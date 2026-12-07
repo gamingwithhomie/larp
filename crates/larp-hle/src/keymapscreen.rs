@@ -1001,6 +1001,29 @@ fn sub_switch(var: &str) -> bool {
     *MODE == Mode::On && std::env::var(var).map_or(true, |v| v.trim() != "0")
 }
 static CELLS: LazyLock<bool> = LazyLock::new(|| sub_switch("LARP_KEYMAP_CELLS"));
+/// The page changes and clears keys (`LARP_KEYMAP_EDIT=0`: read-only).
+static EDIT: LazyLock<bool> = LazyLock::new(|| sub_switch("LARP_KEYMAP_EDIT"));
+/// The page restores the defaults: its last row, Backspace on a row and the
+/// title's own restore (`LARP_KEYMAP_RESTORE=0`: none of them).
+static RESTORE: LazyLock<bool> = LazyLock::new(|| sub_switch("LARP_KEYMAP_RESTORE"));
+
+/// What Enter or a left click on a row starts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Start {
+    /// "Press a key" for the row's slot ([`EDIT`]).
+    PressAKey,
+    /// The restore question, on the restore row ([`RESTORE`]).
+    AskRestore,
+    Nothing,
+}
+
+fn start_of(restore_row: bool, edit: bool, restore: bool) -> Start {
+    match (restore_row, edit, restore) {
+        (true, _, true) => Start::AskRestore,
+        (false, true, _) => Start::PressAKey,
+        _ => Start::Nothing,
+    }
+}
 /// The keyboard page (K4, as the classic PC layout): a native `Button` row "Mapeamento do
 /// teclado" in the title's Controls tab ("ESQUEMA DE CONTROLE"), above
 /// "PRÉVIA", opens the page (`LARP_KEYMAP_ROWS=0` leaves it out).
@@ -1029,6 +1052,12 @@ struct WidePage {
     width_before: Option<f32>,
     since: Instant,
     decided: bool,
+}
+
+/// The focused row is wider on our tab than in the Controls tab (by more
+/// than a tenth): the wide page is kept.
+fn wider(before: f32, after: f32) -> bool {
+    after > before * 1.1
 }
 
 fn wide_on() -> bool {
@@ -2422,6 +2451,53 @@ unsafe fn build_rows(list: usize) -> (u32, u32, u32) {
             drop(texts);
             // SAFETY: the UI thread.
             *RESTORE_WORDS.lock().unwrap_or_else(|e| e.into_inner()) = title_text(RESTORE_ALL_TEXT);
+            // Where each row's name and description come from in the game's
+            // language (the fallbacks of `PageEntry::pick`), for the logs.
+            let texts = TITLE_TEXTS.lock().unwrap_or_else(|e| e.into_inner());
+            let mine = |ours: &[&str; 2]| match lang() {
+                LANG_EN => !ours[0].is_empty(),
+                LANG_PT => !ours[1].is_empty(),
+                _ => false,
+            };
+            let (mut n_label, mut n_ours, mut n_title, mut n_english, mut n_id) = (0, 0, 0, 0, 0);
+            let (mut d_ours, mut d_title, mut d_english, mut d_none) = (0, 0, 0, 0);
+            for (&id, e) in PAGE.iter() {
+                let title = texts.get(id);
+                if labels.contains_key(id) {
+                    n_label += 1;
+                } else if mine(&e.names) {
+                    n_ours += 1;
+                } else if title.is_some_and(|t| t.0.is_some()) {
+                    n_title += 1;
+                } else if !e.names[0].is_empty() {
+                    n_english += 1;
+                } else {
+                    n_id += 1;
+                }
+                if mine(&e.descs) {
+                    d_ours += 1;
+                } else if title.is_some_and(|t| t.1.is_some()) {
+                    d_title += 1;
+                } else if !e.descs[0].is_empty() {
+                    d_english += 1;
+                } else {
+                    d_none += 1;
+                }
+            }
+            drop(texts);
+            tracing::info!(
+                language = LANGS[lang()],
+                names_title_label = n_label,
+                names_ours = n_ours,
+                names_title_text = n_title,
+                names_english = n_english,
+                names_id = n_id,
+                descriptions_ours = d_ours,
+                descriptions_title_phrase = d_title,
+                descriptions_english = d_english,
+                descriptions_none = d_none,
+                "keymap screen: K4 where the page's names and descriptions come from in the game's language (ours in English and pt-BR; else the title's own, else English)"
+            );
             let ours = PAGE.values().filter(|e| e.title_key.is_none()).count();
             tracing::info!(
                 title_names = labels.len(),
@@ -2463,7 +2539,9 @@ unsafe fn build_rows(list: usize) -> (u32, u32, u32) {
                 _ => sections.push((r.group.clone(), vec![i as u32])),
             }
         }
-        sections.push((GROUP_DEFAULTS.to_owned(), vec![RESTORE_ROW]));
+        if *RESTORE {
+            sections.push((GROUP_DEFAULTS.to_owned(), vec![RESTORE_ROW]));
+        }
         let mut shown = 0u32;
         let mut visible_rows = 0u32;
         let mut made = 0u32;
@@ -2967,7 +3045,7 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
                     match (w.width_before, after) {
                         (Some(before), Some(after)) if elapsed > Duration::from_millis(1_500) => {
                             w.decided = true;
-                            Some((after > before * 1.1, format!("focused row width (share of the screen) before {before:.3}, after {after:.3}")))
+                            Some((wider(before, after), format!("focused row width (share of the screen) before {before:.3}, after {after:.3}")))
                         }
                         _ if elapsed > Duration::from_secs(3) => {
                             w.decided = true;
@@ -2994,7 +3072,7 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
             }
             None => {}
         }
-        if RESTORE_PENDING.swap(false, Ordering::AcqRel) && !RESTORED_WHILE_INERT.load(Ordering::Acquire) {
+        if RESTORE_PENDING.swap(false, Ordering::AcqRel) && !RESTORED_WHILE_INERT.load(Ordering::Acquire) && *RESTORE {
             restore_all("the warning's INPUT_FEED_MESSAGE_ACCEPT key (yes) pressed while it was on top");
         }
         sync_restore_hotkey(base, screen);
@@ -3160,7 +3238,7 @@ unsafe extern "C" fn restore_state_hook(state: usize) -> u64 {
                 set_slot(row, slot, Some(key), Some(other));
             }
             _ => {
-                if !RESTORED_WHILE_INERT.load(Ordering::Acquire) {
+                if !RESTORED_WHILE_INERT.load(Ordering::Acquire) && *RESTORE {
                     restore_all("the title's restore state entered (StateRestoreDefaultSettings)");
                 }
                 if CURRENT_TAB.load(Ordering::Acquire) == CONTROLS_TAB {
@@ -3311,11 +3389,12 @@ pub fn click(row: u32, slot: usize) -> bool {
     if *state != Capture::Idle {
         return false;
     }
-    if row == RESTORE_ROW {
+    let start = start_of(row == RESTORE_ROW, *EDIT, *RESTORE);
+    if start == Start::AskRestore {
         DIALOG_FAILED.store(false, Ordering::Release);
         DIALOG_REQUEST.store(true, Ordering::Release);
         *state = Capture::Dialog { conflict: None, armed: false, since: Instant::now() };
-    } else if (row as usize) < ROWS.lock().unwrap_or_else(|e| e.into_inner()).len() {
+    } else if start == Start::PressAKey && (row as usize) < ROWS.lock().unwrap_or_else(|e| e.into_inner()).len() {
         *state = Capture::Waiting { row: row as usize, slot, armed: false };
         *WAITING_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     } else {
@@ -3361,7 +3440,7 @@ unsafe fn sync_restore_hotkey(base: usize, screen: usize) {
         if behaviour == 0 || peek::<usize>(behaviour) != Some(base + HOTKEY_VTABLE) {
             return;
         }
-        let want = u8::from(HAS_DIFFERENCES.load(Ordering::Acquire));
+        let want = hotkey_wanted(*RESTORE, HAS_DIFFERENCES.load(Ordering::Acquire));
         let Some(now) = peek::<u8>(behaviour + HOTKEY_ON) else { return };
         if now == want {
             return;
@@ -3567,7 +3646,7 @@ pub fn slot_at(fraction: f32) -> usize {
 /// that slot (left half = key 1, right half = key 2), as Delete does on the
 /// selected slot. False when the page is not shown or busy.
 pub fn clear_click(row: u32, slot: usize) -> bool {
-    if !ACTIVE.load(Ordering::Acquire) || !TAB_SHOWN.load(Ordering::Acquire) || slot > 1 || row == RESTORE_ROW || page_inert() {
+    if !ACTIVE.load(Ordering::Acquire) || !TAB_SHOWN.load(Ordering::Acquire) || slot > 1 || row == RESTORE_ROW || !*EDIT || page_inert() {
         return false;
     }
     if *CAPTURE.lock().unwrap_or_else(|e| e.into_inner()) != Capture::Idle
@@ -3792,8 +3871,9 @@ fn poll_inner(keys: impl Iterator<Item = u8>) -> bool {
             }
             let slot = if shift { 1 } else { SELECTED_SLOT.load(Ordering::Acquire) };
             let customize = accept || native & NATIVE_CUSTOMIZE != 0;
-            if customize {
-                if focused == i64::from(RESTORE_ROW) {
+            let start = start_of(focused == i64::from(RESTORE_ROW), *EDIT, *RESTORE);
+            if customize && start != Start::Nothing {
+                if start == Start::AskRestore {
                     DIALOG_FAILED.store(false, Ordering::Release);
                     DIALOG_REQUEST.store(true, Ordering::Release);
                     *state = Capture::Dialog { conflict: None, armed: false, since: Instant::now() };
@@ -3801,12 +3881,12 @@ fn poll_inner(keys: impl Iterator<Item = u8>) -> bool {
                     *state = Capture::Waiting { row: focused as usize, slot, armed: false };
                     *WAITING_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                 }
-            } else if (delete || native & NATIVE_DELETE != 0) && focused != i64::from(RESTORE_ROW) {
+            } else if (delete || native & NATIVE_DELETE != 0) && focused != i64::from(RESTORE_ROW) && *EDIT {
                 drop(state);
                 let row = focused as usize;
                 set_slot(row, slot, None, None);
                 return false;
-            } else if pressed.contains(&BACKSPACE) && focused != i64::from(RESTORE_ROW) {
+            } else if pressed.contains(&BACKSPACE) && focused != i64::from(RESTORE_ROW) && *RESTORE {
                 // This action back to its default keys (how special keys
                 // such as Esc come back: Esc cancels "press a key").
                 drop(state);
@@ -4103,10 +4183,12 @@ fn page_inert() -> bool {
     let inert = TAB_SHOWN.load(Ordering::Acquire) && top != FRONTEND_MENU;
     let was = INERT_TOP.swap(if inert { top } else { 0 }, Ordering::AcqRel);
     if inert && was == 0 {
+        crate::keymaprow::inert_changed(true);
         RESTORED_WHILE_INERT.store(false, Ordering::Release);
         WARNING_ANSWER.store(0, Ordering::Release);
         tracing::info!(top = %crate::contextprobe::context_label(top), "keymap screen: K4 page inert: another screen is on top (its keys are its own)");
     } else if !inert && was != 0 {
+        crate::keymaprow::inert_changed(false);
         // The answer by the warning's own actions (a run: Enter = yes did
         // not reach the restore state's enter on the wide tab): yes and no
         // restore yet = every key back to its default here.
@@ -4201,6 +4283,12 @@ fn say_received(row: usize, slot: usize, key: u32) {
 /// "Press a key" arms when every key and button is up, or after this long
 /// with only keys held since before it began (a key stuck in the poll).
 const CAPTURE_ARM_AFTER: Duration = Duration::from_millis(800);
+
+/// The title's restore hotkey's `Enabled`: on while restoring is on and some
+/// binding of the page is not at its default.
+fn hotkey_wanted(restore: bool, differences: bool) -> u8 {
+    u8::from(restore && differences)
+}
 
 /// The row's action has `key` among its default keys.
 fn default_has(row: usize, key: u32) -> bool {
@@ -4522,6 +4610,54 @@ mod tests {
         assert_eq!(page_text("Run ~INPUT_SPRINT~", false), None);
         assert_eq!(page_text("  ", true), None);
         assert_eq!(page_text("R\u{fffd}n", false), None);
+    }
+
+    #[test]
+    fn key_names_are_short_and_localised() {
+        assert_eq!(key_name(0x0d), "Enter");
+        assert_eq!(key_name(0x1b), "Esc");
+        assert_eq!(key_name(u32::from(b'A')), "A");
+        assert_eq!(key_name(0x70), "F1");
+        assert_eq!(key_name(0x60), "Num 0");
+        for (tag, space) in [("en", "Space"), ("pt-BR", "Espaço")] {
+            assert_eq!(larp_core::i18n::lookup_for(tag, "keymap_page.key.space"), Some(space));
+        }
+    }
+
+    #[test]
+    fn a_row_starts_press_a_key_only_while_editing() {
+        assert_eq!(start_of(false, true, true), Start::PressAKey);
+        assert_eq!(start_of(false, true, false), Start::PressAKey);
+        assert_eq!(start_of(false, false, true), Start::Nothing);
+    }
+
+    #[test]
+    fn held_modifiers_are_their_left_keys() {
+        assert_eq!(normal(0x10), LSHIFT);
+        assert_eq!(normal(0x11), LCONTROL);
+        assert_eq!(normal(0x12), 0xa4);
+        assert_eq!(normal(b'Q'), u32::from(b'Q'));
+    }
+
+    #[test]
+    fn the_restore_row_asks_only_while_restoring() {
+        assert_eq!(start_of(true, true, true), Start::AskRestore);
+        assert_eq!(start_of(true, false, true), Start::AskRestore);
+        assert_eq!(start_of(true, true, false), Start::Nothing);
+    }
+
+    #[test]
+    fn the_restore_hotkey_lights_only_with_differences() {
+        assert_eq!(hotkey_wanted(true, true), 1);
+        assert_eq!(hotkey_wanted(true, false), 0);
+        assert_eq!(hotkey_wanted(false, true), 0);
+    }
+
+    #[test]
+    fn wide_page_falls_back_unless_wider() {
+        assert!(wider(0.30, 0.45));
+        assert!(!wider(0.30, 0.32));
+        assert!(!wider(0.45, 0.30));
     }
 
     #[test]

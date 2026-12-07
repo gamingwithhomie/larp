@@ -478,6 +478,7 @@
     "status.waits_frame_reset": "Ожидает сброса кадра игрой.",
         "keymap_page.already_used_by": "уже используется в",
         "keymap_page.answer_on_screen": "ответьте на экране",
+        "keymap_page.another_action": "другое действие",
         "keymap_page.button": "Клавиатура и мышь",
         "keymap_page.button_desc": "Настройте назначение клавиатуры и мыши.",
         "keymap_page.default": "По умолчанию",
@@ -535,6 +536,6 @@
         "keymap_page.used_by": "используется в",
         "keymap_page.use_here_short": "Enter: использовать здесь · Esc: отмена",
         "keymap_page.backspace_default": "Backspace: по умолчанию",
-        "keymap_page.help_short": "Enter/щелчок: сменить · ←/→: клавиша 1 или 2 · Delete/правый щелчок: очистить"
+        "keymap_page.help_short": "Enter: сменить · ←/→: клавиша 1 или 2 · Delete: очистить"
   }
 }

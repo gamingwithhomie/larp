@@ -481,6 +481,7 @@
         "status.waits_frame_reset": "Waits for the title's frame reset.",
         "keymap_page.already_used_by": "is already used by",
         "keymap_page.answer_on_screen": "answer on screen",
+        "keymap_page.another_action": "another action",
         "keymap_page.button": "Keyboard and mouse",
         "keymap_page.button_desc": "Customize keyboard and mouse mapping.",
         "keymap_page.default": "Default",
@@ -538,6 +539,6 @@
         "keymap_page.used_by": "is used by",
         "keymap_page.use_here_short": "Enter: use here · Esc: cancel",
         "keymap_page.backspace_default": "Backspace: default",
-        "keymap_page.help_short": "Enter/click: change · ←/→: key 1 or 2 · Delete/right click: clear"
+        "keymap_page.help_short": "Enter: change · ←/→: key 1 or 2 · Delete: clear"
     }
 }

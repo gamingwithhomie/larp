@@ -838,30 +838,6 @@ pub(crate) fn is_row_vtable(vt: usize) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// The focused row's width (the menu pointer's looks), for the wide page.
-// ---------------------------------------------------------------------------
-
-/// The focused item's width as a share of the screen's top widget, from the
-/// menu pointer's look on the focused screen, and when (the wide page
-/// compares the Controls tab's row with its own).
-static FOCUS_WIDTH: Mutex<Option<(f32, Instant)>> = Mutex::new(None);
-
-/// The last focused item's width share.
-pub(crate) fn focus_width() -> Option<f32> {
-    FOCUS_WIDTH.lock().unwrap_or_else(|e| e.into_inner()).map(|(w, _)| w)
-}
-
-/// The focused item's width share noted after `since` (a little after, so
-/// the rebuilt list is the one measured).
-pub(crate) fn focus_width_since(since: Instant) -> Option<f32> {
-    FOCUS_WIDTH
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .filter(|&(_, at)| at > since + Duration::from_millis(300))
-        .map(|(w, _)| w)
-}
-
-// ---------------------------------------------------------------------------
 // The page's life (from `crate::keymapscreen`'s screen update, UI thread).
 // ---------------------------------------------------------------------------
 

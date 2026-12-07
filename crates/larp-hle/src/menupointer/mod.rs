@@ -837,8 +837,25 @@ static FRAME_UPDATES: AtomicU64 = AtomicU64::new(0);
 static LAST_FRAME_US: AtomicU64 = AtomicU64::new(0);
 static LAST_FRAME_THREAD: AtomicU32 = AtomicU32::new(0);
 static FRAME_DRAIN_AFTER: AtomicUsize = AtomicUsize::new(0);
-/// The skeleton's UI update (`0x31f560`) ran last at (us; 0: never).
+/// The skeleton's UI update (`0x31f560`) ran last: at (us; 0: never), on
+/// which thread, in which presented frame.
 static LAST_SKELETON_US: AtomicU64 = AtomicU64::new(0);
+static LAST_SKELETON_THREAD: AtomicU32 = AtomicU32::new(0);
+static LAST_SKELETON_FRAME: AtomicU64 = AtomicU64::new(0);
+
+/// The UI manager's update on `thread` leaves this frame's look to the
+/// skeleton's update: that one ran on the same thread, in this presented
+/// frame or the one before, less than 0.5 s ago. A skeleton update on another
+/// thread does not count (the screen this thread's manager drains may not be
+/// the one it looks at), nor one from frames ago; the time bound covers a
+/// frame counter that stopped advancing (no presents).
+fn manager_leaves_it(thread: u32, now_us: u64, frame: u64, skeleton: (u32, u64, u64)) -> bool {
+    let (skeleton_thread, skeleton_us, skeleton_frame) = skeleton;
+    skeleton_us != 0
+        && skeleton_thread == thread
+        && frame.saturating_sub(skeleton_frame) <= 1
+        && now_us.saturating_sub(skeleton_us) < 500_000
+}
 /// The UI manager's update (`0xcab0f0`): its after-drain stub, the looks it
 /// ran, the ones skipped (the skeleton's update ran; another thread).
 static MANAGER_DRAIN_AFTER: AtomicUsize = AtomicUsize::new(0);
@@ -887,6 +904,10 @@ unsafe extern "C" fn drain_after(_rax: u64, slot: *mut u64) {
         if base == 0 {
             return;
         }
+        // SAFETY: a plain thread query.
+        let skeleton_thread = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+        LAST_SKELETON_THREAD.store(skeleton_thread, Ordering::Relaxed);
+        LAST_SKELETON_FRAME.store(larp_gpu::frame::current(), Ordering::Relaxed);
         LAST_SKELETON_US.store(now_us().max(1), Ordering::Relaxed);
         let _ = std::panic::catch_unwind(|| {
             // SAFETY: the UI's per-frame update, after its queue drain.
@@ -927,13 +948,17 @@ unsafe extern "C" fn manager_drain_after(_rax: u64, slot: *mut u64) {
         if base == 0 {
             return;
         }
-        let last = LAST_SKELETON_US.load(Ordering::Relaxed);
-        if last != 0 && now_us().saturating_sub(last) < 500_000 {
+        // SAFETY: a plain thread query.
+        let thread = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+        let skeleton = (
+            LAST_SKELETON_THREAD.load(Ordering::Relaxed),
+            LAST_SKELETON_US.load(Ordering::Relaxed),
+            LAST_SKELETON_FRAME.load(Ordering::Relaxed),
+        );
+        if manager_leaves_it(thread, now_us(), larp_gpu::frame::current(), skeleton) {
             MANAGER_SKIPPED.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        // SAFETY: a plain thread query.
-        let thread = windows_sys::Win32::System::Threading::GetCurrentThreadId();
         let nav_thread = NAV_EVENT_THREAD.load(Ordering::Relaxed);
         if nav_thread != thread {
             MANAGER_OTHER_THREAD.fetch_add(1, Ordering::Relaxed);
@@ -1620,5 +1645,27 @@ pub unsafe fn install(base: usize) {
             step_call = format_args!("{:#x}", PREFERRED + NAV_STEP),
             "menu pointer: the menus' navigation goes through us (no simulated input: hover/click focus natively, the wheel takes the title's D-pad step; accept and back pending)"
         );
+    }
+}
+
+#[cfg(test)]
+mod manager_update_tests {
+    use super::manager_leaves_it;
+
+    #[test]
+    fn the_manager_leaves_the_look_only_to_a_skeleton_update_on_its_thread_this_frame() {
+        let (now, frame) = (10_000_000, 600);
+        // The skeleton's update never ran (screens before a game is loaded).
+        assert!(!manager_leaves_it(7, now, frame, (0, 0, 0)));
+        // It ran this frame on another thread: the manager still looks.
+        assert!(!manager_leaves_it(7, now, frame, (9, now - 1_000, frame)));
+        // It ran this frame (or the one before) on the same thread: left to it.
+        assert!(manager_leaves_it(7, now, frame, (7, now - 1_000, frame)));
+        assert!(manager_leaves_it(7, now, frame, (7, now - 16_000, frame - 1)));
+        // Same thread, but frames ago: the manager looks.
+        assert!(!manager_leaves_it(7, now, frame, (7, now - 40_000, frame - 3)));
+        // Same thread and frame number, but the counter stopped (no presents)
+        // for more than half a second: the manager looks.
+        assert!(!manager_leaves_it(7, now, frame, (7, now - 600_000, frame)));
     }
 }

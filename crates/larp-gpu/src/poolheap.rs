@@ -238,20 +238,36 @@ pub(crate) fn resource_placement(resource: &ID3D12Resource) -> u64 {
 /// destroys it. `false` where it cannot be made to (said once): the caller
 /// lets the resource go and makes the copy on its own.
 pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap, placement: u64) -> bool {
+    hold_with(
+        |guid| unsafe { resource.SetPrivateDataInterface(guid, heap) },
+        |guid| {
+            let _ = unsafe { resource.SetPrivateDataInterface(guid, None) };
+        },
+        |guid, size, ptr| unsafe { resource.SetPrivateData(guid, size, Some(ptr)) },
+        placement,
+    )
+}
+
+fn hold_with(
+    set_heap: impl FnOnce(&windows::core::GUID) -> windows::core::Result<()>,
+    clear_heap: impl FnOnce(&windows::core::GUID),
+    set_placement: impl FnOnce(&windows::core::GUID, u32, *const std::ffi::c_void) -> windows::core::Result<()>,
+    placement: u64,
+) -> bool {
     // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
     const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
-    // SAFETY: a plain call on a live object; the host takes a reference of
-    // its own to the heap and releases it when it destroys the resource.
-    match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
+    match set_heap(&KEY) {
         Ok(()) => {
-            // SAFETY: attaches an 8-byte placement tag to the same live resource.
-            let _ = unsafe {
-                resource.SetPrivateData(
-                    &PLACEMENT_KEY,
-                    std::mem::size_of::<u64>() as u32,
-                    Some((&raw const placement).cast()),
-                )
-            };
+            if let Err(e) = set_placement(
+                &PLACEMENT_KEY,
+                std::mem::size_of::<u64>() as u32,
+                (&raw const placement).cast(),
+            ) {
+                clear_heap(&KEY);
+                static SAID_TAG: std::sync::Once = std::sync::Once::new();
+                SAID_TAG.call_once(|| tracing::warn!(error = %e, "alias pool: placement tag could not be attached; releasing heap hold (said once)"));
+                return false;
+            }
             true
         }
         Err(e) => {
@@ -259,6 +275,30 @@ pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap, placement: u64)
             SAID.call_once(|| tracing::warn!(error = %e, "alias pool: a resource placed in its heap could not be made to hold the heap: made on its own (said once)"));
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod poolheap_hold_tests {
+    use super::hold_with;
+    use windows::Win32::Foundation::E_OUTOFMEMORY;
+
+    #[test]
+    fn placement_write_failure_rolls_back_heap_interface_and_returns_false() {
+        let mut cleared = false;
+        let ok = hold_with(
+            |_| Ok(()),
+            |_| cleared = true,
+            |_, _, _| Err(windows::core::Error::from(E_OUTOFMEMORY)),
+            42,
+        );
+        assert!(!ok);
+        assert!(cleared, "heap private-data interface must be cleared when placement tag fails");
+
+        let mut cleared_ok = false;
+        let ok2 = hold_with(|_| Ok(()), |_| cleared_ok = true, |_, _, _| Ok(()), 42);
+        assert!(ok2);
+        assert!(!cleared_ok);
     }
 }
 

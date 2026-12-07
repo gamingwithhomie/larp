@@ -1532,6 +1532,9 @@ unsafe extern "C" fn icon_draw_hook(
     // thread is inside this hook.
     unsafe {
         let original = ORIGINAL_ICON_DRAW.load(Ordering::Acquire);
+        // `LARP_PROMPT_RELAYOUT`: the text element laid out now drew input icons
+        // (this module owns the detour of `0x2a52d80` when it is placed first).
+        crate::promptrelayout::note_icon_draw();
         // SAFETY: the detour stored the copy before the hook could be reached.
         let call = |l: usize| std::mem::transmute::<usize, IconDrawFn>(original)(a, l, c, d, e, f, g, h, i, j, k);
         if !k3_live() || !CONTROLS_SHOWN.load(Ordering::Acquire) || list == 0 || !key_icons_on() {

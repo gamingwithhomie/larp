@@ -1,9 +1,10 @@
 # Low-VRAM preset (GPUs with 8 GB of video memory or less)
 
-Without a `resolution` chosen, the title renders at its default **4K** output. On a card with 8 GB of
+On the **Series X** the title renders at **4K** when no `resolution` is chosen. On a card with 8 GB of
 video memory or less (for example an RTX 4050/3060/2060 laptop GPU) this fills VRAM and gives very
 low frame rates. At start, `larp` logs an `[advisor]` line when it sees this; set `LARP_NO_ADVISOR=1`
-to hide it.
+to hide it. The Series S defaults to 1080p and gets no hint, though a 4K resolution saved earlier by
+the title itself is not detected.
 
 Put these keys in `data/<title>/settings.ini` (or pick them in the F10 menu, which writes the same file),
 then use `series-s` rather than `series-x`:

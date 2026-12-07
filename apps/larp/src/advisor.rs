@@ -5,7 +5,8 @@
 //!    which can cause `0x887A0005` Device Lost crashes.
 //! 2. Whether desktop RAM is running below its SMBIOS rated speed (XMP/EXPO off).
 //! 3. Whether the GPU the title runs on has 8 GiB of video memory or less while the title still
-//!    renders at its default 4K output. That GPU is the first hardware adapter in DXGI's
+//!    renders at its default 4K output. Only the Series X defaults to 4K (the Series S to
+//!    1080p), so the Series S gets no hint. That GPU is the first hardware adapter in DXGI's
 //!    high-performance order (what `create_host_device` tries first), so a hybrid laptop's iGPU
 //!    does not hide its discrete card. A resolution counts as chosen when `LARP_RESOLUTION`,
 //!    `LARP_NATIVE_OUTPUT` or `LARP_NATIVE_SIZE` is set, or the title's own `settings.ini`
@@ -15,7 +16,7 @@
 //! Set `LARP_NO_ADVISOR=1` to silence.
 
 #[cfg(windows)]
-pub fn check(exe: &std::path::Path) {
+pub fn check(exe: &std::path::Path, cli_series_s: Option<bool>) {
     if std::env::var("LARP_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
         return;
     }
@@ -42,6 +43,9 @@ pub fn check(exe: &std::path::Path) {
 
     // 3. Small video memory + default 4K output.
     if let Some(gb) = low_vram_gb()
+        && defaults_to_4k(cli_series_s, || {
+            larp_hle::settings::chosen_console(&crate::run::title_settings_path(exe)?)
+        })
         && !resolution_chosen(exe)
     {
         eprintln!("{}", larp_core::i18n::format("advisor.low_vram_4k", &[&gb]));
@@ -97,20 +101,25 @@ fn main_adapter_vram() -> Option<u64> {
     pick_vram(&adapters, by_preference)
 }
 
-/// The video memory of the adapter the title runs on, from `(is_software, dedicated_bytes)`
-/// entries. Software adapters (WARP) never count. `in_preference_order`: the list comes in
-/// DXGI's high-performance order, so the first hardware adapter is the title's. Otherwise the
-/// order says nothing (an iGPU may come first), so the hardware adapter with the most video
-/// memory is taken.
+/// Less dedicated memory than this is an integrated GPU's carve-out, not a graphics card.
+const MIN_CARD_BYTES: u64 = 3 << 29; // 1.5 GiB
+
+/// The video memory of the card the title runs on, from `(is_software, dedicated_bytes)`
+/// entries. Software adapters (WARP) and integrated GPUs (under [`MIN_CARD_BYTES`]) never
+/// count: on a laptop on battery Windows lists the iGPU first even in high-performance
+/// order, and the host then passes over it (no enhanced barriers) to the discrete card.
+/// `in_preference_order`: the list comes in DXGI's high-performance order, so the first card
+/// is the title's. Otherwise the order says nothing, so the card with the most video memory
+/// is taken.
 fn pick_vram(adapters: &[(bool, u64)], in_preference_order: bool) -> Option<u64> {
-    let mut hardware = adapters
+    let mut cards = adapters
         .iter()
-        .filter(|(software, _)| !software)
+        .filter(|&&(software, bytes)| !software && bytes >= MIN_CARD_BYTES)
         .map(|&(_, bytes)| bytes);
     if in_preference_order {
-        hardware.next()
+        cards.next()
     } else {
-        hardware.max()
+        cards.max()
     }
 }
 
@@ -124,6 +133,14 @@ fn is_low_vram(bytes: u64) -> Option<u64> {
     const GIB: u64 = 1 << 30;
     let gib = (bytes + GIB / 2) / GIB;
     (2..=LOW_VRAM_GIB).contains(&gib).then_some(gib)
+}
+
+/// Whether the title's default output is 4K: it is for the Series X, and 1080p for the
+/// Series S. The console is the command line's, else the settings menu's, else Series X, as
+/// `run::run` picks it. Both arguments are "is it the Series S".
+#[cfg_attr(not(windows), allow(dead_code))]
+fn defaults_to_4k(command_line: Option<bool>, menu: impl FnOnce() -> Option<bool>) -> bool {
+    !command_line.or_else(menu).unwrap_or(false)
 }
 
 /// True when the user already picked a resolution, in the environment or in the title's own
@@ -163,7 +180,7 @@ fn ini_resolution_set(text: &str) -> bool {
 }
 
 #[cfg(not(windows))]
-pub fn check(_exe: &std::path::Path) {}
+pub fn check(_exe: &std::path::Path, _cli_series_s: Option<bool>) {}
 
 /// Reads SMBIOS Type 17 (Memory Device) tables via `GetSystemFirmwareTable('RSMB', 0)`.
 /// Returns `Some((configured_mts, rated_mts))` if any populated DIMM is running
@@ -241,7 +258,7 @@ fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ini_resolution_set, is_low_vram, parse_smbios_ram_below_rated, pick_vram,
+        defaults_to_4k, ini_resolution_set, is_low_vram, parse_smbios_ram_below_rated, pick_vram,
         resolution_chosen_in,
     };
 
@@ -341,10 +358,23 @@ mod tests {
         assert_eq!(pick_vram(&[rtx, igpu, warp], true), Some(6 * GIB));
         // Unordered fallback: the iGPU first must not hide the discrete card.
         assert_eq!(pick_vram(&[igpu, rtx, warp], false), Some(6 * GIB));
-        // Software adapters never count, in either mode.
+        // On battery the high-performance order lists the iGPU first: still the card.
+        assert_eq!(pick_vram(&[igpu, rtx, warp], true), Some(6 * GIB));
+        // Software adapters and integrated GPUs never count, in either mode.
         assert_eq!(pick_vram(&[warp], true), None);
-        assert_eq!(pick_vram(&[warp, igpu], false), Some(512 << 20));
+        assert_eq!(pick_vram(&[igpu, warp], true), None);
+        assert_eq!(pick_vram(&[warp, igpu], false), None);
         assert_eq!(pick_vram(&[], true), None);
+    }
+
+    #[test]
+    fn only_the_series_x_defaults_to_4k() {
+        // Command line first, then the menu, else Series X.
+        assert!(defaults_to_4k(None, || None));
+        assert!(defaults_to_4k(None, || Some(false)));
+        assert!(!defaults_to_4k(None, || Some(true)));
+        assert!(defaults_to_4k(Some(false), || Some(true)));
+        assert!(!defaults_to_4k(Some(true), || Some(false)));
     }
 
     #[test]

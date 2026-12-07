@@ -185,22 +185,40 @@ pub(super) fn parse_report(pad: Sony, report: &[u8], bluetooth: bool) -> TouchPa
         (Sony::DualSense, 0x31, true) if report.len() >= 42 => {
             out.push(decode_pair(&report[34..42], DS_WIDTH, DS_HEIGHT));
         }
-        (Sony::DualShock4, 0x01, _) if report.len() >= 34 => {
+        (Sony::DualShock4, 0x01, _) if report.len() >= 43 => {
             let count = usize::from(report[33]).min(3);
-            for i in 0..count {
-                let off = 34 + i * 9;
-                if off + 9 <= report.len() {
-                    // Byte `off` is the DS4 touch packet timestamp; points follow at +1..+9.
-                    out.push(decode_pair(&report[off + 1..off + 9], DS4_WIDTH, DS4_HEIGHT));
+            if count == 0 {
+                // Full DS4 report with zero touch packets: emit an explicit empty
+                // frame so `last_frame` and active gesture state reset cleanly.
+                out.push(TouchFrame {
+                    width: DS4_WIDTH,
+                    height: DS4_HEIGHT,
+                    points: [None, None],
+                });
+            } else {
+                for i in 0..count {
+                    let off = 34 + i * 9;
+                    if off + 9 <= report.len() {
+                        // Byte `off` is the DS4 touch packet timestamp; points follow at +1..+9.
+                        out.push(decode_pair(&report[off + 1..off + 9], DS4_WIDTH, DS4_HEIGHT));
+                    }
                 }
             }
         }
-        (Sony::DualShock4, 0x11, _) if report.len() >= 36 => {
+        (Sony::DualShock4, 0x11, _) if report.len() >= 45 => {
             let count = usize::from(report[35]).min(4);
-            for i in 0..count {
-                let off = 36 + i * 9;
-                if off + 9 <= report.len() {
-                    out.push(decode_pair(&report[off + 1..off + 9], DS4_WIDTH, DS4_HEIGHT));
+            if count == 0 {
+                out.push(TouchFrame {
+                    width: DS4_WIDTH,
+                    height: DS4_HEIGHT,
+                    points: [None, None],
+                });
+            } else {
+                for i in 0..count {
+                    let off = 36 + i * 9;
+                    if off + 9 <= report.len() {
+                        out.push(decode_pair(&report[off + 1..off + 9], DS4_WIDTH, DS4_HEIGHT));
+                    }
                 }
             }
         }
@@ -615,9 +633,124 @@ mod tests {
         assert_eq!(packets_bt.as_slice().len(), 1);
         assert_eq!(packets_bt.as_slice()[0].points[0], Some(TouchPoint { id: 5, x: 1919, y: 942 }));
 
-        // count == 0 produces an empty batch (does not fabricate a finger-lift frame).
+        // Full DS4 reports with count == 0 emit an explicit empty frame so cached
+        // touch state resets; short 10-byte BT 0x01 reports still emit nothing.
         usb[33] = 0;
-        assert!(parse_report(Sony::DualShock4, &usb, false).as_slice().is_empty());
+        assert_eq!(
+            parse_report(Sony::DualShock4, &usb, false).as_slice(),
+            &[TouchFrame {
+                width: DS4_WIDTH,
+                height: DS4_HEIGHT,
+                points: [None, None],
+            }]
+        );
+        bt[35] = 0;
+        assert_eq!(
+            parse_report(Sony::DualShock4, &bt, true).as_slice(),
+            &[TouchFrame {
+                width: DS4_WIDTH,
+                height: DS4_HEIGHT,
+                points: [None, None],
+            }]
+        );
+        assert!(parse_report(Sony::DualShock4, &[0x01; 10], true).as_slice().is_empty());
+    }
+
+    #[test]
+    fn ds4_zero_count_clears_stale_right_half_touch_before_split_click() {
+        let t0 = Instant::now();
+
+        let ds4_usb = |touch: Option<(u8, u16, u16)>| {
+            let mut r = [0u8; 64];
+            r[0] = 0x01;
+            if let Some((id, x, y)) = touch {
+                r[33] = 1;
+                r[35..39].copy_from_slice(&encode_point(true, id, x, y));
+                r[39..43].copy_from_slice(&encode_point(false, 0, 0, 0));
+            }
+            r
+        };
+        let ds4_bt = |touch: Option<(u8, u16, u16)>| {
+            let mut r = [0u8; 78];
+            r[0] = 0x11;
+            if let Some((id, x, y)) = touch {
+                r[35] = 1;
+                r[37..41].copy_from_slice(&encode_point(true, id, x, y));
+                r[41..45].copy_from_slice(&encode_point(false, 0, 0, 0));
+            }
+            r
+        };
+
+        for bluetooth in [false, true] {
+            let mut tracker = TouchpadTracker::new();
+            let parse = |touch: Option<(u8, u16, u16)>| {
+                if bluetooth {
+                    parse_report(Sony::DualShock4, &ds4_bt(touch), true)
+                } else {
+                    parse_report(Sony::DualShock4, &ds4_usb(touch), false)
+                }
+            };
+
+            // Touch right half without clicking, then lift via a zero-count report.
+            let right_touch = parse(Some((1, 1500, 450)));
+            assert!(
+                !tracker
+                    .update(TouchpadMode::Split, &right_touch, false, false, false, t0)
+                    .click_as_menu
+            );
+            let zero_count = parse(None);
+            assert!(
+                !tracker
+                    .update(
+                        TouchpadMode::Split,
+                        &zero_count,
+                        false,
+                        false,
+                        false,
+                        t0 + Duration::from_millis(20),
+                    )
+                    .click_as_menu
+            );
+
+            // Subsequent physical click with no finger down must map to VIEW, not stale MENU.
+            assert!(
+                !tracker
+                    .update(
+                        TouchpadMode::Split,
+                        &zero_count,
+                        true,
+                        false,
+                        false,
+                        t0 + Duration::from_millis(40),
+                    )
+                    .click_as_menu,
+                "bluetooth={bluetooth}: no-touch click after DS4 zero-count lift must stay VIEW"
+            );
+
+            // Releasing and clicking with an active right-half finger still maps to MENU.
+            tracker.update(
+                TouchpadMode::Split,
+                &zero_count,
+                false,
+                false,
+                false,
+                t0 + Duration::from_millis(60),
+            );
+            let right_touch2 = parse(Some((2, 1500, 450)));
+            assert!(
+                tracker
+                    .update(
+                        TouchpadMode::Split,
+                        &right_touch2,
+                        true,
+                        false,
+                        false,
+                        t0 + Duration::from_millis(80),
+                    )
+                    .click_as_menu,
+                "bluetooth={bluetooth}: active right-half click should map to MENU"
+            );
+        }
     }
 
     #[test]

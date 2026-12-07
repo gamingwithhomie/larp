@@ -17637,6 +17637,11 @@ fn title_window() -> Option<HWND> {
 /// The window the swap chain shows the picture in; 0 before there is one.
 static SHOWN_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// The window the swap chain presents into, or null before there is one.
+pub fn presentation_hwnd() -> *mut std::ffi::c_void {
+    SHOWN_IN.load(Ordering::Acquire) as *mut _
+}
+
 /// Client-area dimensions (`[width, height]`) of the window the swap chain presents into.
 pub(crate) fn shown_client_size() -> Option<[u32; 2]> {
     let hwnd = HWND(SHOWN_IN.load(Ordering::Acquire) as *mut _);

@@ -2,7 +2,7 @@
 //! generators, through AMD's runtime ([`crate::ffx`]), which runs the newest
 //! version the card has (FSR 4's frame generation on the cards that have
 //! it, else FSR 3.1's frame interpolation). It generates one frame to each
-//! of the title's.
+//! of the title's; DittoSR's, up to [`DITTO_MOST`].
 //!
 //! It is driven by hand (`frame-interpolation-api.md`, "Dispatch frame
 //! generation"): AMD's replacement swap chain is not made, since
@@ -32,7 +32,9 @@
 //! It takes FSR 3.1's preparation (`ffxDispatchDescFrameGenerationPrepare`),
 //! not FSR 4's second one: the first's fields are the start of the second's,
 //! so the same description is passed with the first's type, and the camera's
-//! axes after them are not read.
+//! axes after them are not read. It makes as many frames as the generation
+//! names outputs, at 1 / (n + 1), 2 / (n + 1) ... of the way from the frame
+//! before to this one, as MVFG does ([`crate::mvfg`]).
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -42,6 +44,19 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A
 use windows::core::Interface;
 
 use crate::ffx::{self, Header, OK, Resource};
+
+/// The frames DittoSR generates to one of the title's at most: the
+/// generation's four outputs (`ffxDispatchDescFrameGeneration::outputs`).
+pub(crate) const DITTO_MOST: u32 = 4;
+
+/// The frames `library`'s generation makes to one of the title's at most:
+/// AMD's one (`frame-interpolation.md`), DittoSR's one to each output.
+pub(crate) fn most(library: ffx::Library) -> u32 {
+    match library {
+        ffx::Library::Amd => 1,
+        ffx::Library::Ditto => DITTO_MOST,
+    }
+}
 
 /// `FfxApiCreateContextFramegenerationFlags`.
 const MOTION_VECTORS_AT_OUTPUT: u32 = 1 << 1;
@@ -222,10 +237,12 @@ pub(crate) struct Frame<'a> {
     /// a shader's read outside the pixel stage.
     pub depth: &'a ID3D12Resource,
     pub vectors: &'a ID3D12Resource,
-    /// The title's picture, in the same state; and the generated one's
-    /// texture, in the state of unordered access. Each is left as it was.
+    /// The title's picture, in the same state; and the generated ones'
+    /// textures in the order they are shown, in the state of unordered
+    /// access (one, or up to [`DITTO_MOST`] for DittoSR's). Each is left as
+    /// it was.
     pub picture: &'a ID3D12Resource,
-    pub output: &'a ID3D12Resource,
+    pub outputs: &'a [ID3D12Resource],
     pub size: [u32; 2],
     pub format: DXGI_FORMAT,
     pub render: [u32; 2],
@@ -297,6 +314,10 @@ impl Context {
     /// Err: the call that failed and its code.
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
         let api = ffx::api(self.library).ok_or("no FidelityFX runtime")?;
+        let most = most(self.library) as usize;
+        if f.outputs.is_empty() || f.outputs.len() > most {
+            return Err(format!("{} outputs given, 1 to {most} taken", f.outputs.len()));
+        }
         let frame = self.next.fetch_add(1, Relaxed);
         let rect = [0, 0, f.size[0] as i32, f.size[1] as i32];
         let mut handle = self.handle;
@@ -354,14 +375,16 @@ impl Context {
             return Err(format!("the preparation returned FidelityFX {result}"));
         }
         let mut outputs = [Resource::NONE; 4];
-        outputs[0] = ffx::resource(f.output, ffx::STATE_UNORDERED_ACCESS);
+        for (to, output) in outputs.iter_mut().zip(f.outputs) {
+            *to = ffx::resource(output, ffx::STATE_UNORDERED_ACCESS);
+        }
         let hdr = hdr(f.format);
         let generate = Generate {
             header: Header::new(ffx::DISPATCH_FRAMEGENERATION),
             list: list.as_raw(),
             picture: ffx::resource(f.picture, ffx::STATE_COMPUTE_READ),
             outputs,
-            count: 1,
+            count: f.outputs.len() as u32,
             reset: f.reset,
             // scRGB's 1.0 is 80 nits: a range of 0 to 80 leaves its values
             // as they are in the runtime's linear colour.
@@ -376,5 +399,20 @@ impl Context {
             return Err(format!("the generation returned FidelityFX {result}"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_runtime_is_given_no_more_outputs_than_the_generation_holds() {
+        let held = std::mem::size_of::<[Resource; 4]>() / std::mem::size_of::<Resource>();
+        assert_eq!(most(ffx::Library::Amd), 1);
+        assert_eq!(most(ffx::Library::Ditto), 4);
+        for library in [ffx::Library::Amd, ffx::Library::Ditto] {
+            assert!((1..=held).contains(&(most(library) as usize)));
+        }
     }
 }

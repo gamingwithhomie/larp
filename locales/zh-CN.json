@@ -482,6 +482,7 @@
         "status.texture_drop_inactive": "未生效：当前版本未接管游戏的纹理分级选择",
         "status.upscaler_missing": "{0} 不可用：{1}。",
         "status.waits_frame_reset": "等待游戏帧重置。",
+        "keymap_page.another_action": "另一个操作",
         "keymap_page.button": "键盘和鼠标",
         "keymap_page.button_desc": "自定义键盘和鼠标的按键。",
         "keymap_page.default": "默认",

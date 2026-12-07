@@ -479,6 +479,7 @@
         "status.texture_drop_inactive": "etkin değil: bu sürümde oyunun doku seviye seçimi devralınmadı",
         "status.upscaler_missing": "{0} kullanılamıyor: {1}.",
         "status.waits_frame_reset": "Oyunun kare sıfırlaması bekleniyor.",
+        "keymap_page.another_action": "başka bir eylem",
         "keymap_page.button": "Klavye ve fare",
         "keymap_page.button_desc": "Klavye ve fare atamasını özelleştirin.",
         "keymap_page.default": "Varsayılan",

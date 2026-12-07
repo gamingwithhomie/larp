@@ -480,6 +480,7 @@
         "status.texture_drop_inactive": "sin efecto: la elección de banda del juego no es la de la capa en esta versión",
         "status.upscaler_missing": "{0} no está: {1}.",
         "status.waits_frame_reset": "Espera al reinicio de fotograma del juego.",
+        "keymap_page.another_action": "otra acción",
         "keymap_page.button": "Teclado y ratón",
         "keymap_page.button_desc": "Personaliza la asignación del teclado y el ratón.",
         "keymap_page.default": "Predeterminada",

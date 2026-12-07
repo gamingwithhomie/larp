@@ -783,6 +783,23 @@ unsafe fn pick(sources: usize, walk: &mut Walk) {
 // The detours.
 // ---------------------------------------------------------------------------
 
+/// The hooks that stand in for the title's lookups (`0x1b4e3d0`,
+/// `0x1b4e4a0`, `0x22d9860`, `0x50c420`, `0x3d3f80`): their entries, and the
+/// calls of the title's own function they make. Each entry calls it exactly
+/// once, so the ~5 s line shows both counts equal.
+static LOOKUP_ENTRIES: AtomicU64 = AtomicU64::new(0);
+static LOOKUP_ORIGINAL_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// A hook of [`LOOKUP_ENTRIES`] entered.
+fn lookup_entered() {
+    LOOKUP_ENTRIES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The title's own function called by a hook of [`LOOKUP_ENTRIES`].
+fn original_called() {
+    LOOKUP_ORIGINAL_CALLS.fetch_add(1, Ordering::Relaxed);
+}
+
 type PairIconsFn = unsafe extern "C" fn(u32, u32, usize, u32) -> u32;
 type SourcesFn = unsafe extern "C" fn(usize, usize, u32) -> u32;
 type IconFn = unsafe extern "C" fn(u32, u32, u32) -> i32;
@@ -794,6 +811,8 @@ type CombinedFn = unsafe extern "C" fn(u32, u32) -> i32;
 /// the stand-in pad's keys stand in), -1, so the pad pair goes through
 /// [`icon_hook`] (dropped, or the stand-in pad's key of each).
 unsafe extern "C" fn combined_hook(param: u32, param2: u32) -> i32 {
+    lookup_entered();
+    original_called();
     // SAFETY: the copy of the function's first instructions, with the title's arguments.
     let title = unsafe { std::mem::transmute::<usize, CombinedFn>(ORIGINAL_COMBINED.load(Ordering::Acquire))(param, param2) };
     let walk = WALK.with(Cell::get);
@@ -805,9 +824,11 @@ unsafe extern "C" fn combined_hook(param: u32, param2: u32) -> i32 {
 
 /// In place of `0x1b4e3d0`: notes the action for the thread, then the title's.
 unsafe extern "C" fn pair_icons_hook(id: u32, user: u32, list: usize, flag: u32) -> u32 {
+    lookup_entered();
     let before = ACTION.with(|a| a.replace(Some(((id & 0xffff) as u16, (user & 0xff) as u8))));
     // SAFETY: the detour stored the copy before the hook could be reached;
     // the title's arguments.
+    original_called();
     let given = unsafe { std::mem::transmute::<usize, PairIconsFn>(ORIGINAL_PAIR_ICONS.load(Ordering::Acquire))(id, user, list, flag) };
     ACTION.with(|a| a.set(before));
     given
@@ -830,6 +851,7 @@ unsafe extern "C" fn first_binding_entry() {
 /// counter before it returns; `0x22dd3c0` hands it to `0x6fa320`, which
 /// does the same).
 unsafe extern "C" fn first_binding_from(manager: usize, out: usize, key: usize, caller: usize) -> usize {
+    lookup_entered();
     // SAFETY: every address here is an argument of this hooked `0x50c420` call (the action key)
     // and what is read out of it, title memory alive for the call; the UI or game thread running
     // that title call is inside this hook.
@@ -847,6 +869,7 @@ unsafe extern "C" fn first_binding_from(manager: usize, out: usize, key: usize, 
             }
             pair.is_some()
         };
+        original_called();
         // SAFETY: the copy of the function's first instructions, with the title's arguments.
         let given = std::mem::transmute::<usize, FirstBindingFn>(original)(manager, out, key);
         if armed {
@@ -859,6 +882,8 @@ unsafe extern "C" fn first_binding_from(manager: usize, out: usize, key: usize, 
 /// In place of `0x3d3f80`: the title's collection of every binding of the
 /// action; inside an armed icon lookup, then [`put_key_binding_first`].
 unsafe extern "C" fn bindings_hook(mapper: usize, key: usize, vector: usize) -> usize {
+    lookup_entered();
+    original_called();
     // SAFETY: the copy of the function's first instructions, with the title's arguments.
     let given = unsafe { std::mem::transmute::<usize, BindingsFn>(ORIGINAL_BINDINGS.load(Ordering::Acquire))(mapper, key, vector) };
     if let Some(armed) = ARMED.with(Cell::take) {
@@ -1097,6 +1122,7 @@ fn tally_lookup(armed: Armed, seen: &[Option<BindingSeen>], picked: Option<usize
 
 /// In place of `0x1b4e4a0`: picks the key source, the title's walk, the line.
 unsafe extern "C" fn sources_hook(sources: usize, list: usize, flag: u32) -> u32 {
+    lookup_entered();
     let original = ORIGINAL_SOURCES.load(Ordering::Acquire);
     crate::lastinput::start_on_keyboard();
     let keyboard = keyboard_in_use();
@@ -1112,6 +1138,7 @@ unsafe extern "C" fn sources_hook(sources: usize, list: usize, flag: u32) -> u32
         unsafe { pick(sources, &mut walk) };
     }
     let before = WALK.with(|w| w.replace(walk));
+    original_called();
     // SAFETY: as above.
     let count = unsafe { std::mem::transmute::<usize, SourcesFn>(original)(sources, list, flag) };
     let done = WALK.with(|w| w.replace(before));
@@ -1351,6 +1378,8 @@ fn summary_if_due() {
         key_binding_first_already = key_first_already,
         key_binding_moved_first = key_moved_first,
         no_key_binding,
+        lookup_hook_entries = LOOKUP_ENTRIES.swap(0, Ordering::Relaxed),
+        lookup_original_calls = LOOKUP_ORIGINAL_CALLS.swap(0, Ordering::Relaxed),
         actions,
         lines_in_run = lines,
         device = match LAST_DEVICE.load(Ordering::Relaxed) {

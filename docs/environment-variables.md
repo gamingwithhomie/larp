@@ -71,6 +71,13 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_KEYMAP_SCREEN` | `0`, `log`, `1` | `0` | Experimental (build 1.0.2.1; bytes checked first): the keyboard in the title's own settings. K3: the Controls tab's 18 cells say the keys (`Espaço — PULAR`; the action's keys with `LARP_NATIVE_KEYMAP` live, else the virtual pad's). K4: a native tab "Keyboard mapping" with a row per binding of `crate::keymap`. `log`: only logs (`keymap screen: ...`). |
 | `LARP_KEYMAP_CELLS` | `0` to leave out | on with `LARP_KEYMAP_SCREEN=1` | `0`: the Controls tab's cells stay the title's (K4 only). |
 | `LARP_KEYMAP_ROWS` | `0` to leave out | on with `LARP_KEYMAP_SCREEN=1` | The keyboard rows (K4) inside the title's Controls tab ("ESQUEMA DE CONTROLE"), above "PRÉVIA", while the keyboard and mouse are in use; with the pad the tab is the title's. `0`: no rows (K3 only). |
+| `LARP_KEYMAP_CONFLICT_RED` | `0` to leave out | on | Rows whose key is on another binding on at the same time (`crate::keymap::conflicts`) are red by the title's text colour token (`~COLOR_RED~ ... ~s~`) and name the other action. `0`: no colour, "(! other action)". |
+| `LARP_KEYMAP_TAB` | `1` to add | off | A separate tab "Keyboard mapping" with the same rows, right after "CONTROLE" (an earlier layout). |
+| `LARP_KEYMAP_SCREEN_ALL` | `1` | `0` | The keyboard tab also lists the bindings without a name and the group `Outros`. |
+| `LARP_KEYMAP_BUTTON` | `always` (or `sempre`) | off | The page's button in the Controls tab shows only while the keyboard or mouse is in use (as the title's own keyboard-only items); `always`: with the pad too. |
+| `LARP_KEYMAP_COLS` | `b1`, `b2` | unset (lines) | How a row shows the keys. Unset or any other value: the action's name, then on the next line the two keys' icons. `b2`: one line, action \| key 1 \| key 2 by the title's rich-text tab stops, the keys as icons; `b1`: the same with the keys' names. |
+| `LARP_KEYMAP_TABSTOPS` | `a,b` (text field units) | `560,800` | The two tab stops of `LARP_KEYMAP_COLS=b1`/`b2` (`a < b < 4000`; otherwise the default). |
+| `LARP_KEYMAP_CELL_SPLIT` | fraction `0.05`–`0.95` | `0.75` | Where a click across a row goes to key 2 instead of key 1 (a fraction of the row's width; out of range: the default). |
 
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |

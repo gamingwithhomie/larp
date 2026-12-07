@@ -124,13 +124,11 @@ pub fn size_of(v: f64) -> (u32, u32) {
     ((n >> 16) as u32, (n & 0xFFFF) as u32)
 }
 
-/// The 16:9 output sizes the title takes as they are.
-const STOCK_MODES: [(u32, u32); 5] = [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)];
-
-/// Whether an output size takes the native output profile: any size but a
-/// stock one. A zero side never does.
-pub fn native_output((width, height): (u32, u32)) -> bool {
-    width != 0 && height != 0 && !STOCK_MODES.contains(&(width, height))
+/// Whether an output size takes the native ultrawide profile: wider than
+/// 16:9, by integer cross-multiplication (exact, and in u64 so no u32 side
+/// overflows). A zero height (or width) never does.
+pub const fn native_ultrawide((width, height): (u32, u32)) -> bool {
+    height != 0 && width as u64 * 9 > height as u64 * 16
 }
 
 /// When a changed value reaches the game.
@@ -292,18 +290,14 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
             c("3840x2160", size(3840, 2160)),
-            // 16:10 and wider than 16:9: the native output profile (run.rs).
+            // Wider than 16:9: the native ultrawide output profile (run.rs).
             c("7680x2160", size(7680, 2160)),
             c("5120x2160", size(5120, 2160)),
-            c("3840x2400", size(3840, 2400)),
             c("5120x1440", size(5120, 1440)),
             c("3840x1600", size(3840, 1600)),
             c("3440x1440", size(3440, 1440)),
-            c("2880x1800", size(2880, 1800)),
-            c("2560x1600", size(2560, 1600)),
-            c("2560x1440", size(2560, 1440)),
             c("2560x1080", size(2560, 1080)),
-            c("1920x1200", size(1920, 1200)),
+            c("2560x1440", size(2560, 1440)),
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
             c("1280x720", size(1280, 720)),
@@ -686,8 +680,8 @@ mod renamed_tests {
 }
 
 #[cfg(test)]
-mod native_output_tests {
-    use super::{SETTINGS, Target, native_output, size_of};
+mod ultrawide_tests {
+    use super::{SETTINGS, Target, native_ultrawide, size_of};
 
     fn resolution_choices() -> Vec<(u32, u32)> {
         let res = SETTINGS
@@ -698,35 +692,48 @@ mod native_output_tests {
     }
 
     #[test]
-    fn a_zero_side_never_takes_the_native_path() {
-        for size in [(0, 0), (0, 1080), (3840, 0), (u32::MAX, 0)] {
-            assert!(!native_output(size), "{size:?}");
+    fn exact_16_9_is_not_ultrawide() {
+        for size in [(16, 9), (1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160), (7680, 4320)] {
+            assert!(!native_ultrawide(size), "{size:?}");
         }
     }
 
     #[test]
-    fn the_listed_16_10_and_ultrawide_choices_take_the_native_path() {
-        let native: Vec<_> = resolution_choices().into_iter().filter(|&s| native_output(s)).collect();
+    fn first_ratio_wider_than_16_9_is_ultrawide() {
+        assert!(native_ultrawide((17, 9)));
+        assert!(native_ultrawide((1921, 1080)));
+        assert!(native_ultrawide((3841, 2160)));
+        assert!(!native_ultrawide((3839, 2160)));
+    }
+
+    #[test]
+    fn portrait_square_and_zero_sizes_are_not_ultrawide() {
+        for size in [(1080, 1920), (2160, 3840), (1440, 1440), (0, 0), (0, 1080), (3840, 0), (u32::MAX, 0)] {
+            assert!(!native_ultrawide(size), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn very_wide_32_9_modes_are_ultrawide_without_overflow() {
+        assert!(native_ultrawide((5120, 1440)));
+        assert!(native_ultrawide((7680, 2160)));
+        assert!(native_ultrawide((u32::MAX, 1)));
+        assert!(native_ultrawide((u32::MAX, u32::MAX / 2)));
+        assert!(!native_ultrawide((u32::MAX, u32::MAX)));
+    }
+
+    #[test]
+    fn only_the_listed_ultrawide_choices_enter_the_native_path() {
+        let wide: Vec<_> = resolution_choices().into_iter().filter(|&s| native_ultrawide(s)).collect();
         assert_eq!(
-            native,
-            [
-                (7680, 2160),
-                (5120, 2160),
-                (3840, 2400),
-                (5120, 1440),
-                (3840, 1600),
-                (3440, 1440),
-                (2880, 1800),
-                (2560, 1600),
-                (2560, 1080),
-                (1920, 1200),
-            ]
+            wide,
+            [(7680, 2160), (5120, 2160), (5120, 1440), (3840, 1600), (3440, 1440), (2560, 1080)]
         );
     }
 
     #[test]
-    fn stock_16_9_choices_never_take_the_native_path() {
-        let stock: Vec<_> = resolution_choices().into_iter().filter(|&s| !native_output(s)).collect();
+    fn stock_16_9_choices_never_enter_the_native_path() {
+        let stock: Vec<_> = resolution_choices().into_iter().filter(|&s| !native_ultrawide(s)).collect();
         assert_eq!(stock, [(3840, 2160), (2560, 1440), (1920, 1080), (1664, 936), (1280, 720)]);
     }
 }

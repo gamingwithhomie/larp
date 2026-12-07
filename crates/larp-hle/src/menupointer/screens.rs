@@ -419,6 +419,23 @@ pub(super) unsafe fn unfocused_look(base: usize, st: &mut State, root: u64, slot
                     lock(&UNFOCUSED).retain(|(x, _, _, _)| *x != root);
                     return;
                 };
+                #[cfg(feature = "diagnostics")]
+                {
+                let sig = signature(&roots);
+                if sig != st.seen[slot].signature {
+                    st.seen[slot].signature = sig;
+                    st.seen[slot].since_us = now;
+                    st.seen[slot].settled = false;
+                    let pos = [f32::from_bits(POS_X.load(Ordering::Relaxed)), f32::from_bits(POS_Y.load(Ordering::Relaxed))];
+                    if st.dumps < MAX_DUMPS {
+                        st.dumps += 1;
+                        // SAFETY: the caller's promise.
+                        let thread = windows_sys::Win32::System::Threading::GetCurrentThreadId();
+                        // SAFETY: as above.
+                        dump(base, &roots, "items changed (no focus)", thread, pos);
+                    }
+                }
+                }
                 let items: Vec<Item> = r.items.iter().filter(|i| widget_visible(i.widget)).copied().collect();
                 let mut list = lock(&UNFOCUSED);
                 list.retain(|(x, _, _, at)| *x != root && now.saturating_sub(*at) < 10 * UNFOCUSED_FRESH_US);

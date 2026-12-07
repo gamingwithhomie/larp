@@ -114,6 +114,10 @@ mod tabs;
 use tabs::*;
 mod map;
 use map::*;
+#[cfg(feature = "diagnostics")]
+mod diag;
+#[cfg(feature = "diagnostics")]
+use diag::*;
 
 const PREFERRED: usize = 0x1_4000_0000;
 
@@ -269,6 +273,9 @@ const ACTION_LINES: u32 = 40;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Off,
+    /// Only the dumps of what is on screen (`LARP_MENU_POINTER_LOG=1`).
+    #[cfg(feature = "diagnostics")]
+    Log,
     On,
 }
 
@@ -276,6 +283,10 @@ enum Mode {
 static MODE: LazyLock<Mode> = LazyLock::new(|| {
     if larp_core::switch::tri("LARP_MENU_POINTER").unwrap_or_else(|| larp_core::switch::on("LARP_MENU_CURSOR")) {
         return Mode::On;
+    }
+    #[cfg(feature = "diagnostics")]
+    if larp_core::switch::on("LARP_MENU_POINTER_LOG") {
+        return Mode::Log;
     }
     Mode::Off
 });
@@ -310,6 +321,12 @@ fn now_us() -> u64 {
 #[derive(Clone, Copy)]
 struct RootSeen {
     root: u64,
+    #[cfg(feature = "diagnostics")]
+    signature: u64,
+    #[cfg(feature = "diagnostics")]
+    since_us: u64,
+    #[cfg(feature = "diagnostics")]
+    settled: bool,
     last_tick_us: u64,
     /// The mouse moves this root (without the focus) looked at last.
     moves_seen: u64,
@@ -321,6 +338,8 @@ struct RootSeen {
 
 struct State {
     seen: Vec<RootSeen>,
+    #[cfg(feature = "diagnostics")]
+    dumps: u32,
     focus_logged: u64,
     action_lines: u32,
     /// The item whose highlight we took off (mouse off every item), if any.
@@ -351,6 +370,8 @@ impl State {
     const fn new() -> Self {
         Self {
             seen: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            dumps: 0,
             focus_logged: 0,
             action_lines: 0,
             dimmed: 0,
@@ -479,6 +500,12 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
                 }
                 st.seen.push(RootSeen {
                     root,
+                    #[cfg(feature = "diagnostics")]
+                    signature: 0,
+                    #[cfg(feature = "diagnostics")]
+                    since_us: now,
+                    #[cfg(feature = "diagnostics")]
+                    settled: false,
                     last_tick_us: 0,
                     moves_seen: MOVES.load(Ordering::Relaxed),
                 });
@@ -513,6 +540,30 @@ unsafe fn tick(base: usize, st: &mut State, root: u64, thread: u32) {
         let has_focus = rd::<u8>(root + NAV_HAS_FOCUS) != 0;
         if has_focus {
             FOCUS_TICKS.fetch_add(1, Ordering::Relaxed);
+        }
+
+        #[cfg(feature = "diagnostics")]
+        {
+        // The probe: what is on screen (with the navigation tree).
+        let sig = signature(&roots);
+        let pos = [f32::from_bits(POS_X.load(Ordering::Relaxed)), f32::from_bits(POS_Y.load(Ordering::Relaxed))];
+        if sig != st.seen[slot].signature {
+            st.seen[slot].signature = sig;
+            st.seen[slot].since_us = now;
+            st.seen[slot].settled = false;
+            if st.dumps < MAX_DUMPS {
+                st.dumps += 1;
+                // SAFETY: the caller's promise.
+                dump(base, &roots, "items changed", thread, pos);
+            }
+        } else if !st.seen[slot].settled && now.saturating_sub(st.seen[slot].since_us) >= DUMP_SETTLE_US {
+            st.seen[slot].settled = true;
+            if st.dumps < MAX_DUMPS {
+                st.dumps += 1;
+                // SAFETY: the caller's promise.
+                dump(base, &roots, "settled (same items 1.5 s later)", thread, pos);
+            }
+        }
         }
 
         // What the window's thread and the pad's poll work from.

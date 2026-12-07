@@ -74,7 +74,6 @@ fn build() -> &'static [u8; 32] {
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then): known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
-        hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
         // And whether functions return from one block (under Wine).
         hash.update(&[u8::from(larp_shader::emit::single_return())]);
         // So are the switches a translation reads: without them here a

@@ -263,8 +263,9 @@ pub fn run(
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
     // The live UI tracer (`LARP_UI_TRACE=1`, log only; `diagnostics` builds;
-    // build 1.0.2.1 only): entry hooks on the menus' message dispatch, F11
-    // records. After the modules that compare or detour the same functions.
+    // build 1.0.2.1 only): entry hooks on the menus' message dispatch, focus,
+    // scroll and script events, F11 records. After the modules that compare
+    // or detour the same functions.
     #[cfg(feature = "diagnostics")]
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::uitrace::install(image.base()) };

@@ -1,10 +1,11 @@
 //! Live UI tracer (build 1.0.2.1; RVAs from the preferred base
 //! `0x140000000`). Measurement only, off by default: `LARP_UI_TRACE=1`.
+//! Guide: `docs/ui-tracer.md`.
 //!
 //! Why: two mouse fixes deduced from the binary failed in the game. This
 //! records what the title itself does while the menus are driven with the
-//! pad (message, receiver, order, result, caller), so the mouse can replay
-//! the same path instead of guessing it.
+//! pad (message, receiver, order, result, focus, scroll, script events,
+//! callers), so the mouse can replay the same path instead of guessing it.
 //!
 //! Read from the 1.0.2.1 binary for this module (static analysis):
 //! - The screen's input context (vtable `0x619e180`, built by `0x58696b0`;
@@ -28,14 +29,25 @@
 //!   `0x50c330`). Class: the getter the object's IsA calls (slot 3 for
 //!   behaviours and widgets, slot 1/0 for messages) reads the class type id,
 //!   whose first u32 is joaat(class name) as written.
+//! - `uiScreenSecondaryScrollBehavior` (vtable `0x61bebd0`): slot 21
+//!   `0x232d0d0` takes `AnalogMoveSecondary` (`[0x6969c58]`, `{dx, dy}` f32 at
+//!   `+0x10/+0x14`) and calls `0x232d230(widget, &delta)`, which scrolls the
+//!   `rage__fwuiScrollViewer` (`0x232b3d0`) by `0x2a3ef90` -> `0x2a2a4e0(viewer,
+//!   &delta, flag)`: new offset = `[viewer + 0x3b0]` (2 x f32) + delta [I:
+//!   offset field read from `0x2a2a4e0`; the trace logs it before and after].
+//! - Script events: `0x1b96760(queue, event hash, &payload)` posts one (the
+//!   focused script event behaviour `0x233a700` posts `[beh + 0x40]` this way);
+//!   `0x4043390(ctx, hash)` is the event hash an activation's operation list
+//!   (`0x230bb90`, `[beh + 0x78]`) sends.
 //!
 //! How: entry hooks (`larp_loader::callhook::hook_entry`) on the functions of
 //! [`POINTS`], each placed only when the function's first bytes are 1.0.2.1's
 //! (compared through `crate::memcheck`; one whose entry another module has
 //! detoured is left out, with a warning). With the recording off a hook only
 //! tests a flag. With it on, the hook writes an "in" line (arguments, the
-//! objects they point at, the caller) and takes the function's return
-//! (`callhook::after_stub`) to write an "out" line (the result). Nothing in
+//! objects they point at, the callers) and takes the function's return
+//! (`callhook::after_stub`) to write an "out" line (the result and the fields
+//! it may have changed). Nothing in
 //! the title is written but the hooked entries; no title function is
 //! called; every read of title memory goes through `crate::memcheck`.
 //!
@@ -63,7 +75,7 @@ const PREFERRED: usize = 0x1_4000_0000;
 /// What a hooked function is, for what its lines carry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum What {
-    /// The UI's per-frame update: F11 (no line of its own).
+    /// The UI's per-frame update: F11, scroll offsets (no line of its own).
     Frame,
     Dispatch,
     Deliver,
@@ -71,6 +83,26 @@ enum What {
     Handler,
     ActivateSel,
     Activate,
+    FocusNearest,
+    DropBranch,
+    ItemUnfocused,
+    ItemFocused,
+    FocusSet,
+    NavStep,
+    NavMove,
+    BringIntoView,
+    ScrollState,
+    FocusLinear,
+    TabSelect,
+    TabApply,
+    ValueStep,
+    ValueSet,
+    ViewerScrollBy,
+    WidgetScrollBy,
+    ScriptPost,
+    FocusedScriptEvent,
+    EventHash,
+    Preview,
 }
 
 /// One hooked function: its name in the lines, RVA, the bytes of 1.0.2.1
@@ -89,7 +121,7 @@ const fn p(name: &'static str, rva: usize, check: &'static [u8], prologue: usize
 }
 
 /// The hooked functions (bytes read from the 1.0.2.1 executable).
-const POINTS: [Point; 13] = [
+const POINTS: [Point; 33] = [
     // push r14; push rsi; push rdi; push rbx; sub rsp, 0x28; mov rsi, [rip+..]
     p("frame", 0x031_f560, &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8b, 0x35, 0xa0, 0x58, 0xb0, 0x09], 5, What::Frame),
     p("dispatch", 0x22b_eda0, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x8b, 0x41, 0x5c, 0x48, 0x89, 0xd6, 0x48, 0x89, 0xcf], 7, What::Dispatch),
@@ -104,6 +136,26 @@ const POINTS: [Point; 13] = [
     p("secondaryscroll.msg", 0x232_d0d0, &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x38, 0x48, 0x8b, 0x02], 5, What::Handler),
     p("selectable.activate", 0x232_cc00, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xcf, 0x48, 0x8b, 0x49, 0x30, 0x89, 0xd6], 7, What::ActivateSel),
     p("activate", 0x232_9e60, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28], 6, What::Activate),
+    p("nav.focus_nearest", 0x232_ed00, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53], 6, What::FocusNearest),
+    p("nav.drop_branch", 0x232_e8a0, &[0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xc8, 0x66, 0x83, 0x78, 0x68, 0x00, 0x74, 0x13], 5, What::DropBranch),
+    p("item.unfocused", 0x230_b540, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x40, 0x48, 0x8d, 0x7c, 0x24, 0x28, 0x48, 0x89, 0xce], 7, What::ItemUnfocused),
+    p("item.focused", 0x230_b790, &[0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x48, 0x8d, 0x7c, 0x24, 0x28, 0x48, 0x89, 0xce], 6, What::ItemFocused),
+    p("focus.set", 0x230_b6e0, &[0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xcf, 0x49, 0x89, 0xd6], 5, What::FocusSet),
+    p("nav.step", 0x232_fe90, &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x38, 0x48, 0x8b, 0x02], 5, What::NavStep),
+    p("nav.move", 0x232_ffc0, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x66, 0x83, 0x79, 0x68, 0x00, 0x44, 0x89, 0xc7], 7, What::NavMove),
+    p("bring_into_view", 0x2a2_8b90, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xcf, 0x48, 0x89, 0xd6, 0x48, 0x89, 0xd1], 7, What::BringIntoView),
+    p("scroll_state", 0x57c_eda0, &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x38], 5, What::ScrollState),
+    p("focus_linear_index", 0x232_e4f0, &[0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x44, 0x89, 0xc6, 0x44, 0x8b, 0x44, 0x24, 0x78], 6, What::FocusLinear),
+    p("tabheader.select", 0x2a2_eb70, &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x38, 0x48, 0x89, 0xce], 5, What::TabSelect),
+    p("tabcontrol.apply", 0x232_be50, &[0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x39, 0x91, 0x90, 0x02, 0x00, 0x00, 0x74, 0x46], 7, What::TabApply),
+    p("value.step", 0x233_6470, &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x85, 0xd2, 0x0f, 0x84, 0x75, 0x01, 0x00, 0x00], 6, What::ValueStep),
+    p("value.set", 0x233_6600, &[0x56, 0x48, 0x83, 0xec, 0x20, 0xc5, 0xfb, 0x10, 0x81, 0xc0, 0x00, 0x00, 0x00], 5, What::ValueSet),
+    p("scrollviewer.scroll_by", 0x2a2_a4e0, &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x78], 5, What::ViewerScrollBy),
+    p("widget.scroll_by", 0x232_d230, &[0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x48, 0x89, 0xd6, 0xe8, 0x92, 0xe1, 0xff, 0xff], 6, What::WidgetScrollBy),
+    p("script_event.post", 0x1b9_6760, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53], 6, What::ScriptPost),
+    p("focused_script_event", 0x233_a700, &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x58, 0x48, 0x89, 0xce], 5, What::FocusedScriptEvent),
+    p("event_hash", 0x404_3390, &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x89, 0xd6, 0x48, 0x89, 0xcf, 0xe8, 0x50, 0xd4, 0xd9, 0x01], 6, What::EventHash),
+    p("controls.preview", 0x23a_ccd0, &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xce, 0x48, 0x8d, 0x7c, 0x24, 0x24], 6, What::Preview),
 ];
 const N: usize = POINTS.len();
 const FRAME: usize = 0;
@@ -116,7 +168,10 @@ unsafe extern "C" fn before<const I: usize>(regs: *mut Regs) {
 
 const BEFORES: [Before; N] = [
     before::<0>, before::<1>, before::<2>, before::<3>, before::<4>, before::<5>, before::<6>, before::<7>,
-    before::<8>, before::<9>, before::<10>, before::<11>, before::<12>,
+    before::<8>, before::<9>, before::<10>, before::<11>, before::<12>, before::<13>, before::<14>, before::<15>,
+    before::<16>, before::<17>, before::<18>, before::<19>, before::<20>, before::<21>, before::<22>, before::<23>,
+    before::<24>, before::<25>, before::<26>, before::<27>, before::<28>, before::<29>, before::<30>, before::<31>,
+    before::<32>,
 ];
 
 // Fields read (see the module's notes).
@@ -126,14 +181,31 @@ const BEH_ON: usize = 0x3c;
 const HOLDER_WIDGET: usize = 0x10;
 const WIDGET_PARENT: usize = 0x70;
 const WIDGET_NAME: usize = 0x134;
+const NAV_INDEX: usize = 0x150;
+const NAV_INDEX2: usize = 0x154;
+const NAV_GRID: usize = 0x19c;
+const NAV_HAS_FOCUS: usize = 0x1b1;
 const CTX_ROOT: usize = 0x10;
 const CTX_DEPTH: usize = 0x5c;
 const CTX_STACK: usize = 0x60;
 const ITEM_KIND: usize = 0x8;
+const VIEWER_OFFSET: usize = 0x3b0;
+const HEADER_INDEX: usize = 0x33c;
+const CONTROL_INDEX: usize = 0x290;
+const RANGED_VALUE: usize = 0xa0;
+const FOCUS_STATE_I1: usize = 0xd8;
+const FOCUS_STATE_I2: usize = 0xdc;
+/// The register block `callhook` passes: the return slot (the stack at the
+/// function's entry) at `+0x40`.
+const REGS_RET: usize = 0x40;
 
-/// Widget path depth, layer keys per dispatch line.
+/// Callers kept per line, and the stack scanned for them.
+const STACK_FRAMES: usize = 8;
+const STACK_SCAN_QWORDS: usize = 384;
+/// Widget path depth, layer keys per dispatch line, viewers watched.
 const PATH_DEPTH: usize = 12;
 const LAYERS_SHOWN: usize = 6;
+const VIEWERS_MAX: usize = 32;
 /// F11 is polled at most this often (µs).
 const POLL_EVERY_US: u64 = 30_000;
 const FLUSH_EVERY_US: u64 = 1_000_000;
@@ -156,12 +228,15 @@ static F11_DOWN: AtomicBool = AtomicBool::new(false);
 static WRITER: Mutex<Option<(std::io::BufWriter<std::fs::File>, PathBuf)>> = Mutex::new(None);
 /// Vtable -> class hash (0: none found).
 static CLASSES: LazyLock<Mutex<HashMap<usize, u32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// The scroll viewers seen: `(viewer, vtable, x, y)`.
+static VIEWERS: Mutex<Vec<(usize, usize, f32, f32)>> = Mutex::new(Vec::new());
 
 /// A call under way whose return this thread took.
 struct Pending {
     ret: u64,
     point: usize,
     seq: u64,
+    args: [u64; 5],
 }
 
 thread_local! {
@@ -171,6 +246,25 @@ thread_local! {
 fn now_us() -> u64 {
     static START: LazyLock<Instant> = LazyLock::new(Instant::now);
     START.elapsed().as_micros() as u64
+}
+
+/// joaat of a name as written (no case folding): the title's UI class and
+/// message names hash this way (`rage__fwuiInputMessageMenuOption` =
+/// `0x7099428d`), unlike its input context and action names
+/// (those fold case).
+const fn joaat_exact(name: &str) -> u32 {
+    let bytes = name.as_bytes();
+    let mut h: u32 = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        h = h.wrapping_add(bytes[i] as u32);
+        h = h.wrapping_add(h << 10);
+        h ^= h >> 6;
+        i += 1;
+    }
+    h = h.wrapping_add(h << 3);
+    h ^= h >> 11;
+    h.wrapping_add(h << 15)
 }
 
 // ---------------------------------------------------------------------------
@@ -372,6 +466,19 @@ unsafe fn behaviour_json(beh: usize) -> String {
     }
 }
 
+/// # Safety
+/// `nav` is the title's memory: a hooked call's argument or a pointer read from one.
+unsafe fn nav_fields(nav: usize) -> String {
+    // SAFETY: the caller's contract (title memory).
+    unsafe {
+        let i1 = rd::<i32>(nav + NAV_INDEX).unwrap_or(i32::MIN);
+        let i2 = rd::<i32>(nav + NAV_INDEX2).unwrap_or(i32::MIN);
+        let g = rd::<[i32; 2]>(nav + NAV_GRID).unwrap_or([i32::MIN; 2]);
+        let has = rd::<u8>(nav + NAV_HAS_FOCUS).map_or(-1, i32::from);
+        format!("{{\"i\":{i1},\"i2\":{i2},\"grid\":[{},{}],\"has\":{has}}}", g[0], g[1])
+    }
+}
+
 /// A message: class (type), its first bytes after the vtable.
 /// # Safety
 /// `msg` is the title's memory: a hooked call's argument or a pointer read from one.
@@ -412,16 +519,107 @@ fn hex(b: &[u8]) -> String {
     })
 }
 
+/// # Safety
+/// `at` is the title's memory: a hooked call's argument or a pointer read from one.
+unsafe fn f32s(at: usize) -> Option<[f32; 2]> {
+    // SAFETY: the caller's contract (title memory).
+    unsafe {
+        rd::<[f32; 2]>(at)
+    }
+}
+
+fn f32s_json(v: Option<[f32; 2]>) -> String {
+    match v {
+        Some([x, y]) if x.is_finite() && y.is_finite() => format!("[{x},{y}]"),
+        _ => "null".to_string(),
+    }
+}
+
+fn f64_json(v: Option<f64>) -> String {
+    match v {
+        Some(x) if x.is_finite() => format!("{x}"),
+        _ => "null".to_string(),
+    }
+}
+
 // ---------------------------------------------------------------------------
-// The caller.
+// Callers.
 // ---------------------------------------------------------------------------
 
-/// The caller: the return address of this call (when the return is our
-/// stub, the real one this thread keeps).
-fn callers(ret: u64, outer: &[u64]) -> Vec<usize> {
-    let stub = AFTER.load(Ordering::Relaxed) as u64;
-    let ret = if ret == stub { outer.last().copied().unwrap_or(0) } else { ret } as usize;
-    if in_text(ret) { vec![rva(ret)] } else { Vec::new() }
+/// Whether the 7 bytes before a return address end with a call.
+fn after_call(b: &[u8; 7]) -> bool {
+    let reg2 = |m: u8| (m >> 3) & 7 == 2;
+    // call rel32
+    if b[2] == 0xe8 {
+        return true;
+    }
+    // call reg (ff d0+r, also after a REX prefix)
+    if b[5] == 0xff && b[6] >> 6 == 3 && reg2(b[6]) {
+        return true;
+    }
+    // call [reg+disp8]
+    if b[4] == 0xff && b[5] >> 6 == 1 && reg2(b[5]) && b[5] & 7 != 4 {
+        return true;
+    }
+    // call [reg+sib+disp8]
+    if b[3] == 0xff && b[4] >> 6 == 1 && reg2(b[4]) && b[4] & 7 == 4 {
+        return true;
+    }
+    // call [reg+disp32] / [rip+disp32]
+    if b[1] == 0xff && reg2(b[2]) && (b[2] >> 6 == 2 && b[2] & 7 != 4 || b[2] >> 6 == 0 && b[2] & 7 == 5) {
+        return true;
+    }
+    // call [reg+sib+disp32]
+    b[0] == 0xff && b[1] >> 6 == 2 && reg2(b[1]) && b[1] & 7 == 4
+}
+
+/// The callers: the return address of this call, then the call sites'
+/// returns on the stack above it (a scan; our return stubs are replaced by
+/// the real returns this thread keeps).
+/// # Safety
+/// `entry_rsp` is the stack of a hooked title call on this thread (the title's stack); the
+/// return addresses kept there point into the title's image.
+unsafe fn callers(entry_rsp: usize, ret: u64, outer: &[u64]) -> Vec<usize> {
+    // SAFETY: the caller's contract: the title's stack, and its image for the call sites.
+    unsafe {
+        let stub = AFTER.load(Ordering::Relaxed) as u64;
+        let mut outer = outer.iter().rev();
+        let mut out = Vec::with_capacity(STACK_FRAMES);
+        let push = |v: u64, out: &mut Vec<usize>| {
+            let v = v as usize;
+            if in_text(v) {
+                out.push(rva(v));
+            }
+        };
+        if ret == stub {
+            if let Some(&r) = outer.next() {
+                push(r, &mut out);
+            }
+        } else {
+            push(ret, &mut out);
+        }
+        for q in 1..=STACK_SCAN_QWORDS {
+            if out.len() >= STACK_FRAMES {
+                break;
+            }
+            let Some(v) = rd::<u64>(entry_rsp + q * 8) else { break };
+            if v == stub {
+                if let Some(&r) = outer.next() {
+                    push(r, &mut out);
+                }
+                continue;
+            }
+            let a = v as usize;
+            if !in_text(a) {
+                continue;
+            }
+            let mut b = [0u8; 7];
+            if memcheck::read_bytes(a - 7, &mut b) && after_call(&b) {
+                out.push(rva(a));
+            }
+        }
+        out
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -446,11 +644,12 @@ fn write_line(line: &str) {
 /// # Safety
 /// `regs` are the arguments of a hooked title call: the objects it was handed are the title's,
 /// the rest are plain values that are only read when they point into title objects.
-unsafe fn enter_fields(what: What, regs: &Regs) -> String {
+unsafe fn enter_fields(what: What, regs: &Regs, arg5: u64) -> String {
     // SAFETY: the caller's contract: the hooked call's arguments are the title's objects.
     unsafe {
-        let (rcx, rdx, r8) = (regs.rcx as usize, regs.rdx as usize, regs.r8);
+        let (rcx, rdx, r8, r9) = (regs.rcx as usize, regs.rdx as usize, regs.r8, regs.r9);
         let mut j = String::new();
+        let mut pre = [0u64; 2];
         match what {
             What::Frame => {}
             What::Dispatch => {
@@ -504,17 +703,150 @@ unsafe fn enter_fields(what: What, regs: &Regs) -> String {
                     ops.join(",")
                 );
             }
+            What::FocusNearest => {
+                let _ = write!(j, ",\"nav\":{},\"at\":{},\"pt\":{}", behaviour_json(rcx), nav_fields(rcx), f32s_json(f32s(rdx)));
+            }
+            What::DropBranch => {
+                let _ = write!(j, ",\"nav\":{},\"at\":{}", behaviour_json(rcx), nav_fields(rcx));
+            }
+            What::ItemUnfocused => {
+                let _ = write!(j, ",\"w\":{},\"flag\":{}", widget_json(rcx), regs.rdx as u8);
+                note_viewers_above(rcx);
+            }
+            What::ItemFocused => {
+                let _ = write!(j, ",\"w\":{}", widget_json(rcx));
+                note_viewers_above(rcx);
+            }
+            What::FocusSet => {
+                pre = [
+                    u64::from(rd::<u32>(rcx + FOCUS_STATE_I1).unwrap_or(u32::MAX)),
+                    u64::from(rd::<u32>(rcx + FOCUS_STATE_I2).unwrap_or(u32::MAX)),
+                ];
+                let new = r8 as usize;
+                let _ = write!(
+                    j,
+                    ",\"state\":\"{rcx:#x}\",\"rdx\":\"{rdx:#x}\",\"new\":{},\"i1\":{},\"i2\":{},\"old\":[{},{}]",
+                    if new != 0 { widget_json(new) } else { "null".to_string() },
+                    r9 as i32,
+                    arg5 as i32,
+                    pre[0] as i32,
+                    pre[1] as i32
+                );
+            }
+            What::NavStep => {
+                let _ = write!(j, ",\"nav\":{},\"at\":{},\"msg\":{}", behaviour_json(rcx), nav_fields(rcx), message_json(rdx));
+            }
+            What::NavMove => {
+                let _ = write!(j, ",\"nav\":{},\"at\":{},\"dx\":{},\"dy\":{}", behaviour_json(rcx), nav_fields(rcx), rdx as i32, r8 as i32);
+            }
+            What::BringIntoView => {
+                let _ = write!(j, ",\"a\":{},\"b\":{}", object_json(rcx), if rdx != 0 { object_json(rdx) } else { "null".to_string() });
+                note_viewer(rcx);
+            }
+            What::ScrollState | What::FocusLinear => {
+                let _ = write!(j, ",\"a\":{},\"rdx\":\"{rdx:#x}\",\"r8\":\"{r8:#x}\",\"r9\":\"{r9:#x}\",\"a5\":\"{arg5:#x}\"", object_json(rcx));
+            }
+            What::TabSelect => {
+                pre[0] = u64::from(rd::<u32>(rcx + HEADER_INDEX).unwrap_or(u32::MAX));
+                let _ = write!(j, ",\"header\":{},\"index\":{},\"fwd\":{},\"old\":{}", widget_json(rcx), rdx as i32, r8 as u8, pre[0] as i32);
+            }
+            What::TabApply => {
+                pre[0] = u64::from(rd::<u32>(rcx + CONTROL_INDEX).unwrap_or(u32::MAX));
+                let _ = write!(j, ",\"ctl\":{},\"arg\":{},\"dir\":{},\"old\":{}", behaviour_json(rcx), rdx as i32, r8 as i32, pre[0] as i32);
+            }
+            What::ValueStep | What::ValueSet => {
+                let v = rd::<f64>(rcx + RANGED_VALUE);
+                // The step's direction is `edx`; the set's position is in `xmm1` (not kept).
+                let dir = if what == What::ValueStep { format!(",\"dir\":{}", rdx as i32) } else { String::new() };
+                let _ = write!(j, ",\"beh\":{}{dir},\"old\":{}", behaviour_json(rcx), f64_json(v));
+            }
+            What::ViewerScrollBy => {
+                let old = f32s(rcx + VIEWER_OFFSET);
+                let _ = write!(
+                    j,
+                    ",\"viewer\":{},\"delta\":{},\"flag\":{},\"old\":{}",
+                    widget_json(rcx),
+                    f32s_json(f32s(rdx)),
+                    r8 as u8,
+                    f32s_json(old)
+                );
+                note_viewer(rcx);
+            }
+            What::WidgetScrollBy => {
+                let _ = write!(j, ",\"w\":{},\"delta\":{}", widget_json(rcx), f32s_json(f32s(rdx)));
+            }
+            What::ScriptPost => {
+                let mut b = [0u8; 24];
+                let payload = if memcheck::read_bytes(r8 as usize, &mut b) { hex(&b) } else { String::new() };
+                let _ = write!(j, ",\"queue\":\"{rcx:#x}\",\"event\":\"{:08x}\",\"payload\":\"{payload}\"", regs.rdx as u32);
+            }
+            What::FocusedScriptEvent => {
+                let ev = rd::<u32>(rcx + 0x40).unwrap_or(0);
+                let extra = rd::<u32>(rcx + 0x44).unwrap_or(0);
+                let _ = write!(
+                    j,
+                    ",\"beh\":{},\"kind\":\"{:08x}\",\"flag\":{},\"event\":\"{ev:08x}\",\"extra\":\"{extra:08x}\"",
+                    behaviour_json(rcx),
+                    regs.rdx as u32,
+                    r8 as u8
+                );
+            }
+            What::EventHash => {
+                let _ = write!(j, ",\"ctx\":\"{rcx:#x}\",\"event\":\"{:08x}\"", regs.rdx as u32);
+            }
+            What::Preview => {
+                let _ = write!(j, ",\"provider\":\"{rcx:#x}\",\"rdx\":\"{rdx:#x}\"");
+            }
         }
         j
     }
 }
 
-/// The fields of an "out" line: the result.
-fn return_fields(what: What, rax: u64) -> String {
-    match what {
-        What::Dispatch => format!(",\"r\":{}", rax as u8),
-        What::Deliver | What::Handler | What::ActivateSel | What::Activate => format!(",\"r\":{}", rax as u32),
-        What::Frame => format!(",\"rax\":\"{rax:#x}\""),
+/// The fields of an "out" line: the result and what the call changed.
+/// # Safety
+/// `p.args` are the arguments the hooked title call was handed (the title's objects), read
+/// again as it returns, on the same thread.
+unsafe fn return_fields(what: What, p: &Pending, rax: u64) -> String {
+    // SAFETY: the caller's contract: the returning call's own objects.
+    unsafe {
+        let [rcx, ..] = p.args;
+        let rcx = rcx as usize;
+        let mut j = String::new();
+        match what {
+            What::Dispatch => {
+                let _ = write!(j, ",\"r\":{}", rax as u8);
+            }
+            What::Deliver | What::Handler | What::ActivateSel | What::Activate | What::WidgetScrollBy | What::BringIntoView => {
+                let _ = write!(j, ",\"r\":{}", rax as u32);
+            }
+            What::FocusNearest | What::DropBranch | What::NavStep | What::NavMove => {
+                let _ = write!(j, ",\"r\":{},\"at\":{}", rax as u32, nav_fields(rcx));
+            }
+            What::FocusSet => {
+                let i1 = rd::<i32>(rcx + FOCUS_STATE_I1).unwrap_or(i32::MIN);
+                let i2 = rd::<i32>(rcx + FOCUS_STATE_I2).unwrap_or(i32::MIN);
+                let _ = write!(j, ",\"now\":[{i1},{i2}]");
+            }
+            What::TabSelect => {
+                let _ = write!(j, ",\"r\":{},\"now\":{}", rax as u8, rd::<i32>(rcx + HEADER_INDEX).unwrap_or(i32::MIN));
+            }
+            What::TabApply => {
+                let _ = write!(j, ",\"now\":{}", rd::<i32>(rcx + CONTROL_INDEX).unwrap_or(i32::MIN));
+            }
+            What::ValueStep | What::ValueSet => {
+                let _ = write!(j, ",\"now\":{}", f64_json(rd::<f64>(rcx + RANGED_VALUE)));
+            }
+            What::ViewerScrollBy => {
+                let _ = write!(j, ",\"r\":{},\"now\":{}", rax as u8, f32s_json(f32s(rcx + VIEWER_OFFSET)));
+            }
+            What::ItemUnfocused | What::ItemFocused | What::EventHash | What::ScriptPost | What::FocusedScriptEvent => {
+                let _ = write!(j, ",\"r\":\"{:#x}\"", rax & 0xff);
+            }
+            What::ScrollState | What::FocusLinear | What::Preview | What::Frame => {
+                let _ = write!(j, ",\"rax\":\"{rax:#x}\"");
+            }
+        }
+        j
     }
 }
 
@@ -536,6 +868,9 @@ unsafe fn entered(point: usize, regs: *mut Regs) {
     }
     // SAFETY: the caller's promise.
     let regs = unsafe { &mut *regs };
+    let entry_rsp = regs as *mut Regs as usize + REGS_RET;
+    // SAFETY: the hooked call's stack (its fifth argument's slot).
+    let arg5 = unsafe { rd::<u64>(entry_rsp + 0x28) }.unwrap_or(0);
     let what = POINTS[point].what;
     let seq = SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     COUNTS[point].fetch_add(1, Ordering::Relaxed);
@@ -543,9 +878,10 @@ unsafe fn entered(point: usize, regs: *mut Regs) {
         let p = p.borrow();
         (p.iter().map(|x| x.ret).collect(), p.len())
     });
-    let stack = callers(regs.ret, &outer);
+    // SAFETY: the hooked call's stack, on its thread.
+    let stack = unsafe { callers(entry_rsp, regs.ret, &outer) };
     // SAFETY: `regs` are the arguments of the title call just hooked, on its thread.
-    let fields = unsafe { enter_fields(what, regs) };
+    let fields = unsafe { enter_fields(what, regs, arg5) };
     let stack: Vec<String> = stack.iter().map(|r| format!("\"{r:x}\"")).collect();
     let line = format!(
         "{{\"k\":\"in\",\"seq\":{seq},\"d\":{depth},\"f\":{},\"t\":{},\"us\":{},\"fn\":\"{}\",\"rva\":\"{:x}\"{fields},\"stack\":[{}]}}",
@@ -562,6 +898,7 @@ unsafe fn entered(point: usize, regs: *mut Regs) {
             ret: regs.ret,
             point,
             seq,
+            args: [regs.rcx, regs.rdx, regs.r8, regs.r9, arg5],
         })
     });
     regs.ret = stub as u64;
@@ -576,7 +913,8 @@ unsafe extern "C" fn returned(rax: u64, slot: *mut u64) {
     // SAFETY: the stub's return-address slot on the stack.
     unsafe { *slot = p.ret };
     let what = POINTS[p.point].what;
-    let fields = return_fields(what, rax);
+    // SAFETY: the objects the returning call was handed, on its thread.
+    let fields = unsafe { return_fields(what, &p, rax) };
     let line = format!(
         "{{\"k\":\"out\",\"seq\":{},\"f\":{},\"fn\":\"{}\"{fields}}}",
         p.seq,
@@ -584,6 +922,96 @@ unsafe extern "C" fn returned(rax: u64, slot: *mut u64) {
         POINTS[p.point].name
     );
     write_line(&line);
+}
+
+// ---------------------------------------------------------------------------
+// Scroll viewers.
+// ---------------------------------------------------------------------------
+
+fn is_viewer_class(h: u32) -> bool {
+    const VIEWER_HASHES: [u32; 2] = [joaat_exact("rage__fwuiScrollViewer"), joaat_exact("rage__fwuiSeamlessScrollViewer")];
+    VIEWER_HASHES.contains(&h)
+}
+
+/// Watches `obj` if it is a scroll viewer.
+/// # Safety
+/// `obj` is the title's memory: a hooked call's argument or a pointer read from one.
+unsafe fn note_viewer(obj: usize) {
+    // SAFETY: the caller's contract (title memory).
+    unsafe {
+        let Some((vt, h)) = class_of(obj, false) else { return };
+        if !is_viewer_class(h) {
+            return;
+        }
+        let mut v = VIEWERS.lock().unwrap_or_else(|e| e.into_inner());
+        if v.iter().any(|e| e.0 == obj) {
+            return;
+        }
+        let [x, y] = f32s(obj + VIEWER_OFFSET).unwrap_or([f32::NAN; 2]);
+        if v.len() >= VIEWERS_MAX {
+            v.remove(0);
+        }
+        v.push((obj, vt, x, y));
+        drop(v);
+        write_line(&format!(
+            "{{\"k\":\"viewer\",\"f\":{},\"viewer\":{},\"offset\":{}}}",
+            larp_gpu::frame::current(),
+            widget_json(obj),
+            f32s_json(Some([x, y]))
+        ));
+    }
+}
+
+/// Watches the scroll viewers above a widget.
+/// # Safety
+/// `widget` is the title's memory: a hooked call's argument or a pointer read from one.
+unsafe fn note_viewers_above(widget: usize) {
+    // SAFETY: the caller's contract (title memory).
+    unsafe {
+        let mut w = widget;
+        for _ in 0..PATH_DEPTH {
+            match rd_ptr(w + WIDGET_PARENT) {
+                Some(parent) if parent != w => {
+                    note_viewer(parent);
+                    w = parent;
+                }
+                _ => break,
+            }
+        }
+    }
+}
+
+/// Lines for the watched viewers whose offset moved since the last frame.
+fn viewers_tick() {
+    let mut moved = Vec::new();
+    {
+        let mut v = VIEWERS.lock().unwrap_or_else(|e| e.into_inner());
+        v.retain_mut(|(obj, vt, x, y)| {
+            // SAFETY: a viewer noted from a hooked call: the title's heap, even if
+            // freed since (its vtable is checked before the offset is read).
+            if unsafe { rd_ptr(*obj) } != Some(*vt) {
+                return false;
+            }
+            // SAFETY: as above.
+            let Some([nx, ny]) = (unsafe { f32s(*obj + VIEWER_OFFSET) }) else { return false };
+            if nx.to_bits() != x.to_bits() || ny.to_bits() != y.to_bits() {
+                moved.push((*obj, [*x, *y], [nx, ny]));
+                *x = nx;
+                *y = ny;
+            }
+            true
+        });
+    }
+    for (obj, old, now) in moved {
+        write_line(&format!(
+            "{{\"k\":\"scroll\",\"f\":{},\"viewer\":{},\"old\":{},\"now\":{}}}",
+            larp_gpu::frame::current(),
+            // SAFETY: a viewer whose vtable was just read back as its own.
+            unsafe { widget_json(obj) },
+            f32s_json(Some(old)),
+            f32s_json(Some(now))
+        ));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -695,7 +1123,7 @@ fn set_recording(on: bool) {
     }
 }
 
-/// Every UI frame (the UI's owner thread): F11, the flush.
+/// Every UI frame (the UI's owner thread): F11, the viewers' offsets.
 fn frame_tick() {
     let now = now_us();
     let last = LAST_POLL_US.load(Ordering::Relaxed);
@@ -713,6 +1141,7 @@ fn frame_tick() {
         }
     }
     if RECORDING.load(Ordering::Relaxed) {
+        viewers_tick();
         // To disk about once a second (a crash keeps the lines before it).
         let flushed = LAST_FLUSH_US.load(Ordering::Relaxed);
         if now.saturating_sub(flushed) >= FLUSH_EVERY_US
@@ -820,6 +1249,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn class_names_hash_as_written() {
+        assert_eq!(joaat_exact("rage__fwuiInputMessageMenuOption"), 0x7099_428d);
+        assert_eq!(joaat_exact("rage__fwuiInputMessageAccept"), 0x4557_a5df);
+        assert_eq!(joaat_exact("rage__fwuiInputMessageItemNavigateAll"), 0xc80b_7bdc);
+        assert_eq!(joaat_exact("uiScreenSelectableBehavior"), 0x23a8_c131);
+        assert_eq!(joaat_exact("rage__fwuiScrollViewer"), 0x45cb_a9cb);
+    }
+
+    #[test]
     fn points_are_well_formed() {
         assert_eq!(BEFORES.len(), POINTS.len());
         assert_eq!(POINTS[FRAME].what, What::Frame);
@@ -842,6 +1280,25 @@ mod tests {
         // push rsi; sub rsp,0x20; mov rcx,rdx; mov rsi,rdx; call 0x2a299a0 (at 0x2a543f0)
         let slot = [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xd1, 0x48, 0x89, 0xd6, 0xe8, 0xa0, 0x55, 0xfd, 0xff];
         assert_eq!(first_call(&slot, 0x2a5_43f0), Some(0x2a2_99a0));
+    }
+
+    #[test]
+    fn return_addresses_follow_calls() {
+        let at = |tail: &[u8]| {
+            let mut b = [0x90u8; 7];
+            b[7 - tail.len()..].copy_from_slice(tail);
+            after_call(&b)
+        };
+        assert!(at(&[0xe8, 1, 2, 3, 4])); // call rel32
+        assert!(at(&[0xff, 0xd0])); // call rax
+        assert!(at(&[0x41, 0xff, 0xd3])); // call r11
+        assert!(at(&[0xff, 0x50, 0x08])); // call [rax+8]
+        assert!(at(&[0xff, 0x90, 0xa8, 0, 0, 0])); // call [rax+0xa8]
+        assert!(at(&[0xff, 0x15, 1, 2, 3, 4])); // call [rip+d]
+        assert!(at(&[0xff, 0x54, 0x24, 0x08])); // call [rsp+8]
+        assert!(!at(&[0x48, 0x89, 0xc1])); // mov rcx, rax
+        assert!(!at(&[0xff, 0xe0])); // jmp rax
+        assert!(!at(&[0xff, 0x60, 0x08])); // jmp [rax+8]
     }
 
     #[test]

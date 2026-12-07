@@ -1,29 +1,55 @@
-//! Self-test of the keys inside the game, first part: the plan of a group
-//! (`LARP_KEY_AUTOTEST=<group>`; off by default; build 1.0.2.1).
+//! Self-test of the keys INSIDE the game (`LARP_KEY_AUTOTEST=<group>`; off by
+//! default; build 1.0.2.1). Guide: `docs/key-autotest.md`.
 //!
-//! A group is where the user puts the character (on foot in the open, in a
-//! parked car, the map open, the pause menu, a confirmation window, or the
-//! contexts on now). Its plan: for each binding of the key table
-//! (`crate::keymap`, the keys in use) in the group, the key, the parameter it
-//! reaches the mapper as, the value it gives the action (+1, -1, 0) and how
-//! it must be pressed to fire the action: from the sequences of the title's
-//! pad mapping of the action, read at the key table's compile (tap, hold N
-//! ms, double press...). One press per key and way of pressing; the keys
-//! whose actions open something (pause, map, wheels, leaving the car...) go
-//! last; keys whose bindings include a harmful action (detonate, drop the
-//! weapon, attack...) are counted apart.
+//! The user puts the character where the group's contexts are on (on foot
+//! in the open, in a parked car, the map open, the pause menu, a
+//! confirmation window) and presses F12. Then, one key at a time, for each
+//! binding of the table (`crate::keymap`, the keys in use) whose context is
+//! on now:
+//! 1. a short baseline: which actions are already non-zero (noise);
+//! 2. the key goes in by the SAME path a real key takes: the keyboard+mouse
+//!    device's update (`crate::nativekbm`) calls the title's key sender
+//!    `0x43a1890(device, key, down)` for it, so it goes through our listener
+//!    (`keymap_key`: Esc routed to the pause's 0xE8 outside the menus) and
+//!    the mapper's queue as a typed key. Down, held as long as the action's
+//!    sequence needs (the title's pad mapping's sequences, read at the
+//!    compile: tap, hold N ms, double press...), up;
+//! 3. while it is down and for a moment after, every mapper update, the
+//!    action records (`crate::actionprobe`'s reads: all of them in one copy
+//!    of the records array, `+0x158` flags, `+0xd0` value) say which actions
+//!    went non-zero: the expected one (value with the planned sign, or its key
+//!    binding fired), and every OTHER one (the door opening by itself: an
+//!    action without this key in the table), with the contexts on top of the
+//!    slots (`0x41cb7a0`).
 //!
-//! Once the keys are by action in the mapper, the plan is logged (a dry run:
-//! nothing is pressed). Needs `LARP_NATIVE_KBM=1` and `LARP_NATIVE_KEYMAP=1`.
+//! It proves the key reaches the action and nothing else; not what the game
+//! does with it (entering the car, the menu reacting): that is the user's
+//! test. Bindings whose context is not on are "out-of-context", never "ok".
+//!
+//! Keys whose live bindings include a harmful action (detonate, drop the
+//! weapon, attack...) are skipped unless `LARP_KEY_AUTOTEST_ALL=1`. Keys that
+//! open something (pause, map, wheels, leaving the car...) go last. F12
+//! during a test stops it (partial report).
+//!
+//! Report: in the log, tab-separated (columns in [`HEADER`]).
+//!
+//! Needs `LARP_NATIVE_KBM=1`, `LARP_NATIVE_KEYMAP=1` (the keys by action) and
+//! `LARP_ACTION_PROBE=1` (its reads, placed after its build check). Nothing
+//! of the title's is written; every read of its heap is `crate::memcheck`'s.
 
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::Instant;
 
+use crate::actionprobe::{self, IdMap, RECORD_FLAGS, RECORD_SIZE, RECORD_VALUES};
+use crate::actionnames::action_by_hash;
 use crate::keymap::{self, Binding};
 
+const KEY_F12: u8 = 0x7b;
 /// The confirmation window's context (`0xD60D9673`).
 const WARNING_CONTEXT: u32 = 0xd60d_9673;
-/// Before the key: the actions already non-zero are noise (the time estimate).
+/// Before the key: the actions already non-zero are noise.
 const BASELINE_MS: u64 = 350;
 /// After the last release (a tap's action fires on the release).
 const SETTLE_MS: u64 = 700;
@@ -33,7 +59,12 @@ const TAP_MS: u32 = 80;
 const HOLD_MARGIN_MS: u32 = 300;
 /// An unknown "hold, then more" sequence.
 const LONG_HOLD_MS: u32 = 600;
-/// Actions a key must not trigger by surprise (counted apart in the plan).
+
+/// The report's columns (one row per binding and key).
+const HEADER: &str = "key\texpected_action\tfired\tother_actions\tcontext\tnote\tresult\taction_hash\ttable_group\tsame_key\tsequence\tpress\theld_ms\tvalue";
+
+/// Actions a key must not trigger by surprise (the key is skipped when one
+/// of them is live on it, unless `LARP_KEY_AUTOTEST_ALL=1`).
 const DANGEROUS: &[&str] = &[
     "INPUT_DETONATE",
     "INPUT_DROP_WEAPON",
@@ -126,7 +157,7 @@ impl Selection {
     fn now(group: Group) -> Self {
         match group {
             Group::Now => Self {
-                active: crate::contextprobe::active_contexts().unwrap_or_default(),
+                active: crate::contextprobe::active_contexts().unwrap_or_else(actionprobe::context_tops),
             },
             _ => Self::default(),
         }
@@ -195,6 +226,7 @@ static GROUP: LazyLock<Option<Group>> = LazyLock::new(|| {
     }
     g
 });
+static ALL_KEYS: LazyLock<bool> = LazyLock::new(|| larp_core::switch::on("LARP_KEY_AUTOTEST_ALL"));
 
 /// `LARP_KEY_AUTOTEST=<group>` was asked for.
 pub fn requested() -> bool {
@@ -344,6 +376,92 @@ fn press_of(seqs: &[u32]) -> (Press, String) {
 }
 
 // ---------------------------------------------------------------------------
+// The keys pressed by the device's update (`crate::nativekbm`).
+// ---------------------------------------------------------------------------
+
+struct Script {
+    key: u32,
+    steps: Vec<Step>,
+    next: usize,
+    /// When and in which device update the last step went.
+    last: Option<(Instant, u64)>,
+    down_since: Option<Instant>,
+    held_ms: u32,
+    is_down: bool,
+    abort: bool,
+    done_at: Option<Instant>,
+}
+
+static SCRIPT: Mutex<Option<Script>> = Mutex::new(None);
+static DEVICE_UPDATES: AtomicU64 = AtomicU64::new(0);
+static TRIGGER: AtomicBool = AtomicBool::new(false);
+static F12_DOWN: AtomicBool = AtomicBool::new(false);
+/// A real key was down while a key of ours was being pressed.
+static INTERFERENCE: AtomicBool = AtomicBool::new(false);
+
+/// In the keyboard+mouse device's update, after its key loop: F12 (the
+/// trigger) and the steps of the key being tested, by `send(param, down)`
+/// (the title's `0x43a1890` with the device: a typed key's path).
+pub fn device_update(send: &dyn Fn(u32, bool)) {
+    let n = DEVICE_UPDATES.fetch_add(1, Ordering::Relaxed) + 1;
+    let f12 = crate::nativekbm::real_key_down(KEY_F12);
+    if f12 {
+        if !F12_DOWN.swap(true, Ordering::Relaxed) {
+            TRIGGER.store(true, Ordering::Relaxed);
+        }
+    } else {
+        F12_DOWN.store(false, Ordering::Relaxed);
+    }
+    let mut guard = SCRIPT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = guard.as_mut() else {
+        return;
+    };
+    if s.done_at.is_some() {
+        return;
+    }
+    let now = Instant::now();
+    if (0u8..0xff).any(|vk| vk != KEY_F12 && crate::nativekbm::real_key_down(vk)) {
+        INTERFERENCE.store(true, Ordering::Relaxed);
+    }
+    if s.abort {
+        if s.is_down {
+            send(s.key, false);
+            s.is_down = false;
+        }
+        s.done_at = Some(now);
+        return;
+    }
+    while s.next < s.steps.len() {
+        let step = s.steps[s.next];
+        let due = match s.last {
+            None => true,
+            Some((at, update)) => {
+                now.duration_since(at).as_millis() >= u128::from(step.after_ms) && (step.same_update || update != n)
+            }
+        };
+        if !due {
+            break;
+        }
+        send(s.key, step.down);
+        if step.down {
+            s.down_since = Some(now);
+        } else if let Some(since) = s.down_since.take() {
+            s.held_ms += now.duration_since(since).as_millis() as u32;
+        }
+        s.is_down = step.down;
+        s.last = Some((now, n));
+        s.next += 1;
+    }
+    if s.next == s.steps.len() {
+        s.done_at = Some(now);
+    }
+}
+
+fn take_trigger() -> bool {
+    TRIGGER.swap(false, Ordering::Relaxed)
+}
+
+// ---------------------------------------------------------------------------
 // The plan of a run.
 // ---------------------------------------------------------------------------
 
@@ -366,8 +484,28 @@ struct Item {
     opener: bool,
 }
 
+#[derive(Clone, Default)]
+struct Outcome {
+    fired: Option<bool>,
+    others: Vec<String>,
+    same_key: Vec<String>,
+    context: String,
+    note: String,
+    result: &'static str,
+    held_ms: u32,
+    value: f32,
+}
+
+fn label_of(hash: u32) -> String {
+    action_by_hash(hash).map_or_else(|| format!("0x{hash:08X}"), str::to_owned)
+}
+
 fn is_listed(list: &[&str], b: &Binding) -> bool {
     list.iter().any(|&n| n == b.action || n.eq_ignore_ascii_case(&b.action))
+}
+
+fn key_label(key: u32) -> String {
+    keymap::key_name(key)
 }
 
 /// The rows and the presses for a group: one press per key and way of
@@ -421,70 +559,678 @@ fn plan_rows_of(group: Group, all: &[Binding], sel: &Selection) -> (Vec<Row>, Ve
 }
 
 // ---------------------------------------------------------------------------
-// The dry run.
+// The reads (`crate::actionprobe`'s; with the mapper lock held).
 // ---------------------------------------------------------------------------
 
-/// The mapper's tick (`crate::nativekbm`, before the title's update): once
-/// the keys are by action in the mapper, the group's plan is logged.
+struct Records {
+    base: usize,
+    count: usize,
+    ids: IdMap,
+    id_of: HashMap<u32, u16>,
+}
+
+impl Records {
+    ///
+    /// # Safety
+    /// `base` is the title's action records array `[0xab77bd8]` (`actionprobe::records_base`):
+    /// title memory no Rust value owns or borrows, as `crate::memcheck::read`. The reads of the
+    /// returned `Records` rely on it, with the mapper lock held.
+    unsafe fn scan(base: usize) -> Option<Self> {
+        // SAFETY: `base` is the records array, the caller's promise.
+        unsafe {
+            let ids = actionprobe::all_ids(base);
+            let max = ids.hash_of.keys().copied().max()?;
+            let mut id_of = HashMap::new();
+            for (&id, &h) in &ids.hash_of {
+                id_of.entry(h).or_insert(id);
+            }
+            Some(Self {
+                base,
+                count: usize::from(max) + 1,
+                ids,
+                id_of,
+            })
+        }
+    }
+
+    fn hash(&self, id: u16) -> u32 {
+        self.ids.hash_of.get(&id).copied().unwrap_or(0)
+    }
+
+    /// The actions non-zero now: `(id, value)` (value 0 = only the
+    /// "non-zero this update" bit). One copy of the whole array.
+    fn nonzero(&self, buf: &mut Vec<u8>) -> Option<Vec<(u16, f32)>> {
+        // SAFETY: every address here is a record of `self.base` (the records array promised at
+        // `Records::scan`) or a value list read out of one; the mapper lock is held by the caller.
+        unsafe {
+            use crate::memcheck::read;
+            buf.resize(self.count * RECORD_SIZE, 0);
+            let bulk = crate::memcheck::read_bytes(self.base, buf);
+            let word = |r: &[u8], at: usize| u32::from_le_bytes([r[at], r[at + 1], r[at + 2], r[at + 3]]);
+            let mut out = Vec::new();
+            let mut any = false;
+            for id in 1..self.count {
+                // One copy of the array, or record by record when it is not
+                // one readable span.
+                let (flags, count, items) = if bulk {
+                    let r = &buf[id * RECORD_SIZE..(id + 1) * RECORD_SIZE];
+                    let items = u64::from(word(r, RECORD_VALUES + 8)) | (u64::from(word(r, RECORD_VALUES + 12)) << 32);
+                    (r[RECORD_FLAGS], word(r, RECORD_VALUES + 4), items as usize)
+                } else {
+                    let at = self.base + id * RECORD_SIZE;
+                    let Some(flags) = read::<u8>(at + RECORD_FLAGS) else {
+                        continue;
+                    };
+                    any = true;
+                    if flags & 3 == 0 {
+                        continue;
+                    }
+                    let count = read::<u32>(at + RECORD_VALUES + 4).unwrap_or(0);
+                    (flags, count, read::<usize>(at + RECORD_VALUES + 8).unwrap_or(0))
+                };
+                if flags & 3 == 0 {
+                    continue;
+                }
+                let value = if flags & 2 != 0 && count > 0 && items != 0 {
+                    read::<f32>(items + 4).unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                if (value != 0.0 && value.is_finite()) || flags & 1 != 0 {
+                    out.push((id as u16, if value.is_finite() { value } else { 0.0 }));
+                }
+            }
+            (bulk || any).then_some(out)
+        }
+    }
+
+    /// The key binding of an action (`param` among its sources): live, its
+    /// state and fired byte, and the probe's line for it.
+    fn key_binding(&self, hash: u32, param: u32) -> Option<(bool, u32, bool, String)> {
+        // SAFETY: `self.base` is the records array promised at `Records::scan`; the mapper lock is
+        // held by the caller.
+        unsafe {
+            let id = *self.id_of.get(&hash)?;
+            let now = actionprobe::action_now(self.base + usize::from(id) * RECORD_SIZE)?;
+            let (i, b) = now.bindings.iter().enumerate().find(|(_, b)| b.params.contains(&param))?;
+            Some((b.live == 1, b.state, b.fired != 0 || b.state == 7, actionprobe::binding_line(i, b, &self.ids)))
+        }
+    }
+}
+
+fn tops_label(tops: &[u32]) -> String {
+    let mut seen = Vec::new();
+    for &h in tops {
+        if h != 0 && !seen.contains(&h) {
+            seen.push(h);
+        }
+    }
+    if seen.is_empty() {
+        return "none".to_owned();
+    }
+    seen.iter().map(|&h| crate::contextprobe::context_label(h)).collect::<Vec<_>>().join(" ")
+}
+
+// ---------------------------------------------------------------------------
+// The run.
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct RowSeen {
+    live: bool,
+    fired: bool,
+    max_state: u32,
+    line: String,
+}
+
+#[derive(Default)]
+struct Window {
+    noise: HashSet<u16>,
+    /// id -> the signed value of largest size seen.
+    fired: HashMap<u16, f32>,
+    rows: Vec<RowSeen>,
+    tops: Vec<u32>,
+    samples: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stage {
+    Baseline,
+    Pressing,
+    Settling,
+}
+
+enum Phase {
+    /// The keys are not by action in the mapper yet.
+    Waiting,
+    /// Waiting for F12 (or the file).
+    Armed,
+    Item { at: usize, stage: Stage, since: Instant },
+}
+
+struct Run {
+    group: Group,
+    rows: Vec<Row>,
+    items: Vec<Item>,
+    outcomes: Vec<Option<Outcome>>,
+    /// The table's actions on each key (any group): `(action, param, name)`.
+    on_key: HashMap<u32, Vec<(u32, u32, String)>>,
+    rec: Records,
+    started: Instant,
+}
+
+struct State {
+    phase: Phase,
+    run: Option<Run>,
+    win: Window,
+    buf: Vec<u8>,
+    warned: bool,
+}
+
+static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| {
+    Mutex::new(State {
+        phase: Phase::Waiting,
+        run: None,
+        win: Window::default(),
+        buf: Vec::new(),
+        warned: false,
+    })
+});
+
+/// The mapper's tick (`crate::nativekbm`, before the title's update).
 pub fn tick() {
-    static LOGGED: AtomicBool = AtomicBool::new(false);
     let Some(group) = *GROUP else {
         return;
     };
-    if LOGGED.load(Ordering::Relaxed) || !keymap::live() {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if !actionprobe::active() {
+        if !state.warned {
+            state.warned = true;
+            tracing::warn!(
+                "autotest: LARP_KEY_AUTOTEST needs LARP_ACTION_PROBE=1 (its reads of the action records, placed after the build check): no test"
+            );
+        }
+        take_trigger();
         return;
     }
-    LOGGED.store(true, Ordering::Relaxed);
-    let all = keymap::bindings();
-    let (rows, items) = plan_rows_of(group, &all, &Selection::now(group));
-    for r in &rows {
-        tracing::debug!(
-            binding = %r.b.id,
-            key = %keymap::key_name(r.key),
-            param = ?r.param,
-            value = ?r.value,
-            sequences = %r.sequences,
-            "autotest: planned binding"
-        );
+    let trigger = take_trigger();
+    let report = crate::input_state::with_mapper_lock(|| state.step(group, trigger)).flatten();
+    drop(state);
+    if let Some(report) = report {
+        log_report(group, &report);
     }
-    for it in &items {
-        let script: Vec<String> = it
-            .press
-            .steps()
+}
+
+/// What a finished run writes.
+struct Report {
+    lines: Vec<String>,
+    counts: Vec<(&'static str, usize)>,
+    seconds: u64,
+}
+
+impl State {
+    fn step(&mut self, group: Group, trigger: bool) -> Option<Report> {
+        match self.phase {
+            Phase::Waiting => {
+                if keymap::live() {
+                    self.phase = Phase::Armed;
+                    tracing::info!(
+                        group = group.name(),
+                        all = *ALL_KEYS,
+                        frame = larp_gpu::frame::current(),
+                        "autotest: armed: put the character in place and press F12 (or create autotest-start in the data folder); keep hands off the keyboard and mouse until 'autotest: finished'"
+                    );
+                }
+                None
+            }
+            Phase::Armed => {
+                if trigger {
+                    self.start(group);
+                    return self.next_item(0);
+                }
+                None
+            }
+            Phase::Item { at, stage, since } => {
+                if trigger {
+                    return self.abort(at);
+                }
+                self.item_tick(at, stage, since)
+            }
+        }
+    }
+
+    fn start(&mut self, group: Group) {
+        let all = keymap::bindings();
+        let sel = Selection::now(group);
+        let (rows, items) = plan_rows_of(group, &all, &sel);
+        if group == Group::Now {
+            tracing::info!(
+                group = group.name(),
+                contexts = %sel.active.iter().map(|&h| crate::contextprobe::context_label(h)).collect::<Vec<_>>().join(","),
+                bindings = rows.len(),
+                "autotest: what the group takes now (the contexts on)"
+            );
+        }
+        let mut on_key: HashMap<u32, Vec<(u32, u32, String)>> = HashMap::new();
+        for b in &all {
+            for key in b.keys.iter().flatten().copied() {
+                if let Some(p) = keymap::mapped_param(b, key) {
+                    on_key.entry(key).or_default().push((b.action_hash, p, b.action.clone()));
+                }
+            }
+        }
+        // SAFETY: `records_base` is the title's records array, read from its image global.
+        let Some(rec) = (unsafe { Records::scan(actionprobe::records_base()) }) else {
+            tracing::warn!("autotest: the action records are not readable now: try F12 again in a moment");
+            return;
+        };
+        let seconds: u64 = items
             .iter()
-            .map(|s| format!("{}+{}ms{}", if s.down { "down" } else { "up" }, s.after_ms, if s.same_update { "=" } else { "" }))
-            .collect();
-        tracing::debug!(
-            key = %keymap::key_name(it.key),
-            press = %it.press.label(),
-            script = %script.join(" "),
-            bindings = %it.rows.iter().map(|&r| rows[r].b.id.as_str()).collect::<Vec<_>>().join(","),
-            opener = it.opener,
-            "autotest: planned press"
+            .map(|it| BASELINE_MS + u64::from(it.press.total_ms()) + SETTLE_MS + 150)
+            .sum::<u64>()
+            / 1000;
+        let tops = actionprobe::context_tops();
+        tracing::info!(
+            group = group.name(),
+            bindings = rows.len(),
+            presses = items.len(),
+            about_s = seconds,
+            all = *ALL_KEYS,
+            records = rec.count,
+            tops = %tops_label(&tops),
+            frame = larp_gpu::frame::current(),
+            "autotest: started (F12 again stops it)"
+        );
+        self.run = Some(Run {
+            group,
+            outcomes: vec![None; rows.len()],
+            rows,
+            items,
+            on_key,
+            rec,
+            started: Instant::now(),
+        });
+    }
+
+    /// From item `from` on, the first that needs a key; the others get
+    /// their outcome now. At the end, the report.
+    fn next_item(&mut self, from: usize) -> Option<Report> {
+        let Some(run) = self.run.as_mut() else {
+            self.phase = Phase::Armed;
+            return None;
+        };
+        for at in from..run.items.len() {
+            if begin(run, at, &mut self.win) {
+                self.phase = Phase::Item {
+                    at,
+                    stage: Stage::Baseline,
+                    since: Instant::now(),
+                };
+                return None;
+            }
+        }
+        Some(self.finish("finished"))
+    }
+
+    fn sample(&mut self, at: usize, record_fired: bool) {
+        let Some(run) = self.run.as_ref() else {
+            return;
+        };
+        let Some(nonzero) = run.rec.nonzero(&mut self.buf) else {
+            return;
+        };
+        self.win.samples += 1;
+        if record_fired {
+            for (id, v) in nonzero {
+                if self.win.noise.contains(&id) {
+                    continue;
+                }
+                let e = self.win.fired.entry(id).or_insert(0.0);
+                if v.abs() > e.abs() {
+                    *e = v;
+                }
+            }
+            for (k, &ri) in run.items[at].rows.iter().enumerate() {
+                let row = &run.rows[ri];
+                let seen = &mut self.win.rows[k];
+                if !seen.live {
+                    continue;
+                }
+                if let Some(p) = row.param
+                    && let Some((_, state, fired, line)) = run.rec.key_binding(row.b.action_hash, p)
+                {
+                    seen.fired |= fired;
+                    seen.max_state = seen.max_state.max(state);
+                    if !seen.fired {
+                        seen.line = line;
+                    }
+                }
+            }
+        } else {
+            self.win.noise.extend(nonzero.into_iter().map(|(id, _)| id));
+        }
+    }
+
+    fn item_tick(&mut self, at: usize, stage: Stage, since: Instant) -> Option<Report> {
+        let elapsed = since.elapsed().as_millis() as u64;
+        match stage {
+            Stage::Baseline => {
+                self.sample(at, false);
+                if elapsed >= BASELINE_MS && self.win.samples >= 2 {
+                    let run = self.run.as_ref()?;
+                    let item = &run.items[at];
+                    INTERFERENCE.store(false, Ordering::Relaxed);
+                    *SCRIPT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Script {
+                        key: item.key,
+                        steps: item.press.steps(),
+                        next: 0,
+                        last: None,
+                        down_since: None,
+                        held_ms: 0,
+                        is_down: false,
+                        abort: false,
+                        done_at: None,
+                    });
+                    self.phase = Phase::Item {
+                        at,
+                        stage: Stage::Pressing,
+                        since: Instant::now(),
+                    };
+                }
+                None
+            }
+            Stage::Pressing => {
+                self.sample(at, true);
+                let done = SCRIPT.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|s| s.done_at);
+                if let Some(done) = done {
+                    self.phase = Phase::Item {
+                        at,
+                        stage: Stage::Settling,
+                        since: done,
+                    };
+                } else if elapsed > 10_000 {
+                    // The device's update stopped (no key went in).
+                    return self.abort(at);
+                }
+                None
+            }
+            Stage::Settling => {
+                self.sample(at, true);
+                if elapsed < SETTLE_MS {
+                    return None;
+                }
+                self.evaluate(at);
+                self.next_item(at + 1)
+            }
+        }
+    }
+
+    fn evaluate(&mut self, at: usize) {
+        let Some(run) = self.run.as_mut() else {
+            return;
+        };
+        let (held_ms, pressed) = SCRIPT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .map_or((0, false), |s| (s.held_ms, s.next > 0));
+        let interference = INTERFERENCE.swap(false, Ordering::Relaxed);
+        let item = &run.items[at];
+        let context = tops_label(&self.win.tops);
+        let row_actions: HashSet<u32> = item.rows.iter().map(|&r| run.rows[r].b.action_hash).collect();
+        let key_actions: HashSet<u32> =
+            run.on_key.get(&item.key).map(|v| v.iter().map(|a| a.0).collect()).unwrap_or_default();
+        let mut others = Vec::new();
+        let mut same_key = Vec::new();
+        for (&id, &v) in &self.win.fired {
+            let hash = run.rec.hash(id);
+            if row_actions.contains(&hash) {
+                continue;
+            }
+            let name = if v == 0.0 { label_of(hash) } else { format!("{}={v:+.2}", label_of(hash)) };
+            if key_actions.contains(&hash) {
+                same_key.push(name);
+            } else {
+                others.push(name);
+            }
+        }
+        others.sort();
+        same_key.sort();
+        let mut fails = Vec::new();
+        for (k, &ri) in item.rows.iter().enumerate() {
+            let row = &run.rows[ri];
+            let seen = &self.win.rows[k];
+            if !seen.live {
+                continue;
+            }
+            let id = run.rec.id_of.get(&row.b.action_hash).copied();
+            let v = id.and_then(|id| self.win.fired.get(&id).copied());
+            let in_noise = id.is_some_and(|id| self.win.noise.contains(&id));
+            let want = row.value.unwrap_or(1);
+            let clean = if others.is_empty() { "ok" } else { "double" };
+            let (fired, mut note, mut result) = if in_noise {
+                (None, "the action was already non-zero before the key (noise): no conclusion".to_owned(), "inconclusive")
+            } else {
+                match v {
+                    Some(v) if v != 0.0 && want != 0 && (v > 0.0) != (want > 0) => (
+                        Some(false),
+                        format!("fired with the opposite sign ({v:+.2}; expected {want:+})"),
+                        "fail",
+                    ),
+                    Some(v) if v != 0.0 => (Some(true), format!("value {v:+.2}"), clean),
+                    Some(_) => (Some(true), "the record's 'non-zero' bit, no value read".to_owned(), clean),
+                    None if seen.fired => (
+                        Some(true),
+                        "the key's binding completed (fired/state 7) without a value on the action".to_owned(),
+                        clean,
+                    ),
+                    None => (
+                        Some(false),
+                        format!("did not fire; the key's binding (max state {}): {}", seen.max_state, seen.line),
+                        "fail",
+                    ),
+                }
+            };
+            if !pressed {
+                note = format!("the key was not sent; {note}");
+                result = "fail";
+            }
+            if interference {
+                note = format!("a real key was pressed during the test; {note}");
+                result = "interference";
+            }
+            if result == "fail" {
+                fails.push(row.b.id.clone());
+            }
+            run.outcomes[ri] = Some(Outcome {
+                fired,
+                others: others.clone(),
+                same_key: same_key.clone(),
+                context: context.clone(),
+                note,
+                result,
+                held_ms,
+                value: v.unwrap_or(0.0),
+            });
+        }
+        tracing::info!(
+            item = at,
+            key = %key_label(item.key),
+            press = %item.press.label(),
+            held_ms,
+            expected = %item.rows.iter().filter(|&&r| run.outcomes[r].as_ref().is_some_and(|o| o.fired.is_some())).map(|&r| {
+                let o = run.outcomes[r].as_ref().map_or("-", |o| o.result);
+                format!("{}={o}", run.rows[r].b.id)
+            }).collect::<Vec<_>>().join(","),
+            failed = %fails.join(","),
+            others = %others.join(","),
+            same_key = %same_key.join(","),
+            contexts = %context,
+            interference,
+            "autotest: key tested (others = actions without this key in the table that went non-zero; same_key = other actions of this key)"
         );
     }
-    let seconds: u64 = items
-        .iter()
-        .map(|it| BASELINE_MS + u64::from(it.press.total_ms()) + SETTLE_MS + 150)
-        .sum::<u64>()
-        / 1000;
+
+    fn abort(&mut self, at: usize) -> Option<Report> {
+        if let Some(s) = SCRIPT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            s.abort = true;
+        }
+        tracing::warn!(item = at, "autotest: stopped (F12 or no device update): partial report");
+        Some(self.finish("stopped"))
+    }
+
+    fn finish(&mut self, how: &str) -> Report {
+        self.phase = Phase::Armed;
+        let Some(run) = self.run.take() else {
+            return Report { lines: Vec::new(), counts: Vec::new(), seconds: 0 };
+        };
+        let mut counts: Vec<(&'static str, usize)> = Vec::new();
+        let mut lines = Vec::new();
+        for (i, row) in run.rows.iter().enumerate() {
+            let o = run.outcomes[i].clone().unwrap_or_else(|| Outcome {
+                result: "interrupted",
+                note: "the test stopped before this key".to_owned(),
+                ..Outcome::default()
+            });
+            match counts.iter_mut().find(|c| c.0 == o.result) {
+                Some(c) => c.1 += 1,
+                None => counts.push((o.result, 1)),
+            }
+            let press = keymap::planned(&row.b.id).map(|p| press_of(&p.0).0.label()).unwrap_or_default();
+            let cells = [
+                key_label(row.key),
+                row.b.id.clone(),
+                match o.fired {
+                    Some(true) => "y".to_owned(),
+                    Some(false) => "n".to_owned(),
+                    None => "-".to_owned(),
+                },
+                o.others.join(","),
+                o.context,
+                o.note,
+                o.result.to_owned(),
+                format!("0x{:08X}", row.b.action_hash),
+                row.b.group.clone(),
+                o.same_key.join(","),
+                row.sequences.clone(),
+                press,
+                o.held_ms.to_string(),
+                format!("{:.3}", o.value),
+            ];
+            lines.push(cells.iter().map(|c| cell(c)).collect::<Vec<_>>().join("\t"));
+        }
+        let seconds = run.started.elapsed().as_secs();
+        tracing::info!(
+            group = run.group.name(),
+            how,
+            seconds,
+            counts = %counts.iter().map(|(r, n)| format!("{r}={n}")).collect::<Vec<_>>().join(" "),
+            frame = larp_gpu::frame::current(),
+            "autotest: finished (F12 runs it again; report below)"
+        );
+        Report { lines, counts, seconds }
+    }
+}
+
+/// Before item `at`'s key: which of its rows are live now (the others get
+/// "out-of-context"), and whether a harmful action is live on the key ("skipped").
+/// True when the key must be pressed.
+fn begin(run: &mut Run, at: usize, win: &mut Window) -> bool {
+    *win = Window::default();
+    win.tops = actionprobe::context_tops();
+    let context = tops_label(&win.tops);
+    let item = &run.items[at];
+    let mut live_rows = Vec::new();
+    for &ri in &item.rows {
+        let row = &run.rows[ri];
+        let out = |note: String| Outcome {
+            fired: None,
+            context: context.clone(),
+            note,
+            result: "out-of-context",
+            ..Outcome::default()
+        };
+        let mut seen = RowSeen::default();
+        let Some(param) = row.param else {
+            run.outcomes[ri] = Some(out("the key has no mapping (a mouse key without LARP_NATIVE_KBM_MOUSE?)".to_owned()));
+            win.rows.push(seen);
+            continue;
+        };
+        if row.value.is_none() {
+            run.outcomes[ri] = Some(out("the binding is not in the keymap's plan (no compile yet?)".to_owned()));
+        } else if row.value == Some(0) {
+            run.outcomes[ri] = Some(out("the key gives 0 in this direction with the pad mapping active now".to_owned()));
+        } else {
+            match run.rec.key_binding(row.b.action_hash, param) {
+                None if !run.rec.id_of.contains_key(&row.b.action_hash) => {
+                    run.outcomes[ri] = Some(out("the action has no record in the mapper (not an action of the title)".to_owned()))
+                }
+                None => {
+                    run.outcomes[ri] =
+                        Some(out("the key's binding does not exist now (the context's set is not loaded)".to_owned()))
+                }
+                Some((false, state, _, _)) => {
+                    run.outcomes[ri] =
+                        Some(out(format!("the action's context is not on (the key's binding is not live, state {state})")))
+                }
+                Some((true, _, _, line)) => {
+                    seen.live = true;
+                    seen.line = line;
+                    live_rows.push(ri);
+                }
+            }
+        }
+        win.rows.push(seen);
+    }
+    if live_rows.is_empty() {
+        return false;
+    }
+    if !*ALL_KEYS {
+        let harmful = run.on_key.get(&item.key).and_then(|list| {
+            list.iter()
+                .find(|(hash, param, name)| {
+                    DANGEROUS.contains(&name.as_str()) && run.rec.key_binding(*hash, *param).is_some_and(|b| b.0)
+                })
+                .map(|a| a.2.clone())
+        });
+        if let Some(name) = harmful {
+            for &ri in &live_rows {
+                run.outcomes[ri] = Some(Outcome {
+                    fired: None,
+                    context: context.clone(),
+                    note: format!("the key is also {name}'s, harmful and live now (LARP_KEY_AUTOTEST_ALL=1 tests it)"),
+                    result: "skipped",
+                    ..Outcome::default()
+                });
+            }
+            tracing::info!(key = %key_label(item.key), dangerous = %name, "autotest: key skipped (a harmful action is live on it)");
+            return false;
+        }
+    }
+    true
+}
+
+/// A report cell: no tabs or line breaks.
+fn cell(s: &str) -> String {
+    s.replace(['\t', '\r', '\n'], " ")
+}
+
+/// The report in the log: the header, then one line per binding and key.
+fn log_report(group: Group, report: &Report) {
     tracing::info!(
         group = group.name(),
-        bindings = rows.len(),
-        presses = items.len(),
-        openers = items.iter().filter(|it| it.opener).count(),
-        harmful = items.iter().filter(|it| it.rows.iter().any(|&r| is_listed(DANGEROUS, &rows[r].b))).count(),
-        unmapped = rows.iter().filter(|r| r.param.is_none()).count(),
-        unplanned = rows.iter().filter(|r| r.value.is_none()).count(),
-        about_s = seconds,
-        "autotest: the group's plan (dry run: nothing is pressed)"
+        seconds = report.seconds,
+        all_keys = *ALL_KEYS,
+        counts = %report.counts.iter().map(|(r, n)| format!("{r}:{n}")).collect::<Vec<_>>().join(","),
+        "autotest: report (tab-separated): {HEADER}"
     );
+    for line in &report.lines {
+        tracing::info!("autotest: report row: {line}");
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use super::*;
 
     #[test]
@@ -568,5 +1314,11 @@ mod tests {
         for n in ["INPUT_MAP", "INPUT_FRONTEND_PAUSE", "INPUT_VEH_EXIT", "INPUT_FEED_MESSAGE_ACCEPT"] {
             assert!(OPENERS.contains(&n) && named(n), "{n}");
         }
+    }
+
+    #[test]
+    fn cells_have_no_tabs() {
+        assert_eq!(cell("a\tb\nc"), "a b c");
+        assert_eq!(HEADER.split('\t').count(), 14);
     }
 }

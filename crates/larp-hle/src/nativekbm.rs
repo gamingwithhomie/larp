@@ -1464,6 +1464,14 @@ static MOUSE_SENT: Mutex<MouseSent> = Mutex::new(MouseSent {
 });
 static MOUSE_EVENTS: AtomicU64 = AtomicU64::new(0);
 
+/// The real keyboard holds this key now (the half in use of the device's
+/// key table, what the device's update compares): `crate::keyautotest`'s
+/// trigger and its check that nobody types during a test.
+#[cfg(any(test, feature = "diagnostics"))]
+pub(crate) fn real_key_down(vk: u8) -> bool {
+    base() != 0 && read_u8(KEY_TABLE + (read_u32(KEY_HALF) & 1) as usize * 0x100 + usize::from(vk)) != 0
+}
+
 /// In place of the device's update `0x5457890`.
 unsafe extern "C" fn kbm_update_hook(device: usize, arg: usize) {
     COUNTS.updates.fetch_add(1, Ordering::Relaxed);
@@ -1475,6 +1483,13 @@ unsafe extern "C" fn kbm_update_hook(device: usize, arg: usize) {
         let original = ORIGINAL_UPDATE.load(Ordering::Acquire);
         // SAFETY: the detour stored the copy before the hook could be reached.
         unsafe { std::mem::transmute::<usize, UpdateFn>(original)(device, arg) };
+        #[cfg(feature = "diagnostics")]
+        if crate::keyautotest::requested() && input_state::keyboard_attached() && device == base() + KBM_DEVICE {
+            // SAFETY: the title's key sender (bytes compared at install).
+            let key_event = unsafe { std::mem::transmute::<usize, KeyEventFn>(base() + KEY_EVENT) };
+            // SAFETY: the title's sender with its device, in the device's update.
+            crate::keyautotest::device_update(&|param, down| unsafe { key_event(device, param, u32::from(down)) });
+        }
         return;
     }
     input_state::set_update_ours();
@@ -1502,6 +1517,12 @@ unsafe extern "C" fn kbm_update_hook(device: usize, arg: usize) {
             // SAFETY: the title's sender with its device.
             unsafe { key_event(device, key as u32, u32::from(now != 0)) };
         }
+    }
+    #[cfg(feature = "diagnostics")]
+    if crate::keyautotest::requested() {
+        // The self-test's keys, by the same sender as the loop above.
+        // SAFETY: the title's sender with its device.
+        crate::keyautotest::device_update(&|param, down| unsafe { key_event(device, param, u32::from(down)) });
     }
     // The mouse.
     let mouse = input_state::mouse_now();

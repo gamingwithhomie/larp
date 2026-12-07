@@ -111,11 +111,11 @@ const CURRENT_USER: usize = 0x0ab7_a315;
 const SOURCE_MAP: usize = 0x0ab7_7e80;
 const LAST_INPUT: usize = 0x0ab7_b114;
 
-const RECORD_SIZE: usize = 0x160;
+pub(crate) const RECORD_SIZE: usize = 0x160;
 const RECORD_BINDINGS: usize = 0x04;
 const RECORD_HASH: usize = 0x128;
-const RECORD_FLAGS: usize = 0x158;
-const RECORD_VALUES: usize = 0xd0;
+pub(crate) const RECORD_FLAGS: usize = 0x158;
+pub(crate) const RECORD_VALUES: usize = 0xd0;
 const VALUE_ITEM_SIZE: usize = 0x30;
 const BINDING_SIZE: usize = 0x50;
 const GROUP_SIZE: usize = 0x790;
@@ -223,12 +223,12 @@ fn action_label(hash: u32) -> String {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, PartialEq)]
-struct BindingNow {
+pub(crate) struct BindingNow {
     at: usize,
-    params: Vec<u32>,
-    live: u8,
-    state: u32,
-    fired: u8,
+    pub(crate) params: Vec<u32>,
+    pub(crate) live: u8,
+    pub(crate) state: u32,
+    pub(crate) fired: u8,
     /// Per param, the source record's last event: value, flags (3 = value,
     /// |4 pressed, |8 released) and its third word (`0xee90a0` hands it to
     /// the sequences as the source's state: `0xeeb2d0` fires on 5).
@@ -245,11 +245,11 @@ struct SourceEvent {
 }
 
 #[derive(Clone, PartialEq)]
-struct ActionNow {
+pub(crate) struct ActionNow {
     flags: u8,
     value: f32,
     other: f32,
-    bindings: Vec<BindingNow>,
+    pub(crate) bindings: Vec<BindingNow>,
 }
 
 impl ActionNow {
@@ -374,7 +374,7 @@ unsafe fn binding_now(at: usize) -> Option<BindingNow> {
 /// `record` is an action record of the title's records array `[0xab77bd8]` (title memory no
 /// Rust value owns or borrows, as `crate::memcheck::read`; read with the mapper lock held
 /// (`crate::input_state::with_mapper_lock`)).
-unsafe fn action_now(record: usize) -> Option<ActionNow> {
+pub(crate) unsafe fn action_now(record: usize) -> Option<ActionNow> {
     // SAFETY: every address here is `record` (the caller's promise) or read out of it: its values,
     // its bindings.
     unsafe {
@@ -410,12 +410,12 @@ unsafe fn action_now(record: usize) -> Option<ActionNow> {
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
-struct IdMap {
+pub(crate) struct IdMap {
     records: usize,
     /// hash -> id
     by_hash: HashMap<u32, u16>,
     /// id -> hash (every id read, for the owners' names)
-    hash_of: HashMap<u16, u32>,
+    pub(crate) hash_of: HashMap<u16, u32>,
 }
 
 ///
@@ -519,7 +519,7 @@ fn params_label(params: &[u32]) -> String {
     params.iter().map(|&p| param_label(p)).collect::<Vec<_>>().join("+")
 }
 
-fn binding_line(i: usize, b: &BindingNow, ids: &IdMap) -> String {
+pub(crate) fn binding_line(i: usize, b: &BindingNow, ids: &IdMap) -> String {
     let values: Vec<String> = b
         .params
         .iter()
@@ -695,9 +695,13 @@ pub fn tick() {
 
 type ContextTopFn = unsafe extern "C" fn(*mut u32, u32, u32);
 
+// ---------------------------------------------------------------------------
+// The same reads for `crate::keyautotest` (the probe placed: `active()`).
+// ---------------------------------------------------------------------------
+
 /// The contexts on top of the mapper's slots (`0x41cb7a0` per slot). Call
 /// with the mapper lock held (`crate::input_state::with_mapper_lock`).
-fn context_tops() -> Vec<u32> {
+pub(crate) fn context_tops() -> Vec<u32> {
     let base = BASE.load(Ordering::Acquire);
     if base == 0 {
         return Vec::new();
@@ -715,6 +719,25 @@ fn context_tops() -> Vec<u32> {
         tops.push(out);
     }
     tops
+}
+
+/// The action records' array (`[0xab77bd8]`, 0 before the title makes it).
+pub(crate) fn records_base() -> usize {
+    if BASE.load(Ordering::Acquire) == 0 { 0 } else { image(ACTION_RECORDS) }
+}
+
+/// Every id of the records array with its hash (`+0x128`), read as the
+/// probe's own scan does.
+///
+/// # Safety
+/// `records` is the title's action records array `[0xab77bd8]` (title memory no Rust value owns
+/// or borrows, as `crate::memcheck::read`; read with the mapper lock held
+/// (`crate::input_state::with_mapper_lock`)).
+pub(crate) unsafe fn all_ids(records: usize) -> IdMap {
+    // SAFETY: the caller's promise, forwarded.
+    unsafe {
+        scan_ids(records, &[])
+    }
 }
 
 // ---------------------------------------------------------------------------

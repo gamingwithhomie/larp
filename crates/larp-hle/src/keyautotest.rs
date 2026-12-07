@@ -42,7 +42,7 @@
 //! of the title's is written; every read of its heap is `crate::memcheck`'s.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
@@ -767,6 +767,33 @@ fn data_dir() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("larp").join("data"))
 }
 
+/// The trigger file at `path`, taken once: a trigger only when it was there
+/// and is gone now. One that cannot be removed (read-only, in use, a folder
+/// of that name) is no trigger: it would be seen again at the next poll and
+/// stop the run it started; the error is logged when it changes.
+fn consume_trigger(path: &Path) -> bool {
+    if !path.exists() {
+        return false;
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(e) => {
+            static LAST: Mutex<String> = Mutex::new(String::new());
+            let text = e.to_string();
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if *last != text {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %text,
+                    "autotest: the trigger file is there but could not be removed: not taken as a trigger (remove it by hand)"
+                );
+                *last = text;
+            }
+            false
+        }
+    }
+}
+
 /// The mapper's tick (`crate::nativekbm`, before the title's update).
 pub fn tick() {
     let Some(group) = *GROUP else {
@@ -788,11 +815,8 @@ pub fn tick() {
     let mut file_trigger = false;
     if now.saturating_sub(state.last_file_check_us) >= FILE_CHECK_US {
         state.last_file_check_us = now;
-        if let Some(path) = data_dir().map(|d| d.join(TRIGGER_FILE))
-            && path.exists()
-        {
-            let _ = std::fs::remove_file(&path);
-            file_trigger = true;
+        if let Some(path) = data_dir().map(|d| d.join(TRIGGER_FILE)) {
+            file_trigger = consume_trigger(&path);
         }
     }
     let trigger = take_trigger() || file_trigger;
@@ -1348,6 +1372,40 @@ fn write_report(group: Group, report: &Report) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A unique, empty folder for one test.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-keyautotest-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// The trigger file fires once: it is removed, and the next poll sees nothing.
+    #[test]
+    fn the_trigger_file_fires_once() {
+        let dir = scratch("once");
+        let path = dir.join(TRIGGER_FILE);
+        assert!(!consume_trigger(&path));
+        std::fs::write(&path, b"").unwrap();
+        assert!(consume_trigger(&path));
+        assert!(!path.exists());
+        assert!(!consume_trigger(&path));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A trigger that cannot be removed (here a folder of that name) is not
+    /// taken, at any poll: no second, synthetic trigger.
+    #[test]
+    fn a_trigger_that_cannot_be_removed_is_not_taken() {
+        let dir = scratch("stuck");
+        let path = dir.join(TRIGGER_FILE);
+        std::fs::create_dir(&path).unwrap();
+        assert!(!consume_trigger(&path));
+        assert!(!consume_trigger(&path));
+        assert!(path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn groups_parse_and_name() {

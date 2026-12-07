@@ -383,9 +383,8 @@ mod win_probe {
                                         windows::Win32::Foundation::E_POINTER,
                                     ))
                                 } else {
-                                    let res = client.IsAudioObjectFormatSupported(fmt);
-                                    CoTaskMemFree(Some(fmt.cast()));
-                                    res
+                                    // `GetFormat` returns a pointer owned by `enumerator` (do not CoTaskMemFree).
+                                    client.IsAudioObjectFormatSupported(fmt)
                                 };
                                 match support {
                                     Err(e) => SpatialStep::FormatUnsupported(e.code().0 as u32),

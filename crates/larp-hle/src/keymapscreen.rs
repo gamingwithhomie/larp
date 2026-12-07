@@ -1032,7 +1032,103 @@ static TAB_ON: LazyLock<bool> = LazyLock::new(|| sub_switch("LARP_KEYMAP_ROWS"))
 /// `LARP_KEYMAP_TAB=1` (off by default).
 static OWN_TAB: LazyLock<bool> =
     LazyLock::new(|| *MODE == Mode::On && std::env::var("LARP_KEYMAP_TAB").is_ok_and(|v| v.trim() == "1"));
+/// `LARP_KEYMAP_WIDE=1` (with the button, `LARP_KEYMAP_ROWS`): the button's
+/// page is shown on a tab of ours with the wide layout (`DEFAULT`, as
+/// Gameplay; the Controls tab's `controls` layout keeps the preview on the
+/// right and a narrow list), registered last, selected by the button and
+/// left by `back`. Falls back to the page inside the Controls tab when the
+/// list's row is not wider after the switch ([`WIDE_OFF`]).
+static WIDE: LazyLock<bool> =
+    LazyLock::new(|| *MODE == Mode::On && !*OWN_TAB && larp_core::switch::on("LARP_KEYMAP_WIDE"));
+/// The wide page gave up for this session (its list was not wider).
+static WIDE_OFF: AtomicBool = AtomicBool::new(false);
+/// The wide page is the one shown: (the Controls tab's index to go back to,
+/// the focused row's width before, when it opened, decided).
+static WIDE_NOW: Mutex<Option<WidePage>> = Mutex::new(None);
 
+#[derive(Clone, Copy, Debug)]
+struct WidePage {
+    back_to: u32,
+    width_before: Option<f32>,
+    since: Instant,
+    decided: bool,
+}
+
+/// The focused row is wider on our tab than in the Controls tab (by more
+/// than a tenth): the wide page is kept.
+fn wider(before: f32, after: f32) -> bool {
+    after > before * 1.1
+}
+
+fn wide_on() -> bool {
+    *WIDE && !WIDE_OFF.load(Ordering::Acquire)
+}
+
+/// A tab's index in the provider's vector, by id.
+///
+/// # Safety
+/// `provider`: title memory (or 0) that no Rust value owns
+/// or borrows, of objects alive for the call (on the UI thread), as
+/// `crate::memcheck::read` requires.
+unsafe fn tab_index(provider: usize, id: u32) -> Option<u32> {
+    // SAFETY: `provider` as the caller promised (# Safety);
+    // every other address is the title's image or an object read out of it,
+    // read through `crate::memcheck`'s checked copies.
+    unsafe {
+        let count = peek::<u32>(provider + TABS_COUNT)?;
+        let data = peek::<usize>(provider + TABS_DATA)?;
+        if data == 0 || count > 64 {
+            return None;
+        }
+        (0..count).find(|&n| {
+            peek::<usize>(data + n as usize * 8).and_then(|t| peek::<u32>(t + TAB_ENTRY_ID)) == Some(id)
+        })
+    }
+}
+
+/// Makes `index` the provider's current tab (the field the title's rebuild
+/// `0x239d1b0` reads); false when it cannot be written.
+///
+/// # Safety
+/// `provider`: title memory (or 0) that no Rust value owns
+/// or borrows, of objects alive for the call (on the UI thread), as
+/// `crate::memcheck::read` requires.
+unsafe fn set_current_tab(provider: usize, index: u32) -> bool {
+    // SAFETY: `provider` as the caller promised (# Safety);
+    // every other address is the title's image or an object read out of it,
+    // read through `crate::memcheck`'s checked copies.
+    unsafe {
+        // The provider's own current-tab index, on the UI thread inside the
+        // screen's update (a guarded write).
+        crate::memcheck::write(provider + TAB_CURRENT, index)
+    }
+}
+
+/// The provider's tabs (0x48 bytes each), once: to find their fields (a
+/// visibility flag to hide ours from the bar).
+///
+/// # Safety
+/// `provider`: title memory (or 0) that no Rust value owns
+/// or borrows, of objects alive for the call (on the UI thread), as
+/// `crate::memcheck::read` requires.
+unsafe fn log_tabs(provider: usize) {
+    // SAFETY: `provider` as the caller promised (# Safety);
+    // every other address is the title's image or an object read out of it,
+    // read through `crate::memcheck`'s checked copies.
+    unsafe {
+        let (Some(count), Some(data)) = (peek::<u32>(provider + TABS_COUNT), peek::<usize>(provider + TABS_DATA)) else { return };
+        for n in 0..count.min(16) as usize {
+            let t = peek::<usize>(data + n * 8).unwrap_or(0);
+            let mut b = [0u8; TAB_ENTRY_SIZE];
+            let bytes = if t != 0 && crate::memcheck::read_bytes(t, &mut b) {
+                b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")
+            } else {
+                "unreadable".to_owned()
+            };
+            tracing::info!("keymap screen: wide page: tab {n} at {t:#x}: [{bytes}]");
+        }
+    }
+}
 /// The button as the classic PC layout shows its `keyMapping` item (`dependencyConditions`
 /// `uiConditionIsEditingMouseKeyboardSettings`, hidden otherwise): only while
 /// the keyboard or mouse is in use. `LARP_KEYMAP_BUTTON=sempre`: with the pad
@@ -1810,7 +1906,7 @@ unsafe extern "C" fn register_site(provider: usize) -> u64 {
         PAGE_ACTIVE.store(false, Ordering::Release);
         PAGE_OPEN.store(false, Ordering::Release);
         PAGE_CLOSE.store(false, Ordering::Release);
-        if *OWN_TAB && ACTIVE.load(Ordering::Acquire) && provider != 0 {
+        if (*OWN_TAB || wide_on()) && ACTIVE.load(Ordering::Acquire) && provider != 0 {
             learn_title_language();
             let words = say("title");
             // SAFETY: the UI thread (the screen opens).
@@ -1821,7 +1917,12 @@ unsafe extern "C" fn register_site(provider: usize) -> u64 {
             // SAFETY: the title's function with the provider it just registered
             // its tabs on, arguments as its own calls pass them (it copies the id).
             std::mem::transmute::<usize, RegisterOneFn>(base + REGISTER_ONE)(provider, &id, TAB_NAME, TAB_TEXT, STYLE_DEFAULT);
-            let placed = place_after_inputs(provider);
+            // The wide page's tab stays last (out of the way); the separate tab
+            // goes after the inputs tab.
+            let placed = if *OWN_TAB { place_after_inputs(provider) } else { "left last (the wide page's tab)".to_owned() };
+            if !*OWN_TAB && say_once("wide tabs") {
+                log_tabs(provider);
+            }
             tracing::info!(
                 provider = format_args!("{provider:#x}"),
                 id = format_args!("{TAB_ID:#010x}"),
@@ -1841,6 +1942,7 @@ const TABS_CAPACITY: usize = 0xef0;
 const TABS_COUNT: usize = 0xef4;
 const TABS_DATA: usize = 0xef8;
 const TAB_ENTRY_ID: usize = 0x30;
+const TAB_ENTRY_SIZE: usize = 0x48;
 const TAB_CURRENT: usize = 0x1b6c;
 /// The tab ours goes after: `inputs` (`0x85556c49`, "CONTROLE"), the one after
 /// `controls` ("ESQUEMA DE CONTROLE").
@@ -2711,7 +2813,7 @@ unsafe extern "C" fn count_site(list: usize, count: u32) -> u64 {
                     "keymap screen: K4 the Controls tab's count with our button (0x230f020, 0x5a0eca0)"
                 );
             }
-        } else if (*OWN_TAB || PAGE_ACTIVE.load(Ordering::Acquire))
+        } else if (*OWN_TAB || *WIDE || PAGE_ACTIVE.load(Ordering::Acquire))
             && ACTIVE.load(Ordering::Acquire)
             && list != 0
             // SAFETY: the list being built (its tab id).
@@ -2826,6 +2928,7 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
         // and left when the screen shows another tab (LB/RB).
         if PAGE_ACTIVE.load(Ordering::Acquire) && tab != TAB_ID && tab != CONTROLS_TAB {
             PAGE_ACTIVE.store(false, Ordering::Release);
+            WIDE_NOW.lock().unwrap_or_else(|e| e.into_inner()).take();
             tracing::info!(tab = format_args!("{tab:#010x}"), "keymap screen: K4 page left: the screen shows another tab");
         }
         let open = PAGE_OPEN.swap(false, Ordering::AcqRel);
@@ -2837,6 +2940,24 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
                 // `crate::keymaprow` step 1 (our prefabs registered before the
                 // list asks for them) and its checks again.
                 crate::keymaprow::on_page_open();
+            }
+            // The wide page: our tab becomes the current one before the
+            // rebuild; on close, the Controls tab again.
+            if open && wide_on() {
+                match (tab_index(provider, CONTROLS_TAB), tab_index(provider, TAB_ID)) {
+                    (Some(back_to), Some(ours)) if set_current_tab(provider, ours) => {
+                        let width_before = crate::keymaprow::focus_width();
+                        *WIDE_NOW.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(WidePage { back_to, width_before, since: Instant::now(), decided: false });
+                        tracing::info!(back_to, ours, width_before = ?width_before, "keymap screen: wide page: our DEFAULT-layout tab made current (provider +0x1b6c), then the title's rebuild");
+                    }
+                    (controls, ours) => {
+                        WIDE_OFF.store(true, Ordering::Release);
+                        tracing::warn!(controls = ?controls, ours = ?ours, "keymap screen: wide page: our tab or the Controls tab is not in the provider's vector (or +0x1b6c not writable): the page stays in the Controls tab");
+                    }
+                }
+            } else if close && let Some(w) = WIDE_NOW.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                set_current_tab(provider, w.back_to);
             }
             // SAFETY: the title's rebuild of the current tab (Controls), with its
             // provider, on the UI thread inside the screen's update; its list
@@ -2890,6 +3011,45 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
                 std::mem::transmute::<usize, BuildTabFn>(base + BUILD_TAB)(provider);
             }
             return r;
+        }
+        // The wide page: its focused row must be wider than the Controls tab's
+        // (the menu pointer's looks measure it), else the page goes back into
+        // the Controls tab for the session.
+        let wide_verdict = {
+            let mut now = WIDE_NOW.lock().unwrap_or_else(|e| e.into_inner());
+            match now.as_mut() {
+                Some(w) if !w.decided => {
+                    let elapsed = w.since.elapsed();
+                    let after = crate::keymaprow::focus_width_since(w.since);
+                    match (w.width_before, after) {
+                        (Some(before), Some(after)) if elapsed > Duration::from_millis(1_500) => {
+                            w.decided = true;
+                            Some((wider(before, after), format!("focused row width (share of the screen) before {before:.3}, after {after:.3}")))
+                        }
+                        _ if elapsed > Duration::from_secs(3) => {
+                            w.decided = true;
+                            tracing::info!(width_before = ?w.width_before, width_after = ?after, "keymap screen: wide page: the row widths could not both be measured (menu pointer looks): kept, not verified");
+                            None
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        match wide_verdict {
+            Some((true, what)) => tracing::info!("keymap screen: wide page ok: the list is wider on our DEFAULT-layout tab ({what})"),
+            Some((false, what)) => {
+                WIDE_OFF.store(true, Ordering::Release);
+                if let Some(w) = WIDE_NOW.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    set_current_tab(provider, w.back_to);
+                }
+                // SAFETY: the title's rebuild of the current tab (Controls again;
+                // the page stays open: its list is built with our id there).
+                std::mem::transmute::<usize, BuildTabFn>(base + BUILD_TAB)(provider);
+                tracing::warn!("keymap screen: wide page not wider ({what}): back to the page inside the Controls tab for this session");
+            }
+            None => {}
         }
         if RESTORE_PENDING.swap(false, Ordering::AcqRel) && !RESTORED_WHILE_INERT.load(Ordering::Acquire) && *RESTORE {
             restore_all("the warning's INPUT_FEED_MESSAGE_ACCEPT key (yes) pressed while it was on top");
@@ -4231,6 +4391,7 @@ pub unsafe fn install(base: usize) {
     LazyLock::force(&CELLS);
     LazyLock::force(&TAB_ON);
     LazyLock::force(&OWN_TAB);
+    LazyLock::force(&WIDE);
     LazyLock::force(&CONFLICT_RED);
     LazyLock::force(&REBUILD_ON_CHANGE);
     LazyLock::force(&BUTTON_ALWAYS);
@@ -4285,6 +4446,7 @@ pub unsafe fn install(base: usize) {
         cells = on && *CELLS && mnk,
         button = on && *TAB_ON,
         own_tab = *OWN_TAB,
+        wide = *WIDE,
         button_always = *BUTTON_ALWAYS,
         cols = ?*COLS,
         tabstops = ?*TABSTOPS,
@@ -4405,6 +4567,13 @@ mod tests {
         assert_eq!(hotkey_wanted(true, true), 1);
         assert_eq!(hotkey_wanted(true, false), 0);
         assert_eq!(hotkey_wanted(false, true), 0);
+    }
+
+    #[test]
+    fn wide_page_falls_back_unless_wider() {
+        assert!(wider(0.30, 0.45));
+        assert!(!wider(0.30, 0.32));
+        assert!(!wider(0.45, 0.30));
     }
 
     #[test]

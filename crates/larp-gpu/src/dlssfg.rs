@@ -735,12 +735,14 @@ fn available_fsr() -> Result<u32, String> {
 /// The most frames DittoSR generates to one of the title's, or why it is
 /// not there: its runtime. It lists no frame generation versions; whether
 /// it makes a context (its ini's `frame_gen=1`) is found when one is made.
+/// Its generation makes as many frames as it is given outputs, four at most
+/// ([`crate::fsrfg::DITTO_MOST`]).
 fn available_ditto() -> Result<u32, String> {
     crate::ffx::prepare(crate::ffx::Library::Ditto).map_err(|why| format!("DittoSR is not there: {why}"))?;
     if CAMERA_SOURCE.get().is_none() {
         return Err(NO_CAMERA_HOOK.to_owned());
     }
-    Ok(FSR_MOST)
+    Ok(crate::fsrfg::most(crate::ffx::Library::Ditto))
 }
 
 /// What the layer's answer to the title's upscaler dispatch (DLSS's or
@@ -2221,7 +2223,7 @@ pub(crate) fn present(
                             depth: &inputs.copies.depth,
                             vectors: &inputs.copies.vectors,
                             picture: bare.unwrap_or(&pictures.kept),
-                            output: &pictures.generated[0],
+                            outputs: &pictures.generated,
                             size,
                             format,
                             render: inputs.render,
@@ -2239,7 +2241,7 @@ pub(crate) fn present(
                         };
                         failure = context.generate(list, &frame).err();
                         if let (None, Some(bare)) = (&failure, bare) {
-                            let generated = &pictures.generated[..1];
+                            let generated = &pictures.generated;
                             if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
                                 static SAID: AtomicBool = AtomicBool::new(false);
                                 if !SAID.swap(true, Relaxed) {

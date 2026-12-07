@@ -5100,6 +5100,7 @@ impl State {
     /// The host slot of the title's slot that the table entry `u` names,
     /// made from the title's record, and the memory of its view made
     /// readable for the draw.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
@@ -5131,6 +5132,7 @@ impl State {
 
     /// Whether the table entry `u` names lies at or past the host heap's
     /// count: the title's slot there has no host slot of its own.
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     fn past_host(&self, u: &UsedResource, compute: bool) -> bool {
         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return false;
@@ -5150,13 +5152,85 @@ impl State {
     /// records. (The translator reads every view descriptor of a table
     /// through the stage's lists; such a stage reads samplers alone through
     /// its tables.)
+    fn mirror_sampler_used(&self, list: &HostList, used: &[UsedResource], compute: bool) {
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let mut cached: Option<(usize, &crate::descriptor::Heap, &crate::descriptor::host::HostHeap)> = None;
+            let roots = self.roots_ref(compute);
+            for u in used {
+                let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                    continue;
+                };
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                let (heap, host) = match cached {
+                    Some((k, h, hh)) if k == self.heaps[1] && h.index(handle).is_some() => (h, hh),
+                    _ => {
+                        let Some(h) = self.heap_of(handle) else { continue };
+                        let Some(hh) = h.host() else { continue };
+                        if self.heaps[1] != 0 && std::ptr::from_ref(h) as usize == self.heaps[1] {
+                            cached = Some((self.heaps[1], h, hh));
+                        }
+                        (h, hh)
+                    }
+                };
+                let Some(index) = heap.index(handle) else { continue };
+                if index < host.count() {
+                    host.mirror_sampler_fast(index, handle);
+                }
+            }
+            let _ = list;
+            return;
+        }
+        #[cfg(feature = "diagnostics")]
+        for u in used {
+            if !self.past_host(u, compute) {
+                self.table_entry(list, u, compute);
+            }
+        }
+    }
+
     fn sampler_tables(&self, list: &HostList, used: &[UsedResource], compute: bool) {
         #[cfg(feature = "diagnostics")]
         let _whole = {
             use crate::descriptor::host::drawstat;
             drawstat::span(drawstat::TABLES, drawstat::TABLES_T)
         };
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let mut cached: Option<(usize, &crate::descriptor::Heap, &crate::descriptor::host::HostHeap)> = None;
+            let roots = self.roots_ref(compute);
+            for u in used {
+                let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                    continue;
+                };
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                let (heap, host) = match cached {
+                    Some((k, h, hh)) if k == self.heaps[1] && h.index(handle).is_some() => (h, hh),
+                    _ => {
+                        let Some(h) = self.heap_of(table) else { continue };
+                        if !h.samplers() {
+                            continue;
+                        }
+                        let Some(hh) = h.host() else { continue };
+                        if self.heaps[1] != 0 && std::ptr::from_ref(h) as usize == self.heaps[1] {
+                            cached = Some((self.heaps[1], h, hh));
+                        }
+                        (h, hh)
+                    }
+                };
+                if !heap.samplers() {
+                    continue;
+                }
+                let Some(index) = heap.index(handle) else { continue };
+                if index < host.count() {
+                    host.mirror_sampler_fast(index, handle);
+                }
+            }
+            let _ = list;
+            return;
+        }
         // (The plan's entries read through tables.)
+        #[cfg(feature = "diagnostics")]
         for u in used {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
                 continue;
@@ -5275,11 +5349,7 @@ impl State {
             // is a sampler heap: the table is of the view heap exactly
             // when it lies in it.)
             let Some(first) = heap.index(table) else {
-                for u in &table_plan.used {
-                    if !self.past_host(u, compute) {
-                        self.table_entry(list, u, compute);
-                    }
-                }
+                self.mirror_sampler_used(list, &table_plan.used, compute);
                 continue;
             };
             #[cfg(feature = "diagnostics")]

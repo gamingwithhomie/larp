@@ -34,6 +34,8 @@ pub mod mousehook;
 pub mod modules;
 mod registry;
 pub mod rainrange;
+#[cfg(any(test, feature = "diagnostics"))]
+pub mod uitrace;
 pub mod runtime;
 pub mod mapmouse;
 pub mod memcheck;

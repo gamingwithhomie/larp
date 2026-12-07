@@ -262,6 +262,12 @@ pub fn run(
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]
     crate::hooks::speech(&hash, image.base());
+    // The live UI tracer (`LARP_UI_TRACE=1`, log only; `diagnostics` builds;
+    // build 1.0.2.1 only): entry hooks on the menus' message dispatch, F11
+    // records. After the modules that compare or detour the same functions.
+    #[cfg(feature = "diagnostics")]
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::uitrace::install(image.base()) };
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.

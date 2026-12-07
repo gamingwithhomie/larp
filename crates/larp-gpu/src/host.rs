@@ -1221,6 +1221,7 @@ fn sweep() {
         return;
     }
     crate::pipeline::save_lists_soon();
+    crate::descriptor::sweep_stale_kept();
     crate::shadow::let_go_idle();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);

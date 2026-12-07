@@ -482,7 +482,15 @@
         "status.texture_drop_inactive": "未生效：当前版本未接管游戏的纹理分级选择",
         "status.upscaler_missing": "{0} 不可用：{1}。",
         "status.waits_frame_reset": "等待游戏帧重置。",
+        "keymap_page.button": "键盘和鼠标",
+        "keymap_page.button_desc": "自定义键盘和鼠标的按键。",
+        "keymap_page.default": "默认",
+        "keymap_page.dir.down": " (下)",
+        "keymap_page.dir.left": " (左)",
+        "keymap_page.dir.right": " (右)",
+        "keymap_page.dir.up": " (上)",
         "keymap_page.help": "Enter 或单击：更改按键 · 左/右：选择按键 1 或 2 · Delete 或右键：清除",
+        "keymap_page.key": "按键",
         "keymap_page.key.down": "下",
         "keymap_page.key.left": "左",
         "keymap_page.key.left_click": "左键",
@@ -496,6 +504,8 @@
         "keymap_page.key.space": "空格",
         "keymap_page.key.up": "上",
         "keymap_page.key.wheel_down": "滚轮向下",
-        "keymap_page.key.wheel_up": "滚轮向上"
+        "keymap_page.key.wheel_up": "滚轮向上",
+        "keymap_page.native_off": "   (原生键位未开启：LARP_NATIVE_KEYMAP=1)",
+        "keymap_page.section_header": "键盘和鼠标"
     }
 }

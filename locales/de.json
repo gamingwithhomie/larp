@@ -482,7 +482,15 @@
         "status.texture_drop_inactive": "nicht aktiv: Stufenwahl des Titels in diesem Build nicht ersetzt",
         "status.upscaler_missing": "{0} nicht verfügbar: {1}.",
         "status.waits_frame_reset": "Wartet auf Frame-Reset des Titels.",
+        "keymap_page.button": "Tastatur und Maus",
+        "keymap_page.button_desc": "Tastatur- und Mausbelegung anpassen.",
+        "keymap_page.default": "Standard",
+        "keymap_page.dir.down": " (unten)",
+        "keymap_page.dir.left": " (links)",
+        "keymap_page.dir.right": " (rechts)",
+        "keymap_page.dir.up": " (oben)",
         "keymap_page.help": "Enter oder Klick: Taste ändern · Links/Rechts: Taste 1 oder 2 wählen · Entf oder Rechtsklick: löschen",
+        "keymap_page.key": "Taste",
         "keymap_page.key.down": "Runter",
         "keymap_page.key.left": "Links",
         "keymap_page.key.left_click": "Linksklick",
@@ -496,6 +504,8 @@
         "keymap_page.key.space": "Leertaste",
         "keymap_page.key.up": "Hoch",
         "keymap_page.key.wheel_down": "Mausrad runter",
-        "keymap_page.key.wheel_up": "Mausrad hoch"
+        "keymap_page.key.wheel_up": "Mausrad hoch",
+        "keymap_page.native_off": "   (native Tastenbelegung aus: LARP_NATIVE_KEYMAP=1)",
+        "keymap_page.section_header": "TASTATUR UND MAUS"
     }
 }

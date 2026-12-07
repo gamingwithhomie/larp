@@ -478,7 +478,15 @@
         "status.texture_drop_inactive": "sem efeito: a escolha de banda do jogo não é a da camada nesta build",
         "status.upscaler_missing": "{0} ausente: {1}.",
         "status.waits_frame_reset": "Aguardando a reinicialização de quadros do jogo.",
+        "keymap_page.button": "Teclado e mouse",
+        "keymap_page.button_desc": "Personalize o mapeamento do teclado e do mouse.",
+        "keymap_page.default": "Padrão",
+        "keymap_page.dir.down": " (baixo)",
+        "keymap_page.dir.left": " (esquerda)",
+        "keymap_page.dir.right": " (direita)",
+        "keymap_page.dir.up": " (cima)",
         "keymap_page.help": "Enter ou clique: trocar a tecla · Setas: escolher a tecla 1 ou 2 · Delete ou botão direito: apagar",
+        "keymap_page.key": "Tecla",
         "keymap_page.key.down": "Seta baixo",
         "keymap_page.key.left": "Seta esq.",
         "keymap_page.key.left_click": "Botão esq.",
@@ -492,6 +500,8 @@
         "keymap_page.key.space": "Espaço",
         "keymap_page.key.up": "Seta cima",
         "keymap_page.key.wheel_down": "Roda baixo",
-        "keymap_page.key.wheel_up": "Roda cima"
+        "keymap_page.key.wheel_up": "Roda cima",
+        "keymap_page.native_off": "   (mapa nativo desligado: LARP_NATIVE_KEYMAP=1)",
+        "keymap_page.section_header": "TECLADO E MOUSE"
     }
 }

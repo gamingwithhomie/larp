@@ -8256,39 +8256,80 @@ mod span_set_tests {
 
         // Multi-recording-thread A/B (4 recording threads x 80 frames, 6,400 tracked
         // copies per pass):
-        // - A (hold_across_batch = true, old f95b52a scope): keeps `HEAP_PICKS` locked
-        //   while building `WHOLE` and `defer_refresh_batch` across all 6,400 spans.
-        // - B (hold_across_batch = false, snapshot scope): clones the `Arc` snapshot,
-        //   drops `HEAP_PICKS`, then builds `WHOLE` and `defer_refresh_batch`.
+        // - BaselineMain: rebuilds `Vec` from `spans` every pass under `HEAP_PICKS`, drops
+        //   `HEAP_PICKS`, then takes the list's `deferred` lock per span (pre-PR #2951).
+        // - LockedAcrossBatch: `f95b52a` regression scope holding `HEAP_PICKS` across the
+        //   batched `WHOLE` + `defer_refresh_batch` loop.
+        // - SnapshotSteady: `Arc` snapshot + immediate `drop(kept)` before `record_batch`.
+        // - SnapshotDirty: 1 mutation (`add`+`remove`) per frame triggering `SpanSet` rebuild,
+        //   followed by `drop(kept)` before `record_batch`.
         const THREADS: usize = 4;
         const FRAMES: usize = 80;
         const COPIES: usize = 6_400;
         const PEER_LOCK_OPS_PER_FRAME: usize = 8;
 
-        struct SimList {
+        #[derive(Clone, Copy)]
+        enum AbMode {
+            BaselineMain,
+            LockedAcrossBatch,
+            SnapshotSteady,
+            SnapshotDirty,
+        }
+
+        struct SimDeferred {
             refreshed: crate::host::FastMap<(usize, usize, usize), ()>,
             steps: Vec<(Arc<u64>, usize, usize)>,
         }
 
+        struct SimList {
+            deferred: Mutex<SimDeferred>,
+        }
+
         impl SimList {
             fn with_capacity(n: usize) -> Self {
-                Self { refreshed: Default::default(), steps: Vec::with_capacity(n) }
+                Self {
+                    deferred: Mutex::new(SimDeferred {
+                        refreshed: Default::default(),
+                        steps: Vec::with_capacity(n),
+                    }),
+                }
             }
 
-            fn record_batch(&mut self, flat: &[(Arc<u64>, u64, u64)], whole: &Mutex<crate::host::FastMap<usize, u64>>, frame: u64) {
-                self.refreshed.clear();
-                self.steps.clear();
+            fn record_batch(&self, flat: &[(Arc<u64>, u64, u64)], whole: &Mutex<crate::host::FastMap<usize, u64>>, frame: u64) {
                 let mut wg = whole.lock().unwrap();
+                let mut def = self.deferred.lock().unwrap();
+                def.refreshed.clear();
+                def.steps.clear();
                 for (shadow, from, to) in flat {
                     let key = Arc::as_ptr(shadow) as usize;
                     wg.entry(key).and_modify(|last| *last = frame).or_insert(frame);
                     let len = (to - from) as usize;
                     let addr = *from as usize;
-                    if self.refreshed.insert((key, addr, len), ()).is_none() {
-                        self.steps.push((Arc::clone(shadow), addr, len));
+                    if def.refreshed.insert((key, addr, len), ()).is_none() {
+                        def.steps.push((Arc::clone(shadow), addr, len));
                     }
                 }
-                black_box(self.steps.len());
+                black_box(def.steps.len());
+            }
+
+            fn record_individual(&self, flat: &[(Arc<u64>, u64, u64)], whole: &Mutex<crate::host::FastMap<usize, u64>>, frame: u64) {
+                let mut wg = whole.lock().unwrap();
+                {
+                    let mut def = self.deferred.lock().unwrap();
+                    def.refreshed.clear();
+                    def.steps.clear();
+                }
+                for (shadow, from, to) in flat {
+                    let key = Arc::as_ptr(shadow) as usize;
+                    wg.entry(key).and_modify(|last| *last = frame).or_insert(frame);
+                    let len = (to - from) as usize;
+                    let addr = *from as usize;
+                    let mut def = self.deferred.lock().unwrap();
+                    if def.refreshed.insert((key, addr, len), ()).is_none() {
+                        def.steps.push((Arc::clone(shadow), addr, len));
+                    }
+                }
+                black_box(self.deferred.lock().unwrap().steps.len());
             }
         }
 
@@ -8308,14 +8349,17 @@ mod span_set_tests {
             sorted[idx.min(sorted.len() - 1)]
         }
 
-        fn run_ab(hold_across_batch: bool) -> RunMetrics {
+        fn run_ab(mode: AbMode) -> RunMetrics {
             let mut set = SpanSet::default();
+            let mut shadows = Vec::with_capacity(COPIES);
             for i in 0..COPIES {
                 let s = Arc::new(i as u64);
                 let from = (i as u64) * 64;
                 set.add(&s, from, from + 256);
+                shadows.push(s);
             }
             let _ = set.snapshot();
+            let mut_shadow = Arc::clone(&shadows[0]);
             let heap_picks = Arc::new(Mutex::new(set));
             let whole = Arc::new(Mutex::new(crate::host::FastMap::<usize, u64>::default()));
             let start_barrier = Arc::new(Barrier::new(THREADS));
@@ -8331,8 +8375,9 @@ mod span_set_tests {
                     let eb = Arc::clone(&end_barrier);
                     let fds = Arc::clone(&frame_durations_ms);
                     let aw = Arc::clone(&all_waits_us);
+                    let ms = Arc::clone(&mut_shadow);
                     scope.spawn(move || {
-                        let mut sim_list = SimList::with_capacity(COPIES);
+                        let sim_list = SimList::with_capacity(COPIES);
                         let mut local_waits = Vec::<f64>::with_capacity(FRAMES * PEER_LOCK_OPS_PER_FRAME);
                         for frame in 0..FRAMES as u64 {
                             sb.wait();
@@ -8341,17 +8386,38 @@ mod span_set_tests {
                                 let t_lock = Instant::now();
                                 let mut kept = hp.lock().unwrap();
                                 local_waits.push(t_lock.elapsed().as_nanos() as f64 / 1e3);
-                                let snap = kept.snapshot();
-                                if hold_across_batch {
-                                    sim_list.record_batch(&snap, &wh, frame);
-                                    drop(kept);
-                                } else {
-                                    drop(kept);
-                                    sim_list.record_batch(&snap, &wh, frame);
+                                match mode {
+                                    AbMode::BaselineMain => {
+                                        let flat: Vec<(Arc<u64>, u64, u64)> = kept
+                                            .spans
+                                            .values()
+                                            .filter_map(|sp| {
+                                                Some((sp.shadow.clone(), *sp.from.keys().next()?, *sp.to.keys().next_back()?))
+                                            })
+                                            .collect();
+                                        drop(kept);
+                                        sim_list.record_individual(&flat, &wh, frame);
+                                    }
+                                    AbMode::LockedAcrossBatch => {
+                                        let snap = kept.snapshot();
+                                        sim_list.record_batch(&snap, &wh, frame);
+                                        drop(kept);
+                                    }
+                                    AbMode::SnapshotSteady => {
+                                        let snap = kept.snapshot();
+                                        drop(kept);
+                                        sim_list.record_batch(&snap, &wh, frame);
+                                    }
+                                    AbMode::SnapshotDirty => {
+                                        kept.add(&ms, 0, 512);
+                                        kept.remove(&ms, 0, 512);
+                                        let snap = kept.snapshot();
+                                        drop(kept);
+                                        sim_list.record_batch(&snap, &wh, frame);
+                                    }
                                 }
                             } else {
                                 for step in 0..PEER_LOCK_OPS_PER_FRAME {
-                                    // Unrelated draw recording + shared `HEAP_PICKS` lookup.
                                     let t_lock = Instant::now();
                                     let mut kept = hp.lock().unwrap();
                                     local_waits.push(t_lock.elapsed().as_nanos() as f64 / 1e3);
@@ -8392,29 +8458,46 @@ mod span_set_tests {
             }
         }
 
-        // Warm-up one frame pair so allocator/thread scheduling settles before A/B.
         black_box(Duration::from_nanos(1));
-        let before = run_ab(true);
-        let after = run_ab(false);
+        let baseline = run_ab(AbMode::BaselineMain);
+        let locked = run_ab(AbMode::LockedAcrossBatch);
+        let steady = run_ab(AbMode::SnapshotSteady);
+        let dirty = run_ab(AbMode::SnapshotDirty);
 
         println!(
-            "heap_pass_lock_wait_p95_ab ({THREADS}T x {FRAMES} frames x {COPIES} copies): \
-             A[lock_across_batch] wait_avg={:.2} us wait_p95={:.2} us wait_total={:.2} ms frame_avg={:.3} ms frame_p95={:.3} ms | \
-             B[snapshot_release] wait_avg={:.2} us wait_p95={:.2} us wait_total={:.2} ms frame_avg={:.3} ms frame_p95={:.3} ms | \
-             speedup wait_p95={:.2}x wait_total={:.2}x frame_p95={:.2}x",
-            before.lock_wait_avg_us,
-            before.lock_wait_p95_us,
-            before.lock_wait_total_ms,
-            before.frame_avg_ms,
-            before.frame_p95_ms,
-            after.lock_wait_avg_us,
-            after.lock_wait_p95_us,
-            after.lock_wait_total_ms,
-            after.frame_avg_ms,
-            after.frame_p95_ms,
-            before.lock_wait_p95_us / after.lock_wait_p95_us.max(0.01),
-            before.lock_wait_total_ms / after.lock_wait_total_ms.max(0.001),
-            before.frame_p95_ms / after.frame_p95_ms.max(0.001),
+            "heap_pass_lock_wait_p95_ab ({THREADS}T x {FRAMES} frames x {COPIES} copies):\n  \
+             baseline_main   wait_avg={:.2} us wait_p95={:.2} us wait_total={:.2} ms frame_avg={:.3} ms frame_p95={:.3} ms\n  \
+             locked_batch    wait_avg={:.2} us wait_p95={:.2} us wait_total={:.2} ms frame_avg={:.3} ms frame_p95={:.3} ms\n  \
+             snapshot_steady wait_avg={:.2} us wait_p95={:.2} us wait_total={:.2} ms frame_avg={:.3} ms frame_p95={:.3} ms (vs baseline: wait_p95={:.2}x frame_p95={:.2}x | vs locked: wait_p95={:.2}x frame_p95={:.2}x)\n  \
+             snapshot_dirty  wait_avg={:.2} us wait_p95={:.2} us wait_total={:.2} ms frame_avg={:.3} ms frame_p95={:.3} ms (vs baseline: wait_p95={:.2}x frame_p95={:.2}x | vs locked: wait_p95={:.2}x frame_p95={:.2}x)",
+            baseline.lock_wait_avg_us,
+            baseline.lock_wait_p95_us,
+            baseline.lock_wait_total_ms,
+            baseline.frame_avg_ms,
+            baseline.frame_p95_ms,
+            locked.lock_wait_avg_us,
+            locked.lock_wait_p95_us,
+            locked.lock_wait_total_ms,
+            locked.frame_avg_ms,
+            locked.frame_p95_ms,
+            steady.lock_wait_avg_us,
+            steady.lock_wait_p95_us,
+            steady.lock_wait_total_ms,
+            steady.frame_avg_ms,
+            steady.frame_p95_ms,
+            baseline.lock_wait_p95_us / steady.lock_wait_p95_us.max(0.01),
+            baseline.frame_p95_ms / steady.frame_p95_ms.max(0.001),
+            locked.lock_wait_p95_us / steady.lock_wait_p95_us.max(0.01),
+            locked.frame_p95_ms / steady.frame_p95_ms.max(0.001),
+            dirty.lock_wait_avg_us,
+            dirty.lock_wait_p95_us,
+            dirty.lock_wait_total_ms,
+            dirty.frame_avg_ms,
+            dirty.frame_p95_ms,
+            baseline.lock_wait_p95_us / dirty.lock_wait_p95_us.max(0.01),
+            baseline.frame_p95_ms / dirty.frame_p95_ms.max(0.001),
+            locked.lock_wait_p95_us / dirty.lock_wait_p95_us.max(0.01),
+            locked.frame_p95_ms / dirty.frame_p95_ms.max(0.001),
         );
     }
 }

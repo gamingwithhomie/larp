@@ -278,6 +278,11 @@ pub fn run(
     // title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::nativekbm::install(image.base()) };
+    // The action probe (`LARP_ACTION_PROBE=1`, log only; `diagnostics`
+    // builds; build 1.0.2.1 only), read in the mapper's tick.
+    #[cfg(feature = "diagnostics")]
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::actionprobe::install(image.base()) };
     // The prompts on screen for the key table's routes by prompt (only when
     // the table has one, with `LARP_NATIVE_KEYMAP=1`; build 1.0.2.1 only),
     // before the title runs.

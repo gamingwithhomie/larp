@@ -30,6 +30,8 @@ macro_rules! assert_layout {
 
 pub mod firstperson;
 mod host;
+#[cfg(any(test, feature = "diagnostics"))]
+pub mod actionprobe;
 pub mod lastinput;
 pub mod input_gates;
 pub mod mousehook;

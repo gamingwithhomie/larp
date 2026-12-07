@@ -502,6 +502,11 @@ unsafe extern "C" fn tick_hook() {
     if crate::playerstate::active() {
         crate::playerstate::tick();
     }
+    // The action probe (`diagnostics` builds only).
+    #[cfg(feature = "diagnostics")]
+    if crate::actionprobe::active() {
+        crate::actionprobe::tick();
+    }
     let original = ORIGINAL_TICK.load(Ordering::Acquire);
     if crate::menumappings::recompile_pending() {
         // `keymap::apply`: compiled before the title's update, the mapper's

@@ -315,10 +315,14 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
-        end_title("window closed", Box::new(|| {}));
+    // A user close (`SC_CLOSE`) or an external `WM_CLOSE` to the top-level
+    // window (`Process.CloseMainWindow`, `taskkill` without `/F`): a console
+    // title never sees either, and passing `WM_CLOSE` through destroys the
+    // window while the title keeps presenting to it.
+    // SAFETY: `hwnd` is the window this procedure runs for.
+    let top_level = message == wm::WM_CLOSE && unsafe { wm::GetParent(hwnd) }.is_null();
+    if let Some(why) = close_request(message, wparam, top_level) {
+        end_title(why, Box::new(|| {}));
         return 0;
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
@@ -372,6 +376,18 @@ static ENDING: AtomicBool = AtomicBool::new(false);
 /// Whether final shutdown has started, including the title's suspend callbacks.
 pub fn title_ending() -> bool {
     ENDING.load(Ordering::Acquire)
+}
+
+/// How a close asked of the window is logged, if `message` is one: a user
+/// close (`WM_SYSCOMMAND`/`SC_CLOSE`) or a `WM_CLOSE` posted to the top-level
+/// window by another program (`Process.CloseMainWindow`, `taskkill` without
+/// `/F`). Child-window `WM_CLOSE` messages are ignored.
+fn close_request(message: u32, wparam: WPARAM, top_level: bool) -> Option<&'static str> {
+    match message {
+        wm::WM_SYSCOMMAND if wparam & 0xFFF0 == wm::SC_CLOSE as usize => Some("window closed"),
+        wm::WM_CLOSE if top_level => Some("window closed (WM_CLOSE)"),
+        _ => None,
+    }
 }
 
 /// Suspends the title as the console does when it ends it, runs `then`
@@ -600,5 +616,28 @@ mod wndproc_tests {
 
         // SAFETY: unregistering our test class after its window is destroyed.
         unsafe { wm::UnregisterClassA(class_name.as_ptr().cast(), instance) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_request_handles_sc_close_and_top_level_wm_close_only() {
+        assert_eq!(
+            close_request(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize, false),
+            Some("window closed")
+        );
+        assert_eq!(
+            close_request(wm::WM_SYSCOMMAND, (wm::SC_CLOSE as usize) | 0x4, true),
+            Some("window closed")
+        );
+        assert_eq!(
+            close_request(wm::WM_CLOSE, 0, true),
+            Some("window closed (WM_CLOSE)")
+        );
+        assert_eq!(close_request(wm::WM_CLOSE, 0, false), None);
+        assert_eq!(close_request(wm::WM_SYSCOMMAND, wm::SC_MINIMIZE as usize, true), None);
     }
 }

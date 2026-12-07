@@ -424,19 +424,17 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             s.menu.rebind_swallow = Some(Swallow::start(held, pad_buttons, raw_vks, now));
             s.menu.held = held;
             let meta = mouse::CONTROLS[rb.control_idx];
+            let label = control_binding_label(meta.key, meta.label);
             if vk == 0x1B {
-                s.menu.note = Some("Rebind cancelled.".to_owned());
+                s.menu.note = Some(larp_core::i18n::text("menu.controls.bind.cancelled").to_owned());
             } else if vk == 0x2E {
                 match mouse::clear_control(meta.key) {
                     Ok(path) => {
-                        s.menu.note = Some(format!(
-                            "Cleared {} (saved to {}).",
-                            meta.label,
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ));
+                        let file = path.file_name().unwrap_or_default().to_string_lossy();
+                        s.menu.note = Some(larp_core::i18n::format("menu.controls.bind.cleared", &[&label, &file]));
                     }
                     Err(e) => {
-                        s.menu.note = Some(format!("Cleared {} (save failed: {e}).", meta.label));
+                        s.menu.note = Some(larp_core::i18n::format("menu.controls.save_failed", &[&e]));
                     }
                 }
             } else {
@@ -448,17 +446,11 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                             name,
                             path.display()
                         );
-                        s.menu.note = Some(format!(
-                            "Bound {} -> {name} (saved to {}).",
-                            meta.label,
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ));
+                        let file = path.file_name().unwrap_or_default().to_string_lossy();
+                        s.menu.note = Some(larp_core::i18n::format("menu.controls.bind.bound", &[&label, &name, &file]));
                     }
                     Err(e) => {
-                        s.menu.note = Some(format!(
-                            "Bound {} live, but could not save controls.ini ({e}).",
-                            meta.label
-                        ));
+                        s.menu.note = Some(larp_core::i18n::format("menu.controls.save_failed", &[&e]));
                     }
                 }
             }
@@ -663,41 +655,37 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
     }
 }
 
+fn control_switch(on: bool) -> &'static str {
+    larp_core::i18n::text(if on { "menu.choice.on" } else { "menu.choice.off" })
+}
+
+fn control_profile(profile: mouse::Profile) -> &'static str {
+    larp_core::i18n::lookup(&format!("menu.controls.profile.{}", profile.as_str())).unwrap_or(profile.label())
+}
+
 fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
     match row {
-        ControlRow::Profile => mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)]
-            .label()
-            .to_owned(),
-        ControlRow::Enabled
-        | ControlRow::InvertY
-        | ControlRow::WheelInvert => {
-            if idx == 0 {
-                "off".to_owned()
-            } else {
-                "on".to_owned()
-            }
+        ControlRow::Profile => control_profile(mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)]).to_owned(),
+        ControlRow::Enabled | ControlRow::InvertY | ControlRow::WheelInvert | ControlRow::KeyboardDriving => {
+            control_switch(idx != 0).to_owned()
         }
-        ControlRow::KeyboardDriving => larp_core::i18n::text(if idx == 0 {
-            "menu.choice.off"
-        } else {
-            "menu.choice.on"
-        })
-        .to_owned(),
         ControlRow::VehicleAutoCenter => match idx {
-            0 => "off".to_owned(),
-            1 => "auto (1.5s)".to_owned(),
-            _ => "on".to_owned(),
+            0 => control_switch(false).to_owned(),
+            1 => larp_core::i18n::text("menu.controls.center.auto").to_owned(),
+            _ => control_switch(true).to_owned(),
         },
         ControlRow::Sensitivity => format!("{:.2}", SENS_STEPS[idx.min(SENS_STEPS.len() - 1)]),
-        ControlRow::ResetDefaults => match idx {
-            1 => "Classic PC".to_owned(),
-            _ => "cancel".to_owned(),
-        },
+        ControlRow::ResetDefaults => larp_core::i18n::text(if idx == 1 { "menu.controls.reset.classic" } else { "menu.controls.cancel" }).to_owned(),
         ControlRow::Bind(_) => String::new(),
     }
 }
 
 fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
+    let saved = |path: &std::path::Path| {
+        let (label, value, _, _) = control_row_info(row);
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        larp_core::i18n::format("menu.controls.saved", &[&label, &value, &file])
+    };
     let res = match row {
         ControlRow::Profile => {
             let p = mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)];
@@ -705,70 +693,29 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
                 return;
             }
             mouse::set_profile(p).map(|path| {
-                format!(
-                    "Controls profile -> {} ({}){}",
-                    p.label(),
-                    path.file_name().unwrap_or_default().to_string_lossy(),
-                    if p == mouse::Profile::Custom {
-                        ": bindings kept."
-                    } else {
-                        ": all bindings replaced."
-                    }
-                )
+                let key = if p == mouse::Profile::Custom {
+                    "menu.controls.saved.profile.keep"
+                } else {
+                    "menu.controls.saved.profile.replace"
+                };
+                let file = path.file_name().unwrap_or_default().to_string_lossy();
+                larp_core::i18n::format(key, &[&control_profile(p), &file])
             })
         }
-        ControlRow::Enabled => {
-            let on = idx != 0;
-            mouse::set_live_enabled(on).map(|p| {
-                format!(
-                    "Mouse & keyboard -> {} ({})",
-                    if on { "on" } else { "off" },
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                )
-            })
-        }
+        ControlRow::Enabled => mouse::set_live_enabled(idx != 0).map(|path| saved(&path)),
         ControlRow::Sensitivity => {
             let sens = SENS_STEPS[idx.min(SENS_STEPS.len() - 1)];
-            mouse::set_sensitivity(sens).map(|p| {
-                format!(
-                    "Mouse sensitivity -> {sens:.2} ({})",
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                )
-            })
+            mouse::set_sensitivity(sens).map(|path| saved(&path))
         }
-        ControlRow::InvertY => {
-            let on = idx != 0;
-            mouse::set_invert_y(on).map(|p| {
-                format!(
-                    "Invert mouse Y -> {} ({})",
-                    if on { "on" } else { "off" },
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                )
-            })
-        }
-        ControlRow::WheelInvert => {
-            let on = idx != 0;
-            mouse::set_wheel_invert(on).map(|p| {
-                format!(
-                    "Invert wheel scroll -> {} ({})",
-                    if on { "on" } else { "off" },
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                )
-            })
-        }
+        ControlRow::InvertY => mouse::set_invert_y(idx != 0).map(|path| saved(&path)),
+        ControlRow::WheelInvert => mouse::set_wheel_invert(idx != 0).map(|path| saved(&path)),
         ControlRow::VehicleAutoCenter => {
             let mode = match idx {
                 0 => mouse::AutoCenterMode::Off,
                 1 => mouse::AutoCenterMode::Auto,
                 _ => mouse::AutoCenterMode::On,
             };
-            mouse::set_vehicle_auto_center_mode(mode).map(|p| {
-                format!(
-                    "Vehicle auto-center -> {} ({})",
-                    mode.as_str(),
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                )
-            })
+            mouse::set_vehicle_auto_center_mode(mode).map(|path| saved(&path))
         }
         ControlRow::KeyboardDriving => {
             let on = idx != 0;
@@ -783,10 +730,8 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
         }
         ControlRow::ResetDefaults => match idx {
             1 => mouse::reset_defaults().map(|p| {
-                format!(
-                    "Reset all controls to Classic PC defaults ({}).",
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                )
+                let file = p.file_name().unwrap_or_default().to_string_lossy();
+                larp_core::i18n::format("menu.controls.saved.reset", &[&file])
             }),
             _ => return,
         },
@@ -798,9 +743,7 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
             s.menu.note = Some(msg);
         }
         Err(e) => {
-            s.menu.note = Some(format!(
-                "Applied live, but failed to save controls.ini ({e})."
-            ));
+            s.menu.note = Some(larp_core::i18n::format("menu.controls.save_failed", &[&e]));
         }
     }
 }
@@ -844,7 +787,7 @@ fn act_on_controls(s: &mut State, act: u32) {
         match cur {
             ControlRow::Enabled if mouse::controls_mode() == mouse::ControlsMode::Pad => {
                 s.menu.note = Some(
-                    "Fixed by LARP_CONTROLS=pad in the environment: not changed here.".to_owned(),
+                    larp_core::i18n::format("menu.note.fixed_by_env", &[&"LARP_CONTROLS=pad"]),
                 );
             }
             ControlRow::Bind(control_idx) => {
@@ -854,7 +797,7 @@ fn act_on_controls(s: &mut State, act: u32) {
                     wait_release: true,
                 });
                 s.menu.note = Some(
-                    "Press any keyboard key or Mouse3/4/5 (Esc cancels, Del clears).".to_owned(),
+                    larp_core::i18n::text("menu.controls.effect.capture").to_owned(),
                 );
             }
             _ => {
@@ -1003,7 +946,7 @@ fn title_row(page: usize) -> Row {
     let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
     let page_names = [
         larp_core::i18n::text("menu.page.picture"),
-        larp_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
+        larp_core::i18n::text("look.tab.controls"),
         larp_core::i18n::text("menu.page.untested"),
     ];
     let tabs_width: u16 = page_names
@@ -1025,56 +968,59 @@ fn title_row(page: usize) -> Row {
     row(Band::Title, title)
 }
 
+fn control_binding_label(key: &str, fallback: &'static str) -> &'static str {
+    larp_core::i18n::lookup(&format!("menu.controls.bind.{key}.label")).unwrap_or(fallback)
+}
+
 fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
-    let on_off = |v: bool| if v { "on".to_owned() } else { "off".to_owned() };
     match item {
         ControlRow::Profile => (
-            "Controls profile",
-            mouse::profile().label().to_owned(),
+            larp_core::i18n::text("menu.controls.profile.label"),
+            control_profile(mouse::profile()).to_owned(),
             "preset",
-            "Classic PC is the default. Shift runs, Ctrl crouches, and middle click switches panels while Tab is held. Picking a preset replaces every binding.",
+            larp_core::i18n::text("menu.controls.profile.about"),
         ),
         ControlRow::Enabled => (
-            "Mouse & keyboard",
-            on_off(mouse::live_enabled()),
+            larp_core::i18n::text("menu.controls.enabled.label"),
+            control_switch(mouse::live_enabled()).to_owned(),
             if mouse::controls_mode() == mouse::ControlsMode::Pad {
                 "env"
             } else {
                 "now"
             },
-            "Enable PC mouse & keyboard input (controllers still work; LARP_CONTROLS=pad locks off).",
+            larp_core::i18n::text("menu.controls.enabled.about"),
         ),
         ControlRow::Sensitivity => (
-            "Mouse sensitivity",
+            larp_core::i18n::text("menu.controls.sensitivity.label"),
             format!("{:.2}", mouse::look_sensitivity()),
             "now",
-            "Mouse look speed multiplier (works for both stick and direct camera; [ and ] adjust live).",
+            larp_core::i18n::text("menu.controls.sensitivity.about"),
         ),
         ControlRow::InvertY => (
-            "Invert mouse Y",
-            on_off(mouse::look_invert_y()),
+            larp_core::i18n::text("menu.controls.invert_y.label"),
+            control_switch(mouse::look_invert_y()).to_owned(),
             "now",
-            "Invert vertical mouse camera look.",
+            larp_core::i18n::text("menu.controls.invert_y.about"),
         ),
         ControlRow::WheelInvert => (
-            "Invert wheel scroll",
-            on_off(mouse::wheel_invert()),
+            larp_core::i18n::text("menu.controls.wheel.label"),
+            control_switch(mouse::wheel_invert()).to_owned(),
             "now",
-            "Reverse scroll wheel direction for weapon/radio cycling.",
+            larp_core::i18n::text("menu.controls.wheel.about"),
         ),
         ControlRow::VehicleAutoCenter => (
-            "Vehicle auto-center",
+            larp_core::i18n::text("menu.controls.center.label"),
             match mouse::vehicle_auto_center_mode() {
-                mouse::AutoCenterMode::Off => "off".to_owned(),
-                mouse::AutoCenterMode::Auto => "auto (1.5s)".to_owned(),
-                mouse::AutoCenterMode::On => "on".to_owned(),
+                mouse::AutoCenterMode::Off => larp_core::i18n::text("menu.choice.off").to_owned(),
+                mouse::AutoCenterMode::Auto => larp_core::i18n::text("menu.controls.center.auto").to_owned(),
+                mouse::AutoCenterMode::On => larp_core::i18n::text("menu.choice.on").to_owned(),
             },
             if crate::vehicle::auto_center_hook_active() {
                 "now"
             } else {
                 "restart"
             },
-            "Vehicle camera auto-center: on (stock), auto (1.5s mouse hold), or off (F8 cycles live when hooked).",
+            larp_core::i18n::text("menu.controls.center.about"),
         ),
         ControlRow::KeyboardDriving => (
             larp_core::i18n::text("controls.keyboard_driving.label"),
@@ -1088,13 +1034,18 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
         ),
         ControlRow::Bind(i) => {
             let m = mouse::CONTROLS[i];
-            (m.label, mouse::format_binding(m.key), "rebind", m.about)
+            (
+                control_binding_label(m.key, m.label),
+                mouse::format_binding(m.key),
+                "rebind",
+                larp_core::i18n::lookup(&format!("menu.controls.bind.{}.about", m.key)).unwrap_or(m.about),
+            )
         }
         ControlRow::ResetDefaults => (
-            "Reset / Preset",
-            "choose...".to_owned(),
+            larp_core::i18n::text("menu.controls.reset.label"),
+            larp_core::i18n::text("menu.controls.choose").to_owned(),
             "action",
-            "Reset to the Classic PC layout and default mouse settings.",
+            larp_core::i18n::text("menu.controls.reset.about"),
         ),
     }
 }
@@ -1110,7 +1061,7 @@ fn show_controls(s: &State) {
         vec![
             span(
                 1,
-                "Live Mouse & Keyboard settings (saved to controls.ini).",
+                larp_core::i18n::text("menu.controls.intro"),
                 Tone::Dim,
             ),
             span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
@@ -1132,19 +1083,25 @@ fn show_controls(s: &State) {
             "restart" => Tone::Later,
             _ => Tone::Now,
         };
+        let tag_label = match tag {
+            "env" => larp_core::i18n::text("menu.when.env"),
+            "restart" => larp_core::i18n::text("menu.when.start"),
+            "now" => larp_core::i18n::text("menu.when.now"),
+            _ => larp_core::i18n::lookup(&format!("menu.controls.{tag}")).unwrap_or(tag),
+        };
         if selected && s.menu.rebind.is_some() {
-            spans.push(span(VALUE_AT, "[ Press key... ]", Tone::Later));
-            spans.push(span(WHEN_AT, "listening", Tone::Later));
+            spans.push(span(VALUE_AT, larp_core::i18n::text("menu.controls.press_key"), Tone::Later));
+            spans.push(span(WHEN_AT, larp_core::i18n::text("menu.controls.listening"), Tone::Later));
         } else if selected && let Some(e) = s.menu.edit {
             spans.push(span(
                 VALUE_AT,
                 format!("< {} >", control_edit_choice_text(item, e)),
                 Tone::Value,
             ));
-            spans.push(span(WHEN_AT, tag, tag_tone));
+            spans.push(span(WHEN_AT, tag_label, tag_tone));
         } else {
             spans.push(span(VALUE_AT, value, Tone::Value));
-            spans.push(span(WHEN_AT, tag, tag_tone));
+            spans.push(span(WHEN_AT, tag_label, tag_tone));
         }
         rows.push(row(
             if selected {
@@ -1168,14 +1125,15 @@ fn show_controls(s: &State) {
     }
 
     let effect_text = if s.menu.rebind.is_some() {
-        "Press any keyboard key or Mouse3/4/5 to bind. Esc cancels; Delete clears the binding.".to_owned()
+        larp_core::i18n::text("menu.controls.effect.capture").to_owned()
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
-        format!(
-            "Default: {}. Applies immediately and updates controls.ini (keycap prompts update on restart).",
-            mouse::CONTROLS[i].default_text
-        )
+        let default = match mouse::CONTROLS[i].default_text {
+            "none" => larp_core::i18n::text("menu.controls.none"),
+            key => key,
+        };
+        larp_core::i18n::format("menu.controls.effect.bind", &[&default])
     } else {
-        "Applies immediately and updates controls.ini. Hotkeys while captured: [ / ] adjust sensitivity."
+        larp_core::i18n::text("menu.controls.effect.now")
             .to_owned()
     };
     let mut effect = wrap(&effect_text, (COLUMNS - 2) as usize);
@@ -1200,8 +1158,8 @@ fn show_controls(s: &State) {
         .menu
         .note
         .clone()
-        .unwrap_or_else(|| format!("File: {}", mouse::controls_path().display()));
-    if status.len() > max_status {
+        .unwrap_or_else(|| larp_core::i18n::format("menu.controls.file", &[&mouse::controls_path().display()]));
+    if status.chars().count() > max_status {
         let keep = max_status.saturating_sub(3);
         let tail: String = status
             .chars()
@@ -1216,11 +1174,11 @@ fn show_controls(s: &State) {
     rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
     rows.push(rule());
     let hints = if s.menu.rebind.is_some() {
-        "Press new key/Mouse3-5   Esc cancel   Delete clear"
+        larp_core::i18n::text("menu.controls.hints.capture")
     } else if s.menu.edit.is_some() {
-        "Left/Right choose   A/Enter set   B/Esc cancel"
+        larp_core::i18n::text("menu.hints.edit")
     } else {
-        "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide"
+        larp_core::i18n::text("menu.controls.hints.browse")
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
     overlay::show(Panel {

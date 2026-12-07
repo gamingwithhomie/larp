@@ -37,6 +37,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Pause / Map** | `Esc` / `P` / `M` | Menu / Start |
 | **Larp Settings Menu** | **`F10`** | — |
 | **Larp Performance Overlay** | **`F9`** | — |
+| **Move the Performance Overlay** | **Left mouse drag** on the panel while the `F10` menu is open *(kept for the next start; `F10` → HUD and stats → Panel corner puts it back in a corner)* | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
 ### Controls profiles

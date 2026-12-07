@@ -303,6 +303,10 @@ extern "system" fn window_proc(
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
+    // The settings menu is open and the mouse has the performance panel, or takes it.
+    if crate::paneldrag::on_message(hwnd, message, lparam) {
+        return 0;
+    }
     if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
         return 0;
     }

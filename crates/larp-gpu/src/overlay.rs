@@ -233,6 +233,11 @@ pub(crate) fn hide_corner() {
     take_away(Place::Corner);
 }
 
+/// Whether a panel shows in the corner's place (what the mouse can move, [`panels`]).
+pub(crate) fn corner_shown() -> bool {
+    SLOTS[Place::Corner as usize].shown.load(Ordering::Acquire)
+}
+
 /// Shows `panel` in the middle of the top from the next present on, in
 /// place of the one shown there.
 pub(crate) fn show_at_top(panel: Panel) {
@@ -1069,7 +1074,11 @@ mod copy {
         }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
+            Place::Corner => {
+                let at = super::panels::place((f.Width, f.Height), (width, height), inset);
+                super::panels::drawn((width, height), at, (f.Width, f.Height));
+                at
+            }
             Place::Top => ((width - f.Width) / 2, inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1108,7 +1117,11 @@ mod copy {
             return None;
         }
         let at = match place {
-            Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
+            Place::Corner => {
+                let at = super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941));
+                super::panels::drawn((width, height), at, (f.Width, f.Height));
+                at
+            }
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))

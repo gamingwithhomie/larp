@@ -36,6 +36,7 @@ mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod mapmouse;
+mod paneldrag;
 pub mod settings;
 pub mod vehicle;
 

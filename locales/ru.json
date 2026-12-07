@@ -143,7 +143,7 @@
     "look.start.mfg_unlocker.label": "MFG Unlocker",
     "look.start.panel_color.about": "Цвет фона панелей производительности. Применяется сразу.",
     "look.start.panel_color.label": "Цвет панели",
-    "look.start.panel_corner.about": "Угол экрана для малой и средней панели. Применяется сразу.",
+    "look.start.panel_corner.about": "Угол экрана для малой и средней панели. Пока это меню открыто, панель можно перетащить мышью в любое место; выбор угла возвращает её в угол. Применяется сразу.",
     "look.start.panel_corner.label": "Угол панели",
     "look.start.panel_opacity.about": "Плотность фона за средней и большой панелями. Применяется сразу.",
     "look.start.panel_opacity.label": "Фон панели",

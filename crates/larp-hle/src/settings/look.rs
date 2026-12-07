@@ -274,7 +274,8 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::Start(i) => {
-            if super::extra::current(s, i) != to {
+            // (The panels' corner is chosen anew after the mouse moved them, even the same one.)
+            if super::extra::current(s, i) != to || super::extra::panel_moved(s, i) {
                 super::extra::set(s, i, to);
             }
         }

@@ -145,7 +145,7 @@
         "look.start.mfg_unlocker.label": "MFG Unlocker",
         "look.start.panel_color.about": "Kolor tła za panelami. Stosowane od razu.",
         "look.start.panel_color.label": "Kolor panelu",
-        "look.start.panel_corner.about": "Róg, w którym wyświetlane są mały i średni panel. Stosowane od razu.",
+        "look.start.panel_corner.about": "Róg, w którym wyświetlane są mały i średni panel. Przy otwartym menu panel można przeciągnąć myszą w dowolne miejsce; wybór rogu przywraca go do rogu. Stosowane od razu.",
         "look.start.panel_corner.label": "Róg panelu",
         "look.start.panel_opacity.about": "Krycie tła za średnim i dużym panelem. Stosowane od razu.",
         "look.start.panel_opacity.label": "Tło panelu",

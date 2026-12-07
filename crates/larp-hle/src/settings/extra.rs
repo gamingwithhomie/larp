@@ -328,6 +328,10 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
             }
         }
     }
+    if o.key == "panel_corner" && menu::value(s, PANEL_AT).is_some() {
+        // A corner chosen puts the panels back in one: where the mouse had put them goes.
+        menu::set_value(s, PANEL_AT, None);
+    }
     if o.key.starts_with("panel_") {
         // At once: the panels read it at their next painting.
         larp_gpu::overlay::panels::set(o.key, value);
@@ -367,6 +371,34 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         return;
     }
     println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
+}
+
+/// The menu file's key for where the mouse put the performance panels (`crate::paneldrag`): two
+/// numbers and no row of the menu, kept beside the corner's and read at the start as it is
+/// (`LARP_PANEL_AT`, set by `larp run`).
+const PANEL_AT: &str = "panel_at";
+const PANEL_AT_VAR: &str = "LARP_PANEL_AT";
+
+/// The mouse put the performance panels at `at` (as `larp_gpu::overlay::panels` gives it): kept
+/// for the next start. The panels are there already.
+pub(super) fn panel_put(s: &mut State, at: &str) {
+    menu::set_value(s, PANEL_AT, Some(at));
+    println!("settings       mouse: {PANEL_AT} -> {at} (kept for the next start)");
+}
+
+/// Whether start option `i` is the panels' corner while the mouse has them elsewhere: the row
+/// still shows the corner kept, and choosing that very corner must put the panels back in it.
+pub(super) fn panel_moved(s: &State, i: usize) -> bool {
+    STARTS[i].key == "panel_corner" && menu::value(s, PANEL_AT).is_some()
+}
+
+/// Whether the environment fixes where the panels are (their corner, or a place it gives), as
+/// it fixes a row: the mouse then leaves them there, since what it kept would not hold at the
+/// next start.
+pub(super) fn panel_place_fixed() -> bool {
+    let place_by_user = std::env::var(PANEL_AT_VAR).is_ok_and(|v| larp_gpu::overlay::panels::is_place(&v))
+        && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&PANEL_AT_VAR);
+    start("panel_corner").is_some_and(fixed) || place_by_user
 }
 
 /// Alt+Enter switched the window (`larp_gpu::on_alt_enter`): the display
@@ -656,6 +688,52 @@ mod tests {
         assert_eq!(after_again.as_deref(), Some("borderless"));
         assert_eq!(after_off, None);
         assert!(!file_off.contains("display_mode"), "{file_off:?}");
+    }
+
+    /// Where the mouse put the panels is kept in the menu's file beside their corner, and
+    /// choosing a corner in the menu takes it out again (the panels go back to a corner).
+    #[test]
+    fn a_corner_chosen_takes_out_where_the_mouse_put_the_panels() {
+        let corner = start("panel_corner").expect("panel_corner");
+        if fixed(corner) {
+            return; // LARP_PANEL_CORNER set where the tests run: the option is fixed
+        }
+        let dir = std::env::temp_dir().join(format!("larp-extra-panel-at-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let mut s = State {
+            path: dir.join("settings.ini"),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let file = || std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
+        panel_put(&mut s, "2500,10000");
+        let put = file();
+        let bottom_right = STARTS[corner].values.iter().position(|(v, _)| *v == "bottom-right").expect("a corner");
+        set(&mut s, corner, bottom_right);
+        let chosen = file();
+        let moved_after = panel_moved(&s, corner);
+        // Moved again: the corner the row shows already is chosen anew (the menu asks
+        // `panel_moved` for it, as that corner is no change of the row).
+        panel_put(&mut s, "0,5000");
+        let moved_again = panel_moved(&s, corner);
+        set(&mut s, corner, bottom_right);
+        let same = file();
+        // (The panels' own state is the process's: left as it is at the start.)
+        set(&mut s, corner, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(put.contains("panel_at = 2500,10000"), "{put:?}");
+        assert!(larp_gpu::overlay::panels::is_place("2500,10000"));
+        assert!(!chosen.contains("panel_at"), "{chosen:?}");
+        assert!(chosen.contains("panel_corner = bottom-right"), "{chosen:?}");
+        assert!(!moved_after && moved_again);
+        assert!(!same.contains("panel_at"), "{same:?}");
+        assert!(same.contains("panel_corner = bottom-right"), "{same:?}");
+        // Only the corner's row is chosen anew.
+        assert!(!panel_moved(&s, start("panel_scale").expect("panel_scale")));
     }
 
     #[test]

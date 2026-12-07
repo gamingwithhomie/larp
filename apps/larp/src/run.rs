@@ -878,6 +878,9 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
     ];
+    // (Asked before the corner is set from the file below. An empty one fixes nothing in the
+    // menu, so it gives none here either.)
+    let corner_given = std::env::var_os("LARP_PANEL_CORNER").is_some_and(|v| !v.is_empty());
     for (key, var, to) in vars {
         if std::env::var_os(var).is_some() {
             continue;
@@ -888,6 +891,19 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             larp_hle::settings::set_by_menu(var);
             println!("settings       menu: {var}={to}");
         }
+    }
+    // Where the mouse put the performance panels, in place of their corner: two numbers and
+    // none of a row's words, so handed on as it is kept. A corner the environment gives goes
+    // before the file's place, as it goes before the file's corner.
+    const PANEL_AT: &str = "LARP_PANEL_AT";
+    if !corner_given
+        && std::env::var_os(PANEL_AT).is_none()
+        && let Some(at) = value("panel_at").filter(|v| larp_hle::settings::is_panel_place(v))
+    {
+        // SAFETY: as above.
+        unsafe { std::env::set_var(PANEL_AT, &at) };
+        larp_hle::settings::set_by_menu(PANEL_AT);
+        println!("settings       menu: {PANEL_AT}={at}");
     }
     let budget = |key: &str| value(key).and_then(|v| crate::parse_budget_mb(&v).ok());
     (stream.or_else(|| budget("stream_budget")), card.or_else(|| budget("card_budget")))

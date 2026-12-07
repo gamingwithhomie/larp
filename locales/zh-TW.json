@@ -148,7 +148,7 @@
         "look.start.mfg_unlocker.label": "MFG Unlocker",
         "look.start.panel_color.about": "面板背後的背景顏色。立即生效。",
         "look.start.panel_color.label": "面板顏色",
-        "look.start.panel_corner.about": "小面板和中面板所在的角落。立即生效。",
+        "look.start.panel_corner.about": "小面板和中面板所在的角落。此選單開啟時，可用滑鼠將面板拖曳到任意位置；選擇角落會將其放回角落。立即生效。",
         "look.start.panel_corner.label": "面板位置",
         "look.start.panel_opacity.about": "中面板和大面板背景的不透明度。立即生效。",
         "look.start.panel_opacity.label": "面板背景",

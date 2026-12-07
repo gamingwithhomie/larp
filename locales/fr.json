@@ -149,7 +149,7 @@
         "look.start.mfg_unlocker.label": "MFG Unlocker",
         "look.start.panel_color.about": "La couleur du fond derrière les panneaux. S’applique immédiatement.",
         "look.start.panel_color.label": "Couleur du panneau",
-        "look.start.panel_corner.about": "Le coin où se placent les petit et moyen panneaux. S’applique immédiatement.",
+        "look.start.panel_corner.about": "Le coin où se placent les petit et moyen panneaux. Ce menu ouvert, la souris fait glisser un panneau n’importe où. Choisir un coin l’y remet. S’applique immédiatement.",
         "look.start.panel_corner.label": "Coin du panneau",
         "look.start.panel_opacity.about": "L’opacité du fond derrière les panneaux moyen et grand. S’applique immédiatement.",
         "look.start.panel_opacity.label": "Fond du panneau",

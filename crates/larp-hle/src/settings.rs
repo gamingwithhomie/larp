@@ -400,6 +400,9 @@ fn ours_status(target: Target) -> String {
 }
 
 pub use extra::{set_by_menu, shader_heap_is};
+/// Whether a value of the menu's file is a place of the performance panels (`panel_at`), for
+/// `larp run` to hand on at the start.
+pub use larp_gpu::overlay::panels::is_place as is_panel_place;
 
 /// The menu's own file beside the settings file (`menu::menu_file`).
 fn menu_path(settings: &Path) -> PathBuf {
@@ -657,6 +660,22 @@ fn alt_enter_switched(borderless: bool) {
     if let Some(s) = state().as_mut() {
         extra::alt_enter_switched(s, borderless);
     }
+}
+
+/// The mouse let a performance panel go at `at`, on the window's thread (`crate::paneldrag`):
+/// kept in the menu's file, as the corner chosen in the menu is.
+pub(crate) fn panel_put(at: &str) {
+    if let Some(s) = state().as_mut() {
+        extra::panel_put(s, at);
+    }
+}
+
+/// Whether the environment fixes where the performance panels are: the mouse then does not
+/// move them. Asked once: neither the environment nor what `larp run` set of it changes after
+/// the start.
+pub(crate) fn panel_place_fixed() -> bool {
+    static FIXED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FIXED.get_or_init(extra::panel_place_fixed)
 }
 
 /// The title's settings manager is hooked: its apply always, its update's

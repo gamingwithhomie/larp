@@ -146,7 +146,7 @@
         "look.start.mfg_unlocker.label": "MFG Unlocker",
         "look.start.panel_color.about": "Panellerin arkasındaki arka planın rengi. Hemen uygulanır.",
         "look.start.panel_color.label": "Panel rengi",
-        "look.start.panel_corner.about": "Küçük ve orta panelin durduğu köşe. Hemen uygulanır.",
+        "look.start.panel_corner.about": "Küçük ve orta panelin durduğu köşe. Bu menü açıkken panel fareyle istenen yere sürüklenebilir; bir köşe seçmek onu köşeye geri alır. Hemen uygulanır.",
         "look.start.panel_corner.label": "Panel köşesi",
         "look.start.panel_opacity.about": "Orta ve büyük panelin arkasındaki arka planın ne kadar opak olduğu. Hemen uygulanır.",
         "look.start.panel_opacity.label": "Panel arka planı",

@@ -483,6 +483,7 @@
         "status.waits_frame_reset": "等待遊戲幀重置。",
         "keymap_page.already_used_by": "已被用於",
         "keymap_page.answer_on_screen": "請在畫面上回答",
+        "keymap_page.another_action": "另一個操作",
         "keymap_page.button": "鍵盤與滑鼠",
         "keymap_page.button_desc": "自訂鍵盤與滑鼠的按鍵。",
         "keymap_page.default": "預設",

@@ -82,6 +82,10 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_KEYMAP_EDIT` | `0` to leave out | on with `LARP_KEYMAP_SCREEN=1` | The page changes and clears keys (Enter, a click, Delete, the title's own customize/delete messages); `0`: the page is read-only. |
 | `LARP_KEYMAP_RESTORE` | `0` to leave out | on with `LARP_KEYMAP_SCREEN=1` | The page restores the defaults: its last row, Backspace on a row, and the title's own restore (its hotkey, lit only while a binding differs, and its warning screen); `0`: none of them, and the hotkey stays off. |
 | `LARP_KEYMAP_SCREEN_DEBUG` | `0`, `1` | `0` | The page's description panel also names the action's id (`INPUT_*`). |
+| `LARP_KEYMAP_ROW_STAGE` | `0`, `1`, `2` | `0` | Experimental (build 1.0.2.1; bytes checked first): the page's rows as a native row type of ours. `1`: copies of the title's own `GeneralInfo` prefab are made at run time (the title's prefab parser `0x9df920` is detoured to keep the bytes of that prefab when the title loads it; the copy gets a new id and is loaded and registered with the title's own functions; no prefab file is shipped); `2`: the page's rows also get the type `LarpKeymapRow`, which the list's type -> prefab lookup `0x230eaa0` answers with that copy. Any step that fails logs why and brings the plain rows back. |
+| `LARP_KEYMAP_ROW_DESC` | `0`, `1` | `0` | With `LARP_KEYMAP_ROW_STAGE=2`: the rows take the second copy, whose value column shows the row's `Description` as rich text (the keys, as icons, on the right of the row). |
+| `LARP_KEYMAP_ROW_FAIL` | `1`, `2` | unset | A test of the native row's fallback: step 1 (`1`) or step 2 (`2`) fails on purpose with `LARP_KEYMAP_ROW_STAGE` at or above it, and the page goes back to its plain rows (one error line). |
+| `LARP_KEYMAP_ROW_ORIGINAL` | `0`, `1` | `0` | With `LARP_KEYMAP_ROW_STAGE=2`: the row type is answered with the title's own `GeneralInfo` prefab instead of the copy (tells the lookup apart from the copy when something looks wrong). |
 
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |

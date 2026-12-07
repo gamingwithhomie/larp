@@ -60,6 +60,9 @@ const BASELINE_MS: u64 = 350;
 const SETTLE_MS: u64 = 700;
 /// After a key that changed the contexts, how long they get to come back.
 const RETURN_MS: u64 = 2500;
+/// Past the baseline's time, how long reads of the action records may fail
+/// before the test stops (the baseline needs 2 readable samples).
+const UNREADABLE_MS: u64 = 3_000;
 /// A tap's down time (the key stays down at least one device update).
 const TAP_MS: u32 = 80;
 /// A hold's time past the sequence's.
@@ -365,23 +368,33 @@ const SEQUENCES: &[(u32, Press, &str)] = &[
     (0x45b4_af31, Press::TapHold(400), "DOWN+PRESSED -> RELEASED 150 ms -> DOWN"),
 ];
 
-fn sequence(seq: u32) -> (Press, String) {
+/// How to press for one sequence, and its name; `None`: a sequence the
+/// table does not know, which no press is planned for (a tap could test a
+/// hold, a double press or a mash the wrong way).
+fn sequence(seq: u32) -> (Option<Press>, String) {
     SEQUENCES
         .iter()
         .find(|s| s.0 == seq)
-        .map_or_else(|| (Press::Tap, format!("unknown {seq:#010x}")), |s| (s.1, s.2.to_owned()))
+        .map_or_else(|| (None, format!("unknown {seq:#010x}")), |s| (Some(s.1), s.2.to_owned()))
 }
 
-/// How to press for these sequences (the cheapest that fires one), and
-/// their names.
-fn press_of(seqs: &[u32]) -> (Press, String) {
+/// How to press for these sequences (the cheapest known one: each of the
+/// action's mappings fires it), and their names; `None` when none is known:
+/// the binding is not planned and not pressed.
+fn press_of(seqs: &[u32]) -> (Option<Press>, String) {
     if seqs.is_empty() {
-        return (Press::Tap, "NONZERO (no sequence read)".to_owned());
+        return (Some(Press::Tap), "NONZERO (no sequence read)".to_owned());
     }
-    let all: Vec<(Press, String)> = seqs.iter().map(|&s| sequence(s)).collect();
-    let press = all.iter().map(|a| a.0).min_by_key(|p| (p.total_ms(), *p)).unwrap_or(Press::Tap);
+    let all: Vec<(Option<Press>, String)> = seqs.iter().map(|&s| sequence(s)).collect();
+    let press = all.iter().filter_map(|a| a.0).min_by_key(|p| (p.total_ms(), *p));
     let names: Vec<String> = all.into_iter().map(|a| a.1).collect();
     (press, names.join("; "))
+}
+
+/// The value a row is planned with: the binding's, only when a press is
+/// known for it (`None` counts it as unplanned).
+fn planned_value(value: Option<i8>, press: Option<Press>) -> Option<i8> {
+    press.and(value)
 }
 
 // ---------------------------------------------------------------------------
@@ -536,12 +549,12 @@ fn plan_rows_of(group: Group, all: &[Binding], sel: &Selection) -> (Vec<Row>, Ve
                 Some((s, v)) => (s.clone(), Some(*v)),
                 None => (Vec::new(), None),
             };
-            let (_, names) = press_of(&seqs);
+            let (press, names) = press_of(&seqs);
             rows.push(Row {
                 b: b.clone(),
                 key,
                 param: keymap::mapped_param(b, key),
-                value,
+                value: planned_value(value, press),
                 sequences: names,
             });
         }
@@ -549,7 +562,10 @@ fn plan_rows_of(group: Group, all: &[Binding], sel: &Selection) -> (Vec<Row>, Ve
     let mut items: Vec<Item> = Vec::new();
     for (i, r) in rows.iter().enumerate() {
         let seqs = keymap::planned(&r.b.id).map(|p| p.0).unwrap_or_default();
-        let (press, _) = press_of(&seqs);
+        // A binding with only unknown sequences is not pressed.
+        let Some(press) = press_of(&seqs).0 else {
+            continue;
+        };
         match items.iter_mut().find(|it| it.key == r.key && it.press == press) {
             Some(it) => {
                 it.rows.push(i);
@@ -700,6 +716,38 @@ struct Window {
     rows: Vec<RowSeen>,
     tops: Vec<u32>,
     samples: u32,
+    /// Reads of the action records that failed (`Records::nonzero` gave
+    /// `None`), apart from a readable sample with nothing non-zero.
+    failed_reads: u32,
+    /// Of those, while the key was pressed or settling.
+    failed_pressed: u32,
+}
+
+/// What the baseline does at a tick: wait, press the key, or stop the test
+/// because the action records stay unreadable.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BaselineStep {
+    Wait,
+    Press,
+    Unreadable,
+}
+
+/// `elapsed_ms` since the baseline began, its readable `samples` and its
+/// `failed` reads.
+fn baseline_step(elapsed_ms: u64, samples: u32, failed: u32) -> BaselineStep {
+    if elapsed_ms >= BASELINE_MS && samples >= 2 {
+        BaselineStep::Press
+    } else if elapsed_ms >= BASELINE_MS + UNREADABLE_MS && failed > 0 {
+        BaselineStep::Unreadable
+    } else {
+        BaselineStep::Wait
+    }
+}
+
+/// A row that did not fire is no failure when reads failed while its key
+/// was down or settling: it is inconclusive (a fire may have been missed).
+fn missed_by_reads(fired: Option<bool>, failed_pressed: u32) -> bool {
+    fired == Some(false) && failed_pressed > 0
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -922,9 +970,17 @@ impl State {
             frame = larp_gpu::frame::current(),
             "autotest: started (F12 again stops it)"
         );
+        let mut outcomes = vec![None; rows.len()];
+        for ri in rows_without_press(rows.len(), &items) {
+            outcomes[ri] = Some(Outcome {
+                note: format!("no press is planned for the binding's sequences ({})", rows[ri].sequences),
+                result: "unplanned",
+                ..Outcome::default()
+            });
+        }
         self.run = Some(Run {
             group,
-            outcomes: vec![None; rows.len()],
+            outcomes,
             rows,
             items,
             on_key,
@@ -960,6 +1016,10 @@ impl State {
             return;
         };
         let Some(nonzero) = run.rec.nonzero(&mut self.buf) else {
+            self.win.failed_reads += 1;
+            if record_fired {
+                self.win.failed_pressed += 1;
+            }
             return;
         };
         self.win.samples += 1;
@@ -999,7 +1059,11 @@ impl State {
         match stage {
             Stage::Baseline => {
                 self.sample(at, false);
-                if elapsed >= BASELINE_MS && self.win.samples >= 2 {
+                let step = baseline_step(elapsed, self.win.samples, self.win.failed_reads);
+                if step == BaselineStep::Unreadable {
+                    return self.stop_unreadable(at);
+                }
+                if step == BaselineStep::Press {
                     let run = self.run.as_ref()?;
                     let item = &run.items[at];
                     INTERFERENCE.store(false, Ordering::Relaxed);
@@ -1144,6 +1208,13 @@ impl State {
                     ),
                 }
             };
+            if missed_by_reads(fired, self.win.failed_pressed) {
+                note = format!(
+                    "the action records could not be read {} times while the key was down or settling: no conclusion; {note}",
+                    self.win.failed_pressed
+                );
+                result = "inconclusive";
+            }
             if !pressed {
                 note = format!("the key was not sent; {note}");
                 result = "fail";
@@ -1184,6 +1255,18 @@ impl State {
         );
     }
 
+    /// The action records stayed unreadable through the baseline of item
+    /// `at`: the test stops with a partial report (no key is pressed blind).
+    fn stop_unreadable(&mut self, at: usize) -> Option<Report> {
+        tracing::warn!(
+            item = at,
+            failed_reads = self.win.failed_reads,
+            samples = self.win.samples,
+            "autotest: the action records are not readable (every read failed through the baseline): stopped, partial report"
+        );
+        Some(self.finish("stopped: the action records are not readable"))
+    }
+
     fn abort(&mut self, at: usize) -> Option<Report> {
         if let Some(s) = SCRIPT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             s.abort = true;
@@ -1209,7 +1292,7 @@ impl State {
                 Some(c) => c.1 += 1,
                 None => counts.push((o.result, 1)),
             }
-            let press = keymap::planned(&row.b.id).map(|p| press_of(&p.0).0.label()).unwrap_or_default();
+            let press = keymap::planned(&row.b.id).and_then(|p| press_of(&p.0).0).map(Press::label).unwrap_or_default();
             let cells = [
                 key_label(row.key),
                 row.b.id.clone(),
@@ -1244,6 +1327,12 @@ impl State {
         );
         Report { lines, counts, seconds, pauses: run.pauses }
     }
+}
+
+/// The rows no press covers (only unknown sequences, `press_of`): reported
+/// as unplanned, not as stopped before their key.
+fn rows_without_press(rows: usize, items: &[Item]) -> Vec<usize> {
+    (0..rows).filter(|ri| !items.iter().any(|it| it.rows.contains(ri))).collect()
 }
 
 /// Before item `at`'s key: which of its rows are live now (the others get
@@ -1407,6 +1496,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Reads that fail all through the baseline stop the test after its
+    /// time plus `UNREADABLE_MS`; before that it waits; two readable
+    /// samples press the key.
+    #[test]
+    fn a_baseline_that_never_reads_stops() {
+        assert_eq!(baseline_step(BASELINE_MS, 0, 10), BaselineStep::Wait);
+        assert_eq!(baseline_step(BASELINE_MS + UNREADABLE_MS - 1, 0, 200), BaselineStep::Wait);
+        assert_eq!(baseline_step(BASELINE_MS + UNREADABLE_MS, 0, 200), BaselineStep::Unreadable);
+        assert_eq!(baseline_step(BASELINE_MS + UNREADABLE_MS, 1, 200), BaselineStep::Unreadable);
+        assert_eq!(baseline_step(BASELINE_MS, 2, 0), BaselineStep::Press);
+        assert_eq!(baseline_step(BASELINE_MS + UNREADABLE_MS, 2, 5), BaselineStep::Press);
+        // Readable but slow: no stop for read failures that did not happen.
+        assert_eq!(baseline_step(BASELINE_MS + UNREADABLE_MS, 1, 0), BaselineStep::Wait);
+    }
+
+    /// A failed read during a key's sample turns "did not fire" into
+    /// inconclusive; a fire seen, or no failed read, stays as it was.
+    #[test]
+    fn a_failed_read_while_pressed_is_inconclusive() {
+        assert!(missed_by_reads(Some(false), 1));
+        assert!(!missed_by_reads(Some(false), 0));
+        assert!(!missed_by_reads(Some(true), 3));
+        assert!(!missed_by_reads(None, 3));
+    }
+
+    /// A row in no press (an unknown sequence) is found, the others are not.
+    #[test]
+    fn rows_without_a_press_are_found() {
+        let item = |rows: Vec<usize>| Item { key: 0x41, press: Press::Tap, rows, opener: false };
+        assert_eq!(rows_without_press(4, &[item(vec![0, 2]), item(vec![3])]), vec![1]);
+        assert_eq!(rows_without_press(2, &[]), vec![0, 1]);
+        assert!(rows_without_press(0, &[]).is_empty());
+    }
+
     #[test]
     fn groups_parse_and_name() {
         for g in ["onfoot", "vehicle", "map", "menu", "warning", "all", "now"] {
@@ -1426,11 +1549,31 @@ mod tests {
 
     #[test]
     fn press_takes_the_cheapest_sequence() {
-        assert_eq!(press_of(&[]).0, Press::Tap);
-        assert_eq!(press_of(&[0x3514_be4e]).0, Press::Hold(150));
-        assert_eq!(press_of(&[0x3514_be4e, 0x96d0_4da8]).0, Press::Tap);
-        assert_eq!(press_of(&[0xfbe1_582a]).0, Press::Double(0));
-        assert!(press_of(&[0x1234_5678]).1.starts_with("unknown"));
+        assert_eq!(press_of(&[]).0, Some(Press::Tap));
+        assert_eq!(press_of(&[0x3514_be4e]).0, Some(Press::Hold(150)));
+        assert_eq!(press_of(&[0x3514_be4e, 0x96d0_4da8]).0, Some(Press::Tap));
+        assert_eq!(press_of(&[0xfbe1_582a]).0, Some(Press::Double(0)));
+    }
+
+    /// An unknown sequence is never pressed as a tap: alone, the binding is
+    /// not planned (no press, counted as unplanned).
+    #[test]
+    fn an_unknown_only_sequence_is_not_planned() {
+        let (press, names) = press_of(&[0x1234_5678]);
+        assert_eq!(press, None);
+        assert!(names.starts_with("unknown 0x12345678"));
+        assert_eq!(planned_value(Some(1), press), None);
+    }
+
+    /// With a known sequence beside an unknown one, the known one is pressed
+    /// (each of the action's mappings fires it); the unknown is named.
+    #[test]
+    fn a_mixed_sequence_presses_the_known_one() {
+        let (press, names) = press_of(&[0x1234_5678, 0x3514_be4e]);
+        assert_eq!(press, Some(Press::Hold(150)));
+        assert!(names.contains("unknown 0x12345678"));
+        assert_eq!(planned_value(Some(-1), press), Some(-1));
+        assert_eq!(planned_value(None, press), None);
     }
 
     #[test]

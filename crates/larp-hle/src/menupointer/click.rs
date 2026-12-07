@@ -429,6 +429,46 @@ pub(super) enum KeysHit {
 /// (key 1 at ~0.86, key 2 at ~0.96 of the row's width).
 const KEYS_FROM: f32 = 0.80;
 const KEYS_SPLIT: f32 = 0.91;
+/// How far around the keys' text a click still counts as on a key.
+const KEYS_MARGIN: f32 = 8.0;
+
+/// `TXT_Value`'s rect when it is a plausible key column for the row: finite,
+/// wider than 4 units, starting in the row's right half and ending inside it.
+pub(super) fn keys_column(row: [f32; 4], keys: Option<[f32; 4]>) -> Option<[f32; 4]> {
+    keys.filter(|r| {
+        r.iter().all(|v| v.is_finite())
+            && r[2] > 4.0
+            && r[0] >= row[0] + row[2] * 0.5
+            && r[0] + r[2] <= row[0] + row[2] + KEYS_MARGIN
+    })
+}
+
+/// Which key of a key-mapping row is at `x`, from the row's rect and the keys'
+/// text rect (`TXT_Value`) when it is a plausible one ([`keys_column`]): the
+/// left half of the keys' text = key 1, the right half = key 2, within
+/// [`KEYS_MARGIN`] of it; elsewhere the name. Without that rect, the measured
+/// shares of the row: `KEYS_FROM`..`KEYS_SPLIT` key 1, `KEYS_SPLIT`..1 key 2.
+/// A point outside the row, or a row without a usable width, is the name:
+/// no key is ever picked outside the key column.
+pub(super) fn keys_hit(row: [f32; 4], keys: Option<[f32; 4]>, x: f32) -> KeysHit {
+    if !(row.iter().all(|v| v.is_finite()) && x.is_finite() && row[2] > 0.0) || x < row[0] || x > row[0] + row[2] {
+        return KeysHit::Name;
+    }
+    if let Some(r) = keys_column(row, keys) {
+        if x < r[0] - KEYS_MARGIN || x > r[0] + r[2] + KEYS_MARGIN {
+            return KeysHit::Name;
+        }
+        return KeysHit::Key(usize::from(x >= r[0] + r[2] * 0.5));
+    }
+    let fraction = (x - row[0]) / row[2];
+    if fraction >= KEYS_SPLIT {
+        KeysHit::Key(1)
+    } else if fraction >= KEYS_FROM {
+        KeysHit::Key(0)
+    } else {
+        KeysHit::Name
+    }
+}
 
 /// Which key of a key-mapping row is at `x` (the row's keys as two items,
 /// as the reference's two cells): the left half of the keys' text = key 1,
@@ -440,19 +480,10 @@ const KEYS_SPLIT: f32 = 0.91;
 pub(super) unsafe fn keymap_hit(base: usize, item: &Item, x: f32, what: Option<&str>) -> KeysHit {
     // SAFETY: the caller's promise.
     let found = unsafe { keymap_keys_rect(base, item.widget) };
-    // Only a rect in the row's right part counts (the keys are right-aligned).
-    let rect = found.filter(|r| {
-        r[0] >= item.rect[0] + item.rect[2] * 0.5 && r[0] + r[2] <= item.rect[0] + item.rect[2] + 8.0 && r[2] > 4.0
-    });
-    let fraction = if item.rect[2] > 0.0 { ((x - item.rect[0]) / item.rect[2]).clamp(0.0, 1.0) } else { 0.0 };
-    let hit = match rect {
-        Some(r) if x >= r[0] - 8.0 => KeysHit::Key(usize::from(x >= r[0] + r[2] * 0.5)),
-        Some(_) => KeysHit::Name,
-        None if fraction >= KEYS_SPLIT => KeysHit::Key(1),
-        None if fraction >= KEYS_FROM => KeysHit::Key(0),
-        None => KeysHit::Name,
-    };
+    let hit = keys_hit(item.rect, found, x);
     let Some(what) = what else { return hit };
+    let rect = keys_column(item.rect, found);
+    let fraction = if item.rect[2] > 0.0 { (x - item.rect[0]) / item.rect[2] } else { 0.0 };
     tracing::info!(
         what,
         x,
@@ -529,3 +560,60 @@ pub(super) static CLICK_POS_X: AtomicU32 = AtomicU32::new(0);
 pub(super) static CLICK_POS_Y: AtomicU32 = AtomicU32::new(0);
 pub(super) static ACCEPTED: AtomicU64 = AtomicU64::new(0);
 pub(super) static VALUE_CHANGES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+mod keys_hit_tests {
+    use super::{KeysHit, keys_column, keys_hit};
+
+    /// A row 1000 units wide at x = 100, its keys' text at 850..950.
+    const ROW: [f32; 4] = [100.0, 40.0, 1000.0, 60.0];
+    const KEYS: [f32; 4] = [850.0, 50.0, 100.0, 40.0];
+
+    #[test]
+    fn the_keys_text_rect_splits_its_two_keys() {
+        let k = Some(KEYS);
+        // Left edge (and its margin), the split, the right edge (and its margin).
+        assert_eq!(keys_hit(ROW, k, 850.0), KeysHit::Key(0));
+        assert_eq!(keys_hit(ROW, k, 842.0), KeysHit::Key(0));
+        assert_eq!(keys_hit(ROW, k, 899.9), KeysHit::Key(0));
+        assert_eq!(keys_hit(ROW, k, 900.0), KeysHit::Key(1));
+        assert_eq!(keys_hit(ROW, k, 950.0), KeysHit::Key(1));
+        assert_eq!(keys_hit(ROW, k, 958.0), KeysHit::Key(1));
+        // Just outside: the name (no key outside the key column).
+        assert_eq!(keys_hit(ROW, k, 841.9), KeysHit::Name);
+        assert_eq!(keys_hit(ROW, k, 958.1), KeysHit::Name);
+        assert_eq!(keys_hit(ROW, k, 300.0), KeysHit::Name);
+    }
+
+    #[test]
+    fn without_the_rect_the_measured_shares_and_never_outside_the_row() {
+        // 0.80 and 0.91 of the row.
+        assert_eq!(keys_hit(ROW, None, 100.0 + 799.9), KeysHit::Name);
+        assert_eq!(keys_hit(ROW, None, 100.0 + 800.0), KeysHit::Key(0));
+        assert_eq!(keys_hit(ROW, None, 100.0 + 909.9), KeysHit::Key(0));
+        assert_eq!(keys_hit(ROW, None, 100.0 + 910.0), KeysHit::Key(1));
+        assert_eq!(keys_hit(ROW, None, 1100.0), KeysHit::Key(1));
+        // Outside the row, or a row without a width: the name.
+        assert_eq!(keys_hit(ROW, None, 1100.1), KeysHit::Name);
+        assert_eq!(keys_hit(ROW, None, 99.9), KeysHit::Name);
+        assert_eq!(keys_hit([100.0, 40.0, 0.0, 60.0], None, 100.0), KeysHit::Name);
+        assert_eq!(keys_hit(ROW, None, f32::NAN), KeysHit::Name);
+    }
+
+    #[test]
+    fn an_invalid_keys_rect_falls_back_to_the_shares() {
+        for bad in [
+            [500.0, 50.0, 100.0, 40.0],      // in the row's left half
+            [1050.0, 50.0, 100.0, 40.0],     // past the row's end
+            [900.0, 50.0, 3.0, 40.0],        // too narrow
+            [f32::NAN, 50.0, 100.0, 40.0],   // not a number
+            [900.0, 50.0, f32::INFINITY, 40.0],
+        ] {
+            assert_eq!(keys_column(ROW, Some(bad)), None, "{bad:?}");
+            assert_eq!(keys_hit(ROW, Some(bad), 100.0 + 850.0), KeysHit::Key(0));
+            assert_eq!(keys_hit(ROW, Some(bad), 100.0 + 950.0), KeysHit::Key(1));
+            assert_eq!(keys_hit(ROW, Some(bad), 300.0), KeysHit::Name);
+        }
+        assert_eq!(keys_column(ROW, Some(KEYS)), Some(KEYS));
+    }
+}

@@ -3487,24 +3487,50 @@ pub(crate) fn click_after_focus(fraction: f32, clear: bool, already_focused: boo
 /// focused row then).
 static PENDING_CLICK: Mutex<Option<(f32, bool, Instant, i64, bool)>> = Mutex::new(None);
 
+/// What a pending click does at a page update.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingStep {
+    /// Not yet: no row of ours focused, or the focus not moved to the row.
+    Wait,
+    /// Dropped: another screen is on top, or 600 ms went by.
+    Drop,
+    /// Clicked on this focused row.
+    Click(i64),
+}
+
+/// The pending click at a page update, `age` after it: `focused` = the row
+/// focused now, `before` = the one focused when the pointer clicked,
+/// `already_focused` = the item clicked had the focus. A click on an item
+/// that was not focused waits for the focus to move to another row; one on
+/// the focused row goes once 120 ms passed with the focus still there.
+fn pending_click_step(focused: i64, before: i64, already_focused: bool, age: Duration, inert: bool) -> PendingStep {
+    if inert || age > Duration::from_millis(600) {
+        return PendingStep::Drop;
+    }
+    if focused == NONE || (focused == before && (!already_focused || age < Duration::from_millis(120))) {
+        return PendingStep::Wait;
+    }
+    PendingStep::Click(focused)
+}
+
 /// The pending click, once the focus moved (or 120 ms passed with it on a
 /// row of ours); dropped after 600 ms.
 fn take_pending_click(focused: i64) {
     let mut pending = PENDING_CLICK.lock().unwrap_or_else(|e| e.into_inner());
     let Some((fraction, clear, at, before, already_focused)) = *pending else { return };
-    if INERT_TOP.load(Ordering::Acquire) != 0 {
-        *pending = None;
-        tracing::info!("keymap screen: K4 a click on the page dropped: another screen is on top");
-        return;
-    }
-    let age = at.elapsed();
-    if age > Duration::from_millis(600) {
-        *pending = None;
-        tracing::info!("keymap screen: K4 a click on the page found no row of ours focused in 600 ms: dropped");
-        return;
-    }
-    if focused == NONE || (focused == before && (!already_focused || age < Duration::from_millis(120))) {
-        return;
+    let inert = INERT_TOP.load(Ordering::Acquire) != 0;
+    match pending_click_step(focused, before, already_focused, at.elapsed(), inert) {
+        PendingStep::Wait => return,
+        PendingStep::Drop => {
+            *pending = None;
+            if inert {
+                tracing::info!("keymap screen: K4 a click on the page dropped: another screen is on top");
+            } else {
+                tracing::info!("keymap screen: K4 a click on the page found no row of ours focused in 600 ms: dropped");
+            }
+            return;
+        }
+        PendingStep::Click(_) => {}
     }
     *pending = None;
     drop(pending);
@@ -4430,6 +4456,25 @@ fn k3_live() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pending_click_waits_for_the_focus_then_clicks_the_row_it_lands_on() {
+        let ms = Duration::from_millis;
+        // The clicked item was not focused: wait while the focus is still on
+        // the old row (or on no row of ours), click the row it moves to.
+        assert_eq!(pending_click_step(4, 4, false, ms(50), false), PendingStep::Wait);
+        assert_eq!(pending_click_step(4, 4, false, ms(300), false), PendingStep::Wait);
+        assert_eq!(pending_click_step(NONE, 4, false, ms(50), false), PendingStep::Wait);
+        assert_eq!(pending_click_step(7, 4, false, ms(50), false), PendingStep::Click(7));
+        // The focused row changed again before the update: the row focused now.
+        assert_eq!(pending_click_step(9, 4, false, ms(80), false), PendingStep::Click(9));
+        // The clicked item had the focus: the same row, once 120 ms passed.
+        assert_eq!(pending_click_step(4, 4, true, ms(100), false), PendingStep::Wait);
+        assert_eq!(pending_click_step(4, 4, true, ms(130), false), PendingStep::Click(4));
+        // 600 ms without a row, or another screen on top: dropped.
+        assert_eq!(pending_click_step(NONE, 4, false, ms(601), false), PendingStep::Drop);
+        assert_eq!(pending_click_step(7, 4, false, ms(50), true), PendingStep::Drop);
+    }
 
     #[test]
     fn page_table_parses_into_known_sections() {

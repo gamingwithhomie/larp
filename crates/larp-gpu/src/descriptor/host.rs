@@ -1252,7 +1252,7 @@ impl HostHeap {
         }
         let mut count = 0;
         for index in stale_indices {
-            let _stripe = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+            let _stripe = self.made_locks[self.stripes.at(index)]
                 .0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());

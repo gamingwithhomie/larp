@@ -261,6 +261,12 @@ pub fn run(
     // both off by default; build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::menucursor::install(image.base()) };
+    // The UI behaviour probe (`LARP_UI_CURSOR_PROBE=1`, log only; off by
+    // default; `diagnostics` builds; 1.0.2.1's vtables only), before the
+    // title runs.
+    #[cfg(feature = "diagnostics")]
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::uicursorprobe::install(image.base()) };
     // The input-context probe (`LARP_CONTEXT_PROBE=1`, log only; off by
     // default; build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.

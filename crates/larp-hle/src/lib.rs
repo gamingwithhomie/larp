@@ -48,6 +48,8 @@ pub mod mapmouse;
 pub mod menucursor;
 pub mod memcheck;
 pub mod settings;
+#[cfg(feature = "diagnostics")]
+pub mod uicursorprobe;
 pub mod menumappings;
 pub mod menupointer;
 pub mod inputrules;

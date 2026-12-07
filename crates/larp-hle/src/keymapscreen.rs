@@ -732,7 +732,7 @@ fn section_of(id: &str, group: &str) -> &'static str {
 struct Row {
     /// `INPUT_JUMP`, `INPUT_MOVE_UD:UP`.
     id: String,
-    /// Its section ([`SECTIONS`]).
+    /// Its section: the `crate::keymap` group it shows under.
     group: String,
 }
 
@@ -1070,12 +1070,16 @@ static BUTTON_ALWAYS: LazyLock<bool> = LazyLock::new(|| {
 static ROWS_IN_CONTROLS: AtomicBool = AtomicBool::new(false);
 /// The page is open: the Controls tab's list is built with [`TAB_ID`]
 /// (`0x239d3de`). Opened by our button's link, closed by `back`, by another
-/// tab, and when the screen opens again.
+/// tab, and with the screen: when its update stops ([`screen_live`]) and
+/// when it opens again ([`page_flags_reset`]).
 static PAGE_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Asked by [`link_site`] (inside an activation), done by the screen's next
 /// update: open, close.
 static PAGE_OPEN: AtomicBool = AtomicBool::new(false);
 static PAGE_CLOSE: AtomicBool = AtomicBool::new(false);
+
+/// The tab the screen shows (its id).
+static CURRENT_TAB: AtomicU32 = AtomicU32::new(0);
 
 /// The columns of a row (`LARP_KEYMAP_COLS`): `b2` (default) the label is
 /// the title's rich text with a Flash `TEXTFORMAT TABSTOPS` and a tab before
@@ -1117,8 +1121,6 @@ static CELL_SPLIT: LazyLock<f32> = LazyLock::new(|| {
         .filter(|f| (0.05..0.95).contains(f))
         .unwrap_or(0.75)
 });
-/// The tab the screen shows (its id).
-static CURRENT_TAB: AtomicU32 = AtomicU32::new(0);
 /// The keyboard-or-pad state differs from the last build since (ms of the
 /// screen's clock; 0: not differing).
 static DEVICE_DIFFERS_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
@@ -1690,6 +1692,18 @@ fn controls_shown() -> bool {
 
 fn controls_fresh(updated: u64, now: u64) -> bool {
     now.saturating_sub(updated) <= CONTROLS_FRAMES
+}
+
+/// The settings screen is updating now (its update stamped one of the last
+/// few frames): the page's `back` is the screen's.
+fn screen_live() -> bool {
+    controls_fresh(CONTROLS_FRAME.load(Ordering::Acquire), larp_gpu::frame::current())
+}
+
+/// An update after the screen's updates stopped for a while (it was closed,
+/// or never ran): the page's flags of before are not this screen's.
+fn page_flags_reset(last_update: u64, now: u64) -> bool {
+    !controls_fresh(last_update, now)
 }
 /// The title's last input (`[0xab7b114]`, `{param << 8 | device}`).
 const LAST_INPUT_FRAME: usize = 0x0ab7_b114;
@@ -2829,6 +2843,7 @@ unsafe extern "C" fn link_site(ctx: usize, link: u32) -> u8 {
             && PAGE_ACTIVE.load(Ordering::Acquire)
             && TAB_SHOWN.load(Ordering::Acquire)
             && matches!(*CAPTURE.lock().unwrap_or_else(|e| e.into_inner()), Capture::Idle | Capture::Drain)
+            && screen_live()
         {
             PAGE_CLOSE.store(true, Ordering::Release);
             tracing::info!("keymap screen: K4 back on the page (FlowOp link back at 0x230bbba): back to the Controls tab, the settings stay open");
@@ -2872,6 +2887,15 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
         let r = std::mem::transmute::<usize, ScreenUpdateFn>(original)(screen);
         if screen == 0 || !ACTIVE.load(Ordering::Acquire) {
             return r;
+        }
+        // The screen opened again (its update stopped for a while): the page
+        // it showed is closed, and nothing asked before is done.
+        if page_flags_reset(CONTROLS_FRAME.load(Ordering::Acquire), larp_gpu::frame::current())
+            && (PAGE_ACTIVE.swap(false, Ordering::AcqRel) | TAB_SHOWN.swap(false, Ordering::AcqRel))
+        {
+            PAGE_OPEN.store(false, Ordering::Release);
+            PAGE_CLOSE.store(false, Ordering::Release);
+            tracing::info!("keymap screen: K4 the settings screen closed with the page shown: the page is closed");
         }
         if !(*TAB_ON || *OWN_TAB) {
             // No page: only whether the Controls tab is shown, for the cells' icons.
@@ -3045,13 +3069,12 @@ type PoolSizeFn = unsafe extern "C" fn(usize, u32, u32, u32) -> u32;
 unsafe extern "C" fn pool_size_site(table: usize, buckets: u32, hash: u32, default: u32) -> u32 {
     // SAFETY: the title's lookup with its caller's arguments.
     let size = unsafe { std::mem::transmute::<usize, PoolSizeFn>(base() + POOL_SIZE_LOOKUP)(table, buckets, hash, default) };
-    if hash != POOL_SIZE_HASH || size >= ROW_POOL_WANTED {
+    if hash != POOL_SIZE_HASH || size >= ROW_POOL_WANTED || !ACTIVE.load(Ordering::Acquire) {
         return size;
     }
     let because: Vec<&str> = [
         ("LARP_KEYMAP_ROWS", *TAB_ON),
         ("LARP_KEYMAP_TAB", *OWN_TAB),
-        ("LARP_KEYMAP_SCREEN", *MODE != Mode::Off),
     ]
     .into_iter()
     .filter_map(|(var, on)| on.then_some(var))
@@ -4384,6 +4407,15 @@ fn k3_live() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pages_flags_end_with_the_screen() {
+        // Updating: `back` is the page's; after a gap the flags are reset.
+        assert!(!page_flags_reset(100, 100 + CONTROLS_FRAMES));
+        assert!(page_flags_reset(100, 101 + CONTROLS_FRAMES));
+        // Never updated yet (stamp 0, frames later): reset, nothing to take.
+        assert!(page_flags_reset(0, 1000));
+    }
 
     #[test]
     fn the_controls_flag_lapses_when_the_screen_stops_updating() {

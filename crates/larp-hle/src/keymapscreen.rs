@@ -73,8 +73,8 @@
 //!   registered last by the title's `0x23a5790` (call site `0x23a551c`);
 //!   its list (call sites `0x239dc4f`/`0x239dc63`) gets one section per
 //!   group of `crate::keymap` (on foot, vehicle, interaction, parachute,
-//!   menus...) and one `GeneralInfo` row per named binding, made by the
-//!   title's functions above. The row's
+//!   menus...) and one `GeneralInfo` row per named binding, plus a
+//!   "restore defaults" row, made by the title's functions above. The row's
 //!   label says the action and its two keys; its description the details.
 //!   The frame hook (`0x2350ff0`) follows the focused row;
 //!   `crate::modules::gameinput` hands each input poll to [`poll`]: Enter
@@ -83,7 +83,8 @@
 //!   of `INPUT_FRONTEND_KEYMAPPING_CANCEL`), a key on a binding that is on
 //!   at the same time (`crate::keymap::conflicts`) asks again on the row
 //!   (Enter keeps the new key and takes it from the other binding), Delete
-//!   (Shift+Delete) clears a key. Changes go through `crate::keymap::set_key`, then
+//!   (Shift+Delete) clears a key, the last row restores the defaults (Enter
+//!   twice). Changes go through `crate::keymap::set_key`/`reset_all`, then
 //!   `apply` (the mapper compiles again) and, 1.5 s after the last change,
 //!   `save` (`keymappings.xml`, the classic PC layout's `KeyMappings` layout, only the
 //!   differences). After each change the current tab is rebuilt by the
@@ -91,12 +92,19 @@
 //!   change).
 //! - "Press a key" also takes the mouse's buttons (left, right, middle, 4,
 //!   5) and wheel notches, as the classic PC layout.
+//! - The title's own "restore defaults" (the screen's hotkey, its warning
+//!   screen, yes): `StateRestoreDefaultSettings`'s enter `0x27db550` restores
+//!   the page's bindings while the tab is shown, then takes the flow's link.
 //! - The title's own messages of the `SETTINGS` input context:
 //!   `CustomizeInputs`/`DeleteInputMapping`/`CancelInputMapping` (vtables
 //!   `0x6199220`/`0x61992c0`/`0x6199310`), seen at the hotkey behaviours'
 //!   handler `0x2331730`, start, clear and cancel like the keys of
 //!   `INPUT_FRONTEND_ACCEPT`/`_DELETE`/`_KEYMAPPING_CANCEL` (the native table).
-//! - [`capturing`] says when the page takes keys.
+//! - A conflict asks on the title's warning screen of its restore flow,
+//!   opened by the screen's `restoreDefaultsHotkey`'s own activation
+//!   (`0x2329e60`), its title/body keys saying ours while it asks; yes
+//!   arrives at `StateRestoreDefaultSettings`'s enter. If it cannot open, the
+//!   question goes on the row. [`capturing`] says when the page takes keys.
 //! - Every read of the title's memory goes through `crate::memcheck`.
 //! - The page (as the classic PC layout: its Controls list's `keyMapping` item, a
 //!   `kSettingDisplay_Button` whose `transition` `to_input_mappings` opens
@@ -135,7 +143,7 @@
 //! the detour's jump are compared). GPL-3.0, like the other input modules.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -323,6 +331,26 @@ const POOL_SIZE_LOOKUP_CODE: [u8; 0x10] = [
 const POOL_SIZE_HASH: u32 = 0xb74a_e5dd;
 const ROW_POOL_WANTED: u32 = 640;
 
+/// `StateRestoreDefaultSettings`'s enter (vtable `0x62f5770` slot 4; the
+/// state of the title's flow `settings_restore_default_flow` after its
+/// warning screen `TITLE_RESTORE_DEFAULT_SETTINGS` answered yes, reached
+/// from the screen's hotkey `restoreDefaultsHotkey`: hold
+/// `INPUT_FRONTEND_Y`, message `rage__fwuiInputMessageResetDefaults`): it
+/// posts the settings' restore event `0x72417e17` and asks its link
+/// `0x4bcd2941` (`0x864100(state, link)`: `state + 0x18`). With the
+/// keyboard tab shown the page restores its bindings in place of the event.
+const RESTORE_STATE_ENTER: usize = 0x027d_b550;
+const RESTORE_STATE_PROLOGUE: [u8; 6] = [0x56, 0x57, 0x48, 0x83, 0xec, 0x38];
+const RESTORE_STATE_CODE: [u8; 0x30] = [
+    0x56, 0x57, 0x48, 0x83, 0xec, 0x38, 0x48, 0x8d, 0x7c, 0x24, 0x28, 0x48, 0x89, 0xce, 0x48, 0x8d,
+    0x54, 0x24, 0x24, 0x48, 0x89, 0xf9, 0xc7, 0x02, 0x17, 0x7e, 0x41, 0x72, 0xe8, 0x7f, 0x2a, 0xb2,
+    0xff, 0x48, 0x8d, 0x05, 0x98, 0x80, 0xb1, 0x03, 0x48, 0x89, 0xf9, 0x48, 0x89, 0x07, 0xe8, 0xad,
+];
+const RESTORE_STATE_VTABLE: usize = 0x062f_5770;
+const STATE_SET_LINK: usize = 0x0086_4100;
+const STATE_SET_LINK_CODE: [u8; 4] = [0x89, 0x51, 0x18, 0xc3];
+const RESTORE_STATE_NEXT: u32 = 0x4bcd_2941;
+
 /// `uiScreenHotkeyBehavior`'s message handler (vtable `0x61bea00` slot 21):
 /// every message of the screen goes to every hotkey behaviour, which takes
 /// it when the message's `vt[0]` (IsA) says it is of the type at the
@@ -337,6 +365,30 @@ const HOTKEY_HANDLER_CODE: [u8; 0x20] = [
     0x00, 0x8b, 0x81, 0x98, 0x00, 0x00, 0x00, 0x49, 0x89, 0xd6, 0x48, 0x8d, 0x54, 0x24, 0x70, 0x48,
 ];
 const HOTKEY_VTABLE: usize = 0x061b_ea00;
+const HOTKEY_MESSAGE_TYPE: usize = 0x98;
+const HOTKEY_ON: usize = 0x3c;
+/// The hotkey's vtable slot 11 (`0x2329820` -> `0x1a34480`): the
+/// behaviours' "a member changed" (sends itself the refresh message
+/// `0x63178b0` through its handler `vt + 0x40`), what follows a binding's
+/// write of `Enabled`.
+const HOTKEY_CHANGED_SLOT: usize = 11;
+const HOTKEY_CHANGED_FN: usize = 0x0232_9820;
+const MEMBER_CHANGED: usize = 0x01a3_4480;
+const MEMBER_CHANGED_CODE: [u8; 15] = [0x48, 0x83, 0xec, 0x28, 0x48, 0x8d, 0x05, 0x25, 0x34, 0x8e, 0x04, 0x48, 0x8d, 0x54, 0x24];
+const HOTKEY_OWNER: usize = 0x30;
+const OWNER_SCREEN: usize = 0x10;
+const SCREEN_ON: usize = 0x153;
+const ACTIVATE: usize = 0x0232_9e60;
+const ACTIVATE_CODE: [u8; 0x10] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28,
+];
+/// The flags the handler gives `0x2329e60` for a message without a cursor
+/// (`0x58ca660(&flags, 8)`).
+const ACTIVATE_FLAGS: u32 = 8;
+/// The screen's `restoreDefaultsHotkey`: its message type (the name hash of
+/// `rage__fwuiInputMessageResetDefaults`, as the classes' type cells hold
+/// them; both joaat forms).
+const RESET_DEFAULTS_TYPES: [u32; 2] = [0xad8a_4056, 0xcd09_9703];
 /// The vtables of the three messages the `SETTINGS` input context still
 /// binds (`000405`): `uiInputMessageCustomizeInputs` (IsA `0x224fa00`, type
 /// cell `0x684b2f0`), `uiInputMessageDeleteInputMapping` (`0x224f900`,
@@ -345,6 +397,10 @@ const MSG_CUSTOMIZE_VTABLE: usize = 0x0619_9220;
 const MSG_DELETE_VTABLE: usize = 0x0619_92c0;
 const MSG_CANCEL_VTABLE: usize = 0x0619_9310;
 const MSG_ISA: [(usize, usize); 3] = [(MSG_CUSTOMIZE_VTABLE, 0x0224_fa00), (MSG_DELETE_VTABLE, 0x0224_f900), (MSG_CANCEL_VTABLE, 0x0224_f880)];
+/// The warning screen's texts of the restore flow (`settings_restore_default_flow`):
+/// while a conflict asks there, these keys say ours (both joaat forms).
+const WARNING_TITLE_KEYS: [u32; 2] = [0xdf88_5076, 0x891c_70d8];
+const WARNING_BODY_KEYS: [u32; 2] = [0x1f0d_577b, 0xd2f5_4dfc];
 
 /// Offsets: the provider in the screen, the list in the provider, the
 /// list's tab, the focused row's index.
@@ -661,6 +717,10 @@ struct Row {
 /// The rows of the last build (the row's value in the title's row is the
 /// index here; the same order every build).
 static ROWS: Mutex<Vec<Row>> = Mutex::new(Vec::new());
+/// The "restore defaults" row's value.
+const RESTORE_ROW: u32 = 0xffff_fff0;
+/// The title's own "Restaurar todas" (`MO_RDF`, the screen's restore hotkey).
+const RESTORE_ALL_TEXT: u32 = 0xe3f7_6e0c;
 
 static SHOW_ALL: LazyLock<bool> =
     LazyLock::new(|| std::env::var("LARP_KEYMAP_SCREEN_ALL").is_ok_and(|v| v.trim() == "1"));
@@ -776,6 +836,8 @@ fn pretty(id: &str) -> String {
 const RETURN: u32 = 0x0d;
 const ESCAPE: u32 = 0x1b;
 const DELETE: u32 = 0x2e;
+/// The focused row's action back to its default keys.
+const BACKSPACE: u32 = 0x08;
 const LSHIFT: u32 = 0xa0;
 const RSHIFT: u32 = 0xa1;
 const LCONTROL: u32 = 0xa2;
@@ -937,17 +999,26 @@ fn sub_switch(var: &str) -> bool {
 static CELLS: LazyLock<bool> = LazyLock::new(|| sub_switch("LARP_KEYMAP_CELLS"));
 /// The page changes and clears keys (`LARP_KEYMAP_EDIT=0`: read-only).
 static EDIT: LazyLock<bool> = LazyLock::new(|| sub_switch("LARP_KEYMAP_EDIT"));
+/// The page restores the defaults: its last row, Backspace on a row and the
+/// title's own restore (`LARP_KEYMAP_RESTORE=0`: none of them).
+static RESTORE: LazyLock<bool> = LazyLock::new(|| sub_switch("LARP_KEYMAP_RESTORE"));
 
 /// What Enter or a left click on a row starts.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Start {
     /// "Press a key" for the row's slot ([`EDIT`]).
     PressAKey,
+    /// The restore question, on the restore row ([`RESTORE`]).
+    AskRestore,
     Nothing,
 }
 
-fn start_of(edit: bool) -> Start {
-    if edit { Start::PressAKey } else { Start::Nothing }
+fn start_of(restore_row: bool, edit: bool, restore: bool) -> Start {
+    match (restore_row, edit, restore) {
+        (true, _, true) => Start::AskRestore,
+        (false, true, _) => Start::PressAKey,
+        _ => Start::Nothing,
+    }
 }
 /// The keyboard page (K4, as the classic PC layout): a native `Button` row "Mapeamento do
 /// teclado" in the title's Controls tab ("ESQUEMA DE CONTROLE"), above
@@ -1029,6 +1100,7 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static ORIGINAL_FILL_CELL: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_SCREEN_UPDATE: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_RESTORE_STATE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_HOTKEY: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_ICON_DRAW: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_ICON_NUMBER: AtomicUsize = AtomicUsize::new(0);
@@ -1049,13 +1121,21 @@ const ICON_DRAW_CODE: [u8; 0x13] = [
     0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0xe8,
     0x00, 0x00, 0x00,
 ];
+/// The screen's `restoreDefaultsHotkey` behaviour, seen by the hotkey
+/// handler (0: not seen since the tab was shown).
+static RESTORE_BEHAVIOUR: AtomicUsize = AtomicUsize::new(0);
 /// The title's messages for the page (bits), taken by the next poll.
 static NATIVE_MESSAGES: AtomicU32 = AtomicU32::new(0);
 const NATIVE_CUSTOMIZE: u32 = 1;
 const NATIVE_DELETE: u32 = 2;
 const NATIVE_CANCEL: u32 = 4;
+/// The warning screen is asked for (by the poll; opened by the screen's
+/// update), failed to open, and says our texts.
+static DIALOG_REQUEST: AtomicBool = AtomicBool::new(false);
+static DIALOG_FAILED: AtomicBool = AtomicBool::new(false);
+static WARNING_OURS: AtomicBool = AtomicBool::new(false);
 
-/// Our tab is the one shown, and the action of the
+/// Our tab is the one shown, and the action (or [`RESTORE_ROW`]) of the
 /// focused row (-1: none of ours).
 static TAB_SHOWN: AtomicBool = AtomicBool::new(false);
 static FOCUSED: AtomicI64 = AtomicI64::new(NONE);
@@ -1231,6 +1311,12 @@ unsafe fn set_text(key: u32, words: &str, learn: bool) -> bool {
 
 /// At the title's two calls of its lookup: the lookup, then ours.
 unsafe extern "C" fn text_site(db: *mut u64, key: u32, raw: u32, found_db: usize) -> usize {
+    if WARNING_OURS.load(Ordering::Acquire)
+        && (WARNING_TITLE_KEYS.contains(&key) || WARNING_BODY_KEYS.contains(&key))
+        && let Some(&ours) = ENTRIES.lock().unwrap_or_else(|e| e.into_inner()).get(&key)
+    {
+        return ours;
+    }
     // SAFETY: the title's lookup with its own caller's arguments.
     let entry = unsafe { std::mem::transmute::<usize, TextLookupFn>(base() + TEXT_LOOKUP)(db, key, raw, found_db) };
     if entry != 0 || key == 0 {
@@ -1857,6 +1943,13 @@ enum Capture {
     /// `key` is on another binding on at the same time ([`CONFLICT_WITH`]):
     /// Enter keeps it here, Esc cancels.
     Conflict { row: usize, slot: usize, key: u32, armed: bool },
+    /// Restore the defaults? Enter yes, Esc no (on the row: the title's
+    /// warning screen could not be opened).
+    ConfirmRestore { armed: bool },
+    /// The title's warning screen asks (conflict: `Some((row, slot, key))`;
+    /// restore: `None`); `armed` once the key that led here is let go (the
+    /// screen gets the keys from then on).
+    Dialog { conflict: Option<(usize, usize, u32)>, armed: bool, since: Instant },
     /// Done: every key is kept from the title until let go.
     Drain,
 }
@@ -1960,6 +2053,13 @@ fn selected(inner: &str, base: &str) -> String {
 /// A row's label in the current state.
 fn row_words(i: u32) -> String {
     let state = *CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    if i == RESTORE_ROW {
+        return match state {
+            Capture::ConfirmRestore { .. } => say("restore_confirm"),
+            // The title's own "Restaurar todas" (`MO_RDF`), read at build.
+            _ => RESTORE_WORDS.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_else(|| say("restore_all")),
+        };
+    }
     let i = i as usize;
     let Some(id) = row_id(i) else { return String::new() };
     let label = action_label(&id);
@@ -1979,6 +2079,10 @@ fn row_words(i: u32) -> String {
     match state {
         Capture::Waiting { row, slot, .. } if row == i => {
             let asking = selected(&say("press_key"), COLOR_OFF);
+            if slot == 0 { columns(&name, &asking, &cell(1)) } else { columns(&name, &cell(0), &asking) }
+        }
+        Capture::Dialog { conflict: Some((row, slot, key)), .. } if row == i => {
+            let asking = selected(&format!("{} — {}", key_name(key), say("answer_on_screen")), COLOR_OFF);
             if slot == 0 { columns(&name, &asking, &cell(1)) } else { columns(&name, &cell(0), &asking) }
         }
         Capture::Conflict { row, slot, key, .. } if row == i => {
@@ -2003,7 +2107,13 @@ fn row_words(i: u32) -> String {
     }
 }
 
+/// The title's own words of "Restaurar todas" (looked up at build).
+static RESTORE_WORDS: Mutex<Option<String>> = Mutex::new(None);
+
 fn desc_words(i: u32) -> String {
+    if i == RESTORE_ROW {
+        return say("restore_desc");
+    }
     let Some(b) = row_id(i as usize).and_then(|id| binding(&id)) else { return String::new() };
     let one = |k: Option<u32>| k.map_or_else(|| "—".to_owned(), key_name);
     let dflt = keys_text(b.defaults);
@@ -2038,7 +2148,7 @@ fn desc_words(i: u32) -> String {
         say("default"),
         dflt,
         group_words(section_of(&b.id, &b.group)),
-        say("help_short"),
+        format!("{} · {}", say("help_short"), say("backspace_default")),
         if crate::keymap::live() { String::new() } else { say("native_off") }
     )
 }
@@ -2069,6 +2179,7 @@ fn refresh_all() {
     for i in 0..n {
         refresh_row(i);
     }
+    refresh_row(RESTORE_ROW);
 }
 
 /// The rows' pool has a free element.
@@ -2143,6 +2254,8 @@ unsafe fn build_rows(list: usize) -> (u32, u32, u32) {
                 }
             }
             drop(texts);
+            // SAFETY: the UI thread.
+            *RESTORE_WORDS.lock().unwrap_or_else(|e| e.into_inner()) = title_text(RESTORE_ALL_TEXT);
             // Where each row's name and description come from in the game's
             // language (the fallbacks of `PageEntry::pick`), for the logs.
             let texts = TITLE_TEXTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2199,6 +2312,7 @@ unsafe fn build_rows(list: usize) -> (u32, u32, u32) {
                 "keymap screen: K4 the page's names: the title's own SETTINGS_CONTROLS_* texts looked up, and its names and help phrases for the other languages; ours from pagina_teclas.tsv in English and pt-BR"
             );
         }
+        note_differences();
         let found = compute_conflicts();
         if say_once("conflicts first") || found > 0 {
             tracing::info!(conflicts = found, "keymap screen: K4 conflicts of the table (crate::keymap::conflicts): their rows in red (~COLOR_RED~)");
@@ -2227,6 +2341,9 @@ unsafe fn build_rows(list: usize) -> (u32, u32, u32) {
                 _ => sections.push((r.group.clone(), vec![i as u32])),
             }
         }
+        if *RESTORE {
+            sections.push((GROUP_DEFAULTS.to_owned(), vec![RESTORE_ROW]));
+        }
         let mut shown = 0u32;
         let mut visible_rows = 0u32;
         let mut made = 0u32;
@@ -2254,7 +2371,7 @@ unsafe fn build_rows(list: usize) -> (u32, u32, u32) {
                     set_text(row_key(i), &row_words(i), true);
                     set_text(desc_key(i), &desc_words(i), true);
                 }
-                if LABEL_LINES.fetch_add(1, Ordering::Relaxed) < 4 {
+                if i != RESTORE_ROW && LABEL_LINES.fetch_add(1, Ordering::Relaxed) < 4 {
                     tracing::info!(
                         cols = ?*COLS,
                         tabstops = ?*TABSTOPS,
@@ -2322,6 +2439,8 @@ unsafe fn build_rows(list: usize) -> (u32, u32, u32) {
 }
 
 static LABEL_LINES: AtomicU64 = AtomicU64::new(0);
+/// The restore row's section.
+const GROUP_DEFAULTS: &str = "padrao";
 
 /// A section's text key: the title's own (looked up: it has the words) or
 /// ours with our words. UI thread.
@@ -2332,7 +2451,7 @@ fn section_text_key(g: &str) -> u32 {
     {
         return native;
     }
-    let words = group_words(g);
+    let words = if g == GROUP_DEFAULTS { say("default_keys") } else { group_words(g) };
     // SAFETY: the UI thread.
     unsafe { set_text(section_key(g), &words.to_uppercase(), true) };
     section_key(g)
@@ -2679,12 +2798,38 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
         }
         if !shown {
             FOCUSED.store(NONE, Ordering::Release);
+            RESTORE_BEHAVIOUR.store(0, Ordering::Release);
             if controls && REBUILD.swap(false, Ordering::AcqRel) {
                 // SAFETY: the title's rebuild of the current tab, with its
                 // provider, on the UI thread inside the screen's update.
                 std::mem::transmute::<usize, BuildTabFn>(base + BUILD_TAB)(provider);
             }
             return r;
+        }
+        if RESTORE_PENDING.swap(false, Ordering::AcqRel) && !RESTORED_WHILE_INERT.load(Ordering::Acquire) && *RESTORE {
+            restore_all("the warning's INPUT_FEED_MESSAGE_ACCEPT key (yes) pressed while it was on top");
+        }
+        sync_restore_hotkey(base, screen);
+        if DIALOG_REQUEST.swap(false, Ordering::AcqRel) {
+            let conflict = match *CAPTURE.lock().unwrap_or_else(|e| e.into_inner()) {
+                Capture::Dialog { conflict, .. } => conflict,
+                _ => None,
+            };
+            if let Some((row, _, key)) = conflict {
+                set_warning_texts(row, key);
+                WARNING_OURS.store(true, Ordering::Release);
+            }
+            match open_warning(base) {
+                Ok(()) => tracing::info!(
+                    conflict = conflict.is_some(),
+                    "keymap screen: K4 the title's warning screen opened by restoreDefaultsHotkey's own activation (0x2329e60)"
+                ),
+                Err(why) => {
+                    WARNING_OURS.store(false, Ordering::Release);
+                    DIALOG_FAILED.store(true, Ordering::Release);
+                    tracing::info!(why, "keymap screen: K4 the title's warning screen could not be opened: the question goes on the row");
+                }
+            }
         }
         if REBUILD.swap(false, Ordering::AcqRel) {
             // SAFETY: the title's rebuild of the current tab, with its provider,
@@ -2728,7 +2873,7 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
         }
         take_pending_click(focused);
         if before_focus != focused && focused != NONE {
-            let what = row_id(focused as usize).unwrap_or_default();
+            let what = if focused == i64::from(RESTORE_ROW) { "restore defaults".to_owned() } else { row_id(focused as usize).unwrap_or_default() };
             tracing::info!(index, row = what, "keymap screen: K4 focused row");
         }
         r
@@ -2762,13 +2907,91 @@ unsafe extern "C" fn pool_size_site(table: usize, buckets: u32, hash: u32, defau
     ROW_POOL_WANTED
 }
 
+type StateFn = unsafe extern "C" fn(usize) -> u64;
+type SetLinkFn = unsafe extern "C" fn(usize, u32) -> u64;
+
+/// In place of `StateRestoreDefaultSettings`'s enter: with the keyboard tab
+/// shown, the title's own flow (hotkey, warning screen, yes) restores the
+/// page's bindings, then takes its link as the title does.
+unsafe extern "C" fn restore_state_hook(state: usize) -> u64 {
+    // SAFETY: the title's own arguments of this call (or the caller's promise)
+    // and objects read out of them or of its image, read through
+    // `crate::memcheck`'s checked copies, on the title's thread.
+    unsafe {
+        let base = base();
+        let vtable = peek::<usize>(state).unwrap_or(0);
+        if TAB_SHOWN.load(Ordering::Acquire) {
+            tracing::info!(
+                state = format_args!("{state:#x}"),
+                vtable = format_args!("{:#x}", vtable.wrapping_sub(base)),
+                vtable_is_restore = vtable == base + RESTORE_STATE_VTABLE,
+                current_tab = format_args!("{:#010x}", CURRENT_TAB.load(Ordering::Acquire)),
+                "keymap screen: K4 the title's restore state entered (StateRestoreDefaultSettings) with the page shown"
+            );
+        }
+        // With the page shown, the title's own restore (its RestoreDefaults
+        // event to the settings of the current tab) must not run on our tab
+        // (a run crashed: the state came with another vtable, the title's event
+        // ran on the wide page's tab, and leaving the settings crashed at
+        // `+0x6f9b34` on an object whose vtable was 0). Any state class: what
+        // this enter does with it is only the event and the link at `+0x18`.
+        let ours = state != 0
+            && ACTIVE.load(Ordering::Acquire)
+            && (*TAB_ON || *OWN_TAB)
+            && TAB_SHOWN.load(Ordering::Acquire)
+            && in_image_of(base, vtable)
+            && crate::memcheck::writable(state + 0x18, 4);
+        if !ours {
+            let original = ORIGINAL_RESTORE_STATE.load(Ordering::Acquire);
+            // SAFETY: the detour stored the copy before the hook could be reached.
+            return std::mem::transmute::<usize, StateFn>(original)(state);
+        }
+        let asked = {
+            let mut state = CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+            let asked = match *state {
+                Capture::Dialog { conflict, .. } => Some(conflict),
+                _ => None,
+            };
+            if asked.is_some() {
+                *state = Capture::Drain;
+            }
+            asked
+        };
+        WARNING_OURS.store(false, Ordering::Release);
+        match asked {
+            Some(Some((row, slot, key))) => {
+                let other = CONFLICT_WITH.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                tracing::info!(row = %row_id(row).unwrap_or_default(), key = %crate::keymap::key_name(key), other = %other, "keymap screen: K4 conflict answered yes on the title's warning screen");
+                set_slot(row, slot, Some(key), Some(other));
+            }
+            _ => {
+                if !RESTORED_WHILE_INERT.load(Ordering::Acquire) && *RESTORE {
+                    restore_all("the title's restore state entered (StateRestoreDefaultSettings)");
+                }
+                if CURRENT_TAB.load(Ordering::Acquire) == CONTROLS_TAB {
+                    // The Controls tab's own settings are restored by the title
+                    // as always (its event and its link).
+                    let original = ORIGINAL_RESTORE_STATE.load(Ordering::Acquire);
+                    // SAFETY: the detour stored the copy before the hook could be reached.
+                    return std::mem::transmute::<usize, StateFn>(original)(state);
+                }
+            }
+        }
+        tracing::info!("keymap screen: K4 the title's restore event not sent (the page's tab has no settings of the title's); its link taken");
+        // SAFETY: the title's function the state's enter ends with, on the
+        // state the flow is in (`+0x18` checked writable), on the flow's thread.
+        std::mem::transmute::<usize, SetLinkFn>(base + STATE_SET_LINK)(state, RESTORE_STATE_NEXT)
+    }
+}
+
 type HotkeyFn = unsafe extern "C" fn(usize, usize) -> u64;
+type ActivateFn = unsafe extern "C" fn(usize, usize, u32) -> u64;
 
 /// The last message seen (the same message goes to every hotkey behaviour).
 static LAST_MESSAGE: Mutex<(usize, Option<Instant>)> = Mutex::new((0, None));
 
-/// In place of the hotkey behaviours' message handler: with the keyboard
-/// tab shown, the messages
+/// In place of the hotkey behaviours' message handler: notes the screen's
+/// `restoreDefaultsHotkey` and, with the keyboard tab shown, the messages
 /// `CustomizeInputs`/`DeleteInputMapping`/`CancelInputMapping` the title
 /// makes and no behaviour of the screen takes (their handler, ours); then
 /// the title's handler.
@@ -2779,6 +3002,11 @@ unsafe extern "C" fn hotkey_hook(behaviour: usize, message: usize) -> u64 {
     unsafe {
         let base = base();
         if ACTIVE.load(Ordering::Acquire) && (*TAB_ON || *OWN_TAB) && peek::<usize>(behaviour) == Some(base + HOTKEY_VTABLE) {
+            if peek::<u32>(behaviour + HOTKEY_MESSAGE_TYPE).is_some_and(|t| RESET_DEFAULTS_TYPES.contains(&t))
+                && RESTORE_BEHAVIOUR.swap(behaviour, Ordering::AcqRel) != behaviour
+            {
+                tracing::info!(behaviour = format_args!("{behaviour:#x}"), "keymap screen: K4 the screen's restoreDefaultsHotkey seen (its warning screen asks the conflicts)");
+            }
             if TAB_SHOWN.load(Ordering::Acquire)
                 && let Some(vt) = peek::<usize>(message)
                 && let Some(&(class, _)) = MSG_ISA.iter().find(|&&(v, _)| base + v == vt)
@@ -2804,20 +3032,77 @@ unsafe extern "C" fn hotkey_hook(behaviour: usize, message: usize) -> u64 {
     }
 }
 
+/// Opens the title's warning screen of the restore flow, as the screen's
+/// `restoreDefaultsHotkey` does (UI thread, the screen's update).
+fn open_warning(base: usize) -> Result<(), &'static str> {
+    // SAFETY: every address here is the title's image or an object read out
+    // of it (its globals, its live UI objects), read through
+    // `crate::memcheck`'s checked copies; no Rust value owns that memory.
+    unsafe {
+        let behaviour = RESTORE_BEHAVIOUR.load(Ordering::Acquire);
+        if behaviour == 0 {
+            return Err("the screen's restoreDefaultsHotkey not seen yet");
+        }
+        if peek::<usize>(behaviour) != Some(base + HOTKEY_VTABLE)
+            || !peek::<u32>(behaviour + HOTKEY_MESSAGE_TYPE).is_some_and(|t| RESET_DEFAULTS_TYPES.contains(&t))
+        {
+            RESTORE_BEHAVIOUR.store(0, Ordering::Release);
+            return Err("the restoreDefaultsHotkey seen is gone");
+        }
+        if peek::<u8>(behaviour + HOTKEY_ON) != Some(1) {
+            return Err("the title has restoreDefaultsHotkey off on this tab (RestoreAllDefaultsEnabled)");
+        }
+        let owner = peek::<usize>(behaviour + HOTKEY_OWNER).ok_or("no owner")?;
+        let screen = peek::<usize>(owner + OWNER_SCREEN).ok_or("no screen")?;
+        if peek::<u8>(screen + SCREEN_ON) != Some(1) {
+            return Err("the screen is not on");
+        }
+        // SAFETY: the title's activation of a hotkey behaviour (bytes compared
+        // at install), with the arguments its own handler passes, on the UI
+        // thread (the settings screen's update).
+        std::mem::transmute::<usize, ActivateFn>(base + ACTIVATE)(behaviour, screen, ACTIVATE_FLAGS);
+        Ok(())
+    }
+}
+
+/// The warning screen's texts for a conflict (UI thread).
+fn set_warning_texts(row: usize, key: u32) {
+    let other = CONFLICT_WITH.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let action = row_id(row).map_or_else(String::new, |id| action_label(&id));
+    let title = say("in_use_title");
+    let body = format!(
+        "{} {} {}. {} {}? {}",
+        key_name(key),
+        say("already_used_by"),
+        action_label(&other),
+        say("use_it_for"),
+        action,
+        say("taken_from_other")
+    );
+    for k in WARNING_TITLE_KEYS {
+        // SAFETY: the UI thread.
+        unsafe { set_text(k, &title, true) };
+    }
+    for k in WARNING_BODY_KEYS {
+        // SAFETY: the UI thread.
+        unsafe { set_text(k, &body, true) };
+    }
+}
+
 /// The page takes the keys now (capture, a question on the row, or until
 /// they are let go): the menu cursor should not click either (for
 /// `crate::menupointer`).
 pub fn capturing() -> bool {
     !matches!(
         *CAPTURE.lock().unwrap_or_else(|e| e.into_inner()),
-        Capture::Idle
+        Capture::Idle | Capture::Dialog { armed: true, .. }
     )
 }
 
 /// A click on one of the page's rows (`crate::menupointer`): `row` is the
 /// row's value (`+0x4c` of our rows, [`row_of`]), `slot` 0 = key 1 (the left
 /// half of the row), 1 = key 2 (the right half). Starts "press a key" for
-/// that slot, as Enter / Shift+Enter. False
+/// that slot, as Enter / Shift+Enter; the restore row asks to restore. False
 /// when the page is not shown or busy.
 pub fn click(row: u32, slot: usize) -> bool {
     if !ACTIVE.load(Ordering::Acquire) || !TAB_SHOWN.load(Ordering::Acquire) || slot > 1 {
@@ -2831,7 +3116,12 @@ pub fn click(row: u32, slot: usize) -> bool {
     if *state != Capture::Idle {
         return false;
     }
-    if start_of(*EDIT) == Start::PressAKey && (row as usize) < ROWS.lock().unwrap_or_else(|e| e.into_inner()).len() {
+    let start = start_of(row == RESTORE_ROW, *EDIT, *RESTORE);
+    if start == Start::AskRestore {
+        DIALOG_FAILED.store(false, Ordering::Release);
+        DIALOG_REQUEST.store(true, Ordering::Release);
+        *state = Capture::Dialog { conflict: None, armed: false, since: Instant::now() };
+    } else if start == Start::PressAKey && (row as usize) < ROWS.lock().unwrap_or_else(|e| e.into_inner()).len() {
         *state = Capture::Waiting { row: row as usize, slot, armed: false };
         *WAITING_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     } else {
@@ -2841,6 +3131,143 @@ pub fn click(row: u32, slot: usize) -> bool {
     tracing::info!(row, slot = slot + 1, "keymap screen: K4 row clicked (crate::menupointer): \"press a key\" started for that row and slot (kept until a key, Esc, Alt+Tab or 30 s)");
     refresh_row(row);
     true
+}
+
+/// Some binding of the page is not at its default keys (kept by
+/// [`after_change`] and the page's builds).
+static HAS_DIFFERENCES: AtomicBool = AtomicBool::new(false);
+
+fn note_differences() {
+    let (all, _) = snapshot();
+    let any = all.iter().any(|b| b.keys != b.defaults);
+    HAS_DIFFERENCES.store(any, Ordering::Release);
+}
+
+static RESTORE_SYNC_LINES: AtomicU64 = AtomicU64::new(0);
+
+/// The screen's "restore all" hotkey on the keyboard page follows the
+/// page's own differences (the title's `RestoreAllDefaultsEnabled` knows
+/// only its settings): its `Enabled` byte (`+0x3c`) written on the UI
+/// thread, then the behaviour's own "member changed" (`0x1a34480`, its
+/// vtable slot 11), as after a binding's write. Class and slot checked.
+///
+/// # Safety
+/// `screen`: title memory (or 0) that no Rust value owns
+/// or borrows, of objects alive for the call (on the UI thread), as
+/// `crate::memcheck::read` requires.
+unsafe fn sync_restore_hotkey(base: usize, screen: usize) {
+    // SAFETY: `screen` as the caller promised (# Safety);
+    // every other address is the title's image or an object read out of it,
+    // read through `crate::memcheck`'s checked copies.
+    unsafe {
+        if RESTORE_BEHAVIOUR.load(Ordering::Acquire) == 0 {
+            find_restore_hotkey(base, screen);
+        }
+        let behaviour = RESTORE_BEHAVIOUR.load(Ordering::Acquire);
+        if behaviour == 0 || peek::<usize>(behaviour) != Some(base + HOTKEY_VTABLE) {
+            return;
+        }
+        let want = hotkey_wanted(*RESTORE, HAS_DIFFERENCES.load(Ordering::Acquire));
+        let Some(now) = peek::<u8>(behaviour + HOTKEY_ON) else { return };
+        if now == want {
+            return;
+        }
+        let slot = peek::<usize>(base + HOTKEY_VTABLE + HOTKEY_CHANGED_SLOT * 8);
+        if slot != Some(base + HOTKEY_CHANGED_FN) || !bytes_match(base, MEMBER_CHANGED, &MEMBER_CHANGED_CODE) {
+            if say_once("restore sync code") {
+                tracing::warn!("keymap screen: K4 the hotkey's \"member changed\" is not build 1.0.2.1's: the restore hotkey is not synced");
+            }
+            return;
+        }
+        // The screen's restoreDefaultsHotkey (its class checked): its own
+        // Enabled byte (a guarded write), on the UI thread inside the screen's
+        // update; then its own slot 11 with itself and that byte's address.
+        {
+            if !crate::memcheck::write(behaviour + HOTKEY_ON, want) {
+                return;
+            }
+            std::mem::transmute::<usize, unsafe extern "C" fn(usize, usize) -> u64>(base + HOTKEY_CHANGED_FN)(behaviour, behaviour + HOTKEY_ON);
+        }
+        if RESTORE_SYNC_LINES.fetch_add(1, Ordering::Relaxed) < 20 {
+            tracing::info!(
+                enabled = want,
+                was = now,
+                "keymap screen: K4 the restore hotkey follows the page's differences (Enabled +0x3c, then its member-changed 0x1a34480)"
+            );
+        }
+    }
+}
+
+/// A widget of the focused screen (the menu pointer's look: its root nav's
+/// widget), to find the screen's behaviours from.
+static UI_WIDGET: AtomicUsize = AtomicUsize::new(0);
+
+/// The restoreDefaultsHotkey in a widget's behaviour list `{data, u16
+/// count}` (`+0x78`), class and message type checked.
+///
+/// # Safety
+/// `widget`: title memory (or 0) that no Rust value owns
+/// or borrows, of objects alive for the call (on the UI thread), as
+/// `crate::memcheck::read` requires.
+unsafe fn hotkey_in(base: usize, widget: usize) -> Option<usize> {
+    // SAFETY: `widget` as the caller promised (# Safety);
+    // every other address is the title's image or an object read out of it,
+    // read through `crate::memcheck`'s checked copies.
+    unsafe {
+        let list = peek::<usize>(widget + 0x78).filter(|&l| l != 0)?;
+        let data = peek::<usize>(list).filter(|&d| d != 0)?;
+        let count = peek::<u16>(list + 8)?;
+        if count == 0 || count > 64 {
+            return None;
+        }
+        (0..usize::from(count)).find_map(|i| {
+            let b = peek::<usize>(data + i * 8).filter(|&b| b != 0)?;
+            (peek::<usize>(b) == Some(base + HOTKEY_VTABLE)
+                && peek::<u32>(b + HOTKEY_MESSAGE_TYPE).is_some_and(|t| RESET_DEFAULTS_TYPES.contains(&t)))
+            .then_some(b)
+        })
+    }
+}
+
+/// The screen's `restoreDefaultsHotkey` without waiting for a message
+/// through its handler (a run: none came while the page was shown; the
+/// update's `screen` object has no list at `+0x78`): from the menu
+/// pointer's widget of the focused screen up its parents (`+0x70`, at most
+/// 24), each one's behaviour list. Reads only.
+fn find_restore_hotkey(base: usize, _screen: usize) {
+    // SAFETY: every address here is the title's image or an object read out
+    // of it (its globals, its live UI objects), read through
+    // `crate::memcheck`'s checked copies; no Rust value owns that memory.
+    unsafe {
+        static TRIES: AtomicU64 = AtomicU64::new(0);
+        let mut w = UI_WIDGET.load(Ordering::Acquire);
+        if w == 0 {
+            return;
+        }
+        let start = w;
+        for depth in 0..24 {
+            if w == 0 {
+                break;
+            }
+            if let Some(found) = hotkey_in(base, w) {
+                RESTORE_BEHAVIOUR.store(found, Ordering::Release);
+                tracing::info!(
+                    behaviour = format_args!("{found:#x}"),
+                    widget = format_args!("{w:#x}"),
+                    depth,
+                    "keymap screen: K4 the screen's restoreDefaultsHotkey found in a widget's behaviour list (up from the focused screen's nav widget)"
+                );
+                return;
+            }
+            w = peek::<usize>(w + 0x70).unwrap_or(0);
+        }
+        if TRIES.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::info!(
+                from = format_args!("{start:#x}"),
+                "keymap screen: K4 no restoreDefaultsHotkey in the behaviour lists up from the focused screen's nav widget (waiting for its handler's messages)"
+            );
+        }
+    }
 }
 
 /// A click (`clear`: right click) asked by the menu pointer on the page
@@ -2902,7 +3329,7 @@ pub fn slot_at(fraction: f32) -> usize {
 /// that slot (left half = key 1, right half = key 2), as Delete does on the
 /// selected slot. False when the page is not shown or busy.
 pub fn clear_click(row: u32, slot: usize) -> bool {
-    if !ACTIVE.load(Ordering::Acquire) || !TAB_SHOWN.load(Ordering::Acquire) || slot > 1 || !*EDIT || page_inert() {
+    if !ACTIVE.load(Ordering::Acquire) || !TAB_SHOWN.load(Ordering::Acquire) || slot > 1 || row == RESTORE_ROW || !*EDIT || page_inert() {
         return false;
     }
     if *CAPTURE.lock().unwrap_or_else(|e| e.into_inner()) != Capture::Idle
@@ -3079,7 +3506,16 @@ fn poll_inner(keys: impl Iterator<Item = u8>) -> bool {
     // Another screen on top (the restore question the screen's own hotkey
     // opens; in a run its Enter was taken here as "press a key" and set as a
     // key): the page takes nothing; a capture or a question of ours ends.
-    if page_inert() {
+    if !matches!(*state, Capture::Dialog { .. }) && page_inert() {
+        if INERT_TOP.load(Ordering::Acquire) == WARNING_CONTEXT && !pressed.is_empty() {
+            let yes = action_keys("INPUT_FEED_MESSAGE_ACCEPT", RETURN);
+            let no = action_keys("INPUT_FEED_MESSAGE_BACK", ESCAPE);
+            if let Some(&k) = pressed.iter().find(|k| yes.contains(k) || no.contains(k)) {
+                let answer = if yes.contains(&k) { 1 } else { 2 };
+                WARNING_ANSWER.store(answer, Ordering::Release);
+                tracing::info!(key = %crate::keymap::key_name(k), answer = if answer == 1 { "yes" } else { "no" }, "keymap screen: K4 a key of the warning's answer seen");
+            }
+        }
         if !matches!(*state, Capture::Idle | Capture::Drain) {
             let which = format!("{:?}", *state);
             *state = Capture::Idle;
@@ -3091,7 +3527,7 @@ fn poll_inner(keys: impl Iterator<Item = u8>) -> bool {
     }
     // Our window lost the keyboard (Alt+Tab) during "press a key" or a
     // question on the row: cancelled, nothing changes.
-    if matches!(*state, Capture::Waiting { .. } | Capture::Conflict { .. }) && !window_has_focus() {
+    if matches!(*state, Capture::Waiting { .. } | Capture::Conflict { .. } | Capture::ConfirmRestore { .. }) && !window_has_focus() {
         let which = format!("{:?}", *state);
         *state = Capture::Idle;
         drop(state);
@@ -3108,7 +3544,7 @@ fn poll_inner(keys: impl Iterator<Item = u8>) -> bool {
             }
             let left = hit(&action_keys("INPUT_FRONTEND_LEFT", 0x25));
             let right = hit(&action_keys("INPUT_FRONTEND_RIGHT", 0x27));
-            if left || right {
+            if (left || right) && focused != i64::from(RESTORE_ROW) {
                 let slot = usize::from(right);
                 if SELECTED_SLOT.swap(slot, Ordering::AcqRel) != slot {
                     drop(state);
@@ -3118,14 +3554,27 @@ fn poll_inner(keys: impl Iterator<Item = u8>) -> bool {
             }
             let slot = if shift { 1 } else { SELECTED_SLOT.load(Ordering::Acquire) };
             let customize = accept || native & NATIVE_CUSTOMIZE != 0;
-            if customize && start_of(*EDIT) == Start::PressAKey {
-                *state = Capture::Waiting { row: focused as usize, slot, armed: false };
-                *WAITING_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-            } else if (delete || native & NATIVE_DELETE != 0) && *EDIT {
+            let start = start_of(focused == i64::from(RESTORE_ROW), *EDIT, *RESTORE);
+            if customize && start != Start::Nothing {
+                if start == Start::AskRestore {
+                    DIALOG_FAILED.store(false, Ordering::Release);
+                    DIALOG_REQUEST.store(true, Ordering::Release);
+                    *state = Capture::Dialog { conflict: None, armed: false, since: Instant::now() };
+                } else {
+                    *state = Capture::Waiting { row: focused as usize, slot, armed: false };
+                    *WAITING_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                }
+            } else if (delete || native & NATIVE_DELETE != 0) && focused != i64::from(RESTORE_ROW) && *EDIT {
                 drop(state);
                 let row = focused as usize;
                 set_slot(row, slot, None, None);
                 return false;
+            } else if pressed.contains(&BACKSPACE) && focused != i64::from(RESTORE_ROW) && *RESTORE {
+                // This action back to its default keys (how special keys
+                // such as Esc come back: Esc cancels "press a key").
+                drop(state);
+                reset_row(focused as usize);
+                return true;
             }
         }
         Capture::Waiting { row, slot, armed } => {
@@ -3204,6 +3653,31 @@ fn poll_inner(keys: impl Iterator<Item = u8>) -> bool {
                 }
             }
         }
+        Capture::Dialog { conflict, armed, since } => {
+            if DIALOG_FAILED.swap(false, Ordering::AcqRel) {
+                // No warning screen: the question goes on the row.
+                *state = match conflict {
+                    Some((row, slot, key)) => Capture::Conflict { row, slot, key, armed: false },
+                    None => Capture::ConfirmRestore { armed: false },
+                };
+            } else if !armed {
+                if !any {
+                    *state = Capture::Dialog { conflict, armed: true, since };
+                }
+            } else if back || since.elapsed() > Duration::from_secs(120) {
+                // The warning screen's no (its back key) or no answer: the
+                // screen gets the key and closes; nothing changes.
+                WARNING_OURS.store(false, Ordering::Release);
+                tracing::info!(conflict = conflict.is_some(), "keymap screen: K4 the title's warning screen answered no: nothing changed");
+                *state = Capture::Idle;
+                drop(state);
+                if let Some((row, ..)) = conflict {
+                    refresh_row(row as u32);
+                }
+                return false;
+            }
+            // Yes: `restore_state_hook` (the flow's next state) does it.
+        }
         Capture::Conflict { row, slot, key, armed } => {
             let since = *WAITING_SINCE.lock().unwrap_or_else(|e| e.into_inner());
             if since.is_some_and(|t| t.elapsed() > CONFLICT_TIMEOUT) {
@@ -3221,6 +3695,23 @@ fn poll_inner(keys: impl Iterator<Item = u8>) -> bool {
                 return true;
             } else if back || pressed.iter().any(|k| cancel_keys.contains(k)) {
                 tracing::info!(row = %row_id(row).unwrap_or_default(), "keymap screen: K4 conflict answered no on the row: nothing changed");
+                *state = Capture::Drain;
+            }
+        }
+        Capture::ConfirmRestore { armed } => {
+            if !armed {
+                if !any {
+                    *state = Capture::ConfirmRestore { armed: true };
+                }
+            } else if accept {
+                *state = Capture::Drain;
+                drop(state);
+                crate::keymap::reset_all();
+                tracing::info!("keymap screen: K4 every binding back to its default keys (crate::keymap::reset_all, asked on the row)");
+                after_change();
+                refresh_all();
+                return true;
+            } else if back || pressed.iter().any(|k| cancel_keys.contains(k)) {
                 *state = Capture::Drain;
             }
         }
@@ -3248,14 +3739,16 @@ fn poll_inner(keys: impl Iterator<Item = u8>) -> bool {
         }
         let rows: Vec<u32> = match (before, after) {
             (Capture::Waiting { row, .. } | Capture::Conflict { row, .. }, _)
-            | (_, Capture::Waiting { row, .. } | Capture::Conflict { row, .. }) => vec![row as u32],
-            _ => Vec::new(),
+            | (_, Capture::Waiting { row, .. } | Capture::Conflict { row, .. })
+            | (Capture::Dialog { conflict: Some((row, ..)), .. }, _)
+            | (_, Capture::Dialog { conflict: Some((row, ..)), .. }) => vec![row as u32],
+            _ => vec![RESTORE_ROW],
         };
         for i in rows {
             refresh_row(i);
         }
     }
-    !matches!(after, Capture::Idle)
+    !matches!(after, Capture::Idle | Capture::Dialog { armed: true, .. })
 }
 
 /// Another binding on at the same time with `key`, by `crate::keymap`'s
@@ -3356,6 +3849,13 @@ fn note_numpad7(keys: &[u8]) {
 const FRONTEND_MENU: u32 = 0x4418_df2d;
 /// The context on top while the page was inert (0: not inert).
 static INERT_TOP: AtomicU32 = AtomicU32::new(0);
+/// The restore question's own context (the screen's restore hotkey opens it).
+const WARNING_CONTEXT: u32 = 0xd60d_9673;
+/// The last answer key seen while the warning was on top: 0 none, 1 yes
+/// (`INPUT_FEED_MESSAGE_ACCEPT`), 2 no (`INPUT_FEED_MESSAGE_BACK`).
+static WARNING_ANSWER: AtomicU8 = AtomicU8::new(0);
+/// The title's restore flow restored the page while another screen was on top.
+static RESTORED_WHILE_INERT: AtomicBool = AtomicBool::new(false);
 
 /// Another screen is on top of the page (its warning screen, a feed
 /// message...): the highest slot's top context is not the settings
@@ -3366,14 +3866,63 @@ fn page_inert() -> bool {
     let inert = TAB_SHOWN.load(Ordering::Acquire) && top != FRONTEND_MENU;
     let was = INERT_TOP.swap(if inert { top } else { 0 }, Ordering::AcqRel);
     if inert && was == 0 {
+        RESTORED_WHILE_INERT.store(false, Ordering::Release);
+        WARNING_ANSWER.store(0, Ordering::Release);
         tracing::info!(top = %crate::contextprobe::context_label(top), "keymap screen: K4 page inert: another screen is on top (its keys are its own)");
     } else if !inert && was != 0 {
+        // The answer by the warning's own actions (a run: Enter = yes did
+        // not reach the restore state's enter on the wide tab): yes and no
+        // restore yet = every key back to its default here.
+        let answer = WARNING_ANSWER.swap(0, Ordering::AcqRel);
+        if was == WARNING_CONTEXT && answer == 1 && !RESTORED_WHILE_INERT.load(Ordering::Acquire) {
+            // Done by the screen's next update (the caller may hold the
+            // capture's lock, which the page's texts take).
+            RESTORE_PENDING.store(true, Ordering::Release);
+            tracing::info!("keymap screen: K4 the warning closed after its yes key: every key back to its default at the next update");
+        } else {
+            tracing::info!(
+                answer = match answer { 1 => "yes", 2 => "no", _ => "no key seen" },
+                "keymap screen: K4 the warning closed: the answer seen by its keys"
+            );
+        }
         tracing::info!(
             was = %crate::contextprobe::context_label(was),
-            "keymap screen: K4 the other screen closed: the page takes the keys again"
+            restored = RESTORED_WHILE_INERT.load(Ordering::Acquire),
+            "keymap screen: K4 the other screen closed: the page takes the keys again ({})",
+            if RESTORED_WHILE_INERT.load(Ordering::Acquire) { "the title's restore said yes" } else { "no restore: answered no or back" }
         );
     }
     inert
+}
+
+/// The restore asked by the warning's yes key, for the screen's next update.
+static RESTORE_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Every binding back to its default keys, the file saved at once, the
+/// page's texts again (the restore question answered yes).
+fn restore_all(signal: &str) {
+    let removed = crate::keymap::bindings().iter().filter(|b| b.keys != b.defaults).count();
+    crate::keymap::reset_all();
+    RESTORED_WHILE_INERT.store(true, Ordering::Release);
+    after_change();
+    let left = crate::keymap::bindings().iter().filter(|b| b.keys != b.defaults).count();
+    match crate::keymap::save() {
+        Ok(path) => tracing::info!(
+            signal,
+            removed,
+            left,
+            file = %path.display(),
+            "keymap screen: K4 restore all: the title said yes -> {removed} user keys removed, file saved with {left} differences"
+        ),
+        Err(e) => tracing::warn!(signal, removed, left, error = %e, "keymap screen: K4 restore all: yes, keys reset, but the file could not be saved"),
+    }
+    refresh_all();
+    REBUILD.store(true, Ordering::Release);
+}
+
+/// `p` is inside the title's image (a vtable of its).
+fn in_image_of(base: usize, p: usize) -> bool {
+    base != 0 && p >= base && p < base + image_size(base)
 }
 
 /// The key is down for Windows now (`GetAsyncKeyState`).
@@ -3416,15 +3965,38 @@ fn say_received(row: usize, slot: usize, key: u32) {
 /// with only keys held since before it began (a key stuck in the poll).
 const CAPTURE_ARM_AFTER: Duration = Duration::from_millis(800);
 
+/// The title's restore hotkey's `Enabled`: on while restoring is on and some
+/// binding of the page is not at its default.
+fn hotkey_wanted(restore: bool, differences: bool) -> u8 {
+    u8::from(restore && differences)
+}
+
 /// The row's action has `key` among its default keys.
 fn default_has(row: usize, key: u32) -> bool {
     row_id(row).and_then(|id| binding(&id)).is_some_and(|b| b.defaults.contains(&Some(key)))
+}
+
+/// The row's action back to its default keys (Backspace on the row).
+fn reset_row(row: usize) {
+    let Some(id) = row_id(row) else { return };
+    if binding(&id).is_some_and(|b| b.keys == b.defaults) {
+        return;
+    }
+    if let Err(e) = crate::keymap::reset(&id) {
+        tracing::warn!(id, error = %e, "keymap screen: K4 crate::keymap refused the reset");
+        return;
+    }
+    forget_snapshot();
+    tracing::info!(id, keys = %keys_text(keys_of(row)), "keymap screen: K4 action back to its default keys (Backspace)");
+    after_change();
+    refresh_row(row as u32);
 }
 
 /// After a change: the mapper compiles again, the file 1.5 s later.
 fn after_change() {
     forget_snapshot();
     let found = compute_conflicts();
+    note_differences();
     tracing::info!(conflicts = found, "keymap screen: K4 conflicts after the change (rows in red)");
     refresh_all();
     let applied = crate::keymap::apply();
@@ -3489,13 +4061,16 @@ pub unsafe fn install(base: usize) {
         ("239fb60 (GeneralInfo row)", GENERAL_INFO, &GENERAL_INFO_CODE),
         ("239c710 (visible rows)", COUNT_VISIBLE, &COUNT_VISIBLE_CODE),
     ];
-    let more: [(&str, usize, &[u8]); 10] = [
+    let more: [(&str, usize, &[u8]); 13] = [
         ("239c580 (row by index)", ROW_AT, &ROW_AT_CODE),
         ("239d1b0 (build the current tab)", BUILD_TAB, &BUILD_TAB_CODE),
         ("2350ff0 (settings screen update)", SCREEN_UPDATE, &SCREEN_UPDATE_CODE),
         ("5b03878 (rows' pool size call)", POOL_SIZE_SITE, &POOL_SIZE_SITE_CODE),
         ("50cef40 (pool size lookup)", POOL_SIZE_LOOKUP, &POOL_SIZE_LOOKUP_CODE),
+        ("27db550 (restore defaults state)", RESTORE_STATE_ENTER, &RESTORE_STATE_CODE),
+        ("864100 (state link)", STATE_SET_LINK, &STATE_SET_LINK_CODE),
         ("2331730 (hotkey message handler)", HOTKEY_HANDLER, &HOTKEY_HANDLER_CODE),
+        ("2329e60 (activate a behaviour)", ACTIVATE, &ACTIVATE_CODE),
         ("2a52d80 (input icons' draw)", ICON_DRAW, &ICON_DRAW_CODE),
         ("239d6f7 (PRÉVIA section call)", PREVIEW_SECTION_SITE, &PREVIEW_SECTION_SITE_CODE),
         ("27f6c70 (icon number check)", ICON_NUMBER, &ICON_NUMBER_CODE),
@@ -3528,6 +4103,9 @@ pub unsafe fn install(base: usize) {
         return;
     }
     // SAFETY: inside the image (its size checked first).
+    let slot4 = (RESTORE_STATE_VTABLE + 0x28 <= image_size(base))
+        .then(|| unsafe { ((base + RESTORE_STATE_VTABLE + 0x20) as *const usize).read() });
+    // SAFETY: inside the image (its size checked first).
     let hotkey21 = (HOTKEY_VTABLE + 0xb0 <= image_size(base))
         .then(|| unsafe { ((base + HOTKEY_VTABLE + 21 * 8) as *const usize).read() });
     // The three messages' vtables: slot 0 is each one's IsA.
@@ -3537,6 +4115,10 @@ pub unsafe fn install(base: usize) {
     });
     if hotkey21 != Some(base + HOTKEY_HANDLER) || !isa_ok {
         tracing::warn!("keymap screen: the hotkey behaviour's or the messages' vtables are not build 1.0.2.1's: no hooks");
+        return;
+    }
+    if slot4 != Some(base + RESTORE_STATE_ENTER) {
+        tracing::warn!("keymap screen: the restore state's vtable is not build 1.0.2.1's: no hooks");
         return;
     }
     // The Button constructor's own vtable (its `lea rax, [rip + ..]` at
@@ -3584,10 +4166,11 @@ pub unsafe fn install(base: usize) {
             return;
         }
     }
-    let detours: [(&str, usize, &[u8], usize, &AtomicUsize); 5] = [
+    let detours: [(&str, usize, &[u8], usize, &AtomicUsize); 6] = [
         ("27f6c70 (icon number check)", ICON_NUMBER, &ICON_NUMBER_PROLOGUE, icon_number_hook as *const () as usize, &ORIGINAL_ICON_NUMBER),
         ("2a52d80 (input icons' draw)", ICON_DRAW, &ICON_DRAW_PROLOGUE, icon_draw_hook as *const () as usize, &ORIGINAL_ICON_DRAW),
         ("2331730 (hotkey message handler)", HOTKEY_HANDLER, &HOTKEY_HANDLER_PROLOGUE, hotkey_hook as *const () as usize, &ORIGINAL_HOTKEY),
+        ("27db550 (restore defaults state)", RESTORE_STATE_ENTER, &RESTORE_STATE_PROLOGUE, restore_state_hook as *const () as usize, &ORIGINAL_RESTORE_STATE),
         ("2390070 (fill a cell)", FILL_CELL, &FILL_CELL_PROLOGUE, fill_cell_hook as *const () as usize, &ORIGINAL_FILL_CELL),
         ("2350ff0 (settings screen update)", SCREEN_UPDATE, &SCREEN_UPDATE_PROLOGUE, screen_update_hook as *const () as usize, &ORIGINAL_SCREEN_UPDATE),
     ];
@@ -3697,8 +4280,9 @@ mod tests {
 
     #[test]
     fn a_row_starts_press_a_key_only_while_editing() {
-        assert_eq!(start_of(true), Start::PressAKey);
-        assert_eq!(start_of(false), Start::Nothing);
+        assert_eq!(start_of(false, true, true), Start::PressAKey);
+        assert_eq!(start_of(false, true, false), Start::PressAKey);
+        assert_eq!(start_of(false, false, true), Start::Nothing);
     }
 
     #[test]
@@ -3707,6 +4291,20 @@ mod tests {
         assert_eq!(normal(0x11), LCONTROL);
         assert_eq!(normal(0x12), 0xa4);
         assert_eq!(normal(b'Q'), u32::from(b'Q'));
+    }
+
+    #[test]
+    fn the_restore_row_asks_only_while_restoring() {
+        assert_eq!(start_of(true, true, true), Start::AskRestore);
+        assert_eq!(start_of(true, false, true), Start::AskRestore);
+        assert_eq!(start_of(true, true, false), Start::Nothing);
+    }
+
+    #[test]
+    fn the_restore_hotkey_lights_only_with_differences() {
+        assert_eq!(hotkey_wanted(true, true), 1);
+        assert_eq!(hotkey_wanted(true, false), 0);
+        assert_eq!(hotkey_wanted(false, true), 0);
     }
 
     #[test]

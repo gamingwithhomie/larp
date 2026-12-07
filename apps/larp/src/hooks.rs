@@ -2653,9 +2653,34 @@ pub fn speech(blake3_hex: &str, base: usize) {
     }
 }
 
-/// What stands there on a host without `clzero`: the same bytes zeroed by
-/// one `rep stosb` (`rdi` and `rcx` kept in `r8` and `r9`, which the routine
-/// leaves dead), then a jump behind the loops. Nothing on the stack.
+/// The title's state-block reset (build 1.0.2.1, routine `0x4e8aa10`, `rcx`
+/// the block) zeroes `[rcx + 0x40, rcx + 0x7440)` with five `clzero` loops
+/// back to back, `0x4e8aa70` to `0x4e8aafc`. These are the first 30 bytes:
+/// the first loop, the second's limits and eight bytes of the padding
+/// before it.
+#[rustfmt::skip]
+const STATE_RESET_STOCK: [u8; 30] = [
+    0x0f, 0x01, 0xfc,                               // clzero
+    0x48, 0x83, 0xc0, 0x40,                         // add rax, 40h
+    0x4c, 0x39, 0xd0,                               // cmp rax, r10
+    0x72, 0xf4,                                     // jb 0x4e8aa70
+    0x4c, 0x89, 0xd0,                               // mov rax, r10
+    0x49, 0x81, 0xc2, 0x80, 0x1b, 0x00, 0x00,       // add r10, 1B80h
+    0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, // (of a ten-byte nop)
+];
+
+/// What stands there on a host without `clzero`: one `rep stosb` of the
+/// loops' 0x7400 bytes from `rax` rounded down to a line (what `clzero`
+/// zeroes is the line holding `rax`, and every loop's length is a multiple
+/// of 64), then a jump behind the loops. Nothing on the stack.
+///
+/// What the code at `0x4e8aafc` needs is `rcx` alone: it loads `rax` anew,
+/// stores through `rcx` and returns, with no read of the flags, `rdx` or
+/// `r8`-`r10` on the way; the loops' other exit (`0x4e8ab25`) reaches it
+/// with other values in them. So `rcx` and the non-volatile `rdi` are put
+/// back from `r8` and `r9`; `rax`, `rdx`, `r8`-`r10` and the flags, all
+/// volatile, differ from the loops' at the return, where none of the
+/// routine's three callers reads them.
 #[rustfmt::skip]
 const STATE_RESET_CODE: [u8; 30] = [
     0x49, 0x89, 0xf8,             // mov r8, rdi
@@ -2682,10 +2707,7 @@ pub fn state_reset_zeroing(blake3_hex: &str, base: usize) {
     if blake3_hex != RETAIL_BUILD || clzero {
         return;
     }
-    // The first of the routine's five loops (build 1.0.2.1), entered with `rax = rcx + 0x40`.
-    let at = base + 0x04e8_aa70;
-    let done = unsafe { larp_loader::patch(at, &(at as *const [u8; 30]).read_unaligned(), &STATE_RESET_CODE) };
-    match done {
+    match unsafe { larp_loader::patch(base + 0x04e8_aa70, &STATE_RESET_STOCK, &STATE_RESET_CODE) } {
         Ok(()) => tracing::info!("hook: patch clzero in the state-reset loop"),
         Err(e) => tracing::warn!("hook: the state reset's clzero loops not replaced: {e}"),
     }
@@ -2694,6 +2716,22 @@ pub fn state_reset_zeroing(blake3_hex: &str, base: usize) {
 #[cfg(test)]
 mod tests {
     use super::map_upscaler_mode;
+
+    /// Only the title's own bytes are replaced: code that differs in one byte stays as it is.
+    #[test]
+    fn state_reset_patch_is_refused_over_other_code() {
+        use super::{STATE_RESET_CODE, STATE_RESET_STOCK};
+        let mut code = STATE_RESET_STOCK;
+        // SAFETY: a buffer of ours of the patch's length, which nothing runs.
+        unsafe { larp_loader::patch(code.as_mut_ptr() as usize, &STATE_RESET_STOCK, &STATE_RESET_CODE) }.unwrap();
+        assert_eq!(code, STATE_RESET_CODE);
+        let mut other = STATE_RESET_STOCK;
+        other[9] = 0xc8; // cmp rax, r9
+        let before = other;
+        // SAFETY: as above.
+        assert!(unsafe { larp_loader::patch(other.as_mut_ptr() as usize, &STATE_RESET_STOCK, &STATE_RESET_CODE) }.is_err());
+        assert_eq!(other, before);
+    }
 
     #[test]
     fn map_upscaler_mode_handles_series_s_fallback_and_pc_upscaler() {

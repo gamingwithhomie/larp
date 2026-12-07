@@ -463,12 +463,21 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
     let (api, what) = match sdl() {
         Ok(started) => started,
         Err(why) => {
-            crate::gyro::set_sdl_available(false, false);
+            crate::gyro::set_backend_available(
+                crate::gyro::SensorBackend::Sdl3,
+                false,
+                Some("no SDL3 gamepad backend active (SDL3.dll required for gyro)"),
+            );
             let _ = ready.send(Err(why));
             return;
         }
     };
-    crate::gyro::set_sdl_available(true, api.has_sensor_api());
+    let has_sensor_api = api.has_sensor_api();
+    crate::gyro::set_backend_available(
+        crate::gyro::SensorBackend::Sdl3,
+        has_sensor_api,
+        (!has_sensor_api).then_some("SDL3.dll does not export gamepad sensor functions"),
+    );
     let mut thread = Thread {
         api,
         shared,
@@ -504,13 +513,20 @@ impl Thread<'_> {
     fn publish_gyro_status(&self) {
         let primary = self.pads.iter().flatten().find(|p| p.has_gyro);
         match primary {
-            Some(pad) => crate::gyro::set_sensor_state(
+            Some(pad) => crate::gyro::set_backend_sensor_state(
+                crate::gyro::SensorBackend::Sdl3,
                 Some(pad.name.clone()),
                 pad.has_accel,
                 pad.sensors_enabled,
                 pad.sensor_refused,
             ),
-            None => crate::gyro::set_sensor_state(None, false, false, false),
+            None => crate::gyro::set_backend_sensor_state(
+                crate::gyro::SensorBackend::Sdl3,
+                None,
+                false,
+                false,
+                false,
+            ),
         }
     }
 
@@ -530,7 +546,7 @@ impl Thread<'_> {
             }
             tracing::info!(slot, "host pads: disconnected: {}", pad.name);
             if pad.sensors_enabled {
-                crate::gyro::clear_motion();
+                crate::gyro::clear_motion_from(crate::gyro::SensorBackend::Sdl3);
             }
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
@@ -602,8 +618,10 @@ impl Thread<'_> {
             return;
         }
         // Sensors only where gyro can turn the camera (the look hook is in:
-        // build 1.0.2.1).
-        let want = crate::gyro::enabled() && crate::mousehook::look_hook_installed();
+        // build 1.0.2.1) and no higher-priority native HID backend owns them.
+        let want = crate::gyro::enabled()
+            && crate::mousehook::look_hook_installed()
+            && !crate::gyro::is_backend_superseded(crate::gyro::SensorBackend::Sdl3);
         // Off and nothing to turn off: no per-poll work.
         if !want && self.pads.iter().flatten().all(|p| !p.sensors_enabled) {
             for pad in self.pads.iter_mut().flatten() {
@@ -659,7 +677,7 @@ impl Thread<'_> {
                     pad.gyro.reset();
                     pad.last_gyro = Instant::now();
                     if !should_enable {
-                        crate::gyro::clear_motion();
+                        crate::gyro::clear_motion_from(crate::gyro::SensorBackend::Sdl3);
                     }
                     status_changed = true;
                 }
@@ -680,9 +698,9 @@ impl Thread<'_> {
             };
             let (dh, dp) = pad.gyro.process(gyro, accel, dt, invert_y);
             if blocked {
-                crate::gyro::clear_motion();
-            } else if dh != 0.0 || dp != 0.0 {
-                crate::gyro::add_radians(dh, dp);
+                crate::gyro::clear_motion_from(crate::gyro::SensorBackend::Sdl3);
+            } else if crate::gyro::aiming_active() && (dh != 0.0 || dp != 0.0) {
+                crate::gyro::add_radians_from(crate::gyro::SensorBackend::Sdl3, dh, dp);
             }
         }
         if status_changed {
@@ -767,8 +785,8 @@ impl Thread<'_> {
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
         }
-        crate::gyro::clear_motion();
-        crate::gyro::set_sdl_available(false, false);
+        crate::gyro::clear_motion_from(crate::gyro::SensorBackend::Sdl3);
+        crate::gyro::set_backend_available(crate::gyro::SensorBackend::Sdl3, false, None);
         // SAFETY: SDL's call, on the thread that started it.
         unsafe { (self.api.quit)() };
     }

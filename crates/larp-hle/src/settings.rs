@@ -25,7 +25,7 @@ mod menu;
 mod share;
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use larp_game::hooks::SettingsManager;
@@ -267,6 +267,11 @@ fn apply_targeting_on_apply(block: &mut [u8], t: &mut Targeting, active: bool) -
         } else {
             t.capture(current);
         }
+        if current == FREE_AIM_VALUES && t.saved == Some(FREE_AIM_VALUES) {
+            // Player's own targeting is already Free Aim: nothing to override or restore.
+            t.applied = false;
+            return false;
+        }
         write_targeting(block, FREE_AIM_VALUES);
         t.applied = true;
         current != FREE_AIM_VALUES
@@ -289,8 +294,12 @@ fn apply_targeting_on_ask(block: &mut [u8], t: &mut Targeting, active: bool) -> 
             t.note_player_change(current);
         } else {
             t.capture(current);
-            t.applied = true;
         }
+        if current == FREE_AIM_VALUES && t.saved == Some(FREE_AIM_VALUES) {
+            t.applied = false;
+            return false;
+        }
+        t.applied = true;
         if current != FREE_AIM_VALUES {
             write_targeting(block, FREE_AIM_VALUES);
             return true;
@@ -344,29 +353,82 @@ fn load_targeting(settings: &std::path::Path) -> Targeting {
     }
 }
 
-/// Keeps the restore file in step: holding the player's values while the
-/// override is applied or pending, gone otherwise. Touches the disk only when
-/// that changes.
+fn write_or_remove_restore_file(path: &Path, want: Option<TargetingValues>) -> std::io::Result<()> {
+    match want {
+        Some(v) => std::fs::write(path, restore_text(v)),
+        None => match std::fs::remove_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            r => r,
+        },
+    }
+}
+
+/// Synchronous restore-file sync, used by unit tests.
+#[cfg(test)]
 fn sync_restore_file(settings: &std::path::Path, t: &mut Targeting) {
     let want = if t.applied || t.pending { t.saved } else { None };
     if t.on_disk == Some(want) {
         return;
     }
     let path = restore_path(settings);
-    let result = match want {
-        Some(v) => std::fs::write(&path, restore_text(v)),
-        None => match std::fs::remove_file(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            r => r,
-        },
-    };
-    match result {
+    match write_or_remove_restore_file(&path, want) {
         Ok(()) => t.on_disk = Some(want),
         Err(e) => tracing::warn!(
             error = %e,
             path = %path.display(),
             "settings: the gyro Free Aim restore file could not be updated"
         ),
+    }
+}
+
+/// Lazily spawned background worker that writes/removes `gyro_targeting_restore.txt`
+/// off the title's main thread so ADS enter/exit never stalls on disk I/O.
+fn restore_file_worker() -> &'static std::sync::mpsc::Sender<(PathBuf, Option<TargetingValues>)> {
+    static TX: OnceLock<std::sync::mpsc::Sender<(PathBuf, Option<TargetingValues>)>> =
+        OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<(PathBuf, Option<TargetingValues>)>();
+        let _ = std::thread::Builder::new()
+            .name("larp-gyro-restore".into())
+            .spawn(move || {
+                while let Ok(mut latest) = rx.recv() {
+                    // Coalesce rapid ADS enter/exit bursts so only the latest state hits disk.
+                    while let Ok(next) = rx.try_recv() {
+                        latest = next;
+                    }
+                    let (path, want) = latest;
+                    if let Err(e) = write_or_remove_restore_file(&path, want) {
+                        tracing::warn!(
+                            error = %e,
+                            path = %path.display(),
+                            "settings: the gyro Free Aim restore file could not be updated"
+                        );
+                    }
+                }
+            });
+        tx
+    })
+}
+
+/// Keeps the restore file in step asynchronously on a background worker thread,
+/// touching disk only when the desired restore state changes (falling back to a
+/// synchronous write if the worker thread could not be spawned).
+fn sync_restore_file_bg(settings: &std::path::Path, t: &mut Targeting) {
+    let want = if t.applied || t.pending { t.saved } else { None };
+    if t.on_disk == Some(want) {
+        return;
+    }
+    let path = restore_path(settings);
+    if restore_file_worker().send((path.clone(), want)).is_ok() {
+        t.on_disk = Some(want);
+    } else if let Err(e) = write_or_remove_restore_file(&path, want) {
+        tracing::warn!(
+            error = %e,
+            path = %path.display(),
+            "settings: the gyro Free Aim restore file could not be updated"
+        );
+    } else {
+        t.on_disk = Some(want);
     }
 }
 
@@ -390,12 +452,16 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
+/// Lock-free mirror of `targeting.applied || targeting.pending` so `asking()`
+/// knows when to refresh the gyro aiming predicate to restore player targeting
+/// without taking the settings mutex on idle frames.
+static TARGETING_OVERRIDE_LIVE: AtomicBool = AtomicBool::new(false);
 
 /// Asks for the settings to be submitted to the title again at its next
 /// update (a gyro pad's sensors came on or went off, changing the Free Aim
 /// override).
 pub(crate) fn queue_reask() {
-    QUEUED.store(true, Ordering::Release);
+    QUEUED.store(true, Ordering::SeqCst);
 }
 
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
@@ -597,17 +663,11 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
-        Target::GyroAim => {
-            crate::gyro::set_enabled(value == Some(1.0));
-            QUEUED.store(true, Ordering::Release);
-        }
+        Target::GyroAim => crate::gyro::set_enabled(value == Some(1.0)),
         Target::GyroSensitivity => crate::gyro::set_sensitivity(
             value.unwrap_or(f64::from(crate::gyro::DEFAULT_SENSITIVITY)) as f32,
         ),
-        Target::GyroFreeAim => {
-            crate::gyro::set_free_aim(value != Some(0.0));
-            QUEUED.store(true, Ordering::Release);
-        }
+        Target::GyroFreeAim => crate::gyro::set_free_aim(value != Some(0.0)),
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -986,6 +1046,7 @@ pub fn load(path: PathBuf) {
         println!("resolution     the title's output size this run: {given}");
     }
     let targeting = load_targeting(&path);
+    TARGETING_OVERRIDE_LIVE.store(targeting.applied || targeting.pending, Ordering::Release);
     *state() = Some(State {
         path,
         file,
@@ -1274,7 +1335,8 @@ pub unsafe fn applying(block: *mut u8) {
     // SAFETY: `block` is a writable `BLOCK_SIZE`-byte title settings block.
     let block_slice = unsafe { std::slice::from_raw_parts_mut(block, BLOCK_SIZE) };
     let changed = apply_targeting_on_apply(block_slice, &mut s.targeting, free_aim_active);
-    sync_restore_file(&s.path, &mut s.targeting);
+    sync_restore_file_bg(&s.path, &mut s.targeting);
+    TARGETING_OVERRIDE_LIVE.store(s.targeting.applied || s.targeting.pending, Ordering::Release);
     if changed && first {
         ours.push(if free_aim_active {
             "targeting free_aim (gyro_free_aim)".to_owned()
@@ -1327,6 +1389,14 @@ pub unsafe fn updating(manager: usize) {
 pub unsafe fn asking(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
+    // Refresh the shared gyro aiming predicate every frame whenever gyro is
+    // enabled or a Free Aim restore is still live/pending, so pause, menu,
+    // map, radial wheel, non-aiming, or unsupported-camera transitions (where
+    // `look_pull` stops running) immediately clear aiming and restore the
+    // player's targeting.
+    if crate::gyro::enabled() || TARGETING_OVERRIDE_LIVE.load(Ordering::Acquire) {
+        crate::mousehook::refresh_gyro_aim_state();
+    }
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
@@ -1345,11 +1415,12 @@ pub unsafe fn asking(manager: usize) {
         count::held();
         return;
     }
-    // Taken now, before anything is read: a request made while this runs (a
-    // gyro pad coming or going, from the SDL thread) is kept for the next one.
-    QUEUED.store(false, Ordering::Release);
-    // Aligned as the title's own blocks; a copy the title only reads.
-    let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+    // Taken now with SeqCst before anything is read: a request made while this
+    // runs (a gyro pad coming or going, from the SDL thread) cannot be lost.
+    QUEUED.swap(false, Ordering::SeqCst);
+    // Stack-allocated and 16-byte aligned as the title's own blocks; a copy
+    // the title only reads.
+    let mut copy = [0u128; BLOCK_SIZE.div_ceil(16)];
     let block = copy.as_mut_ptr().cast::<u8>();
     // SAFETY: the manager's current block, BLOCK_SIZE bytes; written only
     // on this thread (by the apply).
@@ -1370,20 +1441,15 @@ pub unsafe fn asking(manager: usize) {
             given.push(format!("{}={}", o.def.key, o.number(v)));
         }
     }
+    let menu_changed = !given.is_empty();
     let free_aim_active = crate::gyro::free_aim_override_active();
     // SAFETY: `block` is our writable `BLOCK_SIZE`-byte copy.
     let block_slice = unsafe { std::slice::from_raw_parts_mut(block, BLOCK_SIZE) };
-    let changed = apply_targeting_on_ask(block_slice, &mut s.targeting, free_aim_active);
-    sync_restore_file(&s.path, &mut s.targeting);
-    if changed {
-        given.push(if free_aim_active {
-            "targeting=free_aim".to_owned()
-        } else {
-            "targeting=title".to_owned()
-        });
-    }
+    let targeting_changed = apply_targeting_on_ask(block_slice, &mut s.targeting, free_aim_active);
+    sync_restore_file_bg(&s.path, &mut s.targeting);
+    TARGETING_OVERRIDE_LIVE.store(s.targeting.applied || s.targeting.pending, Ordering::Release);
     drop(guard);
-    if given.is_empty() {
+    if !menu_changed && !targeting_changed {
         return;
     }
     // SAFETY: the manager's vtable and its set slot (the table); the set
@@ -1395,19 +1461,53 @@ pub unsafe fn asking(manager: usize) {
             std::mem::transmute(*((vtable + m.set_slot) as *const usize));
         set(manager, block as usize)
     };
+    let accepted = changed & 1 != 0;
     #[cfg(feature = "diagnostics")]
-    count::given(changed & 1 != 0);
-    println!(
-        "settings       given at once to the title's settings manager ({}): {}{}",
-        thread(),
-        given.join(", "),
-        if changed & 1 != 0 {
-            ""
-        } else {
-            "; it took no change"
+    count::given(accepted);
+    // If a restore submission was rejected by `SettingsManager::set` (e.g.
+    // because the title's live block already matched the player's saved values),
+    // clear `pending` so the restore file and live flag do not stay stuck.
+    if !accepted && targeting_changed && !free_aim_active {
+        // SAFETY: `manager + m.current_at` is the title's live `BLOCK_SIZE`-byte block.
+        let live_slice =
+            unsafe { std::slice::from_raw_parts((manager + m.current_at) as *const u8, BLOCK_SIZE) };
+        if let Some(current) = read_targeting(live_slice)
+            && let Some(s) = state().as_mut()
+            && !s.targeting.applied
+            && s.targeting.saved == Some(current)
+        {
+            s.targeting.pending = false;
+            sync_restore_file_bg(&s.path, &mut s.targeting);
+            TARGETING_OVERRIDE_LIVE.store(false, Ordering::Release);
         }
-    );
-    drop(copy);
+    }
+    if menu_changed {
+        if targeting_changed {
+            given.push(if free_aim_active {
+                "targeting=free_aim".to_owned()
+            } else {
+                "targeting=title".to_owned()
+            });
+        }
+        println!(
+            "settings       given at once to the title's settings manager ({}): {}{}",
+            thread(),
+            given.join(", "),
+            if accepted { "" } else { "; it took no change" }
+        );
+    } else if tracing::enabled!(tracing::Level::DEBUG) {
+        let target = if free_aim_active {
+            "targeting=free_aim"
+        } else {
+            "targeting=title"
+        };
+        tracing::debug!(
+            thread = %thread(),
+            given = target,
+            accepted,
+            "settings: updated gyro Free Aim targeting override"
+        );
+    }
 }
 
 /// Resolves the legacy UI surface size (`+0x63C/+0x640`) for sub-4K outputs.
@@ -1749,5 +1849,107 @@ mod tests {
         assert_eq!(map.get("gyro_aim").copied(), Some("on"));
         assert_eq!(map.get("gyro_sensitivity").copied(), Some("2.5"));
         assert_eq!(map.get("gyro_free_aim").copied(), Some("off"));
+    }
+
+    #[test]
+    fn targeting_override_restores_across_non_aiming_vehicle_and_menu_transitions() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-targeting-transitions-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.ini");
+        let file = restore_path(&settings);
+        let _ = std::fs::remove_file(&file);
+
+        let mut block = make_block(1, 4, 1);
+        let mut t = load_targeting(&settings);
+
+        // 1. On foot idle (predicate false): player keeps Partial Assist; no restore file.
+        assert!(!apply_targeting_on_apply(&mut block, &mut t, false));
+        assert!(!apply_targeting_on_ask(&mut block, &mut t, false));
+        sync_restore_file(&settings, &mut t);
+        assert_eq!(read_targeting(&block), Some(PARTIAL));
+        assert!(!file.exists());
+
+        // 2. Begin on-foot ADS (predicate true): Free Aim forced, restore file created.
+        assert!(apply_targeting_on_ask(&mut block, &mut t, true));
+        sync_restore_file(&settings, &mut t);
+        assert_eq!(read_targeting(&block), Some(FREE_AIM_VALUES));
+        assert!(!apply_targeting_on_apply(&mut block, &mut t, true));
+        assert!(file.exists());
+
+        // 3. Release ADS -> non-aiming (predicate false): immediately restores Partial Assist.
+        assert!(apply_targeting_on_ask(&mut block, &mut t, false));
+        assert_eq!(read_targeting(&block), Some(PARTIAL));
+        assert!(!apply_targeting_on_apply(&mut block, &mut t, false));
+        sync_restore_file(&settings, &mut t);
+        assert!(!file.exists());
+
+        // 4. Driving idle in vehicle (predicate false): Partial Assist untouched.
+        assert!(!apply_targeting_on_ask(&mut block, &mut t, false));
+        assert_eq!(read_targeting(&block), Some(PARTIAL));
+
+        // 5. Vehicle drive-by aiming (predicate true): Free Aim forced while aiming.
+        assert!(apply_targeting_on_ask(&mut block, &mut t, true));
+        sync_restore_file(&settings, &mut t);
+        assert_eq!(read_targeting(&block), Some(FREE_AIM_VALUES));
+        assert!(!apply_targeting_on_apply(&mut block, &mut t, true));
+        assert!(file.exists());
+
+        // 6. Pause menu / unsupported vehicle camera (predicate false): immediately
+        //    restores Partial Assist and clears the restore file once applied.
+        assert!(apply_targeting_on_ask(&mut block, &mut t, false));
+        assert_eq!(read_targeting(&block), Some(PARTIAL));
+        assert!(!apply_targeting_on_apply(&mut block, &mut t, false));
+        sync_restore_file(&settings, &mut t);
+        assert!(!file.exists());
+
+        // 7. Player changes targeting to Full Assist in the pause menu while not aiming:
+        //    next aim cycle captures Full Assist and restores Full Assist afterwards.
+        write_targeting(&mut block, FULL);
+        assert!(!apply_targeting_on_apply(&mut block, &mut t, false));
+        assert!(apply_targeting_on_ask(&mut block, &mut t, true));
+        assert_eq!(read_targeting(&block), Some(FREE_AIM_VALUES));
+        assert!(apply_targeting_on_ask(&mut block, &mut t, false));
+        assert_eq!(read_targeting(&block), Some(FULL));
+        assert!(!apply_targeting_on_apply(&mut block, &mut t, false));
+        sync_restore_file(&settings, &mut t);
+        assert!(!file.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_free_aim_never_marks_applied_or_creates_restore_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-targeting-native-free-aim-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.ini");
+        let file = restore_path(&settings);
+        let _ = std::fs::remove_file(&file);
+
+        let mut block = make_block(2, 0, 0);
+        let mut t = load_targeting(&settings);
+
+        assert!(!apply_targeting_on_apply(&mut block, &mut t, false));
+        assert!(!apply_targeting_on_ask(&mut block, &mut t, true));
+        assert!(!t.applied && !t.pending);
+        assert_eq!(t.saved, Some(FREE_AIM_VALUES));
+        sync_restore_file(&settings, &mut t);
+        assert!(!file.exists());
+
+        assert!(!apply_targeting_on_apply(&mut block, &mut t, true));
+        assert!(!t.applied && !t.pending);
+        sync_restore_file(&settings, &mut t);
+        assert!(!file.exists());
+
+        assert!(!apply_targeting_on_ask(&mut block, &mut t, false));
+        assert_eq!(read_targeting(&block), Some(FREE_AIM_VALUES));
+        assert!(!file.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

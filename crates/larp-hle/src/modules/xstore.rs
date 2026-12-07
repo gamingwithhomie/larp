@@ -1,8 +1,8 @@
 //! XStore as an offline console answers it: the game's own licence is
-//! local and active (a full, owned game); the user owns no add-ons; what
-//! needs the store service (catalog, consumables, purchase and update
-//! pages, collection ids, update checks) fails with the documented store
-//! network error.
+//! local and active (a full, owned game); every add-on is owned too (all
+//! DLCs unlocked by default in this build); what needs the store service
+//! (catalog, consumables, purchase and update pages, collection ids,
+//! update checks) fails with the documented store network error.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
@@ -141,18 +141,24 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// The user owns no durables: their licences are not valid.
+/// Every add-on is owned in this build: every durable's licence is valid.
+/// Each id asked is said once, with the answer, so the ids a title asks
+/// for can be read from the log.
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "store: durable not owned"
-    );
-    license_for(false, block)
+    let id = text(store_id).unwrap_or_default().to_string();
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|s| s.eq_ignore_ascii_case(&id)) {
+        said.push(id.clone());
+        tracing::info!(store_id = %id, "store: durable licence asked, owned");
+    }
+    drop(said);
+    license_for(true, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
@@ -410,3 +416,44 @@ static VTABLE: Methods<76> = Methods([
     missing::<74> as *const (),              // 0x250
     product_page_ui_async as *const (),      // 0x258
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    /// Every add-on is owned: a durable's licence comes back valid for any
+    /// store id, the add-ons the store names among them, and the title's
+    /// own `IsLicenseValid` says so for what it gets.
+    #[test]
+    fn every_durable_licence_is_valid() {
+        let mut queue = std::ptr::null();
+        assert_eq!(xasync::XTaskQueueCreate(0, 0, &mut queue), S_OK);
+        let mut block = Box::new(xasync::AsyncBlock {
+            queue,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        });
+        for id in ["9PN4LLBR8RCH", "9PLVSSH8849X", "an-id-never-asked-before"] {
+            let asked = CString::new(id).unwrap();
+            assert_eq!(
+                license_for_durables_async(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    asked.as_ptr(),
+                    &mut *block
+                ),
+                S_OK
+            );
+            let mut license = std::ptr::null();
+            assert_eq!(
+                xasync::result(&mut *block, (&raw const LICENSE_CALL).cast(), &mut license),
+                S_OK
+            );
+            assert!(is_license_valid(std::ptr::null(), license), "{id} is not owned");
+        }
+        assert!(!is_license_valid(std::ptr::null(), std::ptr::null()));
+        xasync::XTaskQueueCloseHandle(queue);
+    }
+}

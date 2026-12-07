@@ -642,6 +642,7 @@ mod tests {
         assert!(is_close_request(wm::WM_CLOSE, 0));
         assert!(is_close_request(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize | 1));
         assert!(!is_close_request(wm::WM_SYSCOMMAND, wm::SC_MINIMIZE as usize));
+        assert!(!is_close_request(wm::WM_SYSCOMMAND, wm::SC_KEYMENU as usize));
         assert!(!is_close_request(wm::WM_NCDESTROY, wm::SC_CLOSE as usize));
         assert_eq!(
             close_request(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize, true),

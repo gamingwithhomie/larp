@@ -181,6 +181,7 @@ pub fn run(
     // at most 32 lanes (as the runtime does on such a card).
     if let Some(n) = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
         larp_shader::emit::set_host_max_wave(n);
+        larp_shader::emit::set_host_nvidia(n == 32);
     }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {

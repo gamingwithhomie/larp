@@ -502,6 +502,26 @@
         "keymap_page.key.wheel_down": "Roda baixo",
         "keymap_page.key.wheel_up": "Roda cima",
         "keymap_page.native_off": "   (mapa nativo desligado: LARP_NATIVE_KEYMAP=1)",
-        "keymap_page.section_header": "TECLADO E MOUSE"
+        "keymap_page.same_key_as": "Mesma tecla de",
+        "keymap_page.section.a_pe": "A pé",
+        "keymap_page.section.aeronaves": "Aeronaves",
+        "keymap_page.section.bicicletas": "Bicicletas",
+        "keymap_page.section.camera": "Câmera",
+        "keymap_page.section.camera_celular": "Câmera do celular",
+        "keymap_page.section.combate": "Combate",
+        "keymap_page.section.corpo_a_corpo": "Corpo a corpo",
+        "keymap_page.section.geral": "Geral",
+        "keymap_page.section.gestos": "Gestos",
+        "keymap_page.section.hud": "HUD",
+        "keymap_page.section.inventario": "Inventário",
+        "keymap_page.section.menus": "Menus do jogo",
+        "keymap_page.section.minijogos": "Minijogos",
+        "keymap_page.section.modo_foto": "Modo foto",
+        "keymap_page.section.nadar": "Nadar",
+        "keymap_page.section.outros": "Outros",
+        "keymap_page.section.paraquedas": "Paraquedas",
+        "keymap_page.section.veiculo": "Veículos terrestres/aquáticos",
+        "keymap_page.section_header": "TECLADO E MOUSE",
+        "keymap_page.title": "Mapeamento do teclado"
     }
 }

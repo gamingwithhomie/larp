@@ -503,6 +503,26 @@
         "keymap_page.key.wheel_down": "Wheel down",
         "keymap_page.key.wheel_up": "Wheel up",
         "keymap_page.native_off": "   (native keymap off: LARP_NATIVE_KEYMAP=1)",
-        "keymap_page.section_header": "KEYBOARD AND MOUSE"
+        "keymap_page.same_key_as": "Same key as",
+        "keymap_page.section.a_pe": "On foot",
+        "keymap_page.section.aeronaves": "Aircraft",
+        "keymap_page.section.bicicletas": "Bicycles",
+        "keymap_page.section.camera": "Camera",
+        "keymap_page.section.camera_celular": "Phone camera",
+        "keymap_page.section.combate": "Combat",
+        "keymap_page.section.corpo_a_corpo": "Melee",
+        "keymap_page.section.geral": "General",
+        "keymap_page.section.gestos": "Gestures",
+        "keymap_page.section.hud": "HUD",
+        "keymap_page.section.inventario": "Inventory",
+        "keymap_page.section.menus": "Game menus",
+        "keymap_page.section.minijogos": "Minigames",
+        "keymap_page.section.modo_foto": "Photo mode",
+        "keymap_page.section.nadar": "Swimming",
+        "keymap_page.section.outros": "Other",
+        "keymap_page.section.paraquedas": "Parachute",
+        "keymap_page.section.veiculo": "Land / water vehicles",
+        "keymap_page.section_header": "KEYBOARD AND MOUSE",
+        "keymap_page.title": "Keyboard mapping"
     }
 }

@@ -69,9 +69,12 @@
 //!   keys, else the keys of the bindings on that pad button in the preview
 //!   context's group; without it the keys the virtual pad binds to that
 //!   button (`controls.ini`): what really does it.
-//! - K4: the page's list (call sites `0x239dc4f`/`0x239dc63`) gets one
-//!   section and one `GeneralInfo` row per named binding of `crate::keymap`,
-//!   made by the title's functions above. The row's
+//! - K4 (`LARP_KEYMAP_TAB=0` leaves it out): a tab "Keyboard mapping"
+//!   registered last by the title's `0x23a5790` (call site `0x23a551c`);
+//!   its list (call sites `0x239dc4f`/`0x239dc63`) gets one section per
+//!   group of `crate::keymap` (on foot, vehicle, interaction, parachute,
+//!   menus...) and one `GeneralInfo` row per named binding, made by the
+//!   title's functions above. The row's
 //!   label says the action and its two keys; its description the details.
 //!   The frame hook (`0x2350ff0`) follows the focused row. The page only
 //!   shows the keys: the title's own navigation moves through it.
@@ -85,9 +88,15 @@
 //!   sends the link at `0x230bbba`: we take it and the screen's next update
 //!   rebuilds the tab by the title's `0x239d1b0`, whose list build
 //!   (`0x239d3de`) takes our id while the page is open: the list is the
-//!   page's rows. The screen's `back` link on the page goes back to the
-//!   Controls tab. Each row: the action (its id made readable), then on the
-//!   next line its two keys.
+//!   page's sections (subheaders: the title's own texts of its preview
+//!   contexts where they match, the classic PC layout's 13 `MappingScreensSections`'
+//!   order) and rows. The screen's `back` link on the page goes back to the
+//!   Controls tab. Each row: action | key 1 | key 2 by the label's rich text
+//!   (`TEXTFORMAT TABSTOPS`, `LARP_KEYMAP_COLS`), each action named by its
+//!   id made readable.
+//! - The separate tab goes right after `inputs` ("CONTROLE"): a rotation of the
+//!   provider's tab vector after the title's registrations; its text is in
+//!   the title's language (read from its own `Display` tab text).
 //! - K3 with the keyboard (as the classic PC layout's prompts): each cell shows the main
 //!   key of the action the title labels there, as that key's own icon (the
 //!   input icons' draw `0x2a52d80` gets a copy of the list with
@@ -149,6 +158,20 @@ const TEXT_SITE_B_CODE: [u8; 5] = [0xe8, 0x3f, 0xae, 0xff, 0xff];
 /// gives the class of the title's text entries.
 const PROBE_TEXT_KEY: u32 = 0xc399_a717;
 
+/// `0x23a5590(provider)`: registers the tabs (maybe detoured), and its call.
+const REGISTER_ALL: usize = 0x023a_5590;
+const REGISTER_ALL_CODE: [u8; 0x20] = [
+    0x56, 0x57, 0x48, 0x83, 0xec, 0x58, 0x48, 0x89, 0xce, 0x48, 0x81, 0xc1, 0xd8, 0x0e, 0x00, 0x00,
+    0xe8, 0x1b, 0x4a, 0x5f, 0x03, 0xe8, 0x96, 0x24, 0x3e, 0xfe, 0x48, 0x8d, 0x54, 0x24, 0x54, 0x4c,
+];
+const REGISTER_SITE: usize = 0x023a_551c;
+const REGISTER_SITE_CODE: [u8; 5] = [0xe8, 0x6f, 0x00, 0x00, 0x00];
+/// `0x23a5790(provider, &id, name, text, style)`: registers one tab (maybe detoured).
+const REGISTER_ONE: usize = 0x023a_5790;
+const REGISTER_ONE_CODE: [u8; 0x20] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x40, 0x48, 0x8b,
+    0x81, 0xd8, 0x0e, 0x00, 0x00, 0x44, 0x8b, 0xa4, 0x24, 0xa0, 0x00, 0x00, 0x00, 0x48, 0x8d, 0xb9,
+];
 /// Detours of other modules put a 5-byte jump and traps over this many
 /// bytes of these functions: compared from here on.
 const DETOURED_FROM: usize = 6;
@@ -317,6 +340,8 @@ const CELL_MAX: usize = 5;
 
 /// Our tab: id, name, text, style `DEFAULT`.
 const TAB_ID: u32 = joaat("larp_keymapping");
+const TAB_NAME: u32 = joaat("keymapping");
+const TAB_TEXT: u32 = joaat("LARP_KM_TAB");
 const STYLE_DEFAULT: u32 = 0xe4df_46d5;
 const _: () = assert!(joaat("DEFAULT") == STYLE_DEFAULT);
 
@@ -339,6 +364,36 @@ const GROUPS: [&str; 10] = [
     "DocumentMenus",
     "MinigameFishing",
 ];
+const GROUP_OTHERS: &str = "Outros";
+
+/// The page's sections, in the classic PC layout's order (common, camera,
+/// on foot, in vehicle, combat, game menu, HUD, inventory, minigames, photo
+/// mode, phone camera, multiplayer), made for this title: the vehicles
+/// split as the title's own preview contexts (land/water, aircraft,
+/// bicycles), swimming and parachute added, the multiplayer section's emotes
+/// as "gestures". (id, the title's own text of the title where it has one
+/// (the Controls tab's preview contexts and its Camera tab); our words:
+/// `locales/*.json`, `keymap_page.section.<id>`.)
+const SECTIONS: [(&str, Option<u32>); 18] = [
+    ("geral", None),
+    ("camera", Some(0x41e8_3561)),
+    ("a_pe", Some(0x5d43_e54a)),
+    ("veiculo", Some(0xab92_a525)),
+    ("aeronaves", Some(0xbfc9_5cfe)),
+    ("bicicletas", Some(0xc3b7_3890)),
+    ("nadar", Some(0x1df6_8bdf)),
+    ("paraquedas", Some(0xdf22_1095)),
+    ("combate", None),
+    ("corpo_a_corpo", Some(0xce1b_b007)),
+    ("menus", None),
+    ("hud", None),
+    ("inventario", None),
+    ("minijogos", None),
+    ("modo_foto", None),
+    ("camera_celular", None),
+    ("gestos", None),
+    ("outros", None),
+];
 
 /// The title's languages (`data/lang/<name>_final.rpf`): English, Brazilian
 /// Portuguese, French, German, Italian, Spanish, Mexican Spanish, Japanese,
@@ -357,6 +412,44 @@ const LOCALE_OF: [&str; 13] = ["en", "pt-BR", "fr", "de", "en", "es", "es", "en"
 const PROBE_DISPLAY: [u32; 13] = [0x8cb118f1, 0xf8eec510, 0x0f9c6a2f, 0x7c7b5391, 0x65fe0ec2, 0x674dc6fd, 0x674dc6fd, 0xd057be03, 0x69d17db8, 0xe9b3a9ec, 0xbe69f038, 0x4ff9965d, 0x085a2d01];
 const PROBE_DEFAULT: [u32; 13] = [0x3c5fe332, 0xb9361175, 0xec0da0c9, 0x8c36cf96, 0xf1c3555a, 0x8bba1725, 0x1727d947, 0xf78cc546, 0x4c1f8e38, 0x6545da9f, 0xf935ec08, 0xace218e3, 0xbf1770e0];
 
+/// The section of a binding: by its group and name, else "outros".
+fn section_of(id: &str, group: &str) -> &'static str {
+    let a = id.split(':').next().unwrap_or(id).trim_start_matches("INPUT_");
+    let has = |words: &[&str]| words.iter().any(|w| a.contains(w));
+    if has(&["MELEE"]) {
+        return "combate";
+    }
+    if group == "PARACHUTE" || a.starts_with("PARACHUTE") {
+        return "paraquedas";
+    }
+    if has(&["SWIM", "DIVE"]) {
+        return "nadar";
+    }
+    if group == "InVehicle" || a.starts_with("VEH_") {
+        return if has(&["FLY", "HELI", "PLANE"]) {
+            "aeronaves"
+        } else if has(&["PUSHBIKE", "BICYCLE"]) {
+            "bicicletas"
+        } else {
+            "veiculo"
+        };
+    }
+    match group {
+        "MinigameFishing" => "minijogos",
+        "FrontendMenu" | "GameMenu" | "map" | "DocumentMenus" | "InspectItem" => "menus",
+        "OnFoot" | "InteractionLockOn" => {
+            if has(&["ATTACK", "AIM", "RELOAD", "WEAPON", "THROW", "GRENADE", "SNIPER", "DETONATE", "HOLSTER", "SWITCH_SHOULDER", "INTERACT"]) {
+                "combate"
+            } else if has(&["LOOK", "CAM", "CINEMATIC"]) {
+                "camera"
+            } else {
+                "a_pe"
+            }
+        }
+        _ => "outros",
+    }
+}
+
 /// A row of the page: a binding of `crate::keymap`.
 #[derive(Clone)]
 struct Row {
@@ -370,14 +463,31 @@ struct Row {
 /// index here; the same order every build).
 static ROWS: Mutex<Vec<Row>> = Mutex::new(Vec::new());
 
-/// The rows the page shows: the named bindings of the groups shown, in one
-/// section.
+static SHOW_ALL: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("LARP_KEYMAP_SCREEN_ALL").is_ok_and(|v| v.trim() == "1"));
+
+/// The rows the page shows, section by section (named actions; with
+/// `LARP_KEYMAP_SCREEN_ALL=1` every binding).
 fn page_rows() -> Vec<Row> {
     let (all, _) = snapshot();
-    all.iter()
-        .filter(|b| GROUPS.contains(&b.group.as_str()) && !b.action.starts_with("0x"))
-        .map(|b| Row { id: b.id.clone(), group: "teclado".to_owned() })
-        .collect()
+    let shown = |b: &&crate::keymap::Binding| {
+        (GROUPS.contains(&b.group.as_str()) || (*SHOW_ALL && b.group == GROUP_OTHERS))
+            && (*SHOW_ALL || !b.action.starts_with("0x"))
+    };
+    let mut out = Vec::new();
+    for &(section, ..) in &SECTIONS {
+        for b in all.iter().filter(shown) {
+            if section_of(&b.id, &b.group) == section {
+                out.push(Row { id: b.id.clone(), group: section.to_owned() });
+            }
+        }
+    }
+    out
+}
+
+/// A section's words in the game's language (ours: `locales/*.json`).
+fn group_words(group: &str) -> String {
+    if SECTIONS.iter().any(|s| s.0 == group) { say(&format!("section.{group}")) } else { group.to_owned() }
 }
 
 /// The game's language: an index of [`LANGS`] (not known yet: the layer's
@@ -602,7 +712,18 @@ static CELLS: LazyLock<bool> = LazyLock::new(|| sub_switch("LARP_KEYMAP_CELLS"))
 /// teclado" in the title's Controls tab ("ESQUEMA DE CONTROLE"), above
 /// "PRÉVIA", opens the page (`LARP_KEYMAP_ROWS=0` leaves it out).
 static TAB_ON: LazyLock<bool> = LazyLock::new(|| sub_switch("LARP_KEYMAP_ROWS"));
+/// A tab of its own ("Keyboard mapping"), as before: only with
+/// `LARP_KEYMAP_TAB=1` (off by default).
+static OWN_TAB: LazyLock<bool> =
+    LazyLock::new(|| *MODE == Mode::On && std::env::var("LARP_KEYMAP_TAB").is_ok_and(|v| v.trim() == "1"));
 
+/// The button as the classic PC layout shows its `keyMapping` item (`dependencyConditions`
+/// `uiConditionIsEditingMouseKeyboardSettings`, hidden otherwise): only while
+/// the keyboard or mouse is in use. `LARP_KEYMAP_BUTTON=sempre`: with the pad
+/// too.
+static BUTTON_ALWAYS: LazyLock<bool> = LazyLock::new(|| {
+    std::env::var("LARP_KEYMAP_BUTTON").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "sempre" | "always"))
+});
 /// The Controls list was built with our button.
 static ROWS_IN_CONTROLS: AtomicBool = AtomicBool::new(false);
 /// The page is open: the Controls tab's list is built with [`TAB_ID`]
@@ -614,8 +735,51 @@ static PAGE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PAGE_OPEN: AtomicBool = AtomicBool::new(false);
 static PAGE_CLOSE: AtomicBool = AtomicBool::new(false);
 
+/// The columns of a row (`LARP_KEYMAP_COLS`): `b2` (default) the label is
+/// the title's rich text with a Flash `TEXTFORMAT TABSTOPS` and a tab before
+/// each cell (action | key 1 | key 2, the keys as their icons); `b1` the same
+/// columns with the keys' names (a native "value" row, `0x239f460`, is
+/// measured to be the info panel's paragraphs row, not a value column).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Cols {
+    /// Default: the action's name, then on the next line the
+    /// two keys' icons, `E   ·   —` (the label's own `~n~`: the converter's
+    /// token `n` writes a line break). The list is the left column (about a
+    /// quarter of the screen): three columns do not fit.
+    Lines,
+    B2,
+    B1,
+}
+static COLS: LazyLock<Cols> = LazyLock::new(|| match std::env::var("LARP_KEYMAP_COLS") {
+    Ok(v) if v.trim().eq_ignore_ascii_case("b1") => Cols::B1,
+    Ok(v) if v.trim().eq_ignore_ascii_case("b2") => Cols::B2,
+    _ => Cols::Lines,
+});
+/// The two tab stops (text field units, `LARP_KEYMAP_TABSTOPS=560,800`).
+static TABSTOPS: LazyLock<(u32, u32)> = LazyLock::new(|| {
+    std::env::var("LARP_KEYMAP_TABSTOPS")
+        .ok()
+        .and_then(|v| {
+            let (a, b) = v.split_once(',')?;
+            Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+        })
+        .filter(|&(a, b)| a < b && b < 4000)
+        .unwrap_or((560, 800))
+});
+/// Where a click across a row goes to key 2 (`LARP_KEYMAP_CELL_SPLIT`, a
+/// fraction of the row's width; [`slot_at`]).
+static CELL_SPLIT: LazyLock<f32> = LazyLock::new(|| {
+    std::env::var("LARP_KEYMAP_CELL_SPLIT")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|f| (0.05..0.95).contains(f))
+        .unwrap_or(0.75)
+});
 /// The tab the screen shows (its id).
 static CURRENT_TAB: AtomicU32 = AtomicU32::new(0);
+/// The keyboard-or-pad state differs from the last build since (ms of the
+/// screen's clock; 0: not differing).
+static DEVICE_DIFFERS_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -1136,6 +1300,21 @@ const CONTROLS_TAB: u32 = 0x1b24_3adf;
 /// The title's last input (`[0xab7b114]`, `{param << 8 | device}`).
 const LAST_INPUT_FRAME: usize = 0x0ab7_b114;
 
+/// The keyboard or mouse was used last, as the title's own device byte
+/// says (`[0xab7b114]`), with the keyboard and mouse on (`LARP_CONTROLS`).
+fn keyboard_in_use() -> bool {
+    // SAFETY: every address here is the title's image or an object read out
+    // of it (its globals, its live UI objects), read through
+    // `crate::memcheck`'s checked copies; no Rust value owns that memory.
+    unsafe {
+        if !crate::modules::gameinput::mouse::mnk_enabled() {
+            return false;
+        }
+        let last = peek::<u32>(base() + LAST_INPUT_FRAME).unwrap_or(0);
+        last == 0 || (last >> 8) & 0xf000 != 0x3000
+    }
+}
+
 /// The keys' icons are drawn (`larp_game::prompts`' native icons in the
 /// icon movie, `crate::prompticons` on) and the keyboard or mouse was used
 /// last, as the title's own device byte says.
@@ -1264,6 +1443,8 @@ unsafe extern "C" fn icon_draw_hook(
 // K4: the tab and its rows.
 // ---------------------------------------------------------------------------
 
+type RegisterAllFn = unsafe extern "C" fn(usize) -> u64;
+type RegisterOneFn = unsafe extern "C" fn(usize, *const u32, u32, u32, u32) -> u64;
 type SetCountFn = unsafe extern "C" fn(usize, u32) -> u64;
 type SetSynthFn = unsafe extern "C" fn(usize, u32, u32) -> u64;
 type AddSectionFn = unsafe extern "C" fn(usize, *const [u32; 2]) -> usize;
@@ -1275,6 +1456,123 @@ type RowAtFn = unsafe extern "C" fn(usize, u32, *mut usize, *mut u64, *mut u32) 
 type BuildTabFn = unsafe extern "C" fn(usize) -> u64;
 type ScreenUpdateFn = unsafe extern "C" fn(usize) -> u64;
 
+/// At `0x23a551c`: the title's tabs, then ours, last.
+unsafe extern "C" fn register_site(provider: usize) -> u64 {
+    // SAFETY: the title's own arguments of this call (or the caller's promise)
+    // and objects read out of them or of its image, read through
+    // `crate::memcheck`'s checked copies, on the title's thread.
+    unsafe {
+        let base = base();
+        // SAFETY: the title's function (or the detour in front of it) with its
+        // own caller's argument.
+        let r = std::mem::transmute::<usize, RegisterAllFn>(base + REGISTER_ALL)(provider);
+        // The screen opens: the page is closed.
+        PAGE_ACTIVE.store(false, Ordering::Release);
+        PAGE_OPEN.store(false, Ordering::Release);
+        PAGE_CLOSE.store(false, Ordering::Release);
+        if *OWN_TAB && ACTIVE.load(Ordering::Acquire) && provider != 0 {
+            learn_title_language();
+            let words = say("title");
+            // SAFETY: the UI thread (the screen opens).
+            {
+                set_text(TAB_TEXT, &words, true);
+            }
+            let id = TAB_ID;
+            // SAFETY: the title's function with the provider it just registered
+            // its tabs on, arguments as its own calls pass them (it copies the id).
+            std::mem::transmute::<usize, RegisterOneFn>(base + REGISTER_ONE)(provider, &id, TAB_NAME, TAB_TEXT, STYLE_DEFAULT);
+            let placed = place_after_inputs(provider);
+            tracing::info!(
+                provider = format_args!("{provider:#x}"),
+                id = format_args!("{TAB_ID:#010x}"),
+                text = %words,
+                keymap_live = crate::keymap::live(),
+                "keymap screen: K4 tab \"keyboard mapping\" registered by the title's 0x23a5790; {placed}"
+            );
+        }
+        r
+    }
+}
+
+/// The provider's tab vector (`0x23a5790` appends to it): capacity, count,
+/// data (pointers to 0x48-byte tabs, the id at `+0x30`); the current tab's
+/// index.
+const TABS_CAPACITY: usize = 0xef0;
+const TABS_COUNT: usize = 0xef4;
+const TABS_DATA: usize = 0xef8;
+const TAB_ENTRY_ID: usize = 0x30;
+const TAB_CURRENT: usize = 0x1b6c;
+/// The tab ours goes after: `inputs` (`0x85556c49`, "CONTROLE"), the one after
+/// `controls` ("ESQUEMA DE CONTROLE").
+const INPUTS_TAB: u32 = 0x8555_6c49;
+
+/// Moves our tab (appended last) to right after the `inputs` tab: a
+/// rotation of the provider's own pointer vector, nothing else changes (the
+/// tabs' objects and flags stay theirs). UI thread, inside the screen's
+/// opening (`0x23a5490`), before the tab bar reads the vector.
+///
+/// # Safety
+/// `provider`: title memory (or 0) that no Rust value owns
+/// or borrows, of objects alive for the call (on the UI thread), as
+/// `crate::memcheck::read` requires.
+unsafe fn place_after_inputs(provider: usize) -> String {
+    // SAFETY: `provider` as the caller promised (# Safety);
+    // every other address is the title's image or an object read out of it,
+    // read through `crate::memcheck`'s checked copies.
+    unsafe {
+        let (Some(capacity), Some(count), Some(data)) = (
+            peek::<u32>(provider + TABS_CAPACITY),
+            peek::<u32>(provider + TABS_COUNT),
+            peek::<usize>(provider + TABS_DATA),
+        ) else {
+            return "left last (the provider's tab vector is not readable)".to_owned();
+        };
+        let count = count as usize;
+        if data == 0 || count < 2 || count > capacity as usize || count > 64 {
+            return format!("left last (tab vector count {count}, capacity {capacity}: not as expected)");
+        }
+        let mut tabs = vec![0usize; count];
+        let mut ids = vec![0u32; count];
+        for (n, (tab, id)) in tabs.iter_mut().zip(ids.iter_mut()).enumerate() {
+            let Some(t) = peek::<usize>(data + n * 8) else { return "left last (a tab pointer is not readable)".to_owned() };
+            let Some(tab_id) = (t != 0).then(|| peek::<u32>(t + TAB_ENTRY_ID)).flatten() else {
+                return "left last (a tab is not readable)".to_owned();
+            };
+            *tab = t;
+            *id = tab_id;
+        }
+        if ids[count - 1] != TAB_ID {
+            return "left where it is (ours is not the last tab)".to_owned();
+        }
+        let Some(inputs) = ids.iter().position(|&id| id == INPUTS_TAB) else {
+            return "left last (no inputs tab)".to_owned();
+        };
+        let to = inputs + 1;
+        if to >= count - 1 {
+            return "already after the inputs tab".to_owned();
+        }
+        let current = peek::<u32>(provider + TAB_CURRENT).unwrap_or(0) as usize;
+        if current >= to && current < count {
+            return format!("left last (the screen's current tab {current} is after the inputs tab)");
+        }
+        let before = tabs.clone();
+        tabs[to..].rotate_right(1);
+        // The provider's own vector (its count within its capacity), a
+        // permutation of the pointers it held, on the UI thread that owns it,
+        // through the guarded writes; a failed write puts the old order back.
+        if !tabs.iter().enumerate().all(|(n, &tab)| crate::memcheck::write(data + n * 8, tab)) {
+            for (n, &tab) in before.iter().enumerate() {
+                crate::memcheck::write(data + n * 8, tab);
+            }
+            return "left last (the tab vector could not be written)".to_owned();
+        }
+        let order: Vec<String> = {
+            ids[to..].rotate_right(1);
+            ids.iter().map(|id| format!("{id:08x}")).collect()
+        };
+        format!("placed at {to}, right after the inputs tab (\"CONTROLE\"); order {}", order.join(","))
+    }
+}
 /// What the last build of our list made (the count for `0x5a0eca0`).
 static BUILT_VISIBLE: AtomicU32 = AtomicU32::new(u32::MAX);
 static BUILDS: AtomicU64 = AtomicU64::new(0);
@@ -1294,21 +1592,118 @@ fn action_label(id: &str) -> String {
     pretty(id)
 }
 
+/// The bindings in conflict now (`crate::keymap::conflicts`: the same key
+/// on two bindings that are on together), by id: the others' ids.
+static CONFLICTS: LazyLock<Mutex<HashMap<String, Vec<String>>>> = LazyLock::new(Default::default);
+
+/// The keys in conflict now, by binding id (`crate::keymap::key_name` of
+/// each): which of a row's two cells is in conflict.
+static CONFLICT_KEYS: LazyLock<Mutex<HashMap<String, Vec<String>>>> = LazyLock::new(Default::default);
+
+fn compute_conflicts() -> usize {
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut keys: HashMap<String, Vec<String>> = HashMap::new();
+    let list = crate::keymap::conflicts();
+    for c in &list {
+        map.entry(c.first.clone()).or_default().push(c.second.clone());
+        map.entry(c.second.clone()).or_default().push(c.first.clone());
+        keys.entry(c.first.clone()).or_default().push(c.key.clone());
+        keys.entry(c.second.clone()).or_default().push(c.key.clone());
+    }
+    let n = list.len();
+    *CONFLICTS.lock().unwrap_or_else(|e| e.into_inner()) = map;
+    *CONFLICT_KEYS.lock().unwrap_or_else(|e| e.into_inner()) = keys;
+    n
+}
+
+fn conflicts_of_row(id: &str) -> Vec<String> {
+    CONFLICTS.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned().unwrap_or_default()
+}
+
+/// The title's text colour tokens (its formatter `0x1b71426`: `~COLOR_<name>~`
+/// by the colour table `main_colortable` (`COLOR_RED` = `0x333fc632`), `~s~`
+/// back to the style's colour). `LARP_KEYMAP_CONFLICT_RED=0`: no colour.
+const RED_ON: &str = "~COLOR_RED~";
+const COLOR_OFF: &str = "~s~";
+static CONFLICT_RED: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("LARP_KEYMAP_CONFLICT_RED").map_or(true, |v| v.trim() != "0"));
+
+/// A key as the row shows it: the key's own icon by the title's inline
+/// token `~INPUT_<icon number>~` (`0x1d87150`: a token that names no
+/// action is an icon number, `Main_Button_<n>`; the native key icons are
+/// `0x100 + VK` / `0x200 + mouse`, drawn by `larp_game::prompts`), else the
+/// key's short name (no native icons).
+fn key_token(key: u32) -> String {
+    match larp_game::prompts::native_icon(key) {
+        Some(n) => format!("~INPUT_{n}~"),
+        None => key_name(key),
+    }
+}
+
+/// The row's columns: action | key 1 | key 2. The label is the title's rich
+/// text (`IsRichText` of `settings_list_item_value`'s `TXT_Label`), which its
+/// converter `0x1561fb0` turns into the text field's Flash HTML (it writes
+/// `<TEXTFORMAT ...><P ALIGN ...><FONT ...>` itself and lets other `<` through):
+/// a `TEXTFORMAT TABSTOPS` and a tab before each cell line the cells up.
+///
+/// A run measured that the text field ignores the `TEXTFORMAT` and makes
+/// each tab a line break: the default ([`Cols::Lines`]) is the name, a line
+/// break and the two keys.
+fn columns(name: &str, one: &str, two: &str) -> String {
+    match *COLS {
+        Cols::Lines => format!("{name}~n~{one}   ·   {two}"),
+        Cols::B2 | Cols::B1 => {
+            let (a, b) = *TABSTOPS;
+            format!("<TEXTFORMAT TABSTOPS=\"[{a},{b}]\">{name}	{one}	{two}</TEXTFORMAT>")
+        }
+    }
+}
+
+/// A key in a cell: its icon (`b2`) or its name (`b1`, or no icon).
+fn cell_key(key: u32) -> String {
+    match *COLS {
+        Cols::Lines | Cols::B2 => key_token(key),
+        Cols::B1 => key_name(key),
+    }
+}
+
 /// A row's label in the current state.
 fn row_words(i: u32) -> String {
     let i = i as usize;
     let Some(id) = row_id(i) else { return String::new() };
     let label = action_label(&id);
     let k = keys_of(i);
-    // The action's name, then on the next line the two keys.
-    let cell = |slot: usize| k[slot].map_or_else(|| "—".to_owned(), key_name);
-    format!("{label}~n~{}   ·   {}", cell(0), cell(1))
+    let others = conflicts_of_row(&id);
+    let red = !others.is_empty() && *CONFLICT_RED;
+    // The action's name: red with a mark in a conflict (the other action is
+    // named in the description).
+    let name = if others.is_empty() {
+        label.clone()
+    } else if red {
+        format!("{RED_ON}{label}  (!){COLOR_OFF}")
+    } else {
+        format!("{label}  (!)")
+    };
+    let cell = |slot: usize| k[slot].map_or_else(|| "—".to_owned(), cell_key);
+    columns(&name, &cell(0), &cell(1))
 }
 
 fn desc_words(i: u32) -> String {
     let Some(b) = row_id(i as usize).and_then(|id| binding(&id)) else { return String::new() };
     let one = |k: Option<u32>| k.map_or_else(|| "—".to_owned(), key_name);
     let dflt = keys_text(b.defaults);
+    let others = conflicts_of_row(&b.id);
+    let conflict = if others.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "{}(!) {}: {}{}   ·   ",
+            if *CONFLICT_RED { RED_ON } else { "" },
+            say("same_key_as"),
+            others.iter().map(|o| action_label(o)).collect::<Vec<_>>().join(", "),
+            if *CONFLICT_RED { COLOR_OFF } else { "" }
+        )
+    };
     // In the game's language (English where it has none): the keys and
     // where the action works.
     // "Key 1" in English and pt-BR; a language without our word: "1".
@@ -1316,13 +1711,14 @@ fn desc_words(i: u32) -> String {
         if matches!(lang(), LANG_EN | LANG_PT) || TITLE_LANGUAGE.load(Ordering::Acquire) == 0 { format!("{} {n}", say("key")) } else { n.to_string() }
     };
     format!(
-        "{}: {} · {}: {} · {}: {}~n~{}",
+        "{conflict}{}: {} · {}: {} · {}: {} · {}~n~{}",
         key_word(1),
         one(b.keys[0]),
         key_word(2),
         one(b.keys[1]),
         say("default"),
         dflt,
+        group_words(section_of(&b.id, &b.group)),
         if crate::keymap::live() { String::new() } else { say("native_off") }
     )
 }
@@ -1383,7 +1779,25 @@ unsafe fn build_rows(list: usize) -> (u32, u32, u32) {
             }
             return (0, 0, 0);
         }
+        let found = compute_conflicts();
+        if say_once("conflicts first") || found > 0 {
+            tracing::info!(conflicts = found, "keymap screen: K4 conflicts of the table (crate::keymap::conflicts): their rows in red (~COLOR_RED~)");
+        }
         let rows = page_rows();
+        if say_once("row tokens") {
+            let sample: Vec<String> = rows
+                .iter()
+                .take(6)
+                .filter_map(|r| binding(&r.id))
+                .flat_map(|b| {
+                    (0..2).filter_map(move |slot| {
+                        let key = b.keys[slot]?;
+                        Some(format!("{} slot {} {} -> {}", b.id, slot + 1, crate::keymap::key_name(key), key_token(key)))
+                    })
+                })
+                .collect();
+            tracing::info!(sample = %sample.join("; "), "keymap screen: K4 the rows' keys as the title's icon tokens (action, slot, key, token)");
+        }
         *ROWS.lock().unwrap_or_else(|e| e.into_inner()) = rows.clone();
         // Sections in the rows' order, then the defaults row.
         let mut sections: Vec<(String, Vec<u32>)> = Vec::new();
@@ -1422,7 +1836,9 @@ unsafe fn build_rows(list: usize) -> (u32, u32, u32) {
                 }
                 if LABEL_LINES.fetch_add(1, Ordering::Relaxed) < 4 {
                     tracing::info!(
-                        "keymap screen: K4 row label built: {:?}",
+                        cols = ?*COLS,
+                        tabstops = ?*TABSTOPS,
+                        "keymap screen: K4 row label built (rich text: TEXTFORMAT TABSTOPS, a tab before each cell): {:?}",
                         row_words(i)
                     );
                 }
@@ -1490,8 +1906,15 @@ static LABEL_LINES: AtomicU64 = AtomicU64::new(0);
 /// A section's text key: the title's own (looked up: it has the words) or
 /// ours with our words. UI thread.
 fn section_text_key(g: &str) -> u32 {
+    if let Some(&(_, Some(native), ..)) = SECTIONS.iter().find(|s| s.0 == g)
+        // SAFETY: the UI thread.
+        && unsafe { title_text(native) }.is_some()
+    {
+        return native;
+    }
+    let words = group_words(g);
     // SAFETY: the UI thread.
-    unsafe { set_text(section_key(g), &say("section_header").to_uppercase(), true) };
+    unsafe { set_text(section_key(g), &words.to_uppercase(), true) };
     section_key(g)
 }
 
@@ -1624,7 +2047,8 @@ unsafe extern "C" fn preview_section_site(list: usize, id: *const [u32; 2]) -> u
             && ACTIVE.load(Ordering::Acquire)
             && list != 0
             && peek::<u32>(list + LIST_TAB) == Some(CONTROLS_TAB)
-            && peek::<u32>(id as usize) == Some(PREVIEW_SECTION_TEXT);
+            && peek::<u32>(id as usize) == Some(PREVIEW_SECTION_TEXT)
+            && (*BUTTON_ALWAYS || keyboard_in_use());
         ROWS_IN_CONTROLS.store(ours, Ordering::Release);
         if ours {
             // SAFETY: the list `0x239d470` is building, on its thread.
@@ -1668,7 +2092,7 @@ unsafe extern "C" fn count_site(list: usize, count: u32) -> u64 {
                     "keymap screen: K4 the Controls tab's count with our button (0x230f020, 0x5a0eca0)"
                 );
             }
-        } else if PAGE_ACTIVE.load(Ordering::Acquire)
+        } else if (*OWN_TAB || PAGE_ACTIVE.load(Ordering::Acquire))
             && ACTIVE.load(Ordering::Acquire)
             && list != 0
             // SAFETY: the list being built (its tab id).
@@ -1770,7 +2194,7 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
         let original = ORIGINAL_SCREEN_UPDATE.load(Ordering::Acquire);
         // SAFETY: the detour stored the copy before the hook could be reached.
         let r = std::mem::transmute::<usize, ScreenUpdateFn>(original)(screen);
-        if screen == 0 || !ACTIVE.load(Ordering::Acquire) || !*TAB_ON {
+        if screen == 0 || !ACTIVE.load(Ordering::Acquire) || !(*TAB_ON || *OWN_TAB) {
             return r;
         }
         let base = base();
@@ -1811,6 +2235,23 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
         // the tab's): its cells keep the keys' icons too (a run: with the
         // page open they showed the pad's LB, D-pad and B again).
         CONTROLS_SHOWN.store(controls || (tab == TAB_ID && PAGE_ACTIVE.load(Ordering::Acquire)), Ordering::Release);
+        // The Controls tab follows the device, as the classic PC layout's button: with the
+        // keyboard or mouse, without it with the pad (a rebuild once the change
+        // held for half a second, never during a capture).
+        if controls && *TAB_ON && !*BUTTON_ALWAYS {
+            let want = keyboard_in_use();
+            let mut since = DEVICE_DIFFERS_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+            if want != ROWS_IN_CONTROLS.load(Ordering::Acquire) {
+                let t = *since.get_or_insert_with(Instant::now);
+                if t.elapsed() > Duration::from_millis(500) {
+                    *since = None;
+                    REBUILD.store(true, Ordering::Release);
+                    tracing::info!(keyboard = want, "keymap screen: K4 the device in use changed: the Controls tab is built again (button {})", if want { "in" } else { "out" });
+                }
+            } else {
+                *since = None;
+            }
+        }
         let shown = tab == TAB_ID;
         if TAB_SHOWN.swap(shown, Ordering::AcqRel) != shown {
             tracing::info!(shown, "keymap screen: K4 the keyboard page is {}", if shown { "shown" } else { "left" });
@@ -1881,6 +2322,7 @@ unsafe extern "C" fn pool_size_site(table: usize, buckets: u32, hash: u32, defau
     }
     let because: Vec<&str> = [
         ("LARP_KEYMAP_ROWS", *TAB_ON),
+        ("LARP_KEYMAP_TAB", *OWN_TAB),
         ("LARP_KEYMAP_SCREEN", *MODE != Mode::Off),
     ]
     .into_iter()
@@ -1891,6 +2333,14 @@ unsafe extern "C" fn pool_size_site(table: usize, buckets: u32, hash: u32, defau
     }
     tracing::info!("pool for settings rows: config={size} size={ROW_POOL_WANTED} because={}", because.join(","));
     ROW_POOL_WANTED
+}
+
+/// The key a click across a row of the page goes to (`fraction`: 0 left ..
+/// 1 right): the cells are at the label's tab stops, so key 2 from
+/// `LARP_KEYMAP_CELL_SPLIT` (default 0.75) on, key 1 before. For
+/// `crate::menupointer` in place of "the right half".
+pub fn slot_at(fraction: f32) -> usize {
+    usize::from(fraction >= *CELL_SPLIT)
 }
 
 /// The value of one of our rows (a list row object of the title's), for
@@ -1951,11 +2401,12 @@ pub unsafe fn install(base: usize) {
     if mode == Mode::Off {
         return;
     }
-    let exact: [(&str, usize, &[u8]); 12] = [
+    let exact: [(&str, usize, &[u8]); 13] = [
         ("2390070 (fill a cell)", FILL_CELL, &FILL_CELL_CODE),
         ("238faa0 (set a cell)", SET_CELL, &SET_CELL_CODE),
         ("c3f5fb (text lookup call)", TEXT_SITE_A, &TEXT_SITE_A_CODE),
         ("375d28c (text lookup call)", TEXT_SITE_B, &TEXT_SITE_B_CODE),
+        ("23a551c (tabs call)", REGISTER_SITE, &REGISTER_SITE_CODE),
         ("239dc4f (list count call)", COUNT_SITE, &COUNT_SITE_CODE),
         ("230f020 (list count)", SET_COUNT, &SET_COUNT_CODE),
         ("239dc63 (rows made in code call)", SYNTH_SITE, &SYNTH_SITE_CODE),
@@ -1981,8 +2432,10 @@ pub unsafe fn install(base: usize) {
         ("230bbba (FlowOp link call)", LINK_SITE, &LINK_SITE_CODE),
         ("239d3de (tab list build call)", TAB_BUILD_SITE, &TAB_BUILD_SITE_CODE),
     ];
-    let detoured: [(&str, usize, &[u8]); 3] = [
+    let detoured: [(&str, usize, &[u8]); 5] = [
         ("37580d0 (text lookup)", TEXT_LOOKUP, &TEXT_LOOKUP_CODE),
+        ("23a5590 (register the tabs)", REGISTER_ALL, &REGISTER_ALL_CODE),
+        ("23a5790 (register a tab)", REGISTER_ONE, &REGISTER_ONE_CODE),
         ("4043390 (flow link)", FLOW_LINK, &FLOW_LINK_CODE),
         ("239d470 (build a list)", LIST_BUILD, &LIST_BUILD_CODE),
     ];
@@ -2015,16 +2468,23 @@ pub unsafe fn install(base: usize) {
     BASE.store(base, Ordering::Release);
     LazyLock::force(&CELLS);
     LazyLock::force(&TAB_ON);
+    LazyLock::force(&OWN_TAB);
+    LazyLock::force(&CONFLICT_RED);
+    LazyLock::force(&BUTTON_ALWAYS);
+    LazyLock::force(&COLS);
+    LazyLock::force(&TABSTOPS);
+    LazyLock::force(&CELL_SPLIT);
     let mnk = crate::modules::gameinput::mouse::mnk_enabled();
 
     // Call sites (the calls go on to the title's function, or to the
     // detour another module put in front of it).
-    let sites: [(&str, usize, &[u8; 5], usize); 8] = [
+    let sites: [(&str, usize, &[u8; 5], usize); 9] = [
         ("230bbba (FlowOp link call)", LINK_SITE, &LINK_SITE_CODE, link_site as *const () as usize),
         ("239d3de (tab list build call)", TAB_BUILD_SITE, &TAB_BUILD_SITE_CODE, tab_build_site as *const () as usize),
         ("5b03878 (rows' pool size call)", POOL_SIZE_SITE, &POOL_SIZE_SITE_CODE, pool_size_site as *const () as usize),
         ("c3f5fb (text lookup call)", TEXT_SITE_A, &TEXT_SITE_A_CODE, text_site as *const () as usize),
         ("375d28c (text lookup call)", TEXT_SITE_B, &TEXT_SITE_B_CODE, text_site as *const () as usize),
+        ("23a551c (tabs call)", REGISTER_SITE, &REGISTER_SITE_CODE, register_site as *const () as usize),
         ("239d6f7 (PRÉVIA section call)", PREVIEW_SECTION_SITE, &PREVIEW_SECTION_SITE_CODE, preview_section_site as *const () as usize),
         ("239dc4f (list count call)", COUNT_SITE, &COUNT_SITE_CODE, count_site as *const () as usize),
         ("239dc63 (rows made in code call)", SYNTH_SITE, &SYNTH_SITE_CODE, synth_site as *const () as usize),
@@ -2058,6 +2518,11 @@ pub unsafe fn install(base: usize) {
         mode = ?mode,
         cells = on && *CELLS && mnk,
         button = on && *TAB_ON,
+        own_tab = *OWN_TAB,
+        button_always = *BUTTON_ALWAYS,
+        cols = ?*COLS,
+        tabstops = ?*TABSTOPS,
+        cell_split = *CELL_SPLIT,
         keyboard_and_mouse = mnk,
         keymap = crate::keymap::requested(),
         "keymap screen: hooks placed (K3 cells of the Controls tab, K4 button and keyboard page; build 1.0.2.1)"
@@ -2089,6 +2554,29 @@ mod tests {
         for (tag, space) in [("en", "Space"), ("pt-BR", "Espaço")] {
             assert_eq!(larp_core::i18n::lookup_for(tag, "keymap_page.key.space"), Some(space));
         }
+    }
+
+    #[test]
+    fn sections_are_distinct_and_fallback_works() {
+        for (i, a) in SECTIONS.iter().enumerate() {
+            assert!(SECTIONS.iter().skip(i + 1).all(|b| b.0 != a.0), "{}", a.0);
+        }
+        assert_eq!(section_of("INPUT_NOT_IN_TABLE_VEH_FLY_X", "InVehicle"), "aeronaves");
+        assert_eq!(section_of("INPUT_NOT_IN_TABLE", "Nada"), "outros");
+    }
+
+    #[test]
+    fn columns_have_two_tabs_and_the_stops() {
+        let c = columns("Correr", "~INPUT_416~", "—");
+        match *COLS {
+            Cols::Lines => assert_eq!(c, "Correr~n~~INPUT_416~   ·   —"),
+            _ => {
+                assert!(c.starts_with("<TEXTFORMAT TABSTOPS=\"["));
+                assert_eq!(c.matches('\t').count(), 2);
+            }
+        }
+        assert_eq!(slot_at(0.1), 0);
+        assert_eq!(slot_at(0.95), 1);
     }
 
     #[test]

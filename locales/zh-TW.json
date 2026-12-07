@@ -505,6 +505,26 @@
         "keymap_page.key.wheel_down": "滾輪向下",
         "keymap_page.key.wheel_up": "滾輪向上",
         "keymap_page.native_off": "   (原生鍵位未開啟：LARP_NATIVE_KEYMAP=1)",
-        "keymap_page.section_header": "鍵盤與滑鼠"
+        "keymap_page.same_key_as": "與此按鍵相同：",
+        "keymap_page.section.a_pe": "步行",
+        "keymap_page.section.aeronaves": "飛行器",
+        "keymap_page.section.bicicletas": "自行車",
+        "keymap_page.section.camera": "鏡頭",
+        "keymap_page.section.camera_celular": "手機相機",
+        "keymap_page.section.combate": "戰鬥",
+        "keymap_page.section.corpo_a_corpo": "近戰",
+        "keymap_page.section.geral": "一般",
+        "keymap_page.section.gestos": "動作表情",
+        "keymap_page.section.hud": "HUD",
+        "keymap_page.section.inventario": "物品欄",
+        "keymap_page.section.menus": "遊戲選單",
+        "keymap_page.section.minijogos": "小遊戲",
+        "keymap_page.section.modo_foto": "拍照模式",
+        "keymap_page.section.nadar": "游泳",
+        "keymap_page.section.outros": "其他",
+        "keymap_page.section.paraquedas": "降落傘",
+        "keymap_page.section.veiculo": "陸地與水上載具",
+        "keymap_page.section_header": "鍵盤與滑鼠",
+        "keymap_page.title": "按鍵設定"
     }
 }

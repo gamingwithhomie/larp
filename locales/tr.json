@@ -503,6 +503,26 @@
         "keymap_page.key.wheel_down": "Tekerlek aşağı",
         "keymap_page.key.wheel_up": "Tekerlek yukarı",
         "keymap_page.native_off": "   (yerel tuş eşlemesi kapalı: LARP_NATIVE_KEYMAP=1)",
-        "keymap_page.section_header": "KLAVYE VE FARE"
+        "keymap_page.same_key_as": "Aynı tuş:",
+        "keymap_page.section.a_pe": "Yaya",
+        "keymap_page.section.aeronaves": "Hava araçları",
+        "keymap_page.section.bicicletas": "Bisikletler",
+        "keymap_page.section.camera": "Kamera",
+        "keymap_page.section.camera_celular": "Telefon kamerası",
+        "keymap_page.section.combate": "Dövüş",
+        "keymap_page.section.corpo_a_corpo": "Yakın dövüş",
+        "keymap_page.section.geral": "Genel",
+        "keymap_page.section.gestos": "Hareketler",
+        "keymap_page.section.hud": "HUD",
+        "keymap_page.section.inventario": "Envanter",
+        "keymap_page.section.menus": "Oyun menüleri",
+        "keymap_page.section.minijogos": "Mini oyunlar",
+        "keymap_page.section.modo_foto": "Fotoğraf modu",
+        "keymap_page.section.nadar": "Yüzme",
+        "keymap_page.section.outros": "Diğer",
+        "keymap_page.section.paraquedas": "Paraşüt",
+        "keymap_page.section.veiculo": "Kara ve deniz araçları",
+        "keymap_page.section_header": "KLAVYE VE FARE",
+        "keymap_page.title": "Tuş ataması"
     }
 }

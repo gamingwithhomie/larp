@@ -540,6 +540,6 @@
         "keymap_page.use_it_for": "Verwenden für",
         "keymap_page.used_by": "wird verwendet von",
         "keymap_page.backspace_default": "Rücktaste: Standard",
-        "keymap_page.help_short": "Enter/Klick: ändern · ←/→: Taste 1 oder 2 · Entf/Rechtsklick: löschen"
+        "keymap_page.help_short": "Enter: ändern · ←/→: Taste 1 oder 2 · Entf: löschen"
     }
 }

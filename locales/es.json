@@ -538,6 +538,6 @@
         "keymap_page.use_it_for": "Usarla para",
         "keymap_page.used_by": "la usa",
         "keymap_page.backspace_default": "Retroceso: predeterminada",
-        "keymap_page.help_short": "Enter/clic: cambiar · ←/→: tecla 1 o 2 · Supr/clic derecho: borrar"
+        "keymap_page.help_short": "Enter: cambiar · ←/→: tecla 1 o 2 · Supr: borrar"
     }
 }

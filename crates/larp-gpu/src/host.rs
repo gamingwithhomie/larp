@@ -18126,7 +18126,8 @@ fn report_key_switch(switched: Option<&fn(bool)>) {
 /// through `larp-hle`, or ours), before anything else sees `message`: true
 /// if it is `WM_ERASEBKGND`, which is then answered here and goes no
 /// further (the procedure returns 1, erased). The client area is filled
-/// black in the device context the message names.
+/// black in the device context the message names; without a usable
+/// context or client rectangle nothing is erased and this is false.
 ///
 /// The default procedure erases with the class's brush, and a title's
 /// class may name `COLOR_WINDOW + 1`, white in the light theme. The window
@@ -18144,9 +18145,10 @@ pub fn erase_background(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize
     // SAFETY: the device context and window the system named for this
     // message, on the window's thread; a stock brush, never deleted.
     unsafe {
-        if !hdc.is_invalid() && GetClientRect(HWND(hwnd), &mut client).is_ok() {
-            FillRect(hdc, &client, HBRUSH(GetStockObject(BLACK_BRUSH).0));
+        if hdc.is_invalid() || GetClientRect(HWND(hwnd), &mut client).is_err() {
+            return false;
         }
+        FillRect(hdc, &client, HBRUSH(GetStockObject(BLACK_BRUSH).0));
     }
     static SAID: AtomicU32 = AtomicU32::new(0);
     if SAID.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -18543,6 +18545,10 @@ mod erase_tests {
             let old = SelectObject(dc, bitmap.into());
             assert!(PatBlt(dc, 0, 0, 64, 48, WHITENESS).as_bool());
             assert!(!erase_background(hwnd.0, WM_PAINT, dc.0 as usize));
+            assert!(
+                !erase_background(hwnd.0, WM_ERASEBKGND, 0),
+                "no device context: nothing erased"
+            );
             assert_ne!(
                 GetPixel(dc, 4, 4).0,
                 0,

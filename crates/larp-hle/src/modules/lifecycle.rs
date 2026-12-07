@@ -283,7 +283,7 @@ fn hook(hwnd: HWND) {
                 .insert(hwnd as usize, replaced);
         }
         let brush = wm::GetClassLongPtrW(hwnd, wm::GCLP_HBRBACKGROUND);
-        tracing::info!(
+        tracing::debug!(
             brush = format_args!("{brush:#x}"),
             "title window: its class's background brush (erased black instead)"
         );

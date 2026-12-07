@@ -78,6 +78,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_KEYMAP_COLS` | `b1`, `b2` | unset (lines) | How a row shows the keys. Unset or any other value: the action's name, then on the next line the two keys' icons. `b2`: one line, action \| key 1 \| key 2 by the title's rich-text tab stops, the keys as icons; `b1`: the same with the keys' names. |
 | `LARP_KEYMAP_TABSTOPS` | `a,b` (text field units) | `560,800` | The two tab stops of `LARP_KEYMAP_COLS=b1`/`b2` (`a < b < 4000`; otherwise the default). |
 | `LARP_KEYMAP_CELL_SPLIT` | fraction `0.05`–`0.95` | `0.75` | Where a click across a row goes to key 2 instead of key 1 (a fraction of the row's width; out of range: the default). |
+| `LARP_KEYMAP_SCREEN_DEBUG` | `0`, `1` | `0` | The page's description panel also names the action's id (`INPUT_*`). |
 
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |

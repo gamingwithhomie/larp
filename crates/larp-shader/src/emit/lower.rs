@@ -681,6 +681,8 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// The invocation-wide loop-pass counter, allocated only when a total budget is enabled.
+    budget: Option<V>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -3075,6 +3077,7 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            budget: None,
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
@@ -14822,7 +14825,30 @@ impl<'a> Lower<'a> {
             named => named,
         };
         let limit = self.s.m.i32(limit);
-        let over = self.s.m.cmp(c, p, next, limit);
+        let mut over = self.s.m.cmp(c, p, next, limit);
+        // One counter for all loops in this invocation prevents nested loop limits from
+        // multiplying. `p` selects whether `over` means continue (IULT) or stop (IUGE).
+        if let Some(budget) = super::loop_budget() {
+            let total = match self.budget {
+                Some(g) => g,
+                None => {
+                    let zero = self.s.m.i32(0);
+                    let g = self.s.m.private_global("loop_budget", zero);
+                    self.budget = Some(g);
+                    g
+                }
+            };
+            let was = self.s.m.load(c, total);
+            let now = self.s.m.bin(c, Bin::Add, was, one);
+            self.s.m.store(c, total, now);
+            let cap = self.s.m.i32(budget);
+            let spent = self.s.m.cmp(c, p, now, cap);
+            over = if p == pred::IULT {
+                self.s.m.bin(c, Bin::And, over, spent)
+            } else {
+                self.s.m.bin(c, Bin::Or, over, spent)
+            };
+        }
         if super::loop_report() {
             // The loop report: the lanes the limit stops here say which
             // program and loop, in a block only they run. The back edge
@@ -15862,6 +15888,33 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    #[test]
+    fn nested_loops_share_one_invocation_budget_global() {
+        let previous = super::super::set_test_loop_budget(Some(65_536));
+        // Two nested loops, each with a conditional exit and a back edge.
+        // The inner back edge targets word 1; the outer back edge targets word 0.
+        let body = [
+            s_mov_b32(0, 0x80),
+            s_mov_b32(1, 0x80),
+            0xBF84_0001, // s_cbranch_scc0 +1: leave the inner loop
+            0xBF82_FFFD, // s_branch -3: inner back edge
+            0xBF84_0001, // s_cbranch_scc0 +1: leave the outer loop
+            0xBF82_FFFA, // s_branch -6: outer back edge
+        ];
+        let dxil = emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), &body);
+        super::super::set_test_loop_budget(previous);
+
+        let names = dxil_names(&dxil);
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| name.as_str() == "loop_budget")
+                .count(),
+            1,
+            "nested loops must share one invocation-private counter: {names:?}"
+        );
     }
 }
 

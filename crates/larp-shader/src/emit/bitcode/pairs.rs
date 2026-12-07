@@ -827,3 +827,25 @@ impl Pairing<'_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod private_global_tests {
+    use super::super::{Module, Term};
+
+    #[test]
+    fn mutable_invocation_state_prevents_lane_pairing() {
+        let mut m = Module::default();
+        let void = m.void();
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let block = m.new_block();
+        let zero = m.i32(0);
+        let one = m.i32(1);
+        let budget = m.private_global("loop_budget", zero);
+        m.store(block, budget, one);
+        let _ = m.load(block, budget);
+        m.terminate(block, Term::Ret);
+        assert_eq!(m.pair_lanes(None), Err(super::MEMORY));
+    }
+}

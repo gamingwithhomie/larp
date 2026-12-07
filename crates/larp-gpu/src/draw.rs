@@ -2407,15 +2407,24 @@ impl State {
             }
             t => t,
         };
-        if self.host_topology == host {
+        if !self.topology_needs_bind(host) {
             return;
         }
-        self.host_topology = host;
         // SAFETY: an open list.
         unsafe {
             list.list
                 .IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(host as i32))
         };
+    }
+
+    /// Updates `host_topology` and returns `true` only when `IASetPrimitiveTopology`
+    /// needs to be emitted on the host list.
+    fn topology_needs_bind(&mut self, host: u32) -> bool {
+        if self.host_topology == host {
+            return false;
+        }
+        self.host_topology = host;
+        true
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
@@ -7640,5 +7649,30 @@ mod hud_scissors_reuse_tests {
         map_hud_scissors_into(&mut output, &[], viewport);
         assert!(output.is_empty());
         assert_eq!(output.capacity(), capacity);
+    }
+}
+
+#[cfg(test)]
+mod topology_cache_tests {
+    use super::State;
+
+    #[test]
+    fn deduplicates_same_topology_and_resets_on_reuse() {
+        let mut state = State::default();
+        assert_eq!(state.host_topology, 0);
+
+        // First topology on a fresh list emits a native call; repeating it does not.
+        assert!(state.topology_needs_bind(4));
+        assert!(!state.topology_needs_bind(4));
+
+        // Changing topology emits another native call; repeating the new one does not.
+        assert!(state.topology_needs_bind(5));
+        assert!(!state.topology_needs_bind(5));
+
+        // Recycling the state resets the cached topology so the next list emits again.
+        state.clear();
+        assert_eq!(state.host_topology, 0);
+        assert!(state.topology_needs_bind(5));
+        assert!(!state.topology_needs_bind(5));
     }
 }

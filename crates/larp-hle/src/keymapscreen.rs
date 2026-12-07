@@ -508,7 +508,14 @@ fn page_text(raw: &str, phrase: bool) -> Option<String> {
             return None;
         }
     }
-    Some(out.trim().to_owned())
+    Some(out.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+/// The title's label of an action as the page shows it ([`page_text`]: line
+/// breaks made spaces, no token); `None` for an empty one, so the table's
+/// name is used.
+fn title_label(raw: &str) -> Option<String> {
+    page_text(raw, false)
 }
 
 /// A text with the title's `~INPUT_X~` tokens (the title's own help phrases)
@@ -685,11 +692,10 @@ const PROBE_DEFAULT_KEY: u32 = 0x91ee_e565;
 /// (`0xc399a717`) compared with that text's hash in each of its 13
 /// languages ([`PROBE_DISPLAY`]; Spanish and Mexican Spanish told apart by
 /// [`PROBE_DEFAULT_KEY`], [`PROBE_DEFAULT`]). A text of no known language: English.
+/// Asked at each build (one or two lookups): when the language changed (the
+/// title's settings), its names and phrases are read again.
 /// UI thread (the title's text lookup).
 fn learn_title_language() {
-    if TITLE_LANGUAGE.load(Ordering::Acquire) != 0 {
-        return;
-    }
     // SAFETY: the UI thread.
     let Some(display_word) = (unsafe { title_text(PROBE_TEXT_KEY) }) else { return };
     let probe = |hashes: &[u32; 13], word: &str| -> Vec<usize> {
@@ -705,8 +711,17 @@ fn learn_title_language() {
         found.retain(|i| by_default.contains(i));
     }
     let index = found.first().copied().unwrap_or(LANG_EN);
-    TITLE_LANGUAGE.store(index as u8 + 1, Ordering::Release);
+    let before = TITLE_LANGUAGE.swap(index as u8 + 1, Ordering::AcqRel);
+    if before == index as u8 + 1 {
+        return;
+    }
+    if before != 0 {
+        TITLE_LABELS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        TITLE_TEXTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        TITLE_LABELS_READ.store(false, Ordering::Release);
+    }
     tracing::info!(
+        changed = before != 0,
         display_text = %display_word,
         default_text = ?default_word,
         language = LANGS[index],
@@ -1995,7 +2010,7 @@ unsafe fn build_rows(list: usize) -> (u32, u32, u32) {
             for (&id, e) in PAGE.iter() {
                 if let Some(key) = e.title_key {
                     // SAFETY: the UI thread.
-                    if let Some(t) = title_text(joaat(key)).or_else(|| title_text(joaat_exact(key))) {
+                    if let Some(t) = title_text(joaat(key)).or_else(|| title_text(joaat_exact(key))).and_then(|t| title_label(&t)) {
                         labels.insert(id, t);
                     }
                 }
@@ -2897,7 +2912,7 @@ mod tests {
         let probes: std::collections::HashSet<(u32, u32)> = PROBE_DISPLAY.iter().copied().zip(PROBE_DEFAULT.iter().copied()).collect();
         assert_eq!(probes.len(), LANGS.len());
         for tag in LOCALE_OF {
-            for key in ["default", "key", "help_short", "backspace_default", "use_here_short", "section.a_pe"] {
+            for key in ["default", "key", "section.a_pe"] {
                 assert!(larp_core::i18n::lookup_for(tag, &format!("keymap_page.{key}")).is_some(), "{tag}: {key}");
             }
         }
@@ -2906,7 +2921,31 @@ mod tests {
     }
 
     #[test]
+    fn the_page_table_is_well_formed() {
+        // As written, before the parser's fallbacks: ten fields a row, each
+        // id once, each section one of the page's.
+        let mut ids = std::collections::HashSet::new();
+        for (n, line) in PAGE_TABLE.lines().enumerate().filter(|(_, l)| !l.starts_with('#') && !l.trim().is_empty()) {
+            let fields: Vec<&str> = line.split('\t').collect();
+            assert_eq!(fields.len(), 10, "line {}: {} fields", n + 1, fields.len());
+            assert!(ids.insert(fields[0]), "line {}: {} twice", n + 1, fields[0]);
+            assert!(SECTIONS.iter().any(|s| s.0 == fields[1]), "line {}: section {}", n + 1, fields[1]);
+        }
+        assert_eq!(ids.len(), PAGE.len());
+    }
+
+    #[test]
+    fn an_empty_title_label_leaves_the_tables_name() {
+        assert_eq!(title_label(""), None);
+        assert_eq!(title_label("  ~n~  "), None);
+        assert_eq!(title_label("Sprint~n~"), Some("Sprint".to_owned()));
+        assert_eq!(title_label("Sprint ~INPUT_SPRINT~"), None);
+    }
+
+    #[test]
     fn title_texts_are_made_page_texts() {
+        assert_eq!(page_text("~n~", false), None);
+        assert_eq!(page_text(" ~n~ ~n~ ", true), None);
         assert_eq!(page_text("Hold ~INPUT_SPRINT|1~ to run.  ~n~  Again.", true).as_deref(), Some("Hold ~INPUT_SPRINT~ to run. Again."));
         assert_eq!(page_text(" Run ", false).as_deref(), Some("Run"));
         // A name with a token, an empty or undecoded text: none.

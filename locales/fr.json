@@ -526,9 +526,6 @@
         "keymap_page.section.paraquedas": "Parachute",
         "keymap_page.section.veiculo": "Véhicules terrestres et nautiques",
         "keymap_page.section_header": "CLAVIER ET SOURIS",
-        "keymap_page.title": "Affectation des touches",
-        "keymap_page.use_here_short": "Entrée : utiliser ici · Échap : annuler",
-        "keymap_page.backspace_default": "Retour arrière : par défaut",
-        "keymap_page.help_short": "Entrée/clic : changer · ←/→ : touche 1 ou 2 · Suppr/clic droit : effacer"
+        "keymap_page.title": "Affectation des touches"
     }
 }

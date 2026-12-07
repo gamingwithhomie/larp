@@ -16,21 +16,29 @@
 //!   through `0x2260630` -> `0x1b4e3d0`). It has no direct caller: the
 //!   bindings call it through a pointer.
 //! - The icon objects (`Main_Button_%d`) are made by `0x2a52d80`, whose only
-//!   caller is `0x1be3da0`; the module that owns the detour of `0x2a52d80`
-//!   (`crate::keymapscreen`) hands its icon list here ([`note_icon_draw`]),
-//!   so `0x1be3da0` needs no detour of its own; without it the probe logs no
-//!   icon draws.
+//!   caller is `0x1be3da0`. Its detour has one owner: this probe places one
+//!   ([`install_icon_draws`], after every module that may detour it) only
+//!   while the function is still build 1.0.2.1's code; a module that placed
+//!   its own first hands its icon lists to [`note_icon_draw`] (else the probe
+//!   says at start that it logs no icon draws). The list is read inside the
+//!   detour, before the title's draw, while it is alive.
 //!
 //! What it logs (decides, on the start screen and the Terms screen, whether
 //! the title rebuilds the prompt list and the icon objects after the event):
-//! - each `0xcebcfd68` sent (frame, the title's callers);
-//! - each fill of the prompt list `0x59d960` and each icon list drawn in the
-//!   120 frames after such an event (frames after it, `this`, the title's
-//!   return addresses, the icons);
+//! - each `0xcebcfd68` sent (frame, kind, the title's callers);
+//! - each fill of the prompt list `0x59d960` and each icon list drawn within
+//!   [`AFTER_FRAMES`] frames and [`AFTER_US`] of the LAST such event (its
+//!   frame, the frames after it, `this`, the title's return addresses, the
+//!   items' texts, the icons). Only the last event is followed: a second
+//!   event starts a new window, and a fill or draw of the title's own (a
+//!   focus move) inside a window is attributed to it as well; the window is
+//!   short (the measured fills come in the event's frame, the draws within 4
+//!   frames) and also closes by time, so a paused title does not keep it
+//!   open;
 //! - a summary every ~5 s (events, fills, icon draws, and how many of them
-//!   came after an event).
+//!   came in a window).
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::LazyLock;
 
 const PREFERRED: usize = 0x1_4000_0000;
@@ -55,8 +63,21 @@ const FILL_CODE: [u8; 0x20] = [
 const SOURCE_VTABLE: usize = 0x0619_5cd0;
 /// The "controller" event.
 const CONTROLLER_EVENT: u32 = 0xcebc_fd68;
-/// How long after an event a fill or an icon draw counts as following it.
-const AFTER_FRAMES: u64 = 120;
+/// How long after an event a fill or an icon draw counts as following it:
+/// at most these frames AND this time (a paused title draws no frame).
+/// Measured 07/12: the fills come in the event's frame, the icon objects
+/// within 4 frames.
+const AFTER_FRAMES: u64 = 30;
+const AFTER_US: u64 = 1_000_000;
+/// The input icons' draw (only caller `0x1be3da0`), detoured here only when
+/// no other module did ([`install_icon_draws`]).
+const ICON_DRAW: usize = 0x02a5_2d80;
+/// `push r15; push r14; push r13`.
+const ICON_DRAW_PROLOGUE: [u8; 6] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55];
+const ICON_DRAW_CODE: [u8; 0x13] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0xe8,
+    0x00, 0x00, 0x00,
+];
 const LINES_PER_KIND: u64 = 64;
 const SUMMARY_EVERY_US: u64 = 5_000_000;
 
@@ -65,9 +86,14 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static IMAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_SEND: AtomicUsize = AtomicUsize::new(0);
 static ORIGINAL_FILL: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_ICON_DRAW: AtomicUsize = AtomicUsize::new(0);
+/// Both detours are in: only then do the hooks log (one placed alone, the
+/// other refused, logs nothing and passes through).
+static INSTALLED: AtomicBool = AtomicBool::new(false);
 
-/// The frame of the last `0xcebcfd68` + 1 (0: none yet).
+/// The frame of the last `0xcebcfd68` + 1 (0: none yet), and its time.
 static EVENT_FRAME: AtomicU64 = AtomicU64::new(0);
+static EVENT_US: AtomicU64 = AtomicU64::new(0);
 static EVENTS: AtomicU64 = AtomicU64::new(0);
 static FILLS: AtomicU64 = AtomicU64::new(0);
 static FILLS_AFTER: AtomicU64 = AtomicU64::new(0);
@@ -83,16 +109,27 @@ fn base() -> usize {
     BASE.load(Ordering::Acquire)
 }
 
-/// The probe is in.
+/// The probe is in (both detours placed).
 pub(crate) fn active() -> bool {
-    base() != 0
+    INSTALLED.load(Ordering::Acquire)
 }
 
-/// Frames since the last event, when it is at most [`AFTER_FRAMES`] old.
-fn frames_after(event_frame_plus_one: u64, now: u64) -> Option<u64> {
+fn now_us() -> u64 {
+    CLOCK.elapsed().as_micros() as u64
+}
+
+/// Frames since the last event, when it is at most [`AFTER_FRAMES`] frames
+/// and [`AFTER_US`] old (`event_frame_plus_one` 0: no event yet).
+fn frames_after(event_frame_plus_one: u64, now: u64, event_us: u64, now_us: u64) -> Option<u64> {
     let event = event_frame_plus_one.checked_sub(1)?;
     let after = now.checked_sub(event)?;
-    (after <= AFTER_FRAMES).then_some(after)
+    (after <= AFTER_FRAMES && now_us.saturating_sub(event_us) <= AFTER_US).then_some(after)
+}
+
+/// The window of the last event, now: `(frames after it, its frame)`.
+fn in_window() -> Option<(u64, u64)> {
+    let event = EVENT_FRAME.load(Ordering::Relaxed);
+    frames_after(event, larp_gpu::frame::current(), EVENT_US.load(Ordering::Relaxed), now_us()).map(|a| (a, event - 1))
 }
 
 /// The title's return addresses above our hook, as RVAs (at most 3).
@@ -113,7 +150,7 @@ fn title_callers() -> String {
 }
 
 fn summary_if_due() {
-    let now = CLOCK.elapsed().as_micros() as u64;
+    let now = now_us();
     let next = NEXT_SUMMARY_US.load(Ordering::Relaxed);
     if next == 0 {
         NEXT_SUMMARY_US.store(now + SUMMARY_EVERY_US, Ordering::Relaxed);
@@ -129,7 +166,7 @@ fn summary_if_due() {
         icon_draws = DRAWS.swap(0, Ordering::Relaxed),
         icon_draws_after_event = DRAWS_AFTER.swap(0, Ordering::Relaxed),
         frame = larp_gpu::frame::current(),
-        "prompt refresh probe: the last ~5 s (0xcebcfd68 sent, prompt list fills 0x59d960, icon lists drawn 0x2a52d80; 'after' = within 120 frames of the event)"
+        "prompt refresh probe: the last ~5 s (0xcebcfd68 sent, prompt list fills 0x59d960, icon lists drawn 0x2a52d80; 'after' = within 30 frames and 1 s of the last event)"
     );
 }
 
@@ -138,15 +175,23 @@ type FillFn = unsafe extern "C" fn(usize, usize, usize, usize) -> u64;
 
 /// In place of `0x140d8f300`: notes the "controller" event, then the title's.
 unsafe extern "C" fn send_hook(id: u32, a: usize, b: usize, c: usize) -> u64 {
-    if id == CONTROLLER_EVENT {
+    if id == CONTROLLER_EVENT && active() {
         let frame = larp_gpu::frame::current();
         EVENT_FRAME.store(frame + 1, Ordering::Relaxed);
+        EVENT_US.store(now_us(), Ordering::Relaxed);
         EVENTS.fetch_add(1, Ordering::Relaxed);
         if EVENT_LINES.fetch_add(1, Ordering::Relaxed) < LINES_PER_KIND {
-            // SAFETY: `b` is the event's argument (`&kind`, `0x85ea30`), read only when set.
-            let kind = if b != 0 { unsafe { (b as *const u32).read_unaligned() } } else { 0 };
+            // The event's argument (`&kind` from `0x85ea30`; another sender
+            // may pass something else): a guarded copy, never a raw read.
+            let mut raw = [0u8; 4];
+            // SAFETY: `b` is only read through `crate::memcheck`'s guarded copy.
+            let kind = if b != 0 && unsafe { crate::memcheck::read_bytes(b, &mut raw) } {
+                format!("{:#010x}", u32::from_le_bytes(raw))
+            } else {
+                "unreadable".to_owned()
+            };
             tracing::info!(
-                kind = format_args!("{kind:#010x}"),
+                kind = %kind,
                 callers = %title_callers(),
                 frame,
                 "prompt refresh probe: the \"controller\" event 0xcebcfd68 sent (0xd8f300)"
@@ -201,12 +246,16 @@ fn text_of(raw: &[u8]) -> String {
 unsafe extern "C" fn fill_hook(this: usize, rdx: usize, out: usize, r9: usize) -> u64 {
     // SAFETY: as above.
     let count = unsafe { std::mem::transmute::<usize, FillFn>(ORIGINAL_FILL.load(Ordering::Acquire))(this, rdx, out, r9) };
+    if !active() {
+        return count;
+    }
     FILLS.fetch_add(1, Ordering::Relaxed);
     let frame = larp_gpu::frame::current();
-    if let Some(after) = frames_after(EVENT_FRAME.load(Ordering::Relaxed), frame) {
+    if let Some((after, event_frame)) = in_window() {
         FILLS_AFTER.fetch_add(1, Ordering::Relaxed);
         if FILL_LINES.fetch_add(1, Ordering::Relaxed) < LINES_PER_KIND {
             tracing::info!(
+                event_frame,
                 frames_after_event = after,
                 this = format_args!("{this:#x}"),
                 out = format_args!("{out:#x}"),
@@ -221,16 +270,17 @@ unsafe extern "C" fn fill_hook(this: usize, rdx: usize, out: usize, r9: usize) -
     count
 }
 
-/// `crate::keymapscreen`'s detour of `0x2a52d80` (the icon objects; only
-/// caller `0x1be3da0`) hands each icon list here: `list` = icons `i32` at
-/// `+0`, count at `+0x18`, read through `crate::memcheck`'s checked copy.
-pub fn note_icon_draw(list: usize) {
+/// The owner of the detour of `0x2a52d80` (the icon objects; only caller
+/// `0x1be3da0`; [`icon_draw_hook`] or another module's) hands each icon list
+/// here before the title's draw: `list` = icons `i32` at `+0`, count at
+/// `+0x18`, read through `crate::memcheck`'s checked copy.
+pub(crate) fn note_icon_draw(list: usize) {
     if !active() || list == 0 {
         return;
     }
     DRAWS.fetch_add(1, Ordering::Relaxed);
     let frame = larp_gpu::frame::current();
-    if let Some(after) = frames_after(EVENT_FRAME.load(Ordering::Relaxed), frame) {
+    if let Some((after, event_frame)) = in_window() {
         DRAWS_AFTER.fetch_add(1, Ordering::Relaxed);
         if DRAW_LINES.fetch_add(1, Ordering::Relaxed) < LINES_PER_KIND {
             let mut raw = [0u8; 0x1c];
@@ -246,6 +296,7 @@ pub fn note_icon_draw(list: usize) {
                 "unreadable".to_string()
             };
             tracing::info!(
+                event_frame,
                 frames_after_event = after,
                 icons = %icons,
                 callers = %title_callers(),
@@ -255,6 +306,29 @@ pub fn note_icon_draw(list: usize) {
         }
     }
     summary_if_due();
+}
+
+type IconDrawFn = unsafe extern "C" fn(usize, usize, usize, usize, u8, u8, u8, u8, u8, usize, usize) -> u64;
+
+/// In place of `0x2a52d80` (ours only without another owner): the list is
+/// noted while it is alive, then the title's draw with the same arguments.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "C" fn icon_draw_hook(
+    a: usize,
+    list: usize,
+    c: usize,
+    d: usize,
+    e: u8,
+    f: u8,
+    g: u8,
+    h: u8,
+    i: u8,
+    j: usize,
+    k: usize,
+) -> u64 {
+    note_icon_draw(list);
+    // SAFETY: the detour stored the copy before the hook could be reached; the title's arguments.
+    unsafe { std::mem::transmute::<usize, IconDrawFn>(ORIGINAL_ICON_DRAW.load(Ordering::Acquire))(a, list, c, d, e, f, g, h, i, j, k) }
 }
 
 fn image_size(base: usize) -> usize {
@@ -304,6 +378,9 @@ pub unsafe fn install(base: usize) {
     }
     BASE.store(base, Ordering::Release);
     IMAGE_SIZE.store(size, Ordering::Relaxed);
+    // Both detours or none logging: the hooks look at `INSTALLED`, set only
+    // once both are in (one placed before the other was refused passes
+    // through and logs nothing).
     let hooks: [(&str, usize, &[u8], usize, &AtomicUsize); 2] = [
         ("d8f300", SEND_EVENT, &SEND_EVENT_PROLOGUE, send_hook as *const () as usize, &ORIGINAL_SEND),
         ("59d960", FILL, &FILL_PROLOGUE, fill_hook as *const () as usize, &ORIGINAL_FILL),
@@ -312,16 +389,44 @@ pub unsafe fn install(base: usize) {
         // SAFETY: the caller's promise; whole instructions (pushes) without
         // branches or RIP-relative operands, at the function's entry.
         if let Err(e) = unsafe { larp_loader::detour(base + rva, prologue, &[], hook, original) } {
-            tracing::warn!(function = what, error = %e, "prompt refresh probe: hook not placed");
-            BASE.store(0, Ordering::Release);
+            tracing::warn!(function = what, error = %e, "prompt refresh probe: hook not placed: the probe logs nothing");
             return;
         }
     }
+    INSTALLED.store(true, Ordering::Release);
     tracing::info!(
         sender = format_args!("{:#x}", PREFERRED + SEND_EVENT),
         fill = format_args!("{:#x}", PREFERRED + FILL),
-        icon_draws = "0x2a52d80 through crate::keymapscreen (LARP_KEYMAP_SCREEN)",
-        "prompt refresh probe: hooks placed (LARP_PROMPT_REFRESH_PROBE): the controller event, the prompt list's fills and the icon objects drawn after it"
+        "prompt refresh probe: hooks placed (LARP_PROMPT_REFRESH_PROBE): the controller event and the prompt list's fills; the icon objects' draw is placed later (install_icon_draws)"
+    );
+}
+
+/// The icon objects' draw `0x2a52d80` for [`note_icon_draw`]: detoured here
+/// when the function is still build 1.0.2.1's code, i.e. no module before
+/// this call placed a detour there; called after every module that may.
+///
+/// # Safety
+/// `base` is the mapped title image and no title thread runs yet.
+pub unsafe fn install_icon_draws(base: usize) {
+    if !active() {
+        return;
+    }
+    if !bytes_match(base, ICON_DRAW, &ICON_DRAW_CODE) {
+        tracing::info!(
+            at = format_args!("{:#x}", PREFERRED + ICON_DRAW),
+            "prompt refresh probe: the icon objects' draw is another module's detour (or not build 1.0.2.1's): icon draws are logged only if that module hands them over"
+        );
+        return;
+    }
+    // SAFETY: the caller's promise; whole instructions (pushes) without
+    // branches or RIP-relative operands, at the function's entry.
+    if let Err(e) = unsafe { larp_loader::detour(base + ICON_DRAW, &ICON_DRAW_PROLOGUE, &[], icon_draw_hook as *const () as usize, &ORIGINAL_ICON_DRAW) } {
+        tracing::warn!(error = %e, "prompt refresh probe: the icon objects' draw not hooked: no icon draws are logged");
+        return;
+    }
+    tracing::info!(
+        at = format_args!("{:#x}", PREFERRED + ICON_DRAW),
+        "prompt refresh probe: the icon objects' draw hooked (no other module owns its detour)"
     );
 }
 
@@ -336,12 +441,17 @@ mod tests {
         assert_eq!(text_of(b"no end"), "no end");
     }
 
+    /// A fill or draw follows the last event for 30 frames and 1 s at most:
+    /// no event, a frame before it, past 30 frames, or past 1 s (a paused
+    /// title) is outside.
     #[test]
-    fn a_fill_follows_the_event_for_120_frames() {
-        assert_eq!(frames_after(0, 50), None);
-        assert_eq!(frames_after(101, 100), Some(0));
-        assert_eq!(frames_after(101, 220), Some(120));
-        assert_eq!(frames_after(101, 221), None);
-        assert_eq!(frames_after(101, 99), None);
+    fn a_fill_follows_the_event_for_30_frames_and_a_second() {
+        let t = 5_000_000;
+        assert_eq!(frames_after(0, 50, 0, t), None);
+        assert_eq!(frames_after(101, 100, t, t), Some(0));
+        assert_eq!(frames_after(101, 130, t, t + 500_000), Some(30));
+        assert_eq!(frames_after(101, 131, t, t), None);
+        assert_eq!(frames_after(101, 99, t, t), None);
+        assert_eq!(frames_after(101, 101, t, t + 1_000_001), None);
     }
 }

@@ -309,6 +309,12 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // The prompt refresh probe's icon objects' draw (`LARP_PROMPT_REFRESH_PROBE`,
+    // `diagnostics` builds), detoured there only when no module above did:
+    // after every module that may detour `0x2a52d80`, before the title runs.
+    #[cfg(feature = "diagnostics")]
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::promptrefresh::install_icon_draws(image.base()) };
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };

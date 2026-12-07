@@ -61,16 +61,19 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   - Close VRAM-heavy background apps (web browsers, Wallpaper Engine, hardware-accelerated overlays).
 
 ### C1. `exit -1073740791` with `memory allocation of N bytes failed`
-- **Not the same as section C.** The exit code is the same because both are an `abort()`, but the cause is different: the process could not get the memory it asked for, because **Windows' commit limit** was reached (physical RAM plus the page file). To tell them apart, search `play.log` for `memory allocation of` — if that line is there, it is this one, whatever else the log says.
-- **The failed size is usually tiny**, which is why this looks like anything but a memory problem: `memory allocation of 17825808 bytes failed` is 17 MiB. It is not that 17 MiB is a lot; it is that there was no room for one more page.
-- **The numbers will look contradictory.** The process can be committing tens of gigabytes while its resident size sits near 10 GB, and Task Manager's per-process **Memory** column shows resident, not commit. Watch the figure the limit counts instead:
+- **Not the same as section C.** The exit code is the same because both are an `abort()`, but the cause is different: the process could not get the memory it asked for. That is **most often Windows' commit limit** (physical RAM plus the page file), but a failed allocation is not proof of it: address-space or heap fragmentation, and an allocator's own failure, produce the same abort. **Confirm first** — the two readings below are what separate them. To tell this apart from section C at all, search `play.log` for `memory allocation of`.
+- **The failed size is usually tiny**, which is why this looks like anything but a memory problem: `memory allocation of 17825808 bytes failed` is 17 MiB. It is not that 17 MiB is a lot; it is that no contiguous block of that kind was left.
+- **The numbers will look contradictory.** The process can be committing tens of gigabytes while its resident size sits near 10 GB, and Task Manager's per-process **Memory** column shows resident, not commit. Read the two quantities this is actually about — the process's commit **charge**, and the system's commit **limit**:
   ```powershell
-  Get-Process larp | Select-Object PrivateMemorySize64        # what it has committed
-  Get-CimInstance Win32_OperatingSystem | Select-Object TotalVirtualMemorySize, FreeVirtualMemory
+  Get-Process larp | Select-Object PrivateMemorySize64     # this process's commit charge, bytes
+  Get-CimInstance Win32_OperatingSystem |
+      Select-Object TotalVirtualMemorySize, FreeVirtualMemory   # limit, and what is left of it, KiB
   ```
-- **Fix 1 — give the page file a fixed size (the usual fix):**
-  - "System managed" grows on demand, and this exit happens exactly when it cannot grow fast enough. Set a fixed size instead: `SystemPropertiesPerformance.exe` → **Advanced** → **Virtual memory** → **Change**, clear *Automatically manage paging file size for all drives*, pick a drive with free space, and set **both** initial and maximum. Leave the drive room to hold it.
-  - A fixed page file is committed up front, so **Task Manager → Performance → Committed** then shows the real ceiling rather than a number that moves.
+  - **Limit nearly used up** → commit exhaustion. Fix 1 below applies.
+  - **Limit still has headroom** → not commit exhaustion. A bigger page file will not help; report it with `play.log`, since fragmentation or an allocator failure is the layer's problem, not a setting.
+- **Fix 1 — if the limit is being reached, give the page file a fixed size:**
+  - "System managed" grows on demand, and a run that allocates faster than Windows expands it can reach the point where an allocation fails before the expansion happens. Set a fixed size instead: `SystemPropertiesPerformance.exe` → **Advanced** → **Virtual memory** → **Change**, clear *Automatically manage paging file size for all drives*, pick a drive with free space, and set **both** initial and maximum. Leave the drive room to hold it.
+  - A fixed size changes the **commit limit**: it reserves that page-file capacity on disk, so the limit is a number Windows does not move. That is the quantity this exit runs into. It does **not** pre-allocate anything to the process — the process's commit charge is separate, and still grows as it allocates.
 - **Fix 2 — compile fewer pipelines at once.** A run compiling thousands of pipelines can commit far more than the game itself. `LARP_PIPELINE_HOLD=drawn` holds the title only for the pipelines earlier runs' draws asked for; `LARP_PRELOAD_THREADS` (a count, or `low`/`medium`/`high`) and `compile_threads` in `options.ini` lower how many compile together.
 - **Fix 3 — get past one pipeline that never finishes.** A single pipeline can hang the driver's compiler while the layer waits for it, and the commit charge keeps climbing the whole time. `LARP_LEAVE_OUT=<16-char-hex-hash>` skips that pipeline's draws and dispatches (syntax in section B, step 4), at the cost of whatever that shader draws. A build with the compile watchdog names it in `play.log`: `host pipeline: the driver has been compiling this one for too long`.
 - **Fix 4 — close what else is committing.** Browsers, overlay software, emulators and recording tools all count against the same limit.

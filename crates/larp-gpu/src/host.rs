@@ -2402,14 +2402,8 @@ fn create() -> windows::core::Result<Host> {
         let copy_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let present_sync_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-        let want_present_queue = !matches!(
-            std::env::var("LARP_FG_PRESENT_QUEUE")
-                .ok()
-                .as_deref()
-                .map(|v| v.trim().to_ascii_lowercase())
-                .as_deref(),
-            Some("0") | Some("off") | Some("false") | Some("no")
-        );
+        let present_queue_env = std::env::var("LARP_FG_PRESENT_QUEUE").ok();
+        let want_present_queue = want_present_queue_for(present_queue_env.as_deref(), !native);
         let present_queue = if want_present_queue {
             let high = device.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -2443,7 +2437,13 @@ fn create() -> windows::core::Result<Host> {
                 },
             }
         } else {
-            tracing::info!("present queue: off (LARP_FG_PRESENT_QUEUE=0), sharing graphics queue");
+            if !native && present_queue_env.as_deref().is_none_or(|v| v.trim().is_empty()) {
+                tracing::info!(
+                    "present queue: off by default under Wine/Proton (LARP_FG_PRESENT_QUEUE=1 enables), sharing graphics queue"
+                );
+            } else {
+                tracing::info!("present queue: off (LARP_FG_PRESENT_QUEUE=0), sharing graphics queue");
+            }
             None
         };
         let event = CreateEventW(None, false, false, None)?;
@@ -13577,6 +13577,22 @@ pub(crate) fn present_flags() -> DXGI_PRESENT {
     if TEARING.load(Ordering::Relaxed) { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) }
 }
 
+/// Whether to create a dedicated `DIRECT` present queue given an optional
+/// `LARP_FG_PRESENT_QUEUE` override and whether we are running under
+/// Wine/Proton (`wine`).
+///
+/// Defaults to `true` on native Windows and `false` under Wine/Proton
+/// (`vkd3d-proton` can present a black screen when FSR FG paces across a
+/// secondary direct queue). Explicit env values override the default on either
+/// platform.
+fn want_present_queue_for(env: Option<&str>, wine: bool) -> bool {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("1") | Some("on") | Some("true") | Some("yes") => true,
+        Some("0") | Some("off") | Some("false") | Some("no") => false,
+        _ => !wine,
+    }
+}
+
 /// Outcome of polling `Host::present_sync_fence` for a target fence value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PresentFenceWait {
@@ -16816,7 +16832,28 @@ mod initialized_host_tests {
 
 #[cfg(test)]
 mod present_queue_sync_tests {
-    use super::{PresentFenceWait, PresentRetiring, classify_present_fence_poll};
+    use super::{PresentFenceWait, PresentRetiring, classify_present_fence_poll, want_present_queue_for};
+
+    #[test]
+    fn want_present_queue_defaults_on_for_windows_and_off_for_wine_with_overrides() {
+        // Native Windows defaults on; explicit falsey values disable it.
+        assert!(want_present_queue_for(None, false));
+        assert!(want_present_queue_for(Some(""), false));
+        assert!(want_present_queue_for(Some("1"), false));
+        assert!(!want_present_queue_for(Some("0"), false));
+        assert!(!want_present_queue_for(Some(" off "), false));
+        assert!(!want_present_queue_for(Some("FALSE"), false));
+        assert!(!want_present_queue_for(Some("no"), false));
+
+        // Wine/Proton defaults off to avoid vkd3d-proton black screens; explicit truthy enables it.
+        assert!(!want_present_queue_for(None, true));
+        assert!(!want_present_queue_for(Some(""), true));
+        assert!(!want_present_queue_for(Some("0"), true));
+        assert!(want_present_queue_for(Some("1"), true));
+        assert!(want_present_queue_for(Some(" ON "), true));
+        assert!(want_present_queue_for(Some("true"), true));
+        assert!(want_present_queue_for(Some("yes"), true));
+    }
 
     #[test]
     fn classify_present_fence_distinguishes_reached_removed_and_pending() {

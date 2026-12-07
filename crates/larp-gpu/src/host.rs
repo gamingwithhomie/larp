@@ -8146,6 +8146,7 @@ impl Host {
     /// this thread's copy allocators: one whose submission has finished, or
     /// a new one. [`keep_copy`] keeps it once it is closed and sent.
     fn copy_list(&self) -> Option<Small> {
+        let _zone = larp_tracy::zone!("copy_send: take a list");
         let finished = FINISHED.load(Ordering::Acquire);
         let mut dropped_leases = Vec::new();
         let kept = {
@@ -8209,13 +8210,19 @@ impl Host {
         if copies.is_empty() {
             return;
         }
+        _zone.value(copies.len() as u64);
+        larp_tracy::plot!("copy_send: copies given", copies.len());
         let opt = crate::perf_flags::opt_copy_batch();
         let info = |i: usize| {
             let c = &copies[i];
             (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
         };
-        let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies));
+        let mut runs = {
+            let _zone = larp_tracy::zone!("copy_send: order the copies");
+            copy_stream::prepare(copies.len(), info, || copy_runs(copies))
+        };
         let count = runs.len();
+        larp_tracy::plot!("copy_send: runs", count);
         if count == 0 {
             return;
         }
@@ -8252,12 +8259,16 @@ impl Host {
                 // enhanced barrier orders overlapping runs on a COPY queue.
                 let sent = unsafe {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
-                        for r_idx in 0..count {
-                            if r_idx > 0 {
-                                list7.Barrier(&[group]);
+                        {
+                            let _zone = larp_tracy::zone!("copy_send: record");
+                            for r_idx in 0..count {
+                                if r_idx > 0 {
+                                    list7.Barrier(&[group]);
+                                }
+                                emit_run(&list, r_idx, &mut local);
                             }
-                            emit_run(&list, r_idx, &mut local);
                         }
+                        let _zone = larp_tracy::zone!("copy_send: close and execute");
                         list.Close()?;
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
@@ -8267,6 +8278,7 @@ impl Host {
                     fail(format_args!("copies could not be sent on the copy queue ({e})"));
                 }
                 keep_copy(number, (lease, list));
+                larp_tracy::plot!("copy_send: copy calls", (0..COPY_CLASSES).map(|k| local[2 * k]).sum::<u64>());
                 for (idx, val) in local.into_iter().enumerate() {
                     if val != 0 {
                         COPY_COUNTS[idx].fetch_add(val, Ordering::Relaxed);
@@ -8288,7 +8300,11 @@ impl Host {
             // caller keeps them until this one has).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    emit_run(&list, r_idx, &mut local);
+                    {
+                        let _zone = larp_tracy::zone!("copy_send: record");
+                        emit_run(&list, r_idx, &mut local);
+                    }
+                    let _zone = larp_tracy::zone!("copy_send: close and execute");
                     list.Close()?;
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -8447,9 +8463,15 @@ impl Host {
         if !drained.uploads.is_empty() {
             // (Its textures are the title's streamed ones, named by views
             // in heaps: not tracked per flight.)
-            self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
+            {
+                let _zone = larp_tracy::zone!("texture uploads: graphics_send");
+                self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
+            }
             let read = crate::texevents::shader_read();
-            let Some((lease, list)) = self.small_list() else {
+            let Some((lease, list)) = ({
+                let _zone = larp_tracy::zone!("texture uploads: take a list");
+                self.small_list()
+            }) else {
                 fail(format_args!("no host list for the texture events' uploads"));
             };
             crate::cardzones::layer(&list, true, "layer: texture uploads");
@@ -8478,6 +8500,8 @@ impl Host {
             // footprints inside them.
             let sent = unsafe {
                 (|| -> windows::core::Result<()> {
+                    let record = larp_tracy::zone!("texture uploads: record");
+                    record.value(drained.uploads.len() as u64);
                     if !to_copy.is_empty() {
                         list.ResourceBarrier(&to_copy);
                     }
@@ -8502,7 +8526,9 @@ impl Host {
                         list.ResourceBarrier(&to_read);
                     }
                     crate::cardzones::layer_close(&list);
+                    drop(record);
                     crate::submitzones::host(|| -> windows::core::Result<()> {
+                        let _zone = larp_tracy::zone!("texture uploads: close and execute");
                         list.Close()?;
                         self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
                         Ok(())
@@ -8575,10 +8601,16 @@ impl Host {
                 seen[i].state = state;
             }
         }
-        self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
+        _zone.value(ops.len() as u64);
+        {
+            let _zone = larp_tracy::zone!("mips: graphics_send");
+            self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
+        }
+        let taken = larp_tracy::zone!("mips: take a list");
         let Some((lease, list)) = self.small_list() else {
             fail(format_args!("no host list for the mip handles' copies"));
         };
+        drop(taken);
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         let mut seen: Vec<Seen> = Vec::new();
         let mut shows = Vec::new();
@@ -8589,9 +8621,12 @@ impl Host {
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 let mut barriers = Vec::new();
+                let record = larp_tracy::zone!("mips: record");
+                let mut calls = 0u64;
                 for op in &ops {
                     match op {
                         Op::Upload { into, buffer, copies } => {
+                            calls += copies.len() as u64;
                             buffers.push(buffer.clone());
                             let Some(i) = find(&mut seen, into) else { continue };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
@@ -8613,6 +8648,7 @@ impl Host {
                             }
                         }
                         Op::Copy { from, into, subresources } => {
+                            calls += subresources.len() as u64;
                             let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
                                 continue;
                             };
@@ -8648,7 +8684,12 @@ impl Host {
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
                 }
+                record.value(calls);
+                larp_tracy::plot!("mips: copy calls a send", calls);
+                larp_tracy::plot!("mips: textures a send", seen.len());
+                drop(record);
                 crate::cardzones::layer_close(&list);
+                let _zone = larp_tracy::zone!("mips: close and execute");
                 crate::submitzones::host(|| -> windows::core::Result<()> {
                     list.Close()?;
                     self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -8660,6 +8701,7 @@ impl Host {
         if let Err(e) = sent {
             fail(format_args!("the mip handles' copies could not be sent ({e})"));
         }
+        let after = larp_tracy::zone!("mips: after the send");
         for s in &seen {
             s.hosted.drained();
         }
@@ -8679,15 +8721,23 @@ impl Host {
         for buffer in buffers {
             retire(buffer);
         }
-        drop(seen);
-        drop(ops);
+        drop(after);
+        {
+            let _zone = larp_tracy::zone!("mips: drop the ops");
+            drop(seen);
+            drop(ops);
+        }
+        let remake = larp_tracy::zone!("mips: slots made again");
+        let mut remade = 0u64;
         for (handle, _) in shows {
             let slots = crate::texevents::slots_showing(handle);
             crate::mips::remade(slots.len() as u64);
+            remade += slots.len() as u64;
             for slot in slots {
                 crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
             }
         }
+        remake.value(remade);
     }
 
     /// Ahead of submission `number`'s lists: the uploads of

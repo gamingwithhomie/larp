@@ -1,0 +1,396 @@
+//! Native Dolby Atmos 7.1.4 spatial audio unlock for Windows Spatial Sound.
+//!
+//! The title natively renders through Windows `ISpatialAudioClient` /
+//! `ISpatialAudioObjectRenderStream`, with built-in speaker modes up to
+//! 7.1.4 (`mode = 10`, `StaticObjectTypeMask = 0x01FFE`, 12 channels with
+//! LFE and 4 overhead height channels).
+//!
+//! However, inside its spatial-audio initializer (`0x1e7f580`), the title
+//! queries `IAudioClient::GetMixFormat()` first and reads `wfx->nChannels`
+//! (`0x1e7f63a: movzx r15d, word ptr [rcx + 2]`). On console with Dolby Atmos
+//! enabled, `GetMixFormat()` reports 12 channels; on Windows with Dolby Atmos
+//! for Headphones (or DTS:X / Windows Sonic), physical headphone endpoints
+//! still report `nChannels = 2`, causing the title to clamp its spatial
+//! stream down to stereo (`0x00006`: FL, FR only).
+//!
+//! This hook detours `0x1e7f580` (build 1.0.2.1), queries the passed
+//! `IMMDevice`'s `ISpatialAudioClient` directly, and when Windows Spatial
+//! Sound supports a full 7.1.4 bed (`0x01FFE`), suppresses the 2-channel
+//! overwrite at `0x1e7f63a` (preserving the title's own `r15d = 12` default)
+//! and pre-seeds speaker mode 10 if the audio settings object is not yet live.
+//! If activating 7.1.4 ever fails, it restores the original bytes and
+//! retries automatically so playback never breaks.
+
+use std::ffi::c_void;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+const SPATIAL_INIT_RVA: usize = 0x1e7_f580;
+const SPATIAL_INIT_PROLOGUE: [u8; 12] = [
+    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53,
+];
+const CHANNEL_READ_RVA: usize = 0x1e7_f63a;
+const CHANNEL_READ_ORIG: [u8; 5] = [0x44, 0x0F, 0xB7, 0x79, 0x02];
+const CHANNEL_READ_NOP: [u8; 5] = [0x90, 0x90, 0x90, 0x90, 0x90];
+
+const SPEAKER_MODE_RVA: usize = 0x9ab_3c78;
+const ACTIVE_CHANNELS_RVA: usize = 0x6ce_e0a8;
+const FORCE_STEREO_RVA: usize = 0x9ae_a534;
+
+/// 7.1.4 bed: FL, FR, FC, LFE, SL, SR, BL, BR, TFL, TFR, TBL, TBR (12 channels).
+const MASK_7_1_4: u32 = 0x01FFE;
+const MODE_7_1_4: u32 = 10;
+
+/// User preference: 0 = auto, 1 = on (force 7.1.4 when 0x01FFE supported), 2 = off.
+const PREF_AUTO: u8 = 0;
+const PREF_ON: u8 = 1;
+const PREF_OFF: u8 = 2;
+
+static PREF: AtomicU8 = AtomicU8::new(PREF_AUTO);
+static IMAGE_BASE: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static INIT_LOCK: Mutex<()> = Mutex::new(());
+static STATUS: Mutex<String> = Mutex::new(String::new());
+
+/// Sets the Dolby Atmos preference from settings (`None` -> auto, `0` -> off, `1` -> auto, `2` -> force).
+pub fn set_mode(value: Option<f64>) {
+    let pref = match value.map(|v| v as i32) {
+        Some(0) => PREF_OFF,
+        Some(2) => PREF_ON,
+        _ => PREF_AUTO,
+    };
+    PREF.store(pref, Ordering::Release);
+}
+
+/// Live status line for the settings overlay.
+pub fn status() -> String {
+    let s = STATUS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if !s.is_empty() {
+        return s;
+    }
+    match effective_pref() {
+        PREF_OFF => "off (title default)".to_owned(),
+        PREF_ON => "on (7.1.4 forced when supported)".to_owned(),
+        _ => "auto (7.1.4 when Windows Spatial Sound is active)".to_owned(),
+    }
+}
+
+fn parse_pref(raw: &str) -> Option<u8> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" => Some(PREF_OFF),
+        "2" | "on" | "force" | "7.1.4" | "true" => Some(PREF_ON),
+        "1" | "auto" => Some(PREF_AUTO),
+        _ => None,
+    }
+}
+
+fn effective_pref() -> u8 {
+    if let Ok(v) = std::env::var("LARP_DOLBY_ATMOS")
+        && let Some(pref) = parse_pref(&v)
+    {
+        return pref;
+    }
+    PREF.load(Ordering::Acquire)
+}
+
+fn should_unlock_714(pref: u8, host_static_mask: u32, host_max_dynamic: u32) -> bool {
+    let supports_714 = (host_static_mask & MASK_7_1_4) == MASK_7_1_4;
+    match pref {
+        PREF_OFF => false,
+        PREF_ON => supports_714,
+        _ => supports_714 && host_max_dynamic > 0,
+    }
+}
+
+fn format_summary(ok: bool, active_mode: u32, active_ch: u32, max_dyn: u32) -> String {
+    if ok && active_mode == MODE_7_1_4 && active_ch >= 12 {
+        format!("active: Dolby Atmos 7.1.4 ({active_ch} ch, dyn={max_dyn})")
+    } else if ok {
+        format!("active: mode {active_mode} ({active_ch} ch)")
+    } else {
+        "inactive (stream init failed)".to_owned()
+    }
+}
+
+#[repr(C)]
+struct Guid {
+    d1: u32,
+    d2: u16,
+    d3: u16,
+    d4: [u8; 8],
+}
+
+/// `IID_ISpatialAudioClient` (`{BBF8E066-AAAA-49BE-9A4D-FD2A858EA27F}`).
+const IID_ISPATIAL_AUDIO_CLIENT: Guid = Guid {
+    d1: 0xBBF8_E066,
+    d2: 0xAAAA,
+    d3: 0x49BE,
+    d4: [0x9A, 0x4D, 0xFD, 0x2A, 0x85, 0x8E, 0xA2, 0x7F],
+};
+
+const CLSCTX_ALL: u32 = 23;
+
+/// Queries the host `IMMDevice`'s `ISpatialAudioClient` for its native static
+/// channel mask and maximum dynamic object count, then releases the probe client.
+unsafe fn probe_spatial_caps(device: *mut c_void) -> (u32, u32) {
+    if device.is_null() {
+        return (0, 0);
+    }
+    type ActivateFn = unsafe extern "system" fn(
+        *mut c_void,
+        *const Guid,
+        u32,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> i32;
+    type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
+    type GetMaskFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+    type GetMaxDynFn = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+
+    // SAFETY: `device` is the live COM `IMMDevice*` passed by the title's audio driver.
+    unsafe {
+        let vtable = *(device as *const *const *const c_void);
+        if vtable.is_null() {
+            return (0, 0);
+        }
+        let activate: ActivateFn = std::mem::transmute(*vtable.add(3));
+        let mut client: *mut c_void = std::ptr::null_mut();
+        let hr = activate(
+            device,
+            &IID_ISPATIAL_AUDIO_CLIENT,
+            CLSCTX_ALL,
+            std::ptr::null_mut(),
+            &mut client,
+        );
+        if hr < 0 || client.is_null() {
+            return (0, 0);
+        }
+        let sa_vtable = *(client as *const *const *const c_void);
+        let mut mask: u32 = 0;
+        let mut max_dyn: u32 = 0;
+        if !sa_vtable.is_null() {
+            let get_mask: GetMaskFn = std::mem::transmute(*sa_vtable.add(4));
+            let get_max_dyn: GetMaxDynFn = std::mem::transmute(*sa_vtable.add(5));
+            let _ = get_mask(client, &mut mask);
+            let _ = get_max_dyn(client, &mut max_dyn);
+            let release: ReleaseFn = std::mem::transmute(*sa_vtable.add(2));
+            release(client);
+        }
+        (mask, max_dyn)
+    }
+}
+
+/// Switches the 5-byte `movzx r15d, word ptr [rcx + 2]` instruction at
+/// `0x1e7f63a` between NOPs (keep `r15d = 12`) and its original bytes.
+unsafe fn set_channel_override(base: usize, enable: bool) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, VirtualProtect};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let addr = (base + CHANNEL_READ_RVA) as *mut u8;
+    let want = if enable { &CHANNEL_READ_NOP } else { &CHANNEL_READ_ORIG };
+    // SAFETY: `base + CHANNEL_READ_RVA` was verified in `install` before hooking.
+    unsafe {
+        let cur = std::slice::from_raw_parts(addr, 5);
+        if cur == want {
+            return true;
+        }
+        if cur != CHANNEL_READ_ORIG && cur != CHANNEL_READ_NOP {
+            return false;
+        }
+        let mut old = 0u32;
+        if VirtualProtect(addr.cast(), 5, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(want.as_ptr(), addr, 5);
+        let mut _ignored = 0u32;
+        let _ = VirtualProtect(addr.cast(), 5, old, &mut _ignored);
+        let _ = FlushInstructionCache(GetCurrentProcess(), addr.cast(), 5);
+        true
+    }
+}
+
+type SpatialInitFn = unsafe extern "system" fn(
+    *mut c_void,
+    *mut c_void,
+    u8,
+    u32,
+    *const c_void,
+) -> u8;
+
+unsafe extern "system" fn hook_spatial_init(
+    this: *mut c_void,
+    device: *mut c_void,
+    headphones: u8,
+    device_changed: u32,
+    config: *const c_void,
+) -> u8 {
+    let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let base = IMAGE_BASE.load(Ordering::Acquire);
+    let orig_addr = ORIGINAL.load(Ordering::Acquire);
+    // SAFETY: `orig_addr` was written by `detour::detour` before the hook was reachable.
+    let original: SpatialInitFn = unsafe { std::mem::transmute(orig_addr) };
+
+    let pref = effective_pref();
+    let (mask, max_dyn) = unsafe { probe_spatial_caps(device) };
+    let want_714 = should_unlock_714(pref, mask, max_dyn);
+
+    let mut seeded = false;
+    let patched = if want_714 {
+        let ok = unsafe { set_channel_override(base, true) };
+        if ok {
+            // SAFETY: title globals inside the mapped image.
+            unsafe {
+                let force_stereo = std::ptr::read_volatile((base + FORCE_STEREO_RVA) as *const u8);
+                let mode_ptr = (base + SPEAKER_MODE_RVA) as *mut u32;
+                if force_stereo == 0 && std::ptr::read_volatile(mode_ptr) == 0 {
+                    std::ptr::write_volatile(mode_ptr, MODE_7_1_4);
+                    seeded = true;
+                }
+            }
+        }
+        ok
+    } else {
+        unsafe { set_channel_override(base, false) };
+        false
+    };
+
+    let mut result = unsafe { original(this, device, headphones, device_changed, config) };
+
+    // Safety fallback: if 7.1.4 stream activation failed on an exotic driver,
+    // restore original code and retry cleanly so audio never goes silent.
+    if result == 0 && patched {
+        tracing::warn!(
+            mask = format_args!("{mask:#x}"),
+            max_dyn,
+            "spatial audio: 7.1.4 stream init failed, falling back to title default"
+        );
+        unsafe {
+            set_channel_override(base, false);
+            if seeded {
+                std::ptr::write_volatile((base + SPEAKER_MODE_RVA) as *mut u32, 0);
+            }
+        }
+        result = unsafe { original(this, device, headphones, device_changed, config) };
+    }
+
+    let (active_mode, active_ch) = unsafe {
+        (
+            std::ptr::read_volatile((base + SPEAKER_MODE_RVA) as *const u32),
+            std::ptr::read_volatile((base + ACTIVE_CHANNELS_RVA) as *const u32),
+        )
+    };
+
+    let summary = format_summary(result != 0, active_mode, active_ch, max_dyn);
+    *STATUS.lock().unwrap_or_else(|e| e.into_inner()) = summary.clone();
+
+    tracing::info!(
+        ok = result != 0,
+        mode = active_mode,
+        channels = active_ch,
+        host_static_mask = format_args!("{mask:#x}"),
+        host_max_dynamic = max_dyn,
+        atmos_7_1_4 = patched && result != 0,
+        "spatial audio: {summary}"
+    );
+    result
+}
+
+/// Installs the Dolby Atmos 7.1.4 spatial-audio detour if the mapped title
+/// matches the known 1.0.2.1 build and expected machine code.
+pub fn install(blake3_hex: &str, base: usize) {
+    if base == 0 || ORIGINAL.load(Ordering::Acquire) != 0 {
+        return;
+    }
+    if larp_game::hooks::hooks(blake3_hex).is_none() {
+        tracing::debug!("spatial audio: no Dolby Atmos hook table for this build, skipped");
+        return;
+    }
+    // Verify the 5-byte channel read site before installing the detour.
+    // SAFETY: mapped title image; called before title threads start.
+    let ch_bytes = unsafe { std::slice::from_raw_parts((base + CHANNEL_READ_RVA) as *const u8, 5) };
+    if ch_bytes != CHANNEL_READ_ORIG && ch_bytes != CHANNEL_READ_NOP {
+        tracing::warn!("spatial audio: channel-read site does not match 1.0.2.1 build, skipped");
+        return;
+    }
+    IMAGE_BASE.store(base, Ordering::Release);
+    // SAFETY: `SPATIAL_INIT_PROLOGUE` is 12 whole push instructions with zero RIP-relative operands.
+    match unsafe {
+        larp_loader::detour(
+            base + SPATIAL_INIT_RVA,
+            &SPATIAL_INIT_PROLOGUE,
+            &[],
+            hook_spatial_init as *const () as usize,
+            &ORIGINAL,
+        )
+    } {
+        Ok(()) => {
+            let mode = match effective_pref() {
+                PREF_OFF => "off",
+                PREF_ON => "on (7.1.4)",
+                _ => "auto (7.1.4)",
+            };
+            tracing::info!(mode, "spatial audio: Dolby Atmos 7.1.4 hook installed");
+        }
+        Err(e) => {
+            tracing::warn!("spatial audio: Dolby Atmos hook not installed: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        MASK_7_1_4, MODE_7_1_4, PREF_AUTO, PREF_OFF, PREF_ON, format_summary, parse_pref,
+        should_unlock_714,
+    };
+
+    #[test]
+    fn parses_dolby_atmos_env_values() {
+        assert_eq!(parse_pref("0"), Some(PREF_OFF));
+        assert_eq!(parse_pref(" off "), Some(PREF_OFF));
+        assert_eq!(parse_pref("FALSE"), Some(PREF_OFF));
+
+        assert_eq!(parse_pref("1"), Some(PREF_AUTO));
+        assert_eq!(parse_pref("auto"), Some(PREF_AUTO));
+
+        assert_eq!(parse_pref("2"), Some(PREF_ON));
+        assert_eq!(parse_pref("on"), Some(PREF_ON));
+        assert_eq!(parse_pref("force"), Some(PREF_ON));
+        assert_eq!(parse_pref("7.1.4"), Some(PREF_ON));
+        assert_eq!(parse_pref("true"), Some(PREF_ON));
+
+        assert_eq!(parse_pref(""), None);
+        assert_eq!(parse_pref("stereo"), None);
+    }
+
+    #[test]
+    fn unlocks_714_only_when_policy_and_host_capabilities_match() {
+        let stereo_only = 0x00006;
+        let atmos_mask = 0xFFFFE; // superset of 0x01FFE
+
+        // Off never unlocks, even when host supports 7.1.4 + dynamic objects.
+        assert!(!should_unlock_714(PREF_OFF, atmos_mask, 128));
+
+        // Auto requires both full 7.1.4 static bed and dynamic object support (> 0).
+        assert!(should_unlock_714(PREF_AUTO, MASK_7_1_4, 128));
+        assert!(should_unlock_714(PREF_AUTO, atmos_mask, 128));
+        assert!(!should_unlock_714(PREF_AUTO, MASK_7_1_4, 0));
+        assert!(!should_unlock_714(PREF_AUTO, stereo_only, 128));
+
+        // On (force) unlocks whenever the endpoint advertises the 7.1.4 bed.
+        assert!(should_unlock_714(PREF_ON, MASK_7_1_4, 0));
+        assert!(should_unlock_714(PREF_ON, atmos_mask, 128));
+        assert!(!should_unlock_714(PREF_ON, stereo_only, 128));
+    }
+
+    #[test]
+    fn formats_spatial_audio_status_summary() {
+        assert_eq!(
+            format_summary(true, MODE_7_1_4, 12, 128),
+            "active: Dolby Atmos 7.1.4 (12 ch, dyn=128)"
+        );
+        assert_eq!(format_summary(true, 0, 2, 0), "active: mode 0 (2 ch)");
+        assert_eq!(format_summary(false, 0, 0, 0), "inactive (stream init failed)");
+    }
+}

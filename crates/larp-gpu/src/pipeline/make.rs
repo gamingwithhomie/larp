@@ -192,10 +192,13 @@ impl Pending {
         let world = !compute
             && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
         let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
-        // With `blobs::precompile` (once per driver on NVIDIA) none is
-        // passed over: each is created and, unless kept (quad mask variants
-        // and drawn ones are), let go below.
-        let warming = self.needs_blob_only(keep_resident) && !super::blobs::precompile();
+        // With `blobs::precompile` (once per driver on NVIDIA) the hold passes
+        // none over, by blob or by the warm manifest: each listed one is
+        // created, from its blob when there, and let go below unless kept
+        // anyway. Only while the title is held: after the hold, one the
+        // title creates is passed over as before.
+        let warming = self.needs_blob_only(keep_resident)
+            && !(HOLD.load(Ordering::Relaxed) && super::blobs::precompile());
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature.

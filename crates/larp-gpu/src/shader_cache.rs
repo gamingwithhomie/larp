@@ -84,6 +84,8 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::loop_exit()),
             u8::from(larp_shader::emit::join_edges()),
         ]);
+        // And whether functions return from one block (under Wine).
+        hash.update(&[u8::from(larp_shader::emit::single_return())]);
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an

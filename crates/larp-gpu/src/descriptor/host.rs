@@ -42,7 +42,7 @@ pub(crate) struct SamplerSync {
 }
 
 impl SamplerSync {
-    fn new() -> std::sync::Arc<Self> {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
         let readers = (0..SAMPLER_READER_SLOTS)
             .map(|_| ReaderSlot(std::sync::atomic::AtomicU32::new(0)))
             .collect();
@@ -55,13 +55,20 @@ impl SamplerSync {
     }
 
     #[cfg_attr(feature = "diagnostics", allow(dead_code))]
-    fn read(self: &std::sync::Arc<Self>) -> SamplerReadGuard {
+    #[inline]
+    fn reader_slot() -> usize {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
         std::thread_local! {
             static READER_SLOT: usize = NEXT_SLOT.fetch_add(1, Ordering::Relaxed) % SAMPLER_READER_SLOTS;
         }
-        let slot_idx = READER_SLOT.with(|&s| s);
+        READER_SLOT.with(|&s| s)
+    }
+
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    pub(crate) fn read(self: &std::sync::Arc<Self>) -> SamplerReadGuard {
+        use std::sync::atomic::Ordering;
+        let slot_idx = Self::reader_slot();
         loop {
             if self.writers_active.load(Ordering::Acquire) != 0 {
                 let mut g = self.quiesce.lock().unwrap_or_else(|e| e.into_inner());
@@ -81,7 +88,26 @@ impl SamplerSync {
         }
     }
 
-    fn begin_write(&self) -> SamplerWriteGuard<'_> {
+    /// Non-blocking [`SamplerSync::read`]: acquires a reader guard immediately when no
+    /// writer is active, or retracts cleanly and returns `None` without blocking. Used
+    /// when a thread already holds another heap's guard so two heaps never block in a cycle.
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    pub(crate) fn try_read(self: &std::sync::Arc<Self>) -> Option<SamplerReadGuard> {
+        use std::sync::atomic::Ordering;
+        if self.writers_active.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        let slot_idx = Self::reader_slot();
+        self.readers[slot_idx].0.fetch_add(1, Ordering::SeqCst);
+        if self.writers_active.load(Ordering::SeqCst) == 0 {
+            Some(SamplerReadGuard { sync: std::sync::Arc::clone(self), slot_idx })
+        } else {
+            self.readers[slot_idx].0.fetch_sub(1, Ordering::SeqCst);
+            None
+        }
+    }
+
+    pub(crate) fn begin_write(&self) -> SamplerWriteGuard<'_> {
         use std::sync::atomic::Ordering;
         self.writers_active.fetch_add(1, Ordering::SeqCst);
         let mut waited = false;
@@ -98,6 +124,11 @@ impl SamplerSync {
             }
         }
         SamplerWriteGuard { sync: self, waited }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writers_active_count(&self) -> u32 {
+        self.writers_active.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 
@@ -123,9 +154,9 @@ impl Drop for SamplerReadGuard {
     }
 }
 
-struct SamplerWriteGuard<'a> {
+pub(crate) struct SamplerWriteGuard<'a> {
     sync: &'a SamplerSync,
-    waited: bool,
+    pub(crate) waited: bool,
 }
 
 impl Drop for SamplerWriteGuard<'_> {
@@ -2125,11 +2156,10 @@ impl HostHeap {
         if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(i) } else { 0 }
     }
 
-    /// Acquires a reader guard protecting all sampler slots of `self` from
-    /// concurrent `HostHeap::mirror` writes while the returned guard stays live.
+    /// Reader/writer synchronization primitive for a sampler heap (`None` on view heaps).
     #[cfg_attr(feature = "diagnostics", allow(dead_code))]
-    pub(crate) fn sampler_read_guard(&self) -> Option<SamplerReadGuard> {
-        self.sampler_sync.as_ref().map(SamplerSync::read)
+    pub(crate) fn sampler_sync(&self) -> Option<&std::sync::Arc<SamplerSync>> {
+        self.sampler_sync.as_ref()
     }
 
     /// Fast check under an active [`SamplerReadGuard`] that sampler slot `index`

@@ -2247,6 +2247,12 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     roots[slot] = root;
 }
 
+enum GuardAcquire<'a> {
+    Guard(&'a crate::descriptor::host::SamplerReadGuard),
+    NonSampler,
+    Contended,
+}
+
 /// Active reader guards holding `SamplerSync` slots across descriptor
 /// preparation and draw/dispatch recording so concurrent `HostHeap::mirror`
 /// rewrites wait before entering `CreateSampler`.
@@ -2260,25 +2266,71 @@ impl SamplerGuards {
         Self { inline: [None, None], extra: Vec::new() }
     }
 
-    fn acquire(&mut self, host: &crate::descriptor::host::HostHeap) -> Option<&crate::descriptor::host::SamplerReadGuard> {
-        let key = std::ptr::from_ref(host) as usize;
-        for i in 0..self.inline.len() {
-            if matches!(&self.inline[i], Some((k, _)) if *k == key) {
-                return self.inline[i].as_ref().map(|(_, g)| g);
-            }
+    fn is_empty(&self) -> bool {
+        self.inline.iter().all(Option::is_none) && self.extra.is_empty()
+    }
+
+    fn acquire(&mut self, host: &crate::descriptor::host::HostHeap) -> GuardAcquire<'_> {
+        let Some(sync) = host.sampler_sync() else {
+            return GuardAcquire::NonSampler;
+        };
+        self.acquire_sync(std::ptr::from_ref(host) as usize, sync)
+    }
+
+    fn acquire_sync(
+        &mut self,
+        key: usize,
+        sync: &std::sync::Arc<crate::descriptor::host::SamplerSync>,
+    ) -> GuardAcquire<'_> {
+        if let Some(i) = (0..self.inline.len()).find(|&i| matches!(&self.inline[i], Some((k, _)) if *k == key)) {
+            return GuardAcquire::Guard(&self.inline[i].as_ref().unwrap().1);
         }
         if let Some(pos) = self.extra.iter().position(|(k, _)| *k == key) {
-            return Some(&self.extra[pos].1);
+            return GuardAcquire::Guard(&self.extra[pos].1);
         }
-        let guard = host.sampler_read_guard()?;
-        for i in 0..self.inline.len() {
-            if self.inline[i].is_none() {
-                self.inline[i] = Some((key, guard));
-                return self.inline[i].as_ref().map(|(_, g)| g);
-            }
+        // Only perform a blocking `read()` while holding zero other sampler heap
+        // guards. When at least one guard is already held, acquiring another heap
+        // uses non-blocking `try_read()` so conflicting multi-heap writers roll
+        // back the guard set instead of deadlocking in an AB-BA wait cycle.
+        let guard = if self.is_empty() {
+            sync.read()
+        } else {
+            let Some(guard) = sync.try_read() else {
+                return GuardAcquire::Contended;
+            };
+            guard
+        };
+        if let Some(i) = (0..self.inline.len()).find(|&i| self.inline[i].is_none()) {
+            self.inline[i] = Some((key, guard));
+            return GuardAcquire::Guard(&self.inline[i].as_ref().unwrap().1);
         }
         self.extra.push((key, guard));
-        self.extra.last().map(|(_, g)| g)
+        GuardAcquire::Guard(&self.extra.last().unwrap().1)
+    }
+
+    fn acquire_all_ordered(
+        &mut self,
+        sorted_pairs: &[(usize, &std::sync::Arc<crate::descriptor::host::SamplerSync>)],
+    ) -> bool {
+        if sorted_pairs.is_empty() {
+            self.release_all();
+            return true;
+        }
+        if sorted_pairs.len() == 1
+            && matches!(&self.inline[0], Some((k, _)) if *k == sorted_pairs[0].0)
+            && self.inline[1].is_none()
+            && self.extra.is_empty()
+        {
+            return true;
+        }
+        self.release_all();
+        for &(key, sync) in sorted_pairs {
+            if matches!(self.acquire_sync(key, sync), GuardAcquire::Contended) {
+                self.release_all();
+                return false;
+            }
+        }
+        true
     }
 
     fn release_all(&mut self) {
@@ -5206,6 +5258,59 @@ impl State {
         index >= host.count()
     }
 
+    fn resolve_sampler_slot<'a>(
+        &'a self,
+        u: &UsedResource,
+        roots: &[Root],
+        samplers_only: bool,
+        cached: &mut Option<(usize, &'a crate::descriptor::Heap, &'a crate::descriptor::host::HostHeap)>,
+    ) -> Option<(&'a crate::descriptor::Heap, &'a crate::descriptor::host::HostHeap, u32, u64)> {
+        let &Root::Table(table) = roots.get(usize::from(u.slot))? else {
+            return None;
+        };
+        let handle = table + u64::from(u.table_offset_dwords) * 4;
+        let (heap, host) = match *cached {
+            Some((k, h, hh)) if k == self.heaps[1] && h.index(handle).is_some() => (h, hh),
+            _ => {
+                let look = if samplers_only { table } else { handle };
+                let h = self.heap_of(look)?;
+                if samplers_only && !h.samplers() {
+                    return None;
+                }
+                let hh = h.host()?;
+                if self.heaps[1] != 0 && std::ptr::from_ref(h) as usize == self.heaps[1] {
+                    *cached = Some((self.heaps[1], h, hh));
+                }
+                (h, hh)
+            }
+        };
+        let index = heap.index(handle)?;
+        Some((heap, host, index, handle))
+    }
+
+    fn sampler_slices(&self, p: &HostPipeline, compute: bool, mut visit: impl FnMut(&[UsedResource], bool)) {
+        let view_heap = match self.heaps[0] {
+            0 => None,
+            h => Some(crate::descriptor::heap(h as This)),
+        };
+        let roots = self.roots_ref(compute);
+        for stage in &p.stages {
+            let plan = &stage.plan;
+            if plan.lists {
+                for table_plan in &plan.tables {
+                    let Some(&Root::Table(table)) = roots.get(usize::from(table_plan.slot)) else {
+                        continue;
+                    };
+                    if view_heap.and_then(|vh| vh.index(table)).is_none() {
+                        visit(&table_plan.used, false);
+                    }
+                }
+            } else {
+                visit(&plan.table_used, true);
+            }
+        }
+    }
+
     /// For a stage that reads no table through lists: the host slots of
     /// the entries `used` names in sampler tables, made from the title's
     /// records. (The translator reads every view descriptor of a table
@@ -5241,26 +5346,9 @@ impl State {
         let mut cached: Option<(usize, &crate::descriptor::Heap, &crate::descriptor::host::HostHeap)> = None;
         let roots = self.roots_ref(compute);
         for u in used {
-            let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+            let Some((heap, host, index, handle)) = self.resolve_sampler_slot(u, roots, samplers_only, &mut cached) else {
                 continue;
             };
-            let handle = table + u64::from(u.table_offset_dwords) * 4;
-            let (heap, host) = match cached {
-                Some((k, h, hh)) if k == self.heaps[1] && h.index(handle).is_some() => (h, hh),
-                _ => {
-                    let look = if samplers_only { table } else { handle };
-                    let Some(h) = self.heap_of(look) else { continue };
-                    if samplers_only && !h.samplers() {
-                        continue;
-                    }
-                    let Some(hh) = h.host() else { continue };
-                    if self.heaps[1] != 0 && std::ptr::from_ref(h) as usize == self.heaps[1] {
-                        cached = Some((self.heaps[1], h, hh));
-                    }
-                    (h, hh)
-                }
-            };
-            let Some(index) = heap.index(handle) else { continue };
             if !heap.samplers() {
                 if !samplers_only && let Some(list) = diagnostics_list {
                     guards.release_all();
@@ -5272,10 +5360,28 @@ impl State {
             if index >= host.count() {
                 continue;
             }
-            let hit = guards
-                .acquire(host)
-                .is_some_and(|guard| host.check_sampler_fast(guard, index, handle));
-            if !hit {
+            let (guard, restarted) = match guards.acquire(host) {
+                GuardAcquire::NonSampler => continue,
+                GuardAcquire::Guard(g) => (g, false),
+                GuardAcquire::Contended => {
+                    // Release all previously held guards before blocking on the contended
+                    // heap's writer so multi-heap binds cannot form an AB-BA wait cycle.
+                    guards.release_all();
+                    std::thread::yield_now();
+                    match guards.acquire(host) {
+                        GuardAcquire::Guard(g) => (g, true),
+                        GuardAcquire::NonSampler | GuardAcquire::Contended => {
+                            unbroken = false;
+                            host.mirror(index, handle, false);
+                            continue;
+                        }
+                    }
+                }
+            };
+            if restarted {
+                unbroken = false;
+            }
+            if !host.check_sampler_fast(guard, index, handle) {
                 // Drop every active read guard before `HostHeap::mirror` -> `SamplerSync::begin_write()`
                 // so a writer never waits on this thread's own reader slot.
                 guards.release_all();
@@ -5313,30 +5419,33 @@ impl State {
     }
 
     fn reverify_samplers(&self, p: &HostPipeline, compute: bool, guards: &mut SamplerGuards) -> bool {
-        let view_heap = match self.heaps[0] {
-            0 => None,
-            h => Some(crate::descriptor::heap(h as This)),
-        };
         let roots = self.roots_ref(compute);
-        for attempt in 0..64u32 {
-            let mut unbroken = true;
-            for stage in &p.stages {
-                let plan = &stage.plan;
-                if plan.lists {
-                    for table_plan in &plan.tables {
-                        let Some(&Root::Table(table)) = roots.get(usize::from(table_plan.slot)) else {
-                            continue;
-                        };
-                        if view_heap.and_then(|vh| vh.index(table)).is_none()
-                            && !self.ensure_sampler_entries(None, &table_plan.used, compute, false, guards)
-                        {
-                            unbroken = false;
-                        }
-                    }
-                } else if !self.ensure_sampler_entries(None, &plan.table_used, compute, true, guards) {
-                    unbroken = false;
+        let mut sync_pairs: Vec<(usize, &std::sync::Arc<crate::descriptor::host::SamplerSync>)> = Vec::new();
+        self.sampler_slices(p, compute, |used, samplers_only| {
+            let mut cached = None;
+            for u in used {
+                if let Some((heap, host, _, _)) = self.resolve_sampler_slot(u, roots, samplers_only, &mut cached)
+                    && heap.samplers()
+                    && let Some(sync) = host.sampler_sync()
+                {
+                    sync_pairs.push((std::ptr::from_ref(host) as usize, sync));
                 }
             }
+        });
+        sync_pairs.sort_unstable_by_key(|&(k, _)| k);
+        sync_pairs.dedup_by_key(|p| p.0);
+
+        for attempt in 0..64u32 {
+            if !guards.acquire_all_ordered(&sync_pairs) {
+                std::thread::yield_now();
+                continue;
+            }
+            let mut unbroken = true;
+            self.sampler_slices(p, compute, |used, samplers_only| {
+                if !self.ensure_sampler_entries(None, used, compute, samplers_only, guards) {
+                    unbroken = false;
+                }
+            });
             if unbroken {
                 return true;
             }
@@ -8178,5 +8287,182 @@ mod hud_scissors_reuse_tests {
         map_hud_scissors_into(&mut output, &[], viewport);
         assert!(output.is_empty());
         assert_eq!(output.capacity(), capacity);
+    }
+}
+
+#[cfg(test)]
+mod sampler_guards_tests {
+    use super::{GuardAcquire, SamplerGuards};
+    use crate::descriptor::host::SamplerSync;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn two_heap_two_reader_two_writer_avoids_deadlock() {
+        let sync_a = SamplerSync::new();
+        let sync_b = SamplerSync::new();
+        let key_a = Arc::as_ptr(&sync_a) as usize;
+        let key_b = Arc::as_ptr(&sync_b) as usize;
+
+        let in_write_a = Arc::new(AtomicBool::new(false));
+        let in_write_b = Arc::new(AtomicBool::new(false));
+        let val_a = Arc::new(AtomicU64::new(1));
+        let val_b = Arc::new(AtomicU64::new(1));
+
+        let readers_hold_first = Arc::new(Barrier::new(4));
+
+        let mut ordered = [(key_a, &sync_a), (key_b, &sync_b)];
+        ordered.sort_unstable_by_key(|&(k, _)| k);
+
+        std::thread::scope(|scope| {
+            // Reader 1 holds Heap A, then tries to acquire Heap B while Writer A & Writer B are both active.
+            let sa_r1 = Arc::clone(&sync_a);
+            let sb_r1 = Arc::clone(&sync_b);
+            let iw_a_r1 = Arc::clone(&in_write_a);
+            let iw_b_r1 = Arc::clone(&in_write_b);
+            let b_r1 = Arc::clone(&readers_hold_first);
+            scope.spawn(move || {
+                let mut guards = SamplerGuards::new();
+                assert!(matches!(guards.acquire_sync(key_a, &sa_r1), GuardAcquire::Guard(_)));
+                b_r1.wait();
+                while sa_r1.writers_active_count() == 0 || sb_r1.writers_active_count() == 0 {
+                    std::thread::yield_now();
+                }
+                assert!(matches!(guards.acquire_sync(key_b, &sb_r1), GuardAcquire::Contended));
+                guards.release_all();
+                while !guards.acquire_all_ordered(&ordered) {
+                    std::thread::yield_now();
+                }
+                assert!(!iw_a_r1.load(Ordering::Acquire));
+                assert!(!iw_b_r1.load(Ordering::Acquire));
+            });
+
+            // Reader 2 holds Heap B, then tries to acquire Heap A while Writer A & Writer B are both active.
+            let sa_r2 = Arc::clone(&sync_a);
+            let sb_r2 = Arc::clone(&sync_b);
+            let iw_a_r2 = Arc::clone(&in_write_a);
+            let iw_b_r2 = Arc::clone(&in_write_b);
+            let b_r2 = Arc::clone(&readers_hold_first);
+            scope.spawn(move || {
+                let mut guards = SamplerGuards::new();
+                assert!(matches!(guards.acquire_sync(key_b, &sb_r2), GuardAcquire::Guard(_)));
+                b_r2.wait();
+                while sa_r2.writers_active_count() == 0 || sb_r2.writers_active_count() == 0 {
+                    std::thread::yield_now();
+                }
+                assert!(matches!(guards.acquire_sync(key_a, &sa_r2), GuardAcquire::Contended));
+                guards.release_all();
+                while !guards.acquire_all_ordered(&ordered) {
+                    std::thread::yield_now();
+                }
+                assert!(!iw_a_r2.load(Ordering::Acquire));
+                assert!(!iw_b_r2.load(Ordering::Acquire));
+            });
+
+            // Writer A blocks on Reader 1 until Reader 1 rolls back on Heap B contention.
+            let sa_wa = Arc::clone(&sync_a);
+            let iw_a_w = Arc::clone(&in_write_a);
+            let va_w = Arc::clone(&val_a);
+            let b_wa = Arc::clone(&readers_hold_first);
+            scope.spawn(move || {
+                b_wa.wait();
+                let write = sa_wa.begin_write();
+                assert!(write.waited, "Writer A must have waited on Reader 1's Heap A guard");
+                assert!(!iw_a_w.swap(true, Ordering::AcqRel));
+                va_w.store(2, Ordering::Release);
+                assert!(iw_a_w.swap(false, Ordering::AcqRel));
+            });
+
+            // Writer B blocks on Reader 2 until Reader 2 rolls back on Heap A contention.
+            let sb_wb = Arc::clone(&sync_b);
+            let iw_b_w = Arc::clone(&in_write_b);
+            let vb_w = Arc::clone(&val_b);
+            let b_wb = Arc::clone(&readers_hold_first);
+            scope.spawn(move || {
+                b_wb.wait();
+                let write = sb_wb.begin_write();
+                assert!(write.waited, "Writer B must have waited on Reader 2's Heap B guard");
+                assert!(!iw_b_w.swap(true, Ordering::AcqRel));
+                vb_w.store(2, Ordering::Release);
+                assert!(iw_b_w.swap(false, Ordering::AcqRel));
+            });
+        });
+
+        assert_eq!(val_a.load(Ordering::Acquire), 2);
+        assert_eq!(val_b.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn two_heap_concurrent_stress_never_deadlocks_or_observes_torn_write() {
+        let sync_a = SamplerSync::new();
+        let sync_b = SamplerSync::new();
+        let key_a = Arc::as_ptr(&sync_a) as usize;
+        let key_b = Arc::as_ptr(&sync_b) as usize;
+
+        let in_write_a = Arc::new(AtomicBool::new(false));
+        let in_write_b = Arc::new(AtomicBool::new(false));
+        let host_a = Arc::new(AtomicU64::new(1));
+        let host_b = Arc::new(AtomicU64::new(1));
+        let done = Arc::new(AtomicBool::new(false));
+        let completed_reads = Arc::new(AtomicU64::new(0));
+
+        let mut ordered = [(key_a, &sync_a), (key_b, &sync_b)];
+        ordered.sort_unstable_by_key(|&(k, _)| k);
+
+        std::thread::scope(|scope| {
+            for (sync, in_w, host) in [(&sync_a, &in_write_a, &host_a), (&sync_b, &in_write_b, &host_b)] {
+                let s = Arc::clone(sync);
+                let iw = Arc::clone(in_w);
+                let h = Arc::clone(host);
+                let d = Arc::clone(&done);
+                scope.spawn(move || {
+                    for gen_val in 2u64..=1_500 {
+                        let _write = s.begin_write();
+                        assert!(!iw.swap(true, Ordering::AcqRel));
+                        h.store(gen_val, Ordering::Release);
+                        std::thread::yield_now();
+                        assert!(iw.swap(false, Ordering::AcqRel));
+                    }
+                    d.store(true, Ordering::Release);
+                });
+            }
+
+            for tid in 0..4usize {
+                let sa = Arc::clone(&sync_a);
+                let sb = Arc::clone(&sync_b);
+                let iw_a = Arc::clone(&in_write_a);
+                let iw_b = Arc::clone(&in_write_b);
+                let ha = Arc::clone(&host_a);
+                let hb = Arc::clone(&host_b);
+                let d = Arc::clone(&done);
+                let cr = Arc::clone(&completed_reads);
+                scope.spawn(move || {
+                    let first = if tid % 2 == 0 { (key_a, &sa) } else { (key_b, &sb) };
+                    let second = if tid % 2 == 0 { (key_b, &sb) } else { (key_a, &sa) };
+                    while !d.load(Ordering::Acquire) {
+                        let mut guards = SamplerGuards::new();
+                        let got_both = matches!(guards.acquire_sync(first.0, first.1), GuardAcquire::Guard(_))
+                            && matches!(guards.acquire_sync(second.0, second.1), GuardAcquire::Guard(_));
+                        if !got_both {
+                            guards.release_all();
+                            if !guards.acquire_all_ordered(&ordered) {
+                                std::thread::yield_now();
+                                continue;
+                            }
+                        }
+                        let snap_a = ha.load(Ordering::Acquire);
+                        let snap_b = hb.load(Ordering::Acquire);
+                        std::thread::yield_now();
+                        assert!(!iw_a.load(Ordering::Acquire));
+                        assert!(!iw_b.load(Ordering::Acquire));
+                        assert_eq!(ha.load(Ordering::Acquire), snap_a);
+                        assert_eq!(hb.load(Ordering::Acquire), snap_b);
+                        cr.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+
+        assert!(completed_reads.load(Ordering::Relaxed) > 0);
     }
 }

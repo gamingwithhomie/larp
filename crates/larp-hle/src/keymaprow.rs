@@ -568,7 +568,7 @@ fn step1_load_and_register() -> Result<[usize; PREFABS.len()], RowError> {
             return Err(RowError::new(1, "not installed"));
         }
         let registry = peek::<usize>(base + REGISTRY).unwrap_or(0);
-        if registry == 0 || !crate::memcheck::readable(registry, 0x10) {
+        if registry == 0 || !readable(registry, 0x10) {
             return Err(RowError::new(1, "the prefab registry [0x74fa580] is not made yet"));
         }
         // SAFETY: the title's functions (bytes compared at install).
@@ -626,7 +626,7 @@ fn step1_load_and_register() -> Result<[usize; PREFABS.len()], RowError> {
             // The post-load the store runs after placing a load (its slot 7):
             // the structure, and a block whose first word is the object.
             let struct_flags = peek::<u16>(structure + STRUCT_FLAGS).unwrap_or(0);
-            if structure != 0 && crate::memcheck::readable(structure, 0x80) {
+            if structure != 0 && readable(structure, 0x80) {
                 // SAFETY: the title's post-load (bytes compared at install) with
                 // the structure the parser just gave and our info block holding
                 // the object, on the thread that loaded it.
@@ -876,6 +876,24 @@ pub(crate) fn frame() {
         Ok(false) => {}
         Err(e) => fail(&e),
     }
+}
+
+/// Advisory, as `crate::memcheck::readable`, but answered by two one-byte
+/// guarded copies (its first and last byte): `crate::memcheck` keeps the
+/// guarded reads' answers for the heap too (200 ms), while a raw
+/// `crate::memcheck::readable` asks the kernel again for every heap object.
+/// A walk of the UI tree makes thousands of these checks: raw, they cost
+/// ~0.5 ms each in the title's big pools (a 13 s frame on the Terms screen).
+///
+/// # Safety
+/// `at` is title memory no Rust value owns or borrows (as `crate::memcheck::read`).
+unsafe fn readable(at: usize, len: usize) -> bool {
+    let Some(last) = at.checked_add(len.max(1) - 1) else {
+        return false;
+    };
+    // SAFETY: one-byte guarded copies of the title's memory (the caller's
+    // promise) into locals; a page gone fails the copy instead of faulting.
+    unsafe { crate::memcheck::read::<u8>(at).is_some() && crate::memcheck::read::<u8>(last).is_some() }
 }
 
 #[cfg(test)]

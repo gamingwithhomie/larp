@@ -36,6 +36,12 @@
 //!   the device's own mouse, the camera's mouse branch), or a host pad
 //!   pressed something in the last 0.3 s (`gameinput::host_pad_recent`).
 //!   The pad stays attached (the player's identity), nothing else changes.
+//! - Two mouse events are not input (07/12, `play-v123-sessao1314`): the
+//!   cursor events `crate::nativekbm` sends on the update the mouse is let go
+//!   (the capture's centring moved the cursor, not the user:
+//!   `nativekbm::cursor_sync_now`), and, while the pad is in use, `MOUSE_X/Y`
+//!   with fewer raw counts than `LARP_LAST_INPUT_MOUSE_COUNTS` (3) in 100 ms
+//!   (the sensor's jitter; [`mouse_gate`]).
 //! - No host pad at start (XInput or PlayStation): once the keyboard+mouse
 //!   device is attached, `[0x9ab14c0]` is set to it (`{CURSOR_X << 8 |
 //!   device}`) while it still holds the title's "none": the game starts on
@@ -156,6 +162,77 @@ fn real(param: u32, flags: u32, value: f32) -> Option<&'static str> {
     }
 }
 
+/// Counts in [`WINDOW_US`] that take the device in use from the pad to the
+/// mouse by `MOUSE_X/Y` (`LARP_LAST_INPUT_MOUSE_COUNTS`, default 3; 0 = any).
+///
+/// Measured 07/12 (log `play-v123-sessao1314`, frames 11763-13625): with the
+/// hands on the pad the device went to the mouse every 10-20 frames on
+/// windows of 78 and 61 `MOUSE_X/Y` events summing -21/-20 and -77/0 counts
+/// in 5 s, about one count per event and one or two events per 100 ms: the
+/// sensor's jitter or a touch. A deliberate move gives far more (1 mm at 800
+/// DPI is about 31 counts), so 3 counts in 100 ms leaves the jitter out and
+/// any real move in.
+static MOUSE_COUNTS: LazyLock<u32> = LazyLock::new(|| {
+    std::env::var("LARP_LAST_INPUT_MOUSE_COUNTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(3)
+});
+const WINDOW_US: u64 = 100_000;
+static WINDOW_START_US: AtomicU64 = AtomicU64::new(0);
+static WINDOW_COUNTS: AtomicU32 = AtomicU32::new(0);
+static SYNCS_IGNORED: AtomicU64 = AtomicU64::new(0);
+static UNDER_IGNORED: AtomicU64 = AtomicU64::new(0);
+static UNDER_LINES: AtomicU64 = AtomicU64::new(0);
+static CLOCK: LazyLock<std::time::Instant> = LazyLock::new(std::time::Instant::now);
+
+fn now_us() -> u64 {
+    CLOCK.elapsed().as_micros() as u64
+}
+
+/// Every raw relative motion of the mouse (`crate::nativekbm::add_motion`):
+/// the counts of the current window.
+pub(crate) fn note_raw_motion(dx: i32, dy: i32) {
+    let counts = dx.unsigned_abs().saturating_add(dy.unsigned_abs());
+    let now = now_us();
+    let start = WINDOW_START_US.load(Ordering::Relaxed);
+    if now.saturating_sub(start) > WINDOW_US {
+        WINDOW_START_US.store(now, Ordering::Relaxed);
+        WINDOW_COUNTS.store(counts, Ordering::Relaxed);
+    } else {
+        WINDOW_COUNTS.fetch_add(counts, Ordering::Relaxed);
+    }
+}
+
+/// The raw counts of the window, 0 once it is over.
+fn recent_counts() -> u32 {
+    let start = WINDOW_START_US.load(Ordering::Relaxed);
+    if now_us().saturating_sub(start) > WINDOW_US { 0 } else { WINDOW_COUNTS.load(Ordering::Relaxed) }
+}
+
+/// `{param << 8 | device}` names a `PAD_*` source.
+fn is_pad(last: u32) -> bool {
+    (last >> 8) & 0xf000 == 0x3000
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MouseGate {
+    /// A real input as before.
+    Pass,
+    /// A cursor event of `crate::nativekbm`'s sync (the mouse just let go): not input.
+    CursorSync,
+    /// `MOUSE_X/Y` while the pad is in use, with fewer counts than asked (the counts).
+    UnderThreshold(u32),
+}
+
+/// The mouse's share of the decision: `syncing` = `nativekbm::cursor_sync_now`,
+/// `pad_now` = the last input is the pad, `counts` = the raw counts of the
+/// window, `needed` = [`MOUSE_COUNTS`].
+fn mouse_gate(param: u32, syncing: bool, pad_now: bool, counts: u32, needed: u32) -> MouseGate {
+    match param {
+        0x2000 | 0x2001 if syncing => MouseGate::CursorSync,
+        0x100a | 0x100b if pad_now && counts < needed => MouseGate::UnderThreshold(counts),
+        _ => MouseGate::Pass,
+    }
+}
+
 fn write(value: u32, why: &'static str) {
     // SAFETY: the title's own `u32` (its initialiser and its reader compared
     // at install); a plain aligned store, as the PC build's update made.
@@ -169,6 +246,8 @@ fn write(value: u32, why: &'static str) {
             why,
             in_use_before = format_args!("{:#010x}", read_u32(IN_USE)),
             echoes_ignored = ECHOES.load(Ordering::Relaxed),
+            cursor_syncs_ignored = SYNCS_IGNORED.load(Ordering::Relaxed),
+            mouse_under_threshold = UNDER_IGNORED.load(Ordering::Relaxed),
             frame = larp_gpu::frame::current(),
             "last input: the title's device in use follows real input ([0x9ab14c0] -> [0xab7b114] next update)"
         );
@@ -227,6 +306,28 @@ unsafe extern "C" fn listener_hook(mapper: usize, event: *const u32) {
     };
     if !listed(source & 0xff) || read_u32(LAST_INPUT) == source {
         return;
+    }
+    let pad_now = is_pad(read_u32(LAST_INPUT));
+    match mouse_gate(param, crate::nativekbm::cursor_sync_now(), pad_now, recent_counts(), *MOUSE_COUNTS) {
+        MouseGate::Pass => {}
+        MouseGate::CursorSync => {
+            SYNCS_IGNORED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        MouseGate::UnderThreshold(counts) => {
+            if UNDER_LINES.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::info!(
+                    source = %param_label(param),
+                    counts,
+                    needed = *MOUSE_COUNTS,
+                    window_ms = WINDOW_US / 1000,
+                    frame = larp_gpu::frame::current(),
+                    "last input: mouse motion under the threshold kept the pad (the sensor's jitter or a touch, not a move)"
+                );
+            }
+            UNDER_IGNORED.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
     }
     if kind == "pad" && stand_in_echoes() && !crate::modules::gameinput::host_pad_recent() {
         ECHOES.fetch_add(1, Ordering::Relaxed);
@@ -298,7 +399,30 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::real;
+    use super::{MouseGate, is_pad, mouse_gate, real};
+
+    /// The cursor events of a sync are not input; `MOUSE_X/Y` take the pad's
+    /// place only with enough counts; nothing else changes.
+    #[test]
+    fn the_mouse_gate_leaves_out_syncs_and_jitter_only() {
+        assert_eq!(mouse_gate(0x2000, true, false, 0, 3), MouseGate::CursorSync);
+        assert_eq!(mouse_gate(0x2001, true, true, 0, 3), MouseGate::CursorSync);
+        assert_eq!(mouse_gate(0x2000, false, true, 0, 3), MouseGate::Pass);
+        assert_eq!(mouse_gate(0x100a, false, true, 2, 3), MouseGate::UnderThreshold(2));
+        assert_eq!(mouse_gate(0x100b, false, true, 3, 3), MouseGate::Pass);
+        assert_eq!(mouse_gate(0x100a, false, false, 1, 3), MouseGate::Pass);
+        assert_eq!(mouse_gate(0x100a, false, true, 0, 0), MouseGate::Pass);
+        assert_eq!(mouse_gate(0x1000, false, true, 0, 3), MouseGate::Pass);
+        assert_eq!(mouse_gate(0x0d, true, true, 0, 3), MouseGate::Pass);
+        assert_eq!(mouse_gate(0x3002, true, false, 0, 3), MouseGate::Pass);
+    }
+
+    #[test]
+    fn pad_sources_are_the_pad() {
+        assert!(is_pad(0x0030_0201));
+        assert!(!is_pad(0x0010_0b00));
+        assert!(!is_pad(0x00f0_00ff));
+    }
 
     #[test]
     fn presses_moves_and_sticks_past_half_way_are_real_input() {

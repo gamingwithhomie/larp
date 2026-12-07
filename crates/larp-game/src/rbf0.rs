@@ -17,8 +17,10 @@
 //! [`decode`] and [`encode`] keep every kind as read and an element's content
 //! in its order ([`Node::Text`] among the children), so a document comes back
 //! byte for byte; names and string attributes must be UTF-8
-//! ([`Error::BadUtf8`]). [`Node`] gives what a patch needs to find and change
-//! elements.
+//! ([`Error::BadUtf8`]), a name is defined once ([`Error::BadName`]), and
+//! nodes nest at most [`MOST_DEPTH`] below the root, both ways
+//! ([`Error::TooDeep`]; [`encode`] gives `None`). [`Node`] gives what a patch
+//! needs to find and change elements.
 
 /// A node of the tree.
 #[derive(Clone, Debug, PartialEq)]
@@ -60,6 +62,9 @@ const STRING: u16 = 6;
 const END: u16 = 0xffff;
 const TEXT: u16 = 0xfffd;
 const MOST_NAMES: usize = 0x1000;
+/// The deepest a node may be below the root (the root is at 0), read and
+/// written alike. The title's documents at hand nest 14 deep at most.
+pub const MOST_DEPTH: usize = 256;
 
 impl Node {
     /// The node's name (a text has none: empty).
@@ -126,11 +131,14 @@ impl Element {
 pub enum Error {
     NotRbf0,
     Truncated(usize),
+    /// A name index out of order, or a name defined a second time.
     BadName(usize),
     BadKind(u16, usize),
     BadElement(usize),
     /// A name or a string attribute that is not UTF-8.
     BadUtf8(usize),
+    /// A node deeper than [`MOST_DEPTH`].
+    TooDeep(usize),
     Trailing(usize),
 }
 
@@ -139,14 +147,17 @@ impl std::fmt::Display for Error {
         match self {
             Error::NotRbf0 => write!(f, "not an RBF0 document"),
             Error::Truncated(at) => write!(f, "truncated at {at:#x}"),
-            Error::BadName(at) => write!(f, "a name index out of order at {at:#x}"),
+            Error::BadName(at) => write!(f, "a name index out of order, or a name defined twice, at {at:#x}"),
             Error::BadKind(kind, at) => write!(f, "node kind {kind} at {at:#x}"),
             Error::BadElement(at) => write!(f, "an element without its zero word at {at:#x}"),
             Error::BadUtf8(at) => write!(f, "a name or string that is not UTF-8 at {at:#x}"),
+            Error::TooDeep(at) => write!(f, "a node nested deeper than {MOST_DEPTH} at {at:#x}"),
             Error::Trailing(n) => write!(f, "{n} bytes after the root"),
         }
     }
 }
+
+impl std::error::Error for Error {}
 
 struct Reader<'a> {
     bytes: &'a [u8],
@@ -182,16 +193,22 @@ impl Reader<'_> {
 
     fn name(&mut self, index: usize) -> Result<String, Error> {
         if index == self.names.len() {
+            let at = self.at;
             let n = usize::from(self.u16()?);
             let name = self.utf8(n)?;
+            // A string defined again would be written back by its first
+            // index ([`Writer::name_mark`]): not the same bytes.
+            if self.names.contains(&name) {
+                return Err(Error::BadName(at));
+            }
             self.names.push(name);
         }
         self.names.get(index).cloned().ok_or(Error::BadName(self.at))
     }
 
     fn node(&mut self, mark: u16, depth: usize) -> Result<Node, Error> {
-        if depth > 256 {
-            return Err(Error::BadElement(self.at));
+        if depth > MOST_DEPTH {
+            return Err(Error::TooDeep(self.at));
         }
         let (kind, index) = (mark >> 12, usize::from(mark & 0xfff));
         let name = self.name(index)?;
@@ -240,7 +257,9 @@ impl Reader<'_> {
 /// Reads a document.
 ///
 /// # Errors
-/// Not `RBF0`, cut short, or a node of an unknown kind.
+/// Not `RBF0`, cut short, a node of an unknown kind, a name out of order or
+/// defined twice, a name or string that is not UTF-8, or nodes nested deeper
+/// than [`MOST_DEPTH`].
 pub fn decode(bytes: &[u8]) -> Result<Element, Error> {
     if bytes.get(..HEADER.len()) != Some(HEADER.as_slice()) {
         return Err(Error::NotRbf0);
@@ -262,7 +281,12 @@ struct Writer {
 }
 
 impl Writer {
-    fn node(&mut self, node: &Node) -> Option<()> {
+    /// A node at `depth` below the root; `None` past [`MOST_DEPTH`], where
+    /// [`decode`] would refuse it (a text is part of its element).
+    fn node(&mut self, node: &Node, depth: usize) -> Option<()> {
+        if depth > MOST_DEPTH && !matches!(node, Node::Text(_)) {
+            return None;
+        }
         match node {
             Node::Int(n, v) => {
                 self.name_mark(INT, n)?;
@@ -278,34 +302,37 @@ impl Writer {
                 self.out.extend(u32::try_from(text.len()).ok()?.to_le_bytes());
                 self.out.extend(text);
             }
-            Node::Element(e) => {
-                self.name_mark(ELEMENT, &e.name)?;
-                self.out.extend(0u32.to_le_bytes());
-                self.out.extend(u16::try_from(e.attributes.len()).ok()?.to_le_bytes());
-                for (name, value) in &e.attributes {
-                    match value {
-                        Attribute::Str(s) => {
-                            self.name_mark(STRING, name)?;
-                            self.out.extend(u16::try_from(s.len()).ok()?.to_le_bytes());
-                            self.out.extend(s.as_bytes());
-                        }
-                        Attribute::Int(v) => {
-                            self.name_mark(INT, name)?;
-                            self.out.extend(v.to_le_bytes());
-                        }
-                        Attribute::Bool(v) => self.name_mark(if *v { TRUE } else { FALSE }, name)?,
-                        Attribute::Float(v) => {
-                            self.name_mark(FLOAT, name)?;
-                            self.out.extend(v.to_bits().to_le_bytes());
-                        }
-                    }
+            Node::Element(e) => self.element(e, depth)?,
+        }
+        Some(())
+    }
+
+    fn element(&mut self, e: &Element, depth: usize) -> Option<()> {
+        self.name_mark(ELEMENT, &e.name)?;
+        self.out.extend(0u32.to_le_bytes());
+        self.out.extend(u16::try_from(e.attributes.len()).ok()?.to_le_bytes());
+        for (name, value) in &e.attributes {
+            match value {
+                Attribute::Str(s) => {
+                    self.name_mark(STRING, name)?;
+                    self.out.extend(u16::try_from(s.len()).ok()?.to_le_bytes());
+                    self.out.extend(s.as_bytes());
                 }
-                for child in &e.children {
-                    self.node(child)?;
+                Attribute::Int(v) => {
+                    self.name_mark(INT, name)?;
+                    self.out.extend(v.to_le_bytes());
                 }
-                self.out.extend(END.to_le_bytes());
+                Attribute::Bool(v) => self.name_mark(if *v { TRUE } else { FALSE }, name)?,
+                Attribute::Float(v) => {
+                    self.name_mark(FLOAT, name)?;
+                    self.out.extend(v.to_bits().to_le_bytes());
+                }
             }
         }
+        for child in &e.children {
+            self.node(child, depth + 1)?;
+        }
+        self.out.extend(END.to_le_bytes());
         Some(())
     }
 
@@ -332,12 +359,12 @@ impl Writer {
     }
 }
 
-/// Writes a document; `None` when it has more than 4096 names or a string
-/// longer than the format holds.
+/// Writes a document; `None` when it has more than 4096 names, a string
+/// longer than the format holds, or nodes nested deeper than [`MOST_DEPTH`].
 #[must_use]
 pub fn encode(root: &Element) -> Option<Vec<u8>> {
     let mut w = Writer { out: HEADER.to_vec(), names: Vec::new() };
-    w.node(&Node::Element(root.clone()))?;
+    w.element(root, 0)?;
     Some(w.out)
 }
 
@@ -439,6 +466,57 @@ mod tests {
         // Two texts: no single one to give.
         assert_eq!(root.text_str(), None);
         assert_eq!(encode(&root).unwrap(), bytes);
+    }
+
+    /// A chain of `levels` elements named `e`, each inside the one before.
+    fn nested(levels: usize) -> Element {
+        let mut e = Element::with_children("e", Vec::new());
+        for _ in 1..levels {
+            e = Element::with_children("e", vec![Node::Element(e)]);
+        }
+        e
+    }
+
+    /// The bytes of [`nested`], made by hand (so past what `encode` writes).
+    fn nested_bytes(levels: usize) -> Vec<u8> {
+        let mut b = b"RBF0\xfb\xff\x01\x00\x00\x00\x01\x00e\x00\x00\x00\x00\x00\x00".to_vec();
+        for _ in 1..levels {
+            b.extend(b"\x00\x00\x00\x00\x00\x00\x00\x00");
+        }
+        for _ in 0..levels {
+            b.extend(b"\xff\xff");
+        }
+        b
+    }
+
+    #[test]
+    fn encode_and_decode_agree_on_the_deepest_nesting() {
+        // The root at 0 and nodes down to MOST_DEPTH: 257 elements.
+        let deepest = nested(MOST_DEPTH + 1);
+        let bytes = encode(&deepest).unwrap();
+        assert_eq!(bytes, nested_bytes(MOST_DEPTH + 1));
+        assert_eq!(decode(&bytes).unwrap(), deepest);
+        // One more: neither writes nor reads it.
+        assert!(encode(&nested(MOST_DEPTH + 2)).is_none());
+        assert!(matches!(decode(&nested_bytes(MOST_DEPTH + 2)), Err(Error::TooDeep(_))));
+        assert!(encode(&nested(4 * MOST_DEPTH)).is_none());
+    }
+
+    #[test]
+    fn a_name_defined_twice_is_refused() {
+        // `e` (index 0) with two children: `x` defined at index 1, then `x`
+        // defined again at index 2 (encode would write index 1 both times).
+        let bytes = element_with(b"\x01\x00\x01\x00x\x00\x00\x00\x00\x00\x00\xff\xff\x02\x00\x01\x00x\x00\x00\x00\x00\x00\x00\xff\xff");
+        assert!(matches!(decode(&bytes), Err(Error::BadName(_))));
+        // The same with the second child by its index: read, and written back as is.
+        let once = element_with(b"\x01\x00\x01\x00x\x00\x00\x00\x00\x00\x00\xff\xff\x01\x00\x00\x00\x00\x00\x00\x00\xff\xff");
+        assert_eq!(encode(&decode(&once).unwrap()).unwrap(), once);
+    }
+
+    #[test]
+    fn errors_are_std_errors() {
+        let e: Box<dyn std::error::Error> = Box::new(Error::TooDeep(8));
+        assert!(e.to_string().contains("deeper"));
     }
 
     #[test]

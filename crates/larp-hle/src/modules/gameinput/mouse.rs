@@ -2394,27 +2394,105 @@ fn clear_raw_input_hwnd(hwnd: usize) -> bool {
 /// Raw Input deltas; centre-lock matches Darner/FPS relative-mouse behaviour (#1063).
 #[cfg(windows)]
 fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, SetCursorPos};
+    let Some(clip) = centre_clip(hwnd) else {
+        return;
+    };
+    // SAFETY: plain calls with a local rectangle.
+    unsafe {
+        let _ = SetCursorPos(clip.left, clip.top);
+        ClipCursor(&clip);
+    }
+}
+
+/// The centre of a client rectangle (client coordinates); `None` for an
+/// empty one (a minimized window).
+fn client_centre(left: i32, top: i32, right: i32, bottom: i32) -> Option<(i32, i32)> {
+    (right > left && bottom > top).then_some(((left + right) / 2, (top + bottom) / 2))
+}
+
+/// Builds the 1×1 screen clip `(left, top, right, bottom)` for a client
+/// rectangle using `to_screen`; returns `None` for an empty client
+/// rectangle or when coordinate conversion fails.
+#[cfg(any(windows, test))]
+fn screen_centre_clip(
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    to_screen: impl FnOnce(i32, i32) -> Option<(i32, i32)>,
+) -> Option<(i32, i32, i32, i32)> {
+    let (cx, cy) = client_centre(left, top, right, bottom)?;
+    let (sx, sy) = to_screen(cx, cy)?;
+    Some((sx, sy, sx.checked_add(1)?, sy.checked_add(1)?))
+}
+
+/// The 1×1 clip at the window's client centre on screen, where a captured
+/// cursor is kept ([`clip_cursor_to_client_center`]).
+#[cfg(windows)]
+fn centre_clip(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<windows_sys::Win32::Foundation::RECT> {
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect, SetCursorPos};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+    let mut rc = RECT::default();
+    // SAFETY: plain calls on the title's window with local out values.
     unsafe {
-        let mut rc = RECT::default();
         if GetClientRect(hwnd, &mut rc) == 0 {
+            return None;
+        }
+        let (left, top, right, bottom) =
+            screen_centre_clip(rc.left, rc.top, rc.right, rc.bottom, |x, y| {
+                let mut c = POINT { x, y };
+                (ClientToScreen(hwnd, &mut c) != 0).then_some((c.x, c.y))
+            })?;
+        Some(RECT { left, top, right, bottom })
+    }
+}
+
+/// When the captured cursor's clip was last checked (µs, `super::now`).
+static CLIP_CHECKED_AT: AtomicU64 = AtomicU64::new(0);
+/// How often [`keep_clipped`] checks the clip at most, unless forced.
+const CLIP_CHECK_US: u64 = 50_000;
+
+/// Whether a check of the clip is due at `now`, the last at `last` (µs).
+fn clip_check_due(now: u64, last: u64, force: bool) -> bool {
+    force || now.saturating_sub(last) >= CLIP_CHECK_US
+}
+
+/// Puts the captured cursor's clip back if it is not the window's any more,
+/// at most every [`CLIP_CHECK_US`] unless `force`, and only while the
+/// window is in front. `set_capture` clips the cursor once, and Windows
+/// drops or replaces a clip whenever another window takes the front even
+/// for a moment (a notification, an overlay, a launcher) or the window
+/// moves, resizes or changes display. The hidden cursor then went where
+/// the mouse took it, and clicks landed on the windows behind the game
+/// (whose button-up messages the game then never saw).
+#[cfg(windows)]
+fn keep_clipped(hwnd: windows_sys::Win32::Foundation::HWND, force: bool) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClipCursor, GetForegroundWindow};
+    if !owns_capture(hwnd as usize) {
+        return;
+    }
+    let now = super::now();
+    if !clip_check_due(now, CLIP_CHECKED_AT.load(Ordering::Relaxed), force) {
+        return;
+    }
+    CLIP_CHECKED_AT.store(now, Ordering::Relaxed);
+    // SAFETY: plain calls with local out values.
+    unsafe {
+        if GetForegroundWindow() != hwnd {
             return;
         }
-        let mut center = POINT {
-            x: (rc.left + rc.right) / 2,
-            y: (rc.top + rc.bottom) / 2,
+        let Some(want) = centre_clip(hwnd) else {
+            return;
         };
-        ClientToScreen(hwnd, &mut center);
-        let _ = SetCursorPos(center.x, center.y);
-        let clip = RECT {
-            left: center.x,
-            top: center.y,
-            right: center.x + 1,
-            bottom: center.y + 1,
-        };
-        ClipCursor(&clip);
+        let mut clip = RECT::default();
+        let same = GetClipCursor(&mut clip) != 0
+            && (clip.left, clip.top, clip.right, clip.bottom) == (want.left, want.top, want.right, want.bottom);
+        if !same {
+            os_clip_center(hwnd);
+        }
     }
 }
 
@@ -2627,9 +2705,9 @@ pub fn handle_window_message(
     }
 
     match message {
-        wm::WM_SIZE | wm::WM_MOVE => {
+        wm::WM_SIZE | wm::WM_MOVE | wm::WM_WINDOWPOSCHANGED | wm::WM_DISPLAYCHANGE => {
             if owns_capture(target) {
-                os_clip_center(hwnd);
+                keep_clipped(hwnd, true);
             }
             false
         }
@@ -2837,6 +2915,7 @@ pub fn handle_window_message(
             if !owns_capture(target) {
                 return false;
             }
+            keep_clipped(hwnd, false);
             if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
                 // Relative motion
                 RAW_DX.fetch_add(dx, Ordering::Relaxed);
@@ -3415,6 +3494,39 @@ mod tests {
         assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTLEFT as isize, true));
         assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, false));
         assert!(!should_hide_pad_cursor(wm::WM_MOUSEMOVE, wm::HTCLIENT as isize, true));
+    }
+
+    #[test]
+    fn the_clip_is_checked_at_most_every_50_ms_unless_forced() {
+        assert!(clip_check_due(1_000_000, 0, false));
+        assert!(!clip_check_due(1_000_000 + CLIP_CHECK_US - 1, 1_000_000, false));
+        assert!(clip_check_due(1_000_000 + CLIP_CHECK_US, 1_000_000, false));
+        assert!(clip_check_due(1_000_001, 1_000_000, true));
+    }
+
+    #[test]
+    fn a_minimized_window_has_no_centre_to_clip_to() {
+        assert_eq!(client_centre(0, 0, 3440, 1440), Some((1720, 720)));
+        assert_eq!(client_centre(0, 0, 0, 0), None);
+        assert_eq!(client_centre(10, 10, 10, 500), None);
+    }
+
+    #[test]
+    fn centre_clip_returns_none_when_client_to_screen_fails() {
+        assert_eq!(
+            screen_centre_clip(0, 0, 1920, 1080, |x, y| Some((x + 100, y + 50))),
+            Some((1060, 590, 1061, 591))
+        );
+        assert_eq!(screen_centre_clip(0, 0, 1920, 1080, |_, _| None), None);
+        let mut called = false;
+        assert_eq!(
+            screen_centre_clip(0, 0, 0, 0, |_, _| {
+                called = true;
+                Some((0, 0))
+            }),
+            None
+        );
+        assert!(!called);
     }
 
     fn ks(vk: u8) -> KeyState {
@@ -4397,6 +4509,7 @@ mod tests {
         raw_dx: i32,
         raw_dy: i32,
         wheel_accum: i32,
+        clip_checked_at: u64,
     }
 
     #[cfg(windows)]
@@ -4425,6 +4538,7 @@ mod tests {
                 raw_dx: RAW_DX.load(Ordering::Relaxed),
                 raw_dy: RAW_DY.load(Ordering::Relaxed),
                 wheel_accum: WHEEL_ACCUM.load(Ordering::Relaxed),
+                clip_checked_at: CLIP_CHECKED_AT.load(Ordering::Relaxed),
             };
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
             REBIND_CAPTURING.store(false, Ordering::Relaxed);
@@ -4440,6 +4554,7 @@ mod tests {
             RAW_DX.store(0, Ordering::Relaxed);
             RAW_DY.store(0, Ordering::Relaxed);
             WHEEL_ACCUM.store(0, Ordering::Relaxed);
+            CLIP_CHECKED_AT.store(0, Ordering::Relaxed);
             saved
         }
     }
@@ -4464,6 +4579,7 @@ mod tests {
             RAW_DX.store(self.raw_dx, Ordering::Relaxed);
             RAW_DY.store(self.raw_dy, Ordering::Relaxed);
             WHEEL_ACCUM.store(self.wheel_accum, Ordering::Relaxed);
+            CLIP_CHECKED_AT.store(self.clip_checked_at, Ordering::Relaxed);
         }
     }
 
@@ -5258,5 +5374,43 @@ mod tests {
             MockOsGuard::take_ops(),
             vec![MockOsOp::Unclip, MockOsOp::ShowCursor]
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn non_owner_geometry_messages_do_not_check_or_reclip_cursor() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = MOUSE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const HWND_A: usize = 0x7101;
+        const HWND_B: usize = 0x7202;
+        let hwnd_a = HWND_A as windows_sys::Win32::Foundation::HWND;
+        let hwnd_b = HWND_B as windows_sys::Win32::Foundation::HWND;
+
+        assert!(handle_window_message(hwnd_a, wm::WM_LBUTTONDOWN, 1, 0));
+        assert!(owns_capture(HWND_A));
+        let _ = MockOsGuard::take_ops();
+        assert_eq!(CLIP_CHECKED_AT.load(Ordering::Relaxed), 0);
+
+        for msg in [
+            wm::WM_SIZE,
+            wm::WM_MOVE,
+            wm::WM_WINDOWPOSCHANGED,
+            wm::WM_DISPLAYCHANGE,
+        ] {
+            assert!(!handle_window_message(hwnd_b, msg, 0, 0));
+        }
+        assert_eq!(CLIP_CHECKED_AT.load(Ordering::Relaxed), 0);
+        assert!(MockOsGuard::take_ops().is_empty());
+
+        // Calling keep_clipped directly for non-owner hwnd_b also stays a no-op.
+        keep_clipped(hwnd_b, true);
+        assert_eq!(CLIP_CHECKED_AT.load(Ordering::Relaxed), 0);
+        assert!(MockOsGuard::take_ops().is_empty());
     }
 }

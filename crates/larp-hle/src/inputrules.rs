@@ -160,9 +160,14 @@ pub struct EscCancel {
 /// Where Esc goes. `active`: the contexts on now (in the order the reason is
 /// looked for); `is_esc_cancel(action)`: the table binds Esc to the action
 /// and it is not the pause. `None`: Esc is the pause.
+///
+/// The contexts of the game itself (group `MAIN`: on foot, in a vehicle)
+/// give Esc no "back": there Esc is the pause. An interaction's exit that
+/// the title also lists as an own action of `OnFoot` (the desk's, measured)
+/// is a "back" only through the interaction's own context.
 pub fn esc_route(active: &[u32], is_esc_cancel: impl Fn(u32) -> bool) -> Option<EscCancel> {
     active.iter().find_map(|&ctx| {
-        let c = context(ctx)?;
+        let c = context(ctx).filter(|c| c.group != GROUP_MAIN)?;
         c.actions
             .iter()
             .copied()
@@ -278,7 +283,7 @@ pub(crate) mod tests {
 
     /// The actions the default key table binds to Esc, the two pauses left
     /// out (what the key table gives the rule; its own tests check this list).
-    pub(crate) const ESC_CANCEL_ACTIONS: [u32; 12] = [
+    pub(crate) const ESC_CANCEL_ACTIONS: [u32; 13] = [
         joaat("INPUT_MINIGAME_QUIT"),
         joaat("INPUT_QUIT"),
         joaat("INPUT_FRONTEND_CANCEL"),
@@ -291,6 +296,8 @@ pub(crate) mod tests {
         joaat("INPUT_FRONTEND_KEYMAPPING_CANCEL"),
         joaat("INPUT_REPLAY_TOGGLE_TIMELINE"),
         0xed3b_b0ff,
+        // The desk interaction's exit (pad B; also an own action of `OnFoot`).
+        0x514c_df47,
     ];
 
     fn esc_actions() -> Vec<u32> {
@@ -341,6 +348,17 @@ pub(crate) mod tests {
         for pause in ["INPUT_FRONTEND_PAUSE", "INPUT_FRONTEND_PAUSE_ALTERNATE"] {
             assert!(!ESC_CANCEL_ACTIONS.contains(&joaat(pause)), "{pause}");
         }
+    }
+
+    /// Measured (the desk at home, 07/12): the interaction's context
+    /// `0xC30BB90F` on top of `OnFoot`; its exit (pad B) is Esc's "back",
+    /// while `OnFoot` alone, which also lists that exit, keeps the pause.
+    #[test]
+    fn esc_leaves_the_desk_and_stays_the_pause_on_foot() {
+        let desk = 0xc30b_b90f;
+        assert_eq!(route(&[desk, ON_FOOT]), Some(EscCancel { context: desk, action: 0x514c_df47 }));
+        assert_eq!(route(&[ON_FOOT, desk]), Some(EscCancel { context: desk, action: 0x514c_df47 }));
+        assert_eq!(route(&[ON_FOOT]), None);
     }
 
     /// Measured: the gun shop (ShopCatalogue and NoPlayerControl, both

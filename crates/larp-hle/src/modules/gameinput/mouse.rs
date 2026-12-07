@@ -1708,8 +1708,8 @@ fn matches_previous_classic(entries: &HashMap<String, String>) -> bool {
     actual == build_bindings(&previous)
 }
 
-/// Read presets by name or exact layout. Keep edited and explicitly custom
-/// files as they are. A file with only non-binding options uses Classic PC.
+/// Read presets by name or exact layout. An unnamed copy of the previous
+/// defaults takes Classic PC, just like a file with only non-binding options.
 fn infer_profile(entries: &HashMap<String, String>) -> Profile {
     let no_bindings = || !binding_key_names().iter().any(|key| entries.contains_key(*key));
     let classic = || {
@@ -1717,9 +1717,16 @@ fn infer_profile(entries: &HashMap<String, String>) -> Profile {
             || matches_preset(entries, Profile::Classic)
             || matches_previous_classic(entries)
     };
-    match entries.get("profile").and_then(|v| Profile::parse(v)) {
+    let profile_name = entries.get("profile");
+    match profile_name.and_then(|v| Profile::parse(v)) {
         Some(Profile::Classic) | None if classic() => Profile::Classic,
-        Some(Profile::Modern) | None if matches_preset(entries, Profile::Modern) => Profile::Modern,
+        Some(Profile::Modern) | None if matches_preset(entries, Profile::Modern) => {
+            if profile_name.is_none() {
+                Profile::Classic
+            } else {
+                Profile::Modern
+            }
+        }
         _ => Profile::Custom,
     }
 }
@@ -3022,6 +3029,31 @@ mod tests {
         let mut custom = preset_entries(Profile::Classic);
         custom.insert("profile".to_owned(), "custom".to_owned());
         assert_eq!(infer_profile(&custom), Profile::Custom);
+    }
+
+    #[test]
+    fn unnamed_previous_defaults_upgrade_without_changing_named_or_edited_layouts() {
+        // As in #2467, the file lists the previous default bindings without a profile name.
+        let previous = default_controls_ini_text(true).replace("sensitivity = 1.00", "sensitivity = 1.50");
+        let mut text = previous.clone();
+        let mut entries = parse_ini_text(&text);
+        assert!(matches_preset(&entries, Profile::Modern));
+        assert_eq!(load_profile(&mut text, &mut entries), Profile::Classic);
+        assert!(matches_preset(&entries, Profile::Classic));
+        assert_eq!(entries.get("sensitivity").map(String::as_str), Some("1.50"));
+        assert_eq!(entries.get("keyboard_driving").map(String::as_str), Some("1"));
+        assert_eq!(parse_ini_text(&text), entries);
+
+        for (original, expected) in [
+            (format!("{previous}profile = modern\n"), Profile::Modern),
+            (format!("{previous}profile = custom\n"), Profile::Custom),
+            (upsert_ini_key(&previous, "cover", &[], "G"), Profile::Custom),
+        ] {
+            let mut text = original.clone();
+            let mut entries = parse_ini_text(&text);
+            assert_eq!(load_profile(&mut text, &mut entries), expected);
+            assert_eq!(text, original);
+        }
     }
 
     #[test]

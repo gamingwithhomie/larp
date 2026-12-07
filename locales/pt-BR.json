@@ -534,6 +534,9 @@
         "keymap_page.title": "Mapeamento do teclado",
         "keymap_page.use_here": "Enter: usar aqui  Esc: cancelar",
         "keymap_page.use_it_for": "Usar em",
-        "keymap_page.used_by": "já é usada em"
+        "keymap_page.used_by": "já é usada em",
+        "keymap_page.use_here_short": "Enter: usar aqui · Esc: cancelar",
+        "keymap_page.backspace_default": "Backspace: padrão",
+        "keymap_page.help_short": "Enter/clique: trocar · ←/→: tecla 1 ou 2 · Delete/botão direito: apagar"
     }
 }

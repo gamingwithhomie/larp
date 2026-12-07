@@ -6,7 +6,8 @@
 //! sections and its rows are the title's objects, made by the title's own
 //! functions; only their texts are ours.
 //!
-//! Read from the 1.0.2.1 binary for this module:
+//! Read from the 1.0.2.1 binary for this module (decompilations of this
+//! session, `docs\mapeamento-teclado.md`):
 //! - K3, the Controls tab's 18 cells. `0x2390070(model, context entry, PAD_*,
 //!   &cell)` fills one cell: the label of the pad source in the layout's
 //!   context (`inputs`, then `holdInputs`), through `0x2390250` (label ->
@@ -105,6 +106,10 @@
 //!   arrives at `StateRestoreDefaultSettings`'s enter. If it cannot open, the
 //!   question goes on the row. [`capturing`] says when the page takes keys.
 //! - Every read of the title's memory goes through `crate::memcheck`.
+//! - `LARP_KEYMAP_ROW_STAGE=1..2` (`crate::keymaprow`): the page's rows become
+//!   the title's native row type (a copy of its `GeneralInfo` prefab, made at
+//!   run time), step by step; any step that fails brings the page back to
+//!   these rows.
 //! - The page (as the classic PC layout: its Controls list's `keyMapping` item, a
 //!   `kSettingDisplay_Button` whose `transition` `to_input_mappings` opens
 //!   `input_mappings_flow`): a native `Button` row ("Mouse e teclado")
@@ -142,11 +147,11 @@
 //! the detour's jump are compared). GPL-3.0, like the other input modules.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::inputrules::joaat;
+use crate::namehash::joaat;
 use crate::inputnames::param_name;
 
 const PREFERRED: usize = 0x1_4000_0000;
@@ -274,13 +279,13 @@ const ROW_DESCRIPTION: usize = 0x20;
 /// constructor `0x239fa00` gives): the panel shows the row's title and
 /// description only. The `GeneralInfo` rows' own `info_box_info_callout`
 /// (`0xc958c72f`, `0x239fb60`) waits for a picture: an empty black box in
-///.
+/// a run.
 const INFO_BOX_NONE: u32 = 0;
 /// The row's lock (`0x239ee60`): `+0x38` = 1 (locked, `Enabled` = `+0x38 !=
 /// 1` published by `0x239eec0`, the prefab's lock icon and a grey "select")
 /// when the user check `[0xaad3ce0]->vt+0xf8(+0x42)` equals `+0x43` and the
 /// check of `+0x40` differs from `+0x41`. `0x239fa00` gives the Account
-/// row's checks (`0x1f`, 1, `0x22`, 1): locked in (its select
+/// row's checks (`0x1f`, 1, `0x22`, 1): locked in a run (its select
 /// activations returned 0 in the trace). The `GeneralInfo` and preview rows
 /// (`0x239e760`) have 0, 0, 0, 0: never locked.
 const ROW_LOCK_CHECKS: usize = 0x40;
@@ -366,6 +371,14 @@ const HOTKEY_HANDLER_CODE: [u8; 0x20] = [
 const HOTKEY_VTABLE: usize = 0x061b_ea00;
 const HOTKEY_MESSAGE_TYPE: usize = 0x98;
 const HOTKEY_ON: usize = 0x3c;
+/// The hotkey's vtable slot 11 (`0x2329820` -> `0x1a34480`): the
+/// behaviours' "a member changed" (sends itself the refresh message
+/// `0x63178b0` through its handler `vt + 0x40`), what follows a binding's
+/// write of `Enabled`.
+const HOTKEY_CHANGED_SLOT: usize = 11;
+const HOTKEY_CHANGED_FN: usize = 0x0232_9820;
+const MEMBER_CHANGED: usize = 0x01a3_4480;
+const MEMBER_CHANGED_CODE: [u8; 15] = [0x48, 0x83, 0xec, 0x28, 0x48, 0x8d, 0x05, 0x25, 0x34, 0x8e, 0x04, 0x48, 0x8d, 0x54, 0x24];
 const HOTKEY_OWNER: usize = 0x30;
 const OWNER_SCREEN: usize = 0x10;
 const SCREEN_ON: usize = 0x153;
@@ -453,17 +466,16 @@ const GROUPS: [&str; 10] = [
     "DocumentMenus",
     "MinigameFishing",
 ];
-const GROUP_OTHERS: &str = "Outros"; // the key table's group name
+const GROUP_OTHERS: &str = "Outros";
 
-/// The page's sections, in the classic PC layout's order (its `MappingScreensSections` of
-/// `x64/data/control/settings.meta`: COMMON, CAMERA, ON_FOOT, ON_MOUNT,
-/// IN_VEHICLE, COMBAT, GAME_MENU, HUD, UI_INVENTORY, MINIGAMES, PHOTO_MODE,
-/// PORTABLE_CAMERA, MULTIPLAYER), made for the title: no horse; the vehicles
+/// The page's sections, in the classic PC layout's order (common, camera,
+/// on foot, in vehicle, combat, game menu, HUD, inventory, minigames, photo
+/// mode, phone camera, multiplayer), made for this title: the vehicles
 /// split as the title's own preview contexts (land/water, aircraft,
 /// bicycles), swimming and parachute added, the multiplayer section's emotes
 /// as "gestures". (id, the title's own text of the title where it has one
-/// (the Controls tab's preview contexts and its Camera tab), English,
-/// its words: `locales/*.json`, `keymap_page.section.<id>`.)
+/// (the Controls tab's preview contexts and its Camera tab); our words:
+/// `locales/*.json`, `keymap_page.section.<id>`.)
 const SECTIONS: [(&str, Option<u32>); 18] = [
     ("geral", None),
     ("camera", Some(0x41e8_3561)),
@@ -485,18 +497,150 @@ const SECTIONS: [(&str, Option<u32>); 18] = [
     ("outros", None),
 ];
 
-/// The page's table (`pagina_teclas.tsv`): per binding its section and its
-/// name: the title's `SETTINGS_CONTROLS_*` key (read in the game's language),
-/// else
-/// ours.
+/// The title's languages (`data/lang/<name>_final.rpf`): English, Brazilian
+/// Portuguese, French, German, Italian, Spanish, Mexican Spanish, Japanese,
+/// Korean, Chinese (simplified, traditional), Polish, Russian.
+const LANGS: [&str; 13] = ["en", "pt", "fr", "de", "it", "es", "mx", "ja", "ko", "zhs", "zht", "pl", "ru"];
+const LANG_EN: usize = 0;
+const LANG_PT: usize = 1;
+/// The layer's catalog (`locales/*.json`) for each of the title's languages:
+/// Mexican Spanish takes Spanish; Italian, Japanese and Korean, which the
+/// layer has no catalog for, English.
+const LOCALE_OF: [&str; 13] = ["en", "pt-BR", "fr", "de", "en", "es", "es", "en", "en", "zh-CN", "zh-TW", "pl", "ru"];
+/// The language probes: `hash_exact` of the title's own word of its
+/// `Display` tab (`0xc399a717`) and of its "Default" (`0x91eee565`, which
+/// tells Spanish from Mexican Spanish) in each language, in [`LANGS`]' order.
+/// Only hashes: no word of the title is kept here.
+const PROBE_DISPLAY: [u32; 13] = [0x8cb118f1, 0xf8eec510, 0x0f9c6a2f, 0x7c7b5391, 0x65fe0ec2, 0x674dc6fd, 0x674dc6fd, 0xd057be03, 0x69d17db8, 0xe9b3a9ec, 0xbe69f038, 0x4ff9965d, 0x085a2d01];
+const PROBE_DEFAULT: [u32; 13] = [0x3c5fe332, 0xb9361175, 0xec0da0c9, 0x8c36cf96, 0xf1c3555a, 0x8bba1725, 0x1727d947, 0xf78cc546, 0x4c1f8e38, 0x6545da9f, 0xf935ec08, 0xace218e3, 0xbf1770e0];
+
+/// The page's table (`pagina_teclas.tsv`): per binding its section, the
+/// title's `SETTINGS_CONTROLS_*` key (its name, read in the game's
+/// language), the hashes of the title's own text keys of a name and of a
+/// help phrase (read at run time for the languages other than English and
+/// pt-BR), and our name and what it does in English and pt-BR. No word of
+/// the title is in the table: the title's are read from its own text
+/// databases when the page is built. A title's help phrase may hold
+/// `~INPUT_X~`: [`with_keys`] shows the key there.
 const PAGE_TABLE: &str = include_str!("pagina_teclas.tsv");
 
 struct PageEntry {
     section: &'static str,
     title_key: Option<&'static str>,
-    pt: &'static str,
-    en: &'static str,
+    /// The title's text keys (hashes) of a name and of a help phrase (0: none).
+    name_ref: u32,
+    phrase_ref: u32,
+    /// Ours: English, pt-BR.
+    names: [&'static str; 2],
+    descs: [&'static str; 2],
 }
+
+/// The title's own name and help phrase of each binding, in the game's
+/// language (read when the page is built, UI thread).
+static TITLE_TEXTS: LazyLock<Mutex<HashMap<&'static str, (Option<String>, Option<String>)>>> = LazyLock::new(Default::default);
+
+impl PageEntry {
+    /// The action's name in the game's language: ours in English and pt-BR
+    /// where the table has it; else the title's own, else ours in English,
+    /// else the id made readable.
+    fn name(&self, id: &str) -> String {
+        self.pick(id, &self.names, |t| t.0.clone()).unwrap_or_else(|| pretty(id))
+    }
+
+    /// What the action does, as [`Self::name`] (empty: nothing to say).
+    fn desc(&self, id: &str) -> String {
+        self.pick(id, &self.descs, |t| t.1.clone()).unwrap_or_default()
+    }
+
+    fn pick(&self, id: &str, ours: &[&'static str; 2], title: impl Fn(&(Option<String>, Option<String>)) -> Option<String>) -> Option<String> {
+        let mine = match lang() {
+            LANG_EN => ours[0],
+            LANG_PT => ours[1],
+            _ => "",
+        };
+        if !mine.is_empty() {
+            return Some(mine.to_owned());
+        }
+        TITLE_TEXTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .and_then(title)
+            .or_else(|| (!ours[0].is_empty()).then(|| ours[0].to_owned()))
+    }
+}
+
+/// A title text for the page: its line breaks made spaces and a token's
+/// modifiers dropped (`~INPUT_X|..~` -> `~INPUT_X~`); `None` for one that did
+/// not decode, or a name with a token.
+fn page_text(raw: &str, phrase: bool) -> Option<String> {
+    if raw.contains('\u{fffd}') || raw.trim().is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut after_break = false;
+    for (i, part) in raw.trim().split('~').enumerate() {
+        if i % 2 == 0 {
+            out.push_str(if after_break { part.trim_start() } else { part });
+            after_break = false;
+        } else if part == "n" {
+            out.truncate(out.trim_end().len());
+            out.push(' ');
+            after_break = true;
+        } else if phrase && part.starts_with("INPUT_") {
+            out.push('~');
+            out.push_str(part.split('|').next().unwrap_or(part));
+            out.push('~');
+        } else if phrase {
+            out.push('~');
+            out.push_str(part);
+            out.push('~');
+        } else {
+            return None;
+        }
+    }
+    Some(out.trim().to_owned())
+}
+
+/// A text with the title's `~INPUT_X~` tokens (the title's own help phrases)
+/// made the current key of action `X` (its name; without a key the action's
+/// name on this page in brackets): no action id is ever shown.
+fn with_keys(text: &str) -> String {
+    if !text.contains("~INPUT_") {
+        return text.to_owned();
+    }
+    let (all, _) = snapshot();
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("~INPUT_") {
+        out.push_str(&rest[..at]);
+        let token = &rest[at + 1..];
+        let Some(end) = token.find('~') else {
+            out.push_str(&rest[at..]);
+            return out;
+        };
+        let action = token[..end].split('|').next().unwrap_or("");
+        if action[6..].bytes().all(|c| c.is_ascii_digit()) {
+            // `~INPUT_<icon number>~`: the title's icon token, kept.
+            out.push_str(&rest[at..at + end + 2]);
+        } else {
+            // The action's key; none: its name on this page, in brackets.
+            let bound = all.iter().filter(|b| b.action == action);
+            let key = bound.clone().find_map(|b| b.keys[0].or(b.keys[1]));
+            out.push_str(&key.map(key_name).unwrap_or_else(|| {
+                bound.clone().next().map_or_else(|| "—".to_owned(), |b| format!("[{}]", action_label(&b.id)))
+            }));
+        }
+        rest = &token[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `LARP_KEYMAP_SCREEN_DEBUG=1`: the panel also names the action's id
+/// (`INPUT_*`); off, no id is shown.
+static SHOW_IDS: LazyLock<bool> =
+    LazyLock::new(|| larp_core::switch::on("LARP_KEYMAP_SCREEN_DEBUG"));
 
 static PAGE: LazyLock<HashMap<&'static str, PageEntry>> = LazyLock::new(|| {
     PAGE_TABLE
@@ -504,9 +648,21 @@ static PAGE: LazyLock<HashMap<&'static str, PageEntry>> = LazyLock::new(|| {
         .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
         .filter_map(|l| {
             let mut c = l.split('\t');
-            let (id, section, key, pt, en) = (c.next()?, c.next()?, c.next()?, c.next()?, c.next()?);
+            let (id, section, key, name_ref, phrase_ref, _origin) = (c.next()?, c.next()?, c.next()?, c.next()?, c.next()?, c.next()?);
+            let (name_en, desc_en, name_pt, desc_pt) = (c.next()?, c.next()?, c.next()?, c.next()?);
+            let hash = |h: &str| u32::from_str_radix(h, 16).unwrap_or(0);
             let section = SECTIONS.iter().find(|s| s.0 == section).map_or("outros", |s| s.0);
-            Some((id, PageEntry { section, title_key: (!key.is_empty()).then_some(key), pt, en }))
+            Some((
+                id,
+                PageEntry {
+                    section,
+                    title_key: (!key.is_empty()).then_some(key),
+                    name_ref: hash(name_ref),
+                    phrase_ref: hash(phrase_ref),
+                    names: [name_en, name_pt],
+                    descs: [desc_en, desc_pt],
+                },
+            ))
         })
         .collect()
 });
@@ -592,55 +748,76 @@ fn page_rows() -> Vec<Row> {
     out
 }
 
-/// A section's words (ours; the title's own text is used as the section's
-/// key where it has one, [`section_text_key`]).
+/// A section's words in the game's language (ours: `locales/*.json`).
 fn group_words(group: &str) -> String {
-    SECTIONS.iter().find(|s| s.0 == group).map_or_else(|| group.to_owned(), |s| say(&format!("section.{}", s.0)))
+    if SECTIONS.iter().any(|s| s.0 == group) { say(&format!("section.{group}")) } else { group.to_owned() }
 }
-fn portuguese() -> bool {
+
+/// The game's language: an index of [`LANGS`] (not known yet: the layer's
+/// language, Portuguese or English).
+fn lang() -> usize {
     match TITLE_LANGUAGE.load(Ordering::Acquire) {
-        1 => true,
-        2 => false,
-        _ => larp_core::i18n::language().to_ascii_lowercase().starts_with("pt"),
+        0 => {
+            if larp_core::i18n::language().to_ascii_lowercase().starts_with("pt") {
+                LANG_PT
+            } else {
+                LANG_EN
+            }
+        }
+        n => (n as usize - 1).min(LANGS.len() - 1),
     }
 }
 
-/// The title's language for our texts: 1 Portuguese, 2 another (English
-/// texts), 0 not known yet (the layer's language then).
+/// The title's language for our texts: 1 + its index in [`LANGS`], 0 not
+/// known yet.
 static TITLE_LANGUAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// The title's "Default" of the settings (`0x91eee565`): its word differs
+/// between Spanish and Mexican Spanish, which share the `Display` tab's.
+const PROBE_DEFAULT_KEY: u32 = 0x91ee_e565;
+
 /// Learns the title's language from its own text of the `Display` tab
-/// (`0xc399a717`: "Tela" in pt-BR). UI thread (the title's text lookup).
+/// (`0xc399a717`) compared with that text's hash in each of its 13
+/// languages ([`PROBE_DISPLAY`]; Spanish and Mexican Spanish told apart by
+/// [`PROBE_DEFAULT_KEY`], [`PROBE_DEFAULT`]). A text of no known language: English.
+/// UI thread (the title's text lookup).
 fn learn_title_language() {
     if TITLE_LANGUAGE.load(Ordering::Acquire) != 0 {
         return;
     }
     // SAFETY: the UI thread.
     let Some(display_word) = (unsafe { title_text(PROBE_TEXT_KEY) }) else { return };
-    let pt = display_word.trim().eq_ignore_ascii_case("tela");
-    TITLE_LANGUAGE.store(if pt { 1 } else { 2 }, Ordering::Release);
-    tracing::info!(display_text = %display_word, portuguese = pt, "keymap screen: the title's language read from its own text of the Display tab (our texts follow it)");
+    let probe = |hashes: &[u32; 13], word: &str| -> Vec<usize> {
+        let h = joaat_exact(word.trim());
+        hashes.iter().enumerate().filter(|&(_, &x)| x == h).map(|(i, _)| i).collect()
+    };
+    let mut found = probe(&PROBE_DISPLAY, &display_word);
+    let mut default_word = None;
+    if found.len() > 1 {
+        // SAFETY: the UI thread.
+        default_word = unsafe { title_text(PROBE_DEFAULT_KEY) };
+        let by_default = default_word.as_deref().map_or_else(Vec::new, |w| probe(&PROBE_DEFAULT, w));
+        found.retain(|i| by_default.contains(i));
+    }
+    let index = found.first().copied().unwrap_or(LANG_EN);
+    TITLE_LANGUAGE.store(index as u8 + 1, Ordering::Release);
+    tracing::info!(
+        display_text = %display_word,
+        default_text = ?default_word,
+        language = LANGS[index],
+        known = !found.is_empty(),
+        "keymap screen: the title's language read from its own text of the Display tab (the page's names, descriptions and help follow it; English where it has none)"
+    );
 }
-/// Our text `keymap_page.<key>` (`locales/*.json`) in the title's language:
-/// Portuguese when the title is, else the layer's language (English when
-/// the layer is in Portuguese and the title is not).
+/// Our text `keymap_page.<key>` (`locales/*.json`) in the game's language
+/// ([`LOCALE_OF`]); not known yet, the layer's.
 fn say(key: &str) -> String {
-    let layer = larp_core::i18n::language();
-    let tag = if portuguese() {
-        "pt-BR"
-    } else if TITLE_LANGUAGE.load(Ordering::Acquire) == 2 && layer.to_ascii_lowercase().starts_with("pt") {
-        "en"
-    } else {
-        layer
+    let tag = match TITLE_LANGUAGE.load(Ordering::Acquire) {
+        0 => larp_core::i18n::language(),
+        _ => LOCALE_OF[lang()],
     };
     let key = format!("keymap_page.{key}");
     larp_core::i18n::lookup_for(tag, &key).map_or(key, str::to_owned)
-}
-
-/// An action's name from the page's table (ours; pt-BR and English), in the
-/// title's language: the actions' names follow the game, as its own texts.
-fn by_title_language(en: &str, pt: &str) -> String {
-    if portuguese() { pt.to_owned() } else { en.to_owned() }
 }
 
 /// An action's name made readable: `INPUT_VEH_CINEMATIC_UP_ONLY` ->
@@ -663,6 +840,8 @@ fn pretty(id: &str) -> String {
 const RETURN: u32 = 0x0d;
 const ESCAPE: u32 = 0x1b;
 const DELETE: u32 = 0x2e;
+/// The focused row's action back to its default keys.
+const BACKSPACE: u32 = 0x08;
 const LSHIFT: u32 = 0xa0;
 const RSHIFT: u32 = 0xa1;
 const LCONTROL: u32 = 0xa2;
@@ -739,7 +918,7 @@ fn keys_text(keys: [Option<u32>; 2]) -> String {
     if keys[1].is_none() { one(keys[0]) } else { format!("{} / {}", one(keys[0]), one(keys[1])) }
 }
 
-/// `crate::keymap::bindings`, kept for a moment (the page reads it for
+/// `crate::keymap::bindings()`, kept for a moment (the page reads it for
 /// every row) and dropped at each change of ours.
 struct Snapshot {
     at: Instant,
@@ -809,6 +988,10 @@ enum Mode {
 }
 
 static MODE: LazyLock<Mode> = LazyLock::new(|| match std::env::var("LARP_KEYMAP_SCREEN") {
+    // Upstream's Input mode Gamepad: no keyboard page.
+    _ if crate::modules::gameinput::mouse::controls_mode() == crate::modules::gameinput::mouse::ControlsMode::Pad => {
+        Mode::Off
+    }
     Ok(v) if v.trim() == "1" => Mode::On,
     Ok(v) if v.trim().eq_ignore_ascii_case("log") => Mode::Log,
     _ => Mode::Off,
@@ -818,18 +1001,138 @@ fn sub_switch(var: &str) -> bool {
     *MODE == Mode::On && std::env::var(var).map_or(true, |v| v.trim() != "0")
 }
 static CELLS: LazyLock<bool> = LazyLock::new(|| sub_switch("LARP_KEYMAP_CELLS"));
+/// The page changes and clears keys (`LARP_KEYMAP_EDIT=0`: read-only).
+static EDIT: LazyLock<bool> = LazyLock::new(|| sub_switch("LARP_KEYMAP_EDIT"));
+/// The page restores the defaults: its last row, Backspace on a row and the
+/// title's own restore (`LARP_KEYMAP_RESTORE=0`: none of them).
+static RESTORE: LazyLock<bool> = LazyLock::new(|| sub_switch("LARP_KEYMAP_RESTORE"));
+
+/// What Enter or a left click on a row starts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Start {
+    /// "Press a key" for the row's slot ([`EDIT`]).
+    PressAKey,
+    /// The restore question, on the restore row ([`RESTORE`]).
+    AskRestore,
+    Nothing,
+}
+
+fn start_of(restore_row: bool, edit: bool, restore: bool) -> Start {
+    match (restore_row, edit, restore) {
+        (true, _, true) => Start::AskRestore,
+        (false, true, _) => Start::PressAKey,
+        _ => Start::Nothing,
+    }
+}
 /// The keyboard page (K4, as the classic PC layout): a native `Button` row "Mapeamento do
-/// teclado" in the title's Controls tab ("CONTROL SCHEME"), above
+/// teclado" in the title's Controls tab ("ESQUEMA DE CONTROLE"), above
 /// "PRÉVIA", opens the page (`LARP_KEYMAP_ROWS=0` leaves it out).
 static TAB_ON: LazyLock<bool> = LazyLock::new(|| sub_switch("LARP_KEYMAP_ROWS"));
 /// A tab of its own ("Keyboard mapping"), as before: only with
 /// `LARP_KEYMAP_TAB=1` (off by default).
 static OWN_TAB: LazyLock<bool> =
     LazyLock::new(|| *MODE == Mode::On && std::env::var("LARP_KEYMAP_TAB").is_ok_and(|v| v.trim() == "1"));
+/// `LARP_KEYMAP_WIDE=1` (with the button, `LARP_KEYMAP_ROWS`): the button's
+/// page is shown on a tab of ours with the wide layout (`DEFAULT`, as
+/// Gameplay; the Controls tab's `controls` layout keeps the preview on the
+/// right and a narrow list), registered last, selected by the button and
+/// left by `back`. Falls back to the page inside the Controls tab when the
+/// list's row is not wider after the switch ([`WIDE_OFF`]).
+static WIDE: LazyLock<bool> =
+    LazyLock::new(|| *MODE == Mode::On && !*OWN_TAB && larp_core::switch::on("LARP_KEYMAP_WIDE"));
+/// The wide page gave up for this session (its list was not wider).
+static WIDE_OFF: AtomicBool = AtomicBool::new(false);
+/// The wide page is the one shown: (the Controls tab's index to go back to,
+/// the focused row's width before, when it opened, decided).
+static WIDE_NOW: Mutex<Option<WidePage>> = Mutex::new(None);
+
+#[derive(Clone, Copy, Debug)]
+struct WidePage {
+    back_to: u32,
+    width_before: Option<f32>,
+    since: Instant,
+    decided: bool,
+}
+
+/// The focused row is wider on our tab than in the Controls tab (by more
+/// than a tenth): the wide page is kept.
+fn wider(before: f32, after: f32) -> bool {
+    after > before * 1.1
+}
+
+fn wide_on() -> bool {
+    *WIDE && !WIDE_OFF.load(Ordering::Acquire)
+}
+
+/// A tab's index in the provider's vector, by id.
+///
+/// # Safety
+/// `provider`: title memory (or 0) that no Rust value owns
+/// or borrows, of objects alive for the call (on the UI thread), as
+/// `crate::memcheck::read` requires.
+unsafe fn tab_index(provider: usize, id: u32) -> Option<u32> {
+    // SAFETY: `provider` as the caller promised (# Safety);
+    // every other address is the title's image or an object read out of it,
+    // read through `crate::memcheck`'s checked copies.
+    unsafe {
+        let count = peek::<u32>(provider + TABS_COUNT)?;
+        let data = peek::<usize>(provider + TABS_DATA)?;
+        if data == 0 || count > 64 {
+            return None;
+        }
+        (0..count).find(|&n| {
+            peek::<usize>(data + n as usize * 8).and_then(|t| peek::<u32>(t + TAB_ENTRY_ID)) == Some(id)
+        })
+    }
+}
+
+/// Makes `index` the provider's current tab (the field the title's rebuild
+/// `0x239d1b0` reads); false when it cannot be written.
+///
+/// # Safety
+/// `provider`: title memory (or 0) that no Rust value owns
+/// or borrows, of objects alive for the call (on the UI thread), as
+/// `crate::memcheck::read` requires.
+unsafe fn set_current_tab(provider: usize, index: u32) -> bool {
+    // SAFETY: `provider` as the caller promised (# Safety);
+    // every other address is the title's image or an object read out of it,
+    // read through `crate::memcheck`'s checked copies.
+    unsafe {
+        // The provider's own current-tab index, on the UI thread inside the
+        // screen's update (a guarded write).
+        crate::memcheck::write(provider + TAB_CURRENT, index)
+    }
+}
+
+/// The provider's tabs (0x48 bytes each), once: to find their fields (a
+/// visibility flag to hide ours from the bar).
+///
+/// # Safety
+/// `provider`: title memory (or 0) that no Rust value owns
+/// or borrows, of objects alive for the call (on the UI thread), as
+/// `crate::memcheck::read` requires.
+unsafe fn log_tabs(provider: usize) {
+    // SAFETY: `provider` as the caller promised (# Safety);
+    // every other address is the title's image or an object read out of it,
+    // read through `crate::memcheck`'s checked copies.
+    unsafe {
+        let (Some(count), Some(data)) = (peek::<u32>(provider + TABS_COUNT), peek::<usize>(provider + TABS_DATA)) else { return };
+        for n in 0..count.min(16) as usize {
+            let t = peek::<usize>(data + n * 8).unwrap_or(0);
+            let mut b = [0u8; TAB_ENTRY_SIZE];
+            let bytes = if t != 0 && crate::memcheck::read_bytes(t, &mut b) {
+                b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ")
+            } else {
+                "unreadable".to_owned()
+            };
+            tracing::info!("keymap screen: wide page: tab {n} at {t:#x}: [{bytes}]");
+        }
+    }
+}
 /// The button as the classic PC layout shows its `keyMapping` item (`dependencyConditions`
 /// `uiConditionIsEditingMouseKeyboardSettings`, hidden otherwise): only while
-/// the keyboard or mouse is in use. `LARP_KEYMAP_BUTTON=always` (or `sempre`): with
-/// the pad too.
+/// the keyboard or mouse is in use. `LARP_KEYMAP_BUTTON=sempre`: with the pad
+/// too.
 static BUTTON_ALWAYS: LazyLock<bool> = LazyLock::new(|| {
     std::env::var("LARP_KEYMAP_BUTTON").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "sempre" | "always"))
 });
@@ -844,16 +1147,14 @@ static PAGE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PAGE_OPEN: AtomicBool = AtomicBool::new(false);
 static PAGE_CLOSE: AtomicBool = AtomicBool::new(false);
 
-/// The columns of a row (`LARP_KEYMAP_COLS`). Unset or any other value:
-/// [`Cols::Lines`] (the default). `b2`: the label is
+/// The columns of a row (`LARP_KEYMAP_COLS`): `b2` (default) the label is
 /// the title's rich text with a Flash `TEXTFORMAT TABSTOPS` and a tab before
 /// each cell (action | key 1 | key 2, the keys as their icons); `b1` the same
-/// columns with the keys' names (a native "value" row,
-/// `0x239f460`, is measured to be the info panel's paragraphs row, not a
-/// value column).
+/// columns with the keys' names (a native "value" row, `0x239f460`, is
+/// measured to be the info panel's paragraphs row, not a value column).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Cols {
-    /// Default (a test run): the action's name, then on the next line the
+    /// Default: the action's name, then on the next line the
     /// two keys' icons, `E   ·   —` (the label's own `~n~`: the converter's
     /// token `n` writes a line break). The list is the left column (about a
     /// quarter of the screen): three columns do not fit.
@@ -947,35 +1248,32 @@ fn base() -> usize {
     BASE.load(Ordering::Acquire)
 }
 
-/// A value of the title's memory, read through `crate::memcheck`'s guarded
-/// copy (`None` when the copy faults).
+/// A value of the title's memory, read through `crate::memcheck` (checked,
+/// and a copy that cannot fault).
 ///
 /// # Safety
-/// As `crate::memcheck::read`: `at..at + size_of::<T>()` is title memory that
-/// no Rust value owns or borrows during the call, of an object alive for it.
+/// `at`: title memory (or 0) that no Rust value owns
+/// or borrows, of objects alive for the call (on the UI thread), as
+/// `crate::memcheck::read` requires.
 unsafe fn peek<T: crate::memcheck::Plain>(at: usize) -> Option<T> {
-    // SAFETY: the caller's promise.
-    unsafe { crate::memcheck::read::<T>(at) }
-}
-
-/// [`peek`] of `buf.len()` bytes.
-///
-/// # Safety
-/// As `crate::memcheck::read_bytes`: `at..at + buf.len()` is title memory as
-/// for [`peek`], and does not overlap `buf`.
-unsafe fn peek_bytes(at: usize, buf: &mut [u8]) -> bool {
-    // SAFETY: the caller's promise.
-    unsafe { crate::memcheck::read_bytes(at, buf) }
+    // SAFETY: `at` as the caller promised (# Safety);
+    // every other address is the title's image or an object read out of it,
+    // read through `crate::memcheck`'s checked copies.
+    unsafe {
+        crate::memcheck::read::<T>(at)
+    }
 }
 
 /// A C string of the title's memory, up to 1024 bytes, each page checked.
 ///
 /// # Safety
-/// `at` is the start of a C string of the title's memory that no Rust value owns or borrows,
-/// alive for the call (as `crate::memcheck::read_bytes`, page by page).
+/// `at`: title memory (or 0) that no Rust value owns
+/// or borrows, of objects alive for the call (on the UI thread), as
+/// `crate::memcheck::read` requires.
 unsafe fn peek_c_string(at: usize) -> Option<String> {
-    // SAFETY: every address here is `at` and the following bytes of the same string, the caller's
-    // promise; the buffer is local.
+    // SAFETY: `at` as the caller promised (# Safety);
+    // every other address is the title's image or an object read out of it,
+    // read through `crate::memcheck`'s checked copies.
     unsafe {
         let mut out = Vec::new();
         let mut p = at;
@@ -983,7 +1281,7 @@ unsafe fn peek_c_string(at: usize) -> Option<String> {
             let page_end = (p | 0xfff) + 1;
             let n = (page_end - p).min(1024 - out.len());
             let mut bytes = vec![0u8; n];
-            if !peek_bytes(p, &mut bytes) {
+            if !crate::memcheck::read_bytes(p, &mut bytes) {
                 return None;
             }
             if let Some(z) = bytes.iter().position(|&b| b == 0) {
@@ -1030,8 +1328,9 @@ unsafe fn title_text_entry(key: u32) -> usize {
 /// # Safety
 /// As [`title_text_entry`].
 unsafe fn title_text(key: u32) -> Option<String> {
-    // SAFETY: every address here is a text entry the title's own database lookup returned
-    // (`title_text_entry`, the caller's promise: on the UI thread), read only.
+    // SAFETY: the title's own arguments of this call (or the caller's promise)
+    // and objects read out of them or of its image, read through
+    // `crate::memcheck`'s checked copies, on the title's thread.
     unsafe {
         // SAFETY: the caller's.
         let entry = title_text_entry(key);
@@ -1052,8 +1351,9 @@ unsafe fn title_text(key: u32) -> Option<String> {
 /// # Safety
 /// As [`title_text_entry`].
 unsafe fn learn_entry_class() -> Option<usize> {
-    // SAFETY: every address here is an entry the title's own text lookup returned, on the UI
-    // thread (the caller's promise).
+    // SAFETY: the title's own arguments of this call (or the caller's promise)
+    // and objects read out of them or of its image, read through
+    // `crate::memcheck`'s checked copies, on the title's thread.
     unsafe {
         let vt = ENTRY_VTABLE.load(Ordering::Acquire);
         if vt != 0 {
@@ -1318,8 +1618,9 @@ static CELL_LINES: AtomicU64 = AtomicU64::new(0);
 /// In place of `0x2390070`: the title's fill, then the cell's entries get
 /// texts with the keys.
 unsafe extern "C" fn fill_cell_hook(model: usize, context: usize, pad: u32, cell: usize) -> u64 {
-    // SAFETY: every address here is the `model` or `cell` this hooked `0x2390070` call fills (its
-    // arguments) or is read out of them; the UI thread is inside this hook.
+    // SAFETY: the title's own arguments of this call (or the caller's promise)
+    // and objects read out of them or of its image, read through
+    // `crate::memcheck`'s checked copies, on the title's thread.
     unsafe {
         let original = ORIGINAL_FILL_CELL.load(Ordering::Acquire);
         // SAFETY: the detour stored the copy before the hook could be reached.
@@ -1438,8 +1739,9 @@ const LAST_INPUT_FRAME: usize = 0x0ab7_b114;
 /// The keyboard or mouse was used last, as the title's own device byte
 /// says (`[0xab7b114]`), with the keyboard and mouse on (`LARP_CONTROLS`).
 fn keyboard_in_use() -> bool {
-    // SAFETY: the one address here is the image global `[0xab7b114]` (the title's last input),
-    // which lives for the title's run.
+    // SAFETY: every address here is the title's image or an object read out
+    // of it (its globals, its live UI objects), read through
+    // `crate::memcheck`'s checked copies; no Rust value owns that memory.
     unsafe {
         if !crate::modules::gameinput::mouse::mnk_enabled() {
             return false;
@@ -1453,8 +1755,9 @@ fn keyboard_in_use() -> bool {
 /// icon movie, `crate::prompticons` on) and the keyboard or mouse was used
 /// last, as the title's own device byte says.
 fn key_icons_on() -> bool {
-    // SAFETY: the one address here is the image global `[0xab7b114]` (the title's last input),
-    // which lives for the title's run.
+    // SAFETY: every address here is the title's image or an object read out
+    // of it (its globals, its live UI objects), read through
+    // `crate::memcheck`'s checked copies; no Rust value owns that memory.
     unsafe {
         if !larp_game::prompts::native_requested() || !crate::prompticons::active() {
             return false;
@@ -1527,18 +1830,21 @@ unsafe extern "C" fn icon_draw_hook(
     j: usize,
     k: usize,
 ) -> u64 {
-    // SAFETY: every address here is the icon `list` this hooked `0x2a52d80` call draws (its
-    // argument) or a cell of the Controls tab noted on this UI thread by `fill_cell_hook`; the UI
-    // thread is inside this hook.
+    // SAFETY: the title's own arguments of this call (or the caller's promise)
+    // and objects read out of them or of its image, read through
+    // `crate::memcheck`'s checked copies, on the title's thread.
     unsafe {
         let original = ORIGINAL_ICON_DRAW.load(Ordering::Acquire);
+        // `LARP_PROMPT_RELAYOUT`: the text element laid out now drew input icons
+        // (this module owns the detour of `0x2a52d80` when it is placed first).
+        crate::promptrelayout::note_icon_draw();
         // SAFETY: the detour stored the copy before the hook could be reached.
-        let call = |l: usize| std::mem::transmute::<usize, IconDrawFn>(original)(a, l, c, d, e, f, g, h, i, j, k);
+        let call = |l: usize| { std::mem::transmute::<usize, IconDrawFn>(original)(a, l, c, d, e, f, g, h, i, j, k) };
         if !k3_live() || !CONTROLS_SHOWN.load(Ordering::Acquire) || list == 0 || !key_icons_on() {
             return call(list);
         }
         let mut copy = [0u8; ICON_LIST_SIZE];
-        if !peek_bytes(list, &mut copy) {
+        if !crate::memcheck::read_bytes(list, &mut copy) {
             return call(list);
         }
         let count = u32::from_le_bytes(copy[ICON_LIST_COUNT..ICON_LIST_COUNT + 4].try_into().unwrap_or_default());
@@ -1588,9 +1894,9 @@ type ScreenUpdateFn = unsafe extern "C" fn(usize) -> u64;
 
 /// At `0x23a551c`: the title's tabs, then ours, last.
 unsafe extern "C" fn register_site(provider: usize) -> u64 {
-    // SAFETY: every address here is the `provider` this hooked call registers the tabs on (its
-    // argument; the settings screen opening) or is read out of it; the UI thread is inside this
-    // hook.
+    // SAFETY: the title's own arguments of this call (or the caller's promise)
+    // and objects read out of them or of its image, read through
+    // `crate::memcheck`'s checked copies, on the title's thread.
     unsafe {
         let base = base();
         // SAFETY: the title's function (or the detour in front of it) with its
@@ -1600,7 +1906,7 @@ unsafe extern "C" fn register_site(provider: usize) -> u64 {
         PAGE_ACTIVE.store(false, Ordering::Release);
         PAGE_OPEN.store(false, Ordering::Release);
         PAGE_CLOSE.store(false, Ordering::Release);
-        if *OWN_TAB && ACTIVE.load(Ordering::Acquire) && provider != 0 {
+        if (*OWN_TAB || wide_on()) && ACTIVE.load(Ordering::Acquire) && provider != 0 {
             learn_title_language();
             let words = say("title");
             // SAFETY: the UI thread (the screen opens).
@@ -1611,7 +1917,12 @@ unsafe extern "C" fn register_site(provider: usize) -> u64 {
             // SAFETY: the title's function with the provider it just registered
             // its tabs on, arguments as its own calls pass them (it copies the id).
             std::mem::transmute::<usize, RegisterOneFn>(base + REGISTER_ONE)(provider, &id, TAB_NAME, TAB_TEXT, STYLE_DEFAULT);
-            let placed = place_after_inputs(provider);
+            // The wide page's tab stays last (out of the way); the separate tab
+            // goes after the inputs tab.
+            let placed = if *OWN_TAB { place_after_inputs(provider) } else { "left last (the wide page's tab)".to_owned() };
+            if !*OWN_TAB && say_once("wide tabs") {
+                log_tabs(provider);
+            }
             tracing::info!(
                 provider = format_args!("{provider:#x}"),
                 id = format_args!("{TAB_ID:#010x}"),
@@ -1631,9 +1942,10 @@ const TABS_CAPACITY: usize = 0xef0;
 const TABS_COUNT: usize = 0xef4;
 const TABS_DATA: usize = 0xef8;
 const TAB_ENTRY_ID: usize = 0x30;
+const TAB_ENTRY_SIZE: usize = 0x48;
 const TAB_CURRENT: usize = 0x1b6c;
 /// The tab ours goes after: `inputs` (`0x85556c49`, "CONTROLE"), the one after
-/// `controls` ("CONTROL SCHEME").
+/// `controls` ("ESQUEMA DE CONTROLE").
 const INPUTS_TAB: u32 = 0x8555_6c49;
 
 /// Moves our tab (appended last) to right after the `inputs` tab: a
@@ -1642,11 +1954,13 @@ const INPUTS_TAB: u32 = 0x8555_6c49;
 /// opening (`0x23a5490`), before the tab bar reads the vector.
 ///
 /// # Safety
-/// `provider` is the settings screen's provider (`screen + 0x80`) that the title is opening, on
-/// the UI thread (title memory no Rust value owns or borrows, alive while the screen is open).
+/// `provider`: title memory (or 0) that no Rust value owns
+/// or borrows, of objects alive for the call (on the UI thread), as
+/// `crate::memcheck::read` requires.
 unsafe fn place_after_inputs(provider: usize) -> String {
-    // SAFETY: every address here is `provider` (the caller's promise) and its tab vector and tabs,
-    // read out of it; on the UI thread.
+    // SAFETY: `provider` as the caller promised (# Safety);
+    // every other address is the title's image or an object read out of it,
+    // read through `crate::memcheck`'s checked copies.
     unsafe {
         let (Some(capacity), Some(count), Some(data)) = (
             peek::<u32>(provider + TABS_CAPACITY),
@@ -1685,15 +1999,11 @@ unsafe fn place_after_inputs(provider: usize) -> String {
         }
         let before = tabs.clone();
         tabs[to..].rotate_right(1);
-        // Through the guarded writes; a failed write puts the old order back.
-        // SAFETY: title memory no Rust value owns or borrows: the settings
-        // provider's tab vector (its count within its capacity), alive while the
-        // settings screen whose update called this hook is open, on the UI thread
-        // that owns it; the values are the tab pointers it held, permuted.
-        let written = tabs.iter().enumerate().all(|(n, &tab)| crate::memcheck::write(data + n * 8, tab));
-        if !written {
+        // The provider's own vector (its count within its capacity), a
+        // permutation of the pointers it held, on the UI thread that owns it,
+        // through the guarded writes; a failed write puts the old order back.
+        if !tabs.iter().enumerate().all(|(n, &tab)| crate::memcheck::write(data + n * 8, tab)) {
             for (n, &tab) in before.iter().enumerate() {
-                // SAFETY: as above, the pointers in their old order.
                 crate::memcheck::write(data + n * 8, tab);
             }
             return "left last (the tab vector could not be written)".to_owned();
@@ -1724,13 +2034,13 @@ fn section_key(g: &str) -> u32 {
 }
 
 /// An action's name: the title's own (`SETTINGS_CONTROLS_*`), else the
-/// table's (ours) in the title's language, else its
+/// table's (ours, or the title's own words) in the title's language, else its
 /// name made readable.
 fn action_label(id: &str) -> String {
     if let Some(l) = TITLE_LABELS.lock().unwrap_or_else(|e| e.into_inner()).get(id) {
         return l.clone();
     }
-    PAGE.get(id).map_or_else(|| pretty(id), |e| by_title_language(e.en, e.pt))
+    PAGE.get(id).map_or_else(|| pretty(id), |e| e.name(id))
 }
 
 /// The capture state (rows by index in [`ROWS`]).
@@ -1761,17 +2071,70 @@ static CONFLICT_WITH: Mutex<String> = Mutex::new(String::new());
 /// on two bindings that are on together), by id: the others' ids.
 static CONFLICTS: LazyLock<Mutex<HashMap<String, Vec<String>>>> = LazyLock::new(Default::default);
 
+/// The keys in conflict now, by binding id (`crate::keymap::key_name` of
+/// each): which of a row's two cells is in conflict.
+static CONFLICT_KEYS: LazyLock<Mutex<HashMap<String, Vec<String>>>> = LazyLock::new(Default::default);
+
 fn compute_conflicts() -> usize {
     let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut keys: HashMap<String, Vec<String>> = HashMap::new();
     let list = crate::keymap::conflicts();
     for c in &list {
         map.entry(c.first.clone()).or_default().push(c.second.clone());
         map.entry(c.second.clone()).or_default().push(c.first.clone());
+        keys.entry(c.first.clone()).or_default().push(c.key.clone());
+        keys.entry(c.second.clone()).or_default().push(c.key.clone());
     }
     let n = list.len();
     *CONFLICTS.lock().unwrap_or_else(|e| e.into_inner()) = map;
+    *CONFLICT_KEYS.lock().unwrap_or_else(|e| e.into_inner()) = keys;
     n
 }
+
+/// The two keys of a row for the right-hand text: `icons` = the title's
+/// icon tokens (`~INPUT_<icon>~`, for rich text), else the short names.
+fn keys_text_of(i: u32, icons: bool) -> String {
+    if i == RESTORE_ROW {
+        return String::new();
+    }
+    let keys = keys_of(i as usize);
+    // `icons`: the keys as the title's icon tokens (`~INPUT_<icon>~`), else
+    // their short names (keyboard layout's language).
+    let shown = |k: u32| if icons { key_token(k) } else { key_name(k) };
+    let waiting_here = matches!(*CAPTURE.lock().unwrap_or_else(|e| e.into_inner()), Capture::Waiting { row, .. } if row == i as usize);
+    let mut cells: [String; 2] = [0, 1].map(|s| keys[s].map_or_else(|| "—".to_owned(), shown));
+    match *CAPTURE.lock().unwrap_or_else(|e| e.into_inner()) {
+        Capture::Waiting { row, slot, .. } if row == i as usize && slot < 2 => cells[slot] = "...".to_owned(),
+        Capture::Conflict { row, slot, key, .. } if row == i as usize && slot < 2 => {
+            let other = action_label(&CONFLICT_WITH.lock().unwrap_or_else(|e| e.into_inner()));
+            return format!(
+                "{} {} {} — {}",
+                key_name(key),
+                say("used_by"),
+                other,
+                say("use_here_short")
+            );
+        }
+        Capture::Dialog { conflict: Some((row, slot, key)), .. } if row == i as usize && slot < 2 => {
+            cells[slot] = format!("{}?", key_name(key));
+        }
+        _ => {}
+    }
+    // The selected key of the focused row (the arrows, the mouse over it),
+    // in the screen's selection colour, as the reference's focused cell;
+    // the key that waits ("...") marked the same way.
+    if icons && (FOCUSED.load(Ordering::Acquire) == i64::from(i) || waiting_here) {
+        let sel = match *CAPTURE.lock().unwrap_or_else(|e| e.into_inner()) {
+            Capture::Waiting { row, slot, .. } if row == i as usize => slot.min(1),
+            _ => SELECTED_SLOT.load(Ordering::Acquire).min(1),
+        };
+        cells[sel] = selected(&cells[sel], COLOR_OFF);
+    }
+    format!("{}   ·   {}", cells[0], cells[1])
+}
+
+/// A key chosen by the mouse before its row had the focus (slot + 1; 0 = none).
+static PENDING_SLOT: AtomicUsize = AtomicUsize::new(0);
 
 fn conflicts_of_row(id: &str) -> Vec<String> {
     CONFLICTS.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned().unwrap_or_default()
@@ -1812,7 +2175,7 @@ static SELECTED_SLOT: AtomicUsize = AtomicUsize::new(0);
 /// `<TEXTFORMAT ...><P ALIGN ...><FONT ...>` itself and lets other `<` through):
 /// a `TEXTFORMAT TABSTOPS` and a tab before each cell line the cells up.
 ///
-/// A test run measured that the text field ignores the `TEXTFORMAT` and makes
+/// A run measured that the text field ignores the `TEXTFORMAT` and makes
 /// each tab a line break: the default ([`Cols::Lines`]) is the name, a line
 /// break and the two keys.
 fn columns(name: &str, one: &str, two: &str) -> String {
@@ -1854,6 +2217,11 @@ fn row_words(i: u32) -> String {
     let k = keys_of(i);
     let others = conflicts_of_row(&id);
     let red = !others.is_empty() && *CONFLICT_RED;
+    if crate::keymaprow::desc_value() {
+        // The native row (or the value row): the label is the action's
+        // name (red in a conflict); the keys are the row's own fields.
+        return if red { format!("{RED_ON}{label}{COLOR_OFF}") } else { label };
+    }
     // The action's name: red with a mark in a conflict (the other action is
     // named in the description).
     let name = if others.is_empty() {
@@ -1899,6 +2267,11 @@ fn row_words(i: u32) -> String {
 static RESTORE_WORDS: Mutex<Option<String>> = Mutex::new(None);
 
 fn desc_words(i: u32) -> String {
+    // `crate::keymaprow::desc_value`: the row's Description is shown on the
+    // right of the row (prefab `larp_keymap_valor`): the two keys, as icons.
+    if crate::keymaprow::desc_value() && i != RESTORE_ROW {
+        return keys_text_of(i, true);
+    }
     if i == RESTORE_ROW {
         return say("restore_desc");
     }
@@ -1917,17 +2290,26 @@ fn desc_words(i: u32) -> String {
             if *CONFLICT_RED { COLOR_OFF } else { "" }
         )
     };
+    // Three lines (`~n~`), all in the game's language (English where it has
+    // none): what the action does, the keys and where the action works, then
+    // how to use the row. The id only with `LARP_KEYMAP_SCREEN_DEBUG=1`.
+    let what = with_keys(&PAGE.get(b.id.as_str()).map_or_else(String::new, |e| e.desc(&b.id)));
+    let id = if *SHOW_IDS { format!(" · {}", b.id) } else { String::new() };
+    // "Key 1" in English and pt-BR; a language without our word: "1".
+    let key_word = |n: u32| {
+        if matches!(lang(), LANG_EN | LANG_PT) || TITLE_LANGUAGE.load(Ordering::Acquire) == 0 { format!("{} {n}", say("key")) } else { n.to_string() }
+    };
     format!(
-        "{conflict}{} 1: {}   ·   {} 2: {}   ·   {}: {}   ·   {} · {}   ·   {}{}",
-        say("key"),
+        "{}{conflict}{}: {} · {}: {} · {}: {} · {}{id}~n~{}{}",
+        if what.is_empty() { String::new() } else { format!("{what}~n~") },
+        key_word(1),
         one(b.keys[0]),
-        say("key"),
+        key_word(2),
         one(b.keys[1]),
         say("default"),
         dflt,
         group_words(section_of(&b.id, &b.group)),
-        b.id,
-        say("help"),
+        format!("{} · {}", say("help_short"), say("backspace_default")),
         if crate::keymap::live() { String::new() } else { say("native_off") }
     )
 }
@@ -1938,6 +2320,11 @@ fn refresh_text(i: u32) {
     // SAFETY: existing entries only (no lookup).
     unsafe {
         set_text(row_key(i), &row_words(i), false);
+        // The keys on the right (`crate::keymaprow::desc_value`): the
+        // selected key's brackets follow the focus, the arrows and the mouse.
+        if crate::keymaprow::desc_value() {
+            set_text(desc_key(i), &desc_words(i), false);
+        }
     }
 }
 
@@ -1948,9 +2335,17 @@ fn refresh_row(i: u32) {
         set_text(row_key(i), &row_words(i), false);
         set_text(desc_key(i), &desc_words(i), false);
     }
-    if *REBUILD_ON_CHANGE {
+    // The native row's fields are published by its slot 9 when the list
+    // binds it again (`crate::keymaprow` step 3): a rebuild.
+    if *REBUILD_ON_CHANGE || crate::keymaprow::desc_value() {
         REBUILD.store(true, Ordering::Release);
     }
+}
+
+/// The page is to be built again at the next screen update (for
+/// `crate::keymaprow`: back to these rows after a failed step).
+pub(crate) fn request_rebuild() {
+    REBUILD.store(true, Ordering::Release);
 }
 
 fn refresh_all() {
@@ -1963,16 +2358,18 @@ fn refresh_all() {
 
 /// The rows' pool has a free element.
 fn pool_has_room() -> bool {
-    // SAFETY: every address here is read out of the image global `[0x75277b8]`, the settings rows'
-    // pool, which lives for the title's run.
+    // SAFETY: every address here is the title's image or an object read out
+    // of it (its globals, its live UI objects), read through
+    // `crate::memcheck`'s checked copies; no Rust value owns that memory.
     unsafe {
         peek::<usize>(base() + ROW_POOL).and_then(|pool| peek::<u32>(pool + 0x20)).is_some_and(|head| head != POOL_EMPTY)
     }
 }
 
 fn pool_used() -> u32 {
-    // SAFETY: every address here is read out of the image global `[0x75277b8]`, the settings rows'
-    // pool, which lives for the title's run.
+    // SAFETY: every address here is the title's image or an object read out
+    // of it (its globals, its live UI objects), read through
+    // `crate::memcheck`'s checked copies; no Rust value owns that memory.
     unsafe {
         peek::<usize>(base() + ROW_POOL).and_then(|pool| peek::<u32>(pool + 0x10)).unwrap_or(0)
     }
@@ -1985,18 +2382,20 @@ fn pool_used() -> u32 {
 /// # Safety
 /// `list` is the list `0x239d470` is building, on the UI thread.
 unsafe fn build_rows(list: usize) -> (u32, u32, u32) {
-    // SAFETY: every address here is `list` (the caller's promise: the list `0x239d470` is building
-    // on the UI thread), the sections and rows read out of it, the rows' pool `[0x75277b8]` and
-    // the title's functions in the image.
+    // SAFETY: the title's own arguments of this call (or the caller's promise)
+    // and objects read out of them or of its image, read through
+    // `crate::memcheck`'s checked copies, on the title's thread.
     unsafe {
         let base = base();
         // SAFETY: the title's functions (bytes compared at install).
-        let (add_section, add_row, general_info, count_visible) = (
+        let (add_section, add_row, general_info, count_visible) = {
+            (
                 std::mem::transmute::<usize, AddSectionFn>(base + ADD_SECTION),
                 std::mem::transmute::<usize, AddPreviewRowFn>(base + ADD_PREVIEW_ROW),
                 std::mem::transmute::<usize, GeneralInfoFn>(base + GENERAL_INFO),
                 std::mem::transmute::<usize, CountVisibleFn>(base + COUNT_VISIBLE),
-            );
+            )
+        };
         let element = peek::<usize>(base + ROW_POOL).and_then(|pool| peek::<u32>(pool + POOL_ELEMENT)).unwrap_or(0);
         if element < POOL_ELEMENT_MIN {
             if say_once("pool element") {
@@ -2014,16 +2413,83 @@ unsafe fn build_rows(list: usize) -> (u32, u32, u32) {
                     }
                 }
             }
+            // The title's own name and help phrase of each binding, for the
+            // languages other than English and pt-BR (only hashes in the table).
+            let mut texts = TITLE_TEXTS.lock().unwrap_or_else(|e| e.into_inner());
+            for (&id, e) in PAGE.iter() {
+                let read = |key: u32, phrase: bool| {
+                    // SAFETY: the UI thread.
+                    (key != 0).then(|| title_text(key)).flatten().and_then(|t| page_text(&t, phrase))
+                };
+                let name = read(e.name_ref, false);
+                let phrase = read(e.phrase_ref, true);
+                if name.is_some() || phrase.is_some() {
+                    texts.insert(id, (name, phrase));
+                }
+            }
+            drop(texts);
             // SAFETY: the UI thread.
             *RESTORE_WORDS.lock().unwrap_or_else(|e| e.into_inner()) = title_text(RESTORE_ALL_TEXT);
-            let from_table = PAGE.values().filter(|e| e.title_key.is_none()).count();
+            // Where each row's name and description come from in the game's
+            // language (the fallbacks of `PageEntry::pick`), for the logs.
+            let texts = TITLE_TEXTS.lock().unwrap_or_else(|e| e.into_inner());
+            let mine = |ours: &[&str; 2]| match lang() {
+                LANG_EN => !ours[0].is_empty(),
+                LANG_PT => !ours[1].is_empty(),
+                _ => false,
+            };
+            let (mut n_label, mut n_ours, mut n_title, mut n_english, mut n_id) = (0, 0, 0, 0, 0);
+            let (mut d_ours, mut d_title, mut d_english, mut d_none) = (0, 0, 0, 0);
+            for (&id, e) in PAGE.iter() {
+                let title = texts.get(id);
+                if labels.contains_key(id) {
+                    n_label += 1;
+                } else if mine(&e.names) {
+                    n_ours += 1;
+                } else if title.is_some_and(|t| t.0.is_some()) {
+                    n_title += 1;
+                } else if !e.names[0].is_empty() {
+                    n_english += 1;
+                } else {
+                    n_id += 1;
+                }
+                if mine(&e.descs) {
+                    d_ours += 1;
+                } else if title.is_some_and(|t| t.1.is_some()) {
+                    d_title += 1;
+                } else if !e.descs[0].is_empty() {
+                    d_english += 1;
+                } else {
+                    d_none += 1;
+                }
+            }
+            drop(texts);
+            tracing::info!(
+                language = LANGS[lang()],
+                names_title_label = n_label,
+                names_ours = n_ours,
+                names_title_text = n_title,
+                names_english = n_english,
+                names_id = n_id,
+                descriptions_ours = d_ours,
+                descriptions_title_phrase = d_title,
+                descriptions_english = d_english,
+                descriptions_none = d_none,
+                "keymap screen: K4 where the page's names and descriptions come from in the game's language (ours in English and pt-BR; else the title's own, else English)"
+            );
+            let ours = PAGE.values().filter(|e| e.title_key.is_none()).count();
             tracing::info!(
                 title_names = labels.len(),
+                title_texts = TITLE_TEXTS.lock().unwrap_or_else(|e| e.into_inner()).len(),
                 table = PAGE.len(),
-                others = from_table,
-                "keymap screen: K4 the page's names: the title's own SETTINGS_CONTROLS_* texts looked up; the others from pagina_teclas.tsv (ours) in the title's language"
+                ours,
+                "keymap screen: K4 the page's names: the title's own SETTINGS_CONTROLS_* texts looked up, and its names and help phrases for the other languages; ours from pagina_teclas.tsv in English and pt-BR"
             );
         }
+        // `crate::keymaprow` step 1 (already done at the page's opening; here
+        // for the separate tab).
+        crate::keymaprow::prepare();
+        note_differences();
         let found = compute_conflicts();
         if say_once("conflicts first") || found > 0 {
             tracing::info!(conflicts = found, "keymap screen: K4 conflicts of the table (crate::keymap::conflicts): their rows in red (~COLOR_RED~)");
@@ -2052,7 +2518,9 @@ unsafe fn build_rows(list: usize) -> (u32, u32, u32) {
                 _ => sections.push((r.group.clone(), vec![i as u32])),
             }
         }
-        sections.push((GROUP_DEFAULTS.to_owned(), vec![RESTORE_ROW]));
+        if *RESTORE {
+            sections.push((GROUP_DEFAULTS.to_owned(), vec![RESTORE_ROW]));
+        }
         let mut shown = 0u32;
         let mut visible_rows = 0u32;
         let mut made = 0u32;
@@ -2103,10 +2571,10 @@ unsafe fn build_rows(list: usize) -> (u32, u32, u32) {
                     stop = true;
                     break;
                 }
-                // SAFETY: a row of the title's pool it just built; made again in
-                // place as a `GeneralInfo` row by the title's constructor, its
+                // A row of the title's pool it just built; made again in place
+                // as a `GeneralInfo` row by the title's constructor, its
                 // vtable's `+0x38` and `+0x40` called as the title does after
-                // building one, our kind where only `0x23acd20` reads.
+                // building one.
                 {
                     general_info(row, row_key(i), desc_key(i));
                     let vt = peek::<usize>(row).unwrap_or(0);
@@ -2121,20 +2589,22 @@ unsafe fn build_rows(list: usize) -> (u32, u32, u32) {
                     std::mem::transmute::<usize, RowCallFn>(((vt + 0x40) as *const usize).read())(row);
                 }
                 // Our kind where only `0x23acd20` reads; the panel: title and
-                // description, no picture box (guarded writes).
-                // SAFETY: title memory no Rust value owns or borrows: `u32`
-                // fields of the row the title's pool gave and its constructor
-                // built just above, alive in the list being built on this UI
-                // thread; any `u32` is a valid value of these fields.
+                // description, no picture box (guarded writes of `u32` fields
+                // of the row just built; any `u32` is a valid value of them).
                 let written = crate::memcheck::write(row + ROW_KIND, KIND_OURS)
-                        && crate::memcheck::write(row + ROW_VALUE, i)
-                        && crate::memcheck::write(row + ROW_INFO_BOX, INFO_BOX_NONE);
+                    && crate::memcheck::write(row + ROW_VALUE, i)
+                    && crate::memcheck::write(row + ROW_INFO_BOX, INFO_BOX_NONE);
                 if !written {
                     if say_once("row not written") {
                         tracing::warn!(row = format_args!("{row:#x}"), "keymap screen: K4 a row could not be written: no more rows");
                     }
                     stop = true;
                     break;
+                }
+                // The native row (`crate::keymaprow` steps 2-3): our type and
+                // the vtable copy; the restore row stays a plain GeneralInfo.
+                if i != RESTORE_ROW {
+                    crate::keymaprow::adopt_row(row);
                 }
                 made += 1;
             }
@@ -2184,7 +2654,7 @@ static BUTTON_LINES: AtomicU64 = AtomicU64::new(0);
 type ButtonCtorFn = unsafe extern "C" fn(usize) -> usize;
 
 /// Our `Button` row "Mapeamento do teclado" at the end of the list's last
-/// section (the Controls tab's "CONTROL SCHEME" of the settings tree),
+/// section (the Controls tab's "ESQUEMA DE CONTROLE" of the settings tree),
 /// right above "PRÉVIA": a row of the title's pool (`0x239e1f0`) built again
 /// in place by the title's `Button` constructor `0x239fa00`, its label,
 /// description and info box ours, its `Transition` our link ([`PAGE_LINK`]).
@@ -2193,15 +2663,14 @@ type ButtonCtorFn = unsafe extern "C" fn(usize) -> usize;
 /// # Safety
 /// `list` is the list `0x239d470` is building, on the UI thread.
 unsafe fn add_button(list: usize) -> (u32, u32, u32) {
-    // SAFETY: every address here is `list` (the caller's promise: the list `0x239d470` is building
-    // on the UI thread), the section and row read out of it, the rows' pool `[0x75277b8]` and the
-    // title's functions in the image.
+    // SAFETY: the title's own arguments of this call (or the caller's promise)
+    // and objects read out of them or of its image, read through
+    // `crate::memcheck`'s checked copies, on the title's thread.
     unsafe {
         let base = base();
         learn_title_language();
-        // The label: the title's own "Mouse e teclado" (one line;'s
-        // "Mapeamento do teclado" took two), else ours. The description: the classic PC layout
-        // PC's own words (`MO_KEY_MAPPING_DESC` of its `settings.yldb`).
+        // The label: the title's own "Mouse e teclado" (one line; its
+        // "Mapeamento do teclado" took two), else ours. The description: ours.
         // SAFETY: the UI thread.
         let label = {
             set_text(BUTTON_DESC, &say("button_desc"), true);
@@ -2257,9 +2726,7 @@ unsafe fn add_button(list: usize) -> (u32, u32, u32) {
                 return (shown, 1, 0);
             }
             // Guarded writes of `u32` fields of the row the title's `Button`
-            // constructor just built (title memory no Rust value owns or borrows,
-            // alive in the list being built on this UI thread; any `u32` is a
-            // valid value of these fields), covered by this block's SAFETY.
+            // constructor just built (any `u32` is a valid value of them).
             let written = crate::memcheck::write(row + ROW_LABEL, label)
                 && crate::memcheck::write(row + ROW_DESCRIPTION, BUTTON_DESC)
                 && crate::memcheck::write(row + ROW_INFO_BOX, INFO_BOX_NONE)
@@ -2288,12 +2755,13 @@ unsafe fn add_button(list: usize) -> (u32, u32, u32) {
 }
 
 /// At `0x239d6f7`: in the Controls tab, our button goes in first, so it
-/// comes before the title's "PRÉVIA" (after its "CONTROL SCHEME"
+/// comes before the title's "PRÉVIA" (after its "ESQUEMA DE CONTROLE"
 /// section of the tree); then the title's call. As the classic PC layout: only while the
 /// keyboard or mouse is in use (`LARP_KEYMAP_BUTTON=sempre`: always).
 unsafe extern "C" fn preview_section_site(list: usize, id: *const [u32; 2]) -> usize {
-    // SAFETY: every address here is an argument of this hooked call (`list`, `id`) or read out of
-    // them; the UI thread is inside this hook.
+    // SAFETY: the title's own arguments of this call (or the caller's promise)
+    // and objects read out of them or of its image, read through
+    // `crate::memcheck`'s checked copies, on the title's thread.
     unsafe {
         let base = base();
         let ours = *TAB_ON
@@ -2315,8 +2783,9 @@ unsafe extern "C" fn preview_section_site(list: usize, id: *const [u32; 2]) -> u
 
 /// At `0x239dc4f`: for our tab, our rows before the title sets the count.
 unsafe extern "C" fn count_site(list: usize, count: u32) -> u64 {
-    // SAFETY: every address here is the `list` this hooked call builds or is read out of it; the
-    // UI thread is inside this hook.
+    // SAFETY: the title's own arguments of this call (or the caller's promise)
+    // and objects read out of them or of its image, read through
+    // `crate::memcheck`'s checked copies, on the title's thread.
     unsafe {
         let base = base();
         let mut count = count;
@@ -2344,7 +2813,7 @@ unsafe extern "C" fn count_site(list: usize, count: u32) -> u64 {
                     "keymap screen: K4 the Controls tab's count with our button (0x230f020, 0x5a0eca0)"
                 );
             }
-        } else if (*OWN_TAB || PAGE_ACTIVE.load(Ordering::Acquire))
+        } else if (*OWN_TAB || *WIDE || PAGE_ACTIVE.load(Ordering::Acquire))
             && ACTIVE.load(Ordering::Acquire)
             && list != 0
             // SAFETY: the list being built (its tab id).
@@ -2422,8 +2891,9 @@ unsafe extern "C" fn link_site(ctx: usize, link: u32) -> u8 {
 /// ([`count_site`] puts the page's sections and rows in it). The title's
 /// own layout of the tab (`CONTROLS`) stays.
 unsafe extern "C" fn tab_build_site(list: usize, tab: *const u32) -> u64 {
-    // SAFETY: every address here is an argument of this hooked call (`list`, `tab`); the UI thread
-    // is inside this hook.
+    // SAFETY: the title's own arguments of this call (or the caller's promise)
+    // and objects read out of them or of its image, read through
+    // `crate::memcheck`'s checked copies, on the title's thread.
     unsafe {
         let ours = PAGE_ACTIVE.load(Ordering::Acquire) && ACTIVE.load(Ordering::Acquire) && peek::<u32>(tab as usize) == Some(CONTROLS_TAB);
         let id = TAB_ID;
@@ -2439,9 +2909,9 @@ static LAST_FOCUSED: AtomicI64 = AtomicI64::new(-2);
 /// In place of `0x2350ff0`: the title's update, then the focused row of our
 /// tab and a rebuild asked for.
 unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
-    // SAFETY: every address here is the `screen` this hooked `0x2350ff0` call updates, its
-    // provider and the lists and rows read out of them, or an image global; the UI thread is
-    // inside this hook.
+    // SAFETY: the title's own arguments of this call (or the caller's promise)
+    // and objects read out of them or of its image, read through
+    // `crate::memcheck`'s checked copies, on the title's thread.
     unsafe {
         let original = ORIGINAL_SCREEN_UPDATE.load(Ordering::Acquire);
         // SAFETY: the detour stored the copy before the hook could be reached.
@@ -2458,6 +2928,7 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
         // and left when the screen shows another tab (LB/RB).
         if PAGE_ACTIVE.load(Ordering::Acquire) && tab != TAB_ID && tab != CONTROLS_TAB {
             PAGE_ACTIVE.store(false, Ordering::Release);
+            WIDE_NOW.lock().unwrap_or_else(|e| e.into_inner()).take();
             tracing::info!(tab = format_args!("{tab:#010x}"), "keymap screen: K4 page left: the screen shows another tab");
         }
         let open = PAGE_OPEN.swap(false, Ordering::AcqRel);
@@ -2465,6 +2936,29 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
         if (open && tab == CONTROLS_TAB && !PAGE_ACTIVE.load(Ordering::Acquire)) || (close && PAGE_ACTIVE.load(Ordering::Acquire)) {
             PAGE_ACTIVE.store(open, Ordering::Release);
             REBUILD.store(false, Ordering::Release);
+            if open {
+                // `crate::keymaprow` step 1 (our prefabs registered before the
+                // list asks for them) and its checks again.
+                crate::keymaprow::on_page_open();
+            }
+            // The wide page: our tab becomes the current one before the
+            // rebuild; on close, the Controls tab again.
+            if open && wide_on() {
+                match (tab_index(provider, CONTROLS_TAB), tab_index(provider, TAB_ID)) {
+                    (Some(back_to), Some(ours)) if set_current_tab(provider, ours) => {
+                        let width_before = crate::keymaprow::focus_width();
+                        *WIDE_NOW.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(WidePage { back_to, width_before, since: Instant::now(), decided: false });
+                        tracing::info!(back_to, ours, width_before = ?width_before, "keymap screen: wide page: our DEFAULT-layout tab made current (provider +0x1b6c), then the title's rebuild");
+                    }
+                    (controls, ours) => {
+                        WIDE_OFF.store(true, Ordering::Release);
+                        tracing::warn!(controls = ?controls, ours = ?ours, "keymap screen: wide page: our tab or the Controls tab is not in the provider's vector (or +0x1b6c not writable): the page stays in the Controls tab");
+                    }
+                }
+            } else if close && let Some(w) = WIDE_NOW.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                set_current_tab(provider, w.back_to);
+            }
             // SAFETY: the title's rebuild of the current tab (Controls), with its
             // provider, on the UI thread inside the screen's update; its list
             // build at `0x239d3de` takes our id while the page is open.
@@ -2484,7 +2978,7 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
         let controls = tab == CONTROLS_TAB;
         CURRENT_TAB.store(tab, Ordering::Release);
         // The page keeps the Controls tab's preview on the right (its layout is
-        // the tab's): its cells keep the keys' icons too (a test run: with the
+        // the tab's): its cells keep the keys' icons too (a run: with the
         // page open they showed the pad's LB, D-pad and B again).
         CONTROLS_SHOWN.store(controls || (tab == TAB_ID && PAGE_ACTIVE.load(Ordering::Acquire)), Ordering::Release);
         // The Controls tab follows the device, as the classic PC layout's button: with the
@@ -2518,6 +3012,49 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
             }
             return r;
         }
+        // The wide page: its focused row must be wider than the Controls tab's
+        // (the menu pointer's looks measure it), else the page goes back into
+        // the Controls tab for the session.
+        let wide_verdict = {
+            let mut now = WIDE_NOW.lock().unwrap_or_else(|e| e.into_inner());
+            match now.as_mut() {
+                Some(w) if !w.decided => {
+                    let elapsed = w.since.elapsed();
+                    let after = crate::keymaprow::focus_width_since(w.since);
+                    match (w.width_before, after) {
+                        (Some(before), Some(after)) if elapsed > Duration::from_millis(1_500) => {
+                            w.decided = true;
+                            Some((wider(before, after), format!("focused row width (share of the screen) before {before:.3}, after {after:.3}")))
+                        }
+                        _ if elapsed > Duration::from_secs(3) => {
+                            w.decided = true;
+                            tracing::info!(width_before = ?w.width_before, width_after = ?after, "keymap screen: wide page: the row widths could not both be measured (menu pointer looks): kept, not verified");
+                            None
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        match wide_verdict {
+            Some((true, what)) => tracing::info!("keymap screen: wide page ok: the list is wider on our DEFAULT-layout tab ({what})"),
+            Some((false, what)) => {
+                WIDE_OFF.store(true, Ordering::Release);
+                if let Some(w) = WIDE_NOW.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    set_current_tab(provider, w.back_to);
+                }
+                // SAFETY: the title's rebuild of the current tab (Controls again;
+                // the page stays open: its list is built with our id there).
+                std::mem::transmute::<usize, BuildTabFn>(base + BUILD_TAB)(provider);
+                tracing::warn!("keymap screen: wide page not wider ({what}): back to the page inside the Controls tab for this session");
+            }
+            None => {}
+        }
+        if RESTORE_PENDING.swap(false, Ordering::AcqRel) && !RESTORED_WHILE_INERT.load(Ordering::Acquire) && *RESTORE {
+            restore_all("the warning's INPUT_FEED_MESSAGE_ACCEPT key (yes) pressed while it was on top");
+        }
+        sync_restore_hotkey(base, screen);
         if DIALOG_REQUEST.swap(false, Ordering::AcqRel) {
             let conflict = match *CAPTURE.lock().unwrap_or_else(|e| e.into_inner()) {
                 Capture::Dialog { conflict, .. } => conflict,
@@ -2543,6 +3080,8 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
             // SAFETY: the title's rebuild of the current tab, with its provider,
             // on the UI thread inside the screen's update.
             std::mem::transmute::<usize, BuildTabFn>(base + BUILD_TAB)(provider);
+            // The list's index is not written back (a run: a stale index left
+            // the page's focus on another row than the title's).
             let after = peek::<u32>(provider + PROVIDER_FOCUSED).unwrap_or(u32::MAX);
             if say_once("rebuild") || after != index {
                 tracing::info!(focused_before = index, focused_after = after, "keymap screen: K4 the tab was rebuilt by the title's 0x239d1b0 (focus kept if both are equal)");
@@ -2553,19 +3092,30 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
         let mut b = 0u32;
         // SAFETY: the title's lookup of a list row by index, as `0x23acd20`.
         let found = std::mem::transmute::<usize, RowAtFn>(base + ROW_AT)(list, index, &mut row, &mut a, &mut b) != 0;
-        let focused = if found
+        let index_focused = if found
             && row != 0
-            && peek::<usize>(row) == Some(base + GENERAL_INFO_VTABLE)
+            && peek::<usize>(row).is_some_and(crate::keymaprow::is_row_vtable)
             && peek::<u32>(row + ROW_KIND) == Some(KIND_OURS)
         {
             peek::<u32>(row + ROW_VALUE).map_or(NONE, i64::from)
         } else {
             NONE
         };
+        // `crate::keymaprow`: its checks, and from step 5 the focused row and
+        // cell read from the focused widget (the list's index may count the
+        // rows' navs, L4).
+        let index_row = (index_focused >= 0 && index_focused != i64::from(RESTORE_ROW)).then_some(index_focused as u32);
+        let _ = index_row;
+        crate::keymaprow::frame();
+        let focused = index_focused;
         FOCUSED.store(focused, Ordering::Release);
         let before_focus = LAST_FOCUSED.swap(focused, Ordering::Relaxed);
         if before_focus != focused {
-            SELECTED_SLOT.store(0, Ordering::Release);
+            // A key the mouse chose on the row before the focus got there.
+            let pending = PENDING_SLOT.swap(0, Ordering::AcqRel);
+            SELECTED_SLOT.store(pending.saturating_sub(1).min(1), Ordering::Release);
+        }
+        if before_focus != focused {
             if before_focus >= 0 {
                 refresh_text(before_focus as u32);
             }
@@ -2573,6 +3123,7 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
                 refresh_text(focused as u32);
             }
         }
+        take_pending_click(focused);
         if before_focus != focused && focused != NONE {
             let what = if focused == i64::from(RESTORE_ROW) { "restore defaults".to_owned() } else { row_id(focused as usize).unwrap_or_default() };
             tracing::info!(index, row = what, "keymap screen: K4 focused row");
@@ -2615,16 +3166,33 @@ type SetLinkFn = unsafe extern "C" fn(usize, u32) -> u64;
 /// shown, the title's own flow (hotkey, warning screen, yes) restores the
 /// page's bindings, then takes its link as the title does.
 unsafe extern "C" fn restore_state_hook(state: usize) -> u64 {
-    // SAFETY: every address here is the `state` this hooked call enters, read out of it, or an
-    // image global; the UI thread is inside this hook.
+    // SAFETY: the title's own arguments of this call (or the caller's promise)
+    // and objects read out of them or of its image, read through
+    // `crate::memcheck`'s checked copies, on the title's thread.
     unsafe {
         let base = base();
+        let vtable = peek::<usize>(state).unwrap_or(0);
+        if TAB_SHOWN.load(Ordering::Acquire) {
+            tracing::info!(
+                state = format_args!("{state:#x}"),
+                vtable = format_args!("{:#x}", vtable.wrapping_sub(base)),
+                vtable_is_restore = vtable == base + RESTORE_STATE_VTABLE,
+                current_tab = format_args!("{:#010x}", CURRENT_TAB.load(Ordering::Acquire)),
+                "keymap screen: K4 the title's restore state entered (StateRestoreDefaultSettings) with the page shown"
+            );
+        }
+        // With the page shown, the title's own restore (its RestoreDefaults
+        // event to the settings of the current tab) must not run on our tab
+        // (a run crashed: the state came with another vtable, the title's event
+        // ran on the wide page's tab, and leaving the settings crashed at
+        // `+0x6f9b34` on an object whose vtable was 0). Any state class: what
+        // this enter does with it is only the event and the link at `+0x18`.
         let ours = state != 0
             && ACTIVE.load(Ordering::Acquire)
             && (*TAB_ON || *OWN_TAB)
             && TAB_SHOWN.load(Ordering::Acquire)
-            // The state object the flow hands its own enter (its vtable).
-            && peek::<usize>(state) == Some(base + RESTORE_STATE_VTABLE);
+            && in_image_of(base, vtable)
+            && crate::memcheck::writable(state + 0x18, 4);
         if !ours {
             let original = ORIGINAL_RESTORE_STATE.load(Ordering::Acquire);
             // SAFETY: the detour stored the copy before the hook could be reached.
@@ -2649,10 +3217,9 @@ unsafe extern "C" fn restore_state_hook(state: usize) -> u64 {
                 set_slot(row, slot, Some(key), Some(other));
             }
             _ => {
-                crate::keymap::reset_all();
-                tracing::info!("keymap screen: K4 every binding back to its default keys by the title's restore flow (warning screen TITLE_RESTORE_DEFAULT_SETTINGS, yes)");
-                after_change();
-                refresh_all();
+                if !RESTORED_WHILE_INERT.load(Ordering::Acquire) && *RESTORE {
+                    restore_all("the title's restore state entered (StateRestoreDefaultSettings)");
+                }
                 if CURRENT_TAB.load(Ordering::Acquire) == CONTROLS_TAB {
                     // The Controls tab's own settings are restored by the title
                     // as always (its event and its link).
@@ -2662,8 +3229,9 @@ unsafe extern "C" fn restore_state_hook(state: usize) -> u64 {
                 }
             }
         }
+        tracing::info!("keymap screen: K4 the title's restore event not sent (the page's tab has no settings of the title's); its link taken");
         // SAFETY: the title's function the state's enter ends with, on the
-        // state the flow is in (vtable checked above), on the flow's thread.
+        // state the flow is in (`+0x18` checked writable), on the flow's thread.
         std::mem::transmute::<usize, SetLinkFn>(base + STATE_SET_LINK)(state, RESTORE_STATE_NEXT)
     }
 }
@@ -2680,8 +3248,9 @@ static LAST_MESSAGE: Mutex<(usize, Option<Instant>)> = Mutex::new((0, None));
 /// makes and no behaviour of the screen takes (their handler, ours); then
 /// the title's handler.
 unsafe extern "C" fn hotkey_hook(behaviour: usize, message: usize) -> u64 {
-    // SAFETY: every address here is the `behaviour` or `message` this hooked call handles, read
-    // out of them, or an image global; the UI thread is inside this hook.
+    // SAFETY: the title's own arguments of this call (or the caller's promise)
+    // and objects read out of them or of its image, read through
+    // `crate::memcheck`'s checked copies, on the title's thread.
     unsafe {
         let base = base();
         if ACTIVE.load(Ordering::Acquire) && (*TAB_ON || *OWN_TAB) && peek::<usize>(behaviour) == Some(base + HOTKEY_VTABLE) {
@@ -2718,9 +3287,9 @@ unsafe extern "C" fn hotkey_hook(behaviour: usize, message: usize) -> u64 {
 /// Opens the title's warning screen of the restore flow, as the screen's
 /// `restoreDefaultsHotkey` does (UI thread, the screen's update).
 fn open_warning(base: usize) -> Result<(), &'static str> {
-    // SAFETY: every address here is the screen's restore behaviour noted by `hotkey_hook` for the
-    // open settings screen (title memory, alive while the screen is open), its screen and owner
-    // read out of it, or an image global; on the UI thread, inside the screen's update.
+    // SAFETY: every address here is the title's image or an object read out
+    // of it (its globals, its live UI objects), read through
+    // `crate::memcheck`'s checked copies; no Rust value owns that memory.
     unsafe {
         let behaviour = RESTORE_BEHAVIOUR.load(Ordering::Acquire);
         if behaviour == 0 {
@@ -2791,23 +3360,203 @@ pub fn click(row: u32, slot: usize) -> bool {
     if !ACTIVE.load(Ordering::Acquire) || !TAB_SHOWN.load(Ordering::Acquire) || slot > 1 {
         return false;
     }
+    if page_inert() {
+        tracing::info!(row, slot = slot + 1, "keymap screen: K4 click not taken: another screen is on top");
+        return false;
+    }
     let mut state = CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
     if *state != Capture::Idle {
         return false;
     }
-    if row == RESTORE_ROW {
+    let start = start_of(row == RESTORE_ROW, *EDIT, *RESTORE);
+    if start == Start::AskRestore {
         DIALOG_FAILED.store(false, Ordering::Release);
         DIALOG_REQUEST.store(true, Ordering::Release);
         *state = Capture::Dialog { conflict: None, armed: false, since: Instant::now() };
-    } else if (row as usize) < ROWS.lock().unwrap_or_else(|e| e.into_inner()).len() {
+    } else if start == Start::PressAKey && (row as usize) < ROWS.lock().unwrap_or_else(|e| e.into_inner()).len() {
         *state = Capture::Waiting { row: row as usize, slot, armed: false };
+        *WAITING_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
     } else {
         return false;
     }
     drop(state);
-    tracing::info!(row, slot = slot + 1, "keymap screen: K4 row clicked (crate::menupointer): press a key for that slot");
+    tracing::info!(row, slot = slot + 1, "keymap screen: K4 row clicked (crate::menupointer): \"press a key\" started for that row and slot (kept until a key, Esc, Alt+Tab or 30 s)");
     refresh_row(row);
     true
+}
+
+/// Some binding of the page is not at its default keys (kept by
+/// [`after_change`] and the page's builds).
+static HAS_DIFFERENCES: AtomicBool = AtomicBool::new(false);
+
+fn note_differences() {
+    let (all, _) = snapshot();
+    let any = all.iter().any(|b| b.keys != b.defaults);
+    HAS_DIFFERENCES.store(any, Ordering::Release);
+}
+
+static RESTORE_SYNC_LINES: AtomicU64 = AtomicU64::new(0);
+
+/// The screen's "restore all" hotkey on the keyboard page follows the
+/// page's own differences (the title's `RestoreAllDefaultsEnabled` knows
+/// only its settings): its `Enabled` byte (`+0x3c`) written on the UI
+/// thread, then the behaviour's own "member changed" (`0x1a34480`, its
+/// vtable slot 11), as after a binding's write. Class and slot checked.
+///
+/// # Safety
+/// `screen`: title memory (or 0) that no Rust value owns
+/// or borrows, of objects alive for the call (on the UI thread), as
+/// `crate::memcheck::read` requires.
+unsafe fn sync_restore_hotkey(base: usize, screen: usize) {
+    // SAFETY: `screen` as the caller promised (# Safety);
+    // every other address is the title's image or an object read out of it,
+    // read through `crate::memcheck`'s checked copies.
+    unsafe {
+        if RESTORE_BEHAVIOUR.load(Ordering::Acquire) == 0 {
+            find_restore_hotkey(base, screen);
+        }
+        let behaviour = RESTORE_BEHAVIOUR.load(Ordering::Acquire);
+        if behaviour == 0 || peek::<usize>(behaviour) != Some(base + HOTKEY_VTABLE) {
+            return;
+        }
+        let want = hotkey_wanted(*RESTORE, HAS_DIFFERENCES.load(Ordering::Acquire));
+        let Some(now) = peek::<u8>(behaviour + HOTKEY_ON) else { return };
+        if now == want {
+            return;
+        }
+        let slot = peek::<usize>(base + HOTKEY_VTABLE + HOTKEY_CHANGED_SLOT * 8);
+        if slot != Some(base + HOTKEY_CHANGED_FN) || !bytes_match(base, MEMBER_CHANGED, &MEMBER_CHANGED_CODE) {
+            if say_once("restore sync code") {
+                tracing::warn!("keymap screen: K4 the hotkey's \"member changed\" is not build 1.0.2.1's: the restore hotkey is not synced");
+            }
+            return;
+        }
+        // The screen's restoreDefaultsHotkey (its class checked): its own
+        // Enabled byte (a guarded write), on the UI thread inside the screen's
+        // update; then its own slot 11 with itself and that byte's address.
+        {
+            if !crate::memcheck::write(behaviour + HOTKEY_ON, want) {
+                return;
+            }
+            std::mem::transmute::<usize, unsafe extern "C" fn(usize, usize) -> u64>(base + HOTKEY_CHANGED_FN)(behaviour, behaviour + HOTKEY_ON);
+        }
+        if RESTORE_SYNC_LINES.fetch_add(1, Ordering::Relaxed) < 20 {
+            tracing::info!(
+                enabled = want,
+                was = now,
+                "keymap screen: K4 the restore hotkey follows the page's differences (Enabled +0x3c, then its member-changed 0x1a34480)"
+            );
+        }
+    }
+}
+
+/// A widget of the focused screen (the menu pointer's look: its root nav's
+/// widget), to find the screen's behaviours from.
+static UI_WIDGET: AtomicUsize = AtomicUsize::new(0);
+
+/// The restoreDefaultsHotkey in a widget's behaviour list `{data, u16
+/// count}` (`+0x78`), class and message type checked.
+///
+/// # Safety
+/// `widget`: title memory (or 0) that no Rust value owns
+/// or borrows, of objects alive for the call (on the UI thread), as
+/// `crate::memcheck::read` requires.
+unsafe fn hotkey_in(base: usize, widget: usize) -> Option<usize> {
+    // SAFETY: `widget` as the caller promised (# Safety);
+    // every other address is the title's image or an object read out of it,
+    // read through `crate::memcheck`'s checked copies.
+    unsafe {
+        let list = peek::<usize>(widget + 0x78).filter(|&l| l != 0)?;
+        let data = peek::<usize>(list).filter(|&d| d != 0)?;
+        let count = peek::<u16>(list + 8)?;
+        if count == 0 || count > 64 {
+            return None;
+        }
+        (0..usize::from(count)).find_map(|i| {
+            let b = peek::<usize>(data + i * 8).filter(|&b| b != 0)?;
+            (peek::<usize>(b) == Some(base + HOTKEY_VTABLE)
+                && peek::<u32>(b + HOTKEY_MESSAGE_TYPE).is_some_and(|t| RESET_DEFAULTS_TYPES.contains(&t)))
+            .then_some(b)
+        })
+    }
+}
+
+/// The screen's `restoreDefaultsHotkey` without waiting for a message
+/// through its handler (a run: none came while the page was shown; the
+/// update's `screen` object has no list at `+0x78`): from the menu
+/// pointer's widget of the focused screen up its parents (`+0x70`, at most
+/// 24), each one's behaviour list. Reads only.
+fn find_restore_hotkey(base: usize, _screen: usize) {
+    // SAFETY: every address here is the title's image or an object read out
+    // of it (its globals, its live UI objects), read through
+    // `crate::memcheck`'s checked copies; no Rust value owns that memory.
+    unsafe {
+        static TRIES: AtomicU64 = AtomicU64::new(0);
+        let mut w = UI_WIDGET.load(Ordering::Acquire);
+        if w == 0 {
+            return;
+        }
+        let start = w;
+        for depth in 0..24 {
+            if w == 0 {
+                break;
+            }
+            if let Some(found) = hotkey_in(base, w) {
+                RESTORE_BEHAVIOUR.store(found, Ordering::Release);
+                tracing::info!(
+                    behaviour = format_args!("{found:#x}"),
+                    widget = format_args!("{w:#x}"),
+                    depth,
+                    "keymap screen: K4 the screen's restoreDefaultsHotkey found in a widget's behaviour list (up from the focused screen's nav widget)"
+                );
+                return;
+            }
+            w = peek::<usize>(w + 0x70).unwrap_or(0);
+        }
+        if TRIES.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::info!(
+                from = format_args!("{start:#x}"),
+                "keymap screen: K4 no restoreDefaultsHotkey in the behaviour lists up from the focused screen's nav widget (waiting for its handler's messages)"
+            );
+        }
+    }
+}
+
+/// A click (`clear`: right click) asked by the menu pointer on the page
+/// before the focus moved to the clicked row: (fraction, clear, when, the
+/// focused row then).
+static PENDING_CLICK: Mutex<Option<(f32, bool, Instant, i64, bool)>> = Mutex::new(None);
+
+/// The pending click, once the focus moved (or 120 ms passed with it on a
+/// row of ours); dropped after 600 ms.
+fn take_pending_click(focused: i64) {
+    let mut pending = PENDING_CLICK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((fraction, clear, at, before, already_focused)) = *pending else { return };
+    if INERT_TOP.load(Ordering::Acquire) != 0 {
+        *pending = None;
+        tracing::info!("keymap screen: K4 a click on the page dropped: another screen is on top");
+        return;
+    }
+    let age = at.elapsed();
+    if age > Duration::from_millis(600) {
+        *pending = None;
+        tracing::info!("keymap screen: K4 a click on the page found no row of ours focused in 600 ms: dropped");
+        return;
+    }
+    if focused == NONE || (focused == before && (!already_focused || age < Duration::from_millis(120))) {
+        return;
+    }
+    *pending = None;
+    drop(pending);
+    let slot = slot_at(fraction);
+    let done = if clear { clear_click(focused as u32, slot) } else { click(focused as u32, slot) };
+    tracing::info!(
+        row = focused,
+        slot = slot + 1,
+        clear,
+        done,
+        "keymap screen: K4 click on the page by the row the focus landed on (the menu pointer found no row behind the item)"
+    );
 }
 
 /// The click on the focused row of ours (`fraction`: the cursor's place
@@ -2832,7 +3581,7 @@ pub fn slot_at(fraction: f32) -> usize {
 /// that slot (left half = key 1, right half = key 2), as Delete does on the
 /// selected slot. False when the page is not shown or busy.
 pub fn clear_click(row: u32, slot: usize) -> bool {
-    if !ACTIVE.load(Ordering::Acquire) || !TAB_SHOWN.load(Ordering::Acquire) || slot > 1 || row == RESTORE_ROW {
+    if !ACTIVE.load(Ordering::Acquire) || !TAB_SHOWN.load(Ordering::Acquire) || slot > 1 || row == RESTORE_ROW || !*EDIT || page_inert() {
         return false;
     }
     if *CAPTURE.lock().unwrap_or_else(|e| e.into_inner()) != Capture::Idle
@@ -2855,18 +3604,29 @@ pub fn clear_click_focused(fraction: f32) -> bool {
 /// [`click`]; `None` for any other row (class and kind checked).
 ///
 /// # Safety
-/// `row` is a row object of a list of the title's settings screen, on the UI thread (title
-/// memory no Rust value owns or borrows, alive while the list is), as `crate::memcheck::read`.
+/// `row`: title memory (or 0) that no Rust value owns
+/// or borrows, of objects alive for the call (on the UI thread), as
+/// `crate::memcheck::read` requires.
 pub unsafe fn row_of(row: usize) -> Option<u32> {
-    // SAFETY: every address here is `row`, the caller's promise.
+    // SAFETY: `row` as the caller promised (# Safety);
+    // every other address is the title's image or an object read out of it,
+    // read through `crate::memcheck`'s checked copies.
     unsafe {
         let base = base();
-        if base == 0 || peek::<usize>(row)? != base + GENERAL_INFO_VTABLE || peek::<u32>(row + ROW_KIND)? != KIND_OURS {
+        if base == 0 || !crate::keymaprow::is_row_vtable(peek::<usize>(row)?) || peek::<u32>(row + ROW_KIND)? != KIND_OURS {
             return None;
         }
         peek::<u32>(row + ROW_VALUE)
     }
 }
+
+/// When "press a key" began (`crate::keymaprow` step 7: 30 s at most), or
+/// the question of a conflict on the row.
+static WAITING_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+/// Mouse buttons pressed this soon after "press a key" began are not taken.
+const CAPTURE_MOUSE_GUARD: Duration = Duration::from_millis(400);
+/// A question of a conflict on the row gives up after this long (Esc).
+const CONFLICT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The keys of an action in the native table (`crate::keymap`), else `fallback`.
 fn action_keys(id: &str, fallback: u32) -> Vec<u32> {
@@ -2917,10 +3677,43 @@ pub fn poll(keys: impl Iterator<Item = u8>) -> bool {
     if *MODE != Mode::On || !(*TAB_ON || *OWN_TAB) || !ACTIVE.load(Ordering::Acquire) {
         return false;
     }
+    let kept = poll_inner(keys);
+    // Every start and end of "the title gets no keys" is logged (a run: the
+    // keys stayed kept after the page was left).
+    if KEEPING.swap(kept, Ordering::AcqRel) != kept {
+        let state = *CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+        tracing::info!(kept, state = ?state, "keymap screen: K4 keys kept from the title: {}", if kept { "on" } else { "off" });
+    }
+    kept
+}
+
+/// The page keeps the keys from the title (the last poll's answer).
+static KEEPING: AtomicBool = AtomicBool::new(false);
+/// When the page began to wait for every key to be let go (`Drain`).
+static DRAIN_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
+/// "Every key let go" gives up after this long (a key Windows keeps down
+/// that is not let go: in a run, `KEY_NUMPAD7` after the page was left, every
+/// key was kept from the title).
+const DRAIN_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+fn poll_inner(keys: impl Iterator<Item = u8>) -> bool {
     let mut now = [false; 256];
     let mut any = false;
+    let keys: Vec<u8> = keys.collect();
+    note_numpad7(&keys);
     for k in keys {
-        now[normal(k) as usize & 0xff] = true;
+        let k = normal(k) as usize & 0xff;
+        // A key the poll lists but Windows has up (a run: a `KEY_NUMPAD7`
+        // event after a click, and "press a key" never armed): not held.
+        // The lock keys (Caps, Num, Scroll) are listed while their light is
+        // on: dropped without a line.
+        if !physically_down(k as u8) {
+            if !matches!(k, 0x14 | 0x90 | 0x91) {
+                note_phantom(k as u8);
+            }
+            continue;
+        }
+        now[k] = true;
         any = true;
     }
     let mut pressed: Vec<u32> = {
@@ -2951,11 +3744,54 @@ pub fn poll(keys: impl Iterator<Item = u8>) -> bool {
     let cancel_keys = action_keys("INPUT_FRONTEND_KEYMAPPING_CANCEL", ESCAPE);
     let back = hit(&action_keys("INPUT_FRONTEND_CANCEL", ESCAPE));
     let mut state = CAPTURE.lock().unwrap_or_else(|e| e.into_inner());
+    // The page is not shown: nothing of ours holds the keys (a capture, a
+    // question or a wait for keys to be let go ends here).
+    if !TAB_SHOWN.load(Ordering::Acquire) {
+        if *state != Capture::Idle {
+            let which = format!("{:?}", *state);
+            *state = Capture::Idle;
+            *DRAIN_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            tracing::info!(state = %which, "keymap screen: K4 the page is not shown: our state ends, the title gets the keys");
+        }
+        return false;
+    }
+    // Another screen on top (the restore question the screen's own hotkey
+    // opens; in a run its Enter was taken here as "press a key" and set as a
+    // key): the page takes nothing; a capture or a question of ours ends.
+    if !matches!(*state, Capture::Dialog { .. }) && page_inert() {
+        if INERT_TOP.load(Ordering::Acquire) == WARNING_CONTEXT && !pressed.is_empty() {
+            let yes = action_keys("INPUT_FEED_MESSAGE_ACCEPT", RETURN);
+            let no = action_keys("INPUT_FEED_MESSAGE_BACK", ESCAPE);
+            if let Some(&k) = pressed.iter().find(|k| yes.contains(k) || no.contains(k)) {
+                let answer = if yes.contains(&k) { 1 } else { 2 };
+                WARNING_ANSWER.store(answer, Ordering::Release);
+                tracing::info!(key = %crate::keymap::key_name(k), answer = if answer == 1 { "yes" } else { "no" }, "keymap screen: K4 a key of the warning's answer seen");
+            }
+        }
+        if !matches!(*state, Capture::Idle | Capture::Drain) {
+            let which = format!("{:?}", *state);
+            *state = Capture::Idle;
+            drop(state);
+            tracing::info!(state = %which, "keymap screen: K4 capture cancelled: another screen opened on top; nothing changed");
+            refresh_all();
+        }
+        return false;
+    }
+    // Our window lost the keyboard (Alt+Tab) during "press a key" or a
+    // question on the row: cancelled, nothing changes.
+    if matches!(*state, Capture::Waiting { .. } | Capture::Conflict { .. } | Capture::ConfirmRestore { .. }) && !window_has_focus() {
+        let which = format!("{:?}", *state);
+        *state = Capture::Idle;
+        drop(state);
+        tracing::info!(state = %which, "keymap screen: K4 capture cancelled: the window lost the keyboard (Alt+Tab); nothing changed");
+        refresh_all();
+        return false;
+    }
     let before = *state;
     match *state {
         Capture::Idle => {
             let focused = FOCUSED.load(Ordering::Acquire);
-            if !TAB_SHOWN.load(Ordering::Acquire) || focused == NONE || crate::settings::is_open() {
+            if !TAB_SHOWN.load(Ordering::Acquire) || focused == NONE || crate::settings::is_open_now() {
                 return false;
             }
             let left = hit(&action_keys("INPUT_FRONTEND_LEFT", 0x25));
@@ -2970,55 +3806,102 @@ pub fn poll(keys: impl Iterator<Item = u8>) -> bool {
             }
             let slot = if shift { 1 } else { SELECTED_SLOT.load(Ordering::Acquire) };
             let customize = accept || native & NATIVE_CUSTOMIZE != 0;
-            if customize {
-                if focused == i64::from(RESTORE_ROW) {
+            let start = start_of(focused == i64::from(RESTORE_ROW), *EDIT, *RESTORE);
+            if customize && start != Start::Nothing {
+                if start == Start::AskRestore {
                     DIALOG_FAILED.store(false, Ordering::Release);
                     DIALOG_REQUEST.store(true, Ordering::Release);
                     *state = Capture::Dialog { conflict: None, armed: false, since: Instant::now() };
                 } else {
                     *state = Capture::Waiting { row: focused as usize, slot, armed: false };
+                    *WAITING_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
                 }
-            } else if (delete || native & NATIVE_DELETE != 0) && focused != i64::from(RESTORE_ROW) {
+            } else if (delete || native & NATIVE_DELETE != 0) && focused != i64::from(RESTORE_ROW) && *EDIT {
                 drop(state);
                 let row = focused as usize;
                 set_slot(row, slot, None, None);
                 return false;
+            } else if pressed.contains(&BACKSPACE) && focused != i64::from(RESTORE_ROW) && *RESTORE {
+                // This action back to its default keys (how special keys
+                // such as Esc come back: Esc cancels "press a key").
+                drop(state);
+                reset_row(focused as usize);
+                return true;
             }
         }
         Capture::Waiting { row, slot, armed } => {
-            if armed && pressed.is_empty() {
-                // The wheel's notches only while waiting for the key.
-                if crate::input_state::take_notch(true) {
-                    pressed.push(MOUSE_WHEEL_UP);
-                } else if crate::input_state::take_notch(false) {
-                    pressed.push(MOUSE_WHEEL_DOWN);
+            let since = *WAITING_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+            {
+                if armed && pressed.is_empty() {
+                    // The wheel's notches only while waiting for the key.
+                    if crate::input_state::take_notch(true) {
+                        pressed.push(MOUSE_WHEEL_UP);
+                    } else if crate::input_state::take_notch(false) {
+                        pressed.push(MOUSE_WHEEL_DOWN);
+                    }
                 }
-            }
-            if !armed {
-                if !any {
-                    crate::input_state::clear_notches();
-                    *state = Capture::Waiting { row, slot, armed: true };
+                // The click that started "press a key" (and a double click's
+                // second press) is not the new key: mouse buttons pressed in
+                // the first [`CAPTURE_MOUSE_GUARD`] are dropped (the buttons
+                // held at the start are already kept out until let go: the
+                // capture arms only with everything up).
+                if since.is_some_and(|t| t.elapsed() < CAPTURE_MOUSE_GUARD) {
+                    let before = pressed.len();
+                    pressed.retain(|k| !MOUSE_BUTTONS.iter().any(|&(_, p)| p == *k));
+                    if pressed.len() != before {
+                        tracing::info!(row = %row_id(row).unwrap_or_default(), "keymap screen: K4 a mouse button right after \"press a key\" began is not taken (the click that started it)");
+                    }
                 }
-            } else if native & NATIVE_CANCEL != 0 || pressed.first().is_some_and(|k| cancel_keys.contains(k)) {
-                tracing::info!(row = %row_id(row).unwrap_or_default(), "keymap screen: K4 capture cancelled (INPUT_FRONTEND_KEYMAPPING_CANCEL)");
-                *state = Capture::Drain;
-            } else if let Some(&key) = pressed.first() {
-                if let Some(other) = conflict(row, slot, key) {
-                    tracing::info!(
-                        row = %row_id(row).unwrap_or_default(),
-                        key = %crate::keymap::key_name(key),
-                        other = %other,
-                        "keymap screen: K4 conflict: the key is on a binding that is on at the same time (crate::keymap::conflicts; asking on the title's warning screen)"
-                    );
-                    *CONFLICT_WITH.lock().unwrap_or_else(|e| e.into_inner()) = other;
-                    DIALOG_FAILED.store(false, Ordering::Release);
-                    DIALOG_REQUEST.store(true, Ordering::Release);
-                    *state = Capture::Dialog { conflict: Some((row, slot, key)), armed: false, since: Instant::now() };
-                } else {
+                if armed && let Some(&key) = pressed.first() {
+                    say_received(row, slot, key);
+                }
+                if !armed {
+                    let waited = since.is_some_and(|t| t.elapsed() > CAPTURE_ARM_AFTER);
+                    if !any || (waited && mouse == 0) {
+                        crate::input_state::clear_notches();
+                        *state = Capture::Waiting { row, slot, armed: true };
+                        tracing::info!(
+                            row = %row_id(row).unwrap_or_default(),
+                            slot = slot + 1,
+                            keys_still_held = any,
+                            "keymap screen: K4 \"press a key\" ready (the keys that started it let go; a key pressed from now on is the new key)"
+                        );
+                    }
+                } else if native & NATIVE_CANCEL == 0
+                    && pressed.first().is_some_and(|k| cancel_keys.contains(k) && default_has(row, *k))
+                    && let Some(&key) = pressed.first()
+                {
+                    // Esc on an action whose default has it (Pause, the
+                    // menus' back): it is the new key, not "cancel".
+                    tracing::info!(row = %row_id(row).unwrap_or_default(), key = %crate::keymap::key_name(key), "keymap screen: K4 the cancel key taken as the new key (the action's default has it)");
                     *state = Capture::Drain;
                     drop(state);
                     set_slot(row, slot, Some(key), None);
                     return true;
+                } else if native & NATIVE_CANCEL != 0 || pressed.first().is_some_and(|k| cancel_keys.contains(k)) {
+                    tracing::info!(row = %row_id(row).unwrap_or_default(), "keymap screen: K4 capture cancelled (INPUT_FRONTEND_KEYMAPPING_CANCEL)");
+                    *state = Capture::Drain;
+                } else if let Some(&key) = pressed.first() {
+                    if let Some(other) = conflict(row, slot, key) {
+                        tracing::info!(
+                            row = %row_id(row).unwrap_or_default(),
+                            key = %crate::keymap::key_name(key),
+                            other = %other,
+                            "keymap screen: K4 conflict: the key is on a binding that is on at the same time (crate::keymap::conflicts; asking on the row: Enter uses it here, Esc cancels)"
+                        );
+                        *CONFLICT_WITH.lock().unwrap_or_else(|e| e.into_inner()) = other;
+                        // Not on the restore flow's warning screen: its own
+                        // question and buttons stay the restore's (a run:
+                        // the conflict shown with the restore's text, and
+                        // the answer left the state stuck).
+                        *WAITING_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                        *state = Capture::Conflict { row, slot, key, armed: false };
+                    } else {
+                        *state = Capture::Drain;
+                        drop(state);
+                        set_slot(row, slot, Some(key), None);
+                        return true;
+                    }
                 }
             }
         }
@@ -3048,7 +3931,11 @@ pub fn poll(keys: impl Iterator<Item = u8>) -> bool {
             // Yes: `restore_state_hook` (the flow's next state) does it.
         }
         Capture::Conflict { row, slot, key, armed } => {
-            if !armed {
+            let since = *WAITING_SINCE.lock().unwrap_or_else(|e| e.into_inner());
+            if since.is_some_and(|t| t.elapsed() > CONFLICT_TIMEOUT) {
+                tracing::info!(row = %row_id(row).unwrap_or_default(), "keymap screen: K4 conflict question unanswered in 30 s: nothing changed");
+                *state = Capture::Drain;
+            } else if !armed {
                 if !any {
                     *state = Capture::Conflict { row, slot, key, armed: true };
                 }
@@ -3081,8 +3968,17 @@ pub fn poll(keys: impl Iterator<Item = u8>) -> bool {
             }
         }
         Capture::Drain => {
+            let since = *DRAIN_SINCE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Instant::now);
             if !any {
                 *state = Capture::Idle;
+                *DRAIN_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                return false;
+            }
+            if since.elapsed() > DRAIN_TIMEOUT {
+                let held: Vec<String> = (0..256u32).filter(|&k| now[k as usize]).map(key_name).collect();
+                tracing::info!(held = %held.join(","), "keymap screen: K4 keys still down 1.5 s after the capture ended: the title gets the keys again");
+                *state = Capture::Idle;
+                *DRAIN_SINCE.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 return false;
             }
         }
@@ -3173,10 +4069,188 @@ fn set_slot(row: usize, slot: usize, key: Option<u32>, take_from: Option<String>
     }
 }
 
+/// `KEY_NUMPAD7` (vk 0x67) in the poll's keys (a run: it came with a
+/// click, with Shift/Enter and with Esc, and once stayed down): each time
+/// it appears, what Windows says of it (the async state, the thread's
+/// state, Num Lock) and the other keys of that poll.
+fn note_numpad7(keys: &[u8]) {
+    static WAS: AtomicBool = AtomicBool::new(false);
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    let here = keys.contains(&0x67);
+    if WAS.swap(here, Ordering::Relaxed) == here || !here || LINES.fetch_add(1, Ordering::Relaxed) >= 20 {
+        return;
+    }
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetKeyState};
+    // SAFETY: plain queries of the key states.
+    let (asynch, thread, numlock, home, shift) = unsafe {
+        (GetAsyncKeyState(0x67), GetKeyState(0x67), GetKeyState(0x90), GetAsyncKeyState(0x24), GetAsyncKeyState(0x10))
+    };
+    let others: Vec<String> = keys.iter().filter(|&&k| k != 0x67).map(|&k| key_name(u32::from(k))).collect();
+    tracing::info!(
+        async_state = format_args!("{asynch:#06x}"),
+        thread_state = format_args!("{thread:#06x}"),
+        num_lock_on = numlock & 1 != 0,
+        home_async = format_args!("{home:#06x}"),
+        shift_async = format_args!("{shift:#06x}"),
+        others = %others.join(","),
+        "keymap screen: K4 KEY_NUMPAD7 (vk 0x67) appeared in the input poll's keys (no code of ours sends it: GetAsyncKeyState says it is down)"
+    );
+}
+
+/// The settings screen's input context (`FrontendMenu`).
+const FRONTEND_MENU: u32 = 0x4418_df2d;
+/// The context on top while the page was inert (0: not inert).
+static INERT_TOP: AtomicU32 = AtomicU32::new(0);
+/// The restore question's own context (the screen's restore hotkey opens it).
+const WARNING_CONTEXT: u32 = 0xd60d_9673;
+/// The last answer key seen while the warning was on top: 0 none, 1 yes
+/// (`INPUT_FEED_MESSAGE_ACCEPT`), 2 no (`INPUT_FEED_MESSAGE_BACK`).
+static WARNING_ANSWER: AtomicU8 = AtomicU8::new(0);
+/// The title's restore flow restored the page while another screen was on top.
+static RESTORED_WHILE_INERT: AtomicBool = AtomicBool::new(false);
+
+/// Another screen is on top of the page (its warning screen, a feed
+/// message...): the highest slot's top context is not the settings
+/// screen's (`crate::contextprobe::top_context`). The page takes no key,
+/// click or hover then. Logs each change.
+fn page_inert() -> bool {
+    let top = crate::contextprobe::top_context().unwrap_or(FRONTEND_MENU);
+    let inert = TAB_SHOWN.load(Ordering::Acquire) && top != FRONTEND_MENU;
+    let was = INERT_TOP.swap(if inert { top } else { 0 }, Ordering::AcqRel);
+    if inert && was == 0 {
+        crate::keymaprow::inert_changed(true);
+        RESTORED_WHILE_INERT.store(false, Ordering::Release);
+        WARNING_ANSWER.store(0, Ordering::Release);
+        tracing::info!(top = %crate::contextprobe::context_label(top), "keymap screen: K4 page inert: another screen is on top (its keys are its own)");
+    } else if !inert && was != 0 {
+        crate::keymaprow::inert_changed(false);
+        // The answer by the warning's own actions (a run: Enter = yes did
+        // not reach the restore state's enter on the wide tab): yes and no
+        // restore yet = every key back to its default here.
+        let answer = WARNING_ANSWER.swap(0, Ordering::AcqRel);
+        if was == WARNING_CONTEXT && answer == 1 && !RESTORED_WHILE_INERT.load(Ordering::Acquire) {
+            // Done by the screen's next update (the caller may hold the
+            // capture's lock, which the page's texts take).
+            RESTORE_PENDING.store(true, Ordering::Release);
+            tracing::info!("keymap screen: K4 the warning closed after its yes key: every key back to its default at the next update");
+        } else {
+            tracing::info!(
+                answer = match answer { 1 => "yes", 2 => "no", _ => "no key seen" },
+                "keymap screen: K4 the warning closed: the answer seen by its keys"
+            );
+        }
+        tracing::info!(
+            was = %crate::contextprobe::context_label(was),
+            restored = RESTORED_WHILE_INERT.load(Ordering::Acquire),
+            "keymap screen: K4 the other screen closed: the page takes the keys again ({})",
+            if RESTORED_WHILE_INERT.load(Ordering::Acquire) { "the title's restore said yes" } else { "no restore: answered no or back" }
+        );
+    }
+    inert
+}
+
+/// The restore asked by the warning's yes key, for the screen's next update.
+static RESTORE_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Every binding back to its default keys, the file saved at once, the
+/// page's texts again (the restore question answered yes).
+fn restore_all(signal: &str) {
+    let removed = crate::keymap::bindings().iter().filter(|b| b.keys != b.defaults).count();
+    crate::keymap::reset_all();
+    RESTORED_WHILE_INERT.store(true, Ordering::Release);
+    after_change();
+    let left = crate::keymap::bindings().iter().filter(|b| b.keys != b.defaults).count();
+    match crate::keymap::save() {
+        Ok(path) => tracing::info!(
+            signal,
+            removed,
+            left,
+            file = %path.display(),
+            "keymap screen: K4 restore all: the title said yes -> {removed} user keys removed, file saved with {left} differences"
+        ),
+        Err(e) => tracing::warn!(signal, removed, left, error = %e, "keymap screen: K4 restore all: yes, keys reset, but the file could not be saved"),
+    }
+    refresh_all();
+    REBUILD.store(true, Ordering::Release);
+}
+
+/// `p` is inside the title's image (a vtable of its).
+fn in_image_of(base: usize, p: usize) -> bool {
+    base != 0 && p >= base && p < base + image_size(base)
+}
+
+/// The key is down for Windows now (`GetAsyncKeyState`).
+fn physically_down(vk: u8) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    // SAFETY: a plain query of the key state.
+    unsafe { GetAsyncKeyState(i32::from(vk)) < 0 }
+}
+
+/// A key listed by the input poll but up for Windows (first few logged).
+fn note_phantom(vk: u8) {
+    static LINES: AtomicU64 = AtomicU64::new(0);
+    if LINES.fetch_add(1, Ordering::Relaxed) < 8 {
+        tracing::info!(vk = format_args!("{vk:#04x}"), key = %key_name(u32::from(vk)), "keymap screen: K4 a key the input poll lists is up for Windows: not counted as held");
+    }
+}
+
+/// Our window has the keyboard (the foreground window is this process's).
+fn window_has_focus() -> bool {
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    // SAFETY: plain queries.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, &mut pid);
+        pid == GetCurrentProcessId()
+    }
+}
+
+/// Logs the key "press a key" received (always: the capture's trail).
+fn say_received(row: usize, slot: usize, key: u32) {
+    tracing::info!(row = %row_id(row).unwrap_or_default(), slot = slot + 1, key = %crate::keymap::key_name(key), "keymap screen: K4 \"press a key\" received a key");
+}
+
+/// "Press a key" arms when every key and button is up, or after this long
+/// with only keys held since before it began (a key stuck in the poll).
+const CAPTURE_ARM_AFTER: Duration = Duration::from_millis(800);
+
+/// The title's restore hotkey's `Enabled`: on while restoring is on and some
+/// binding of the page is not at its default.
+fn hotkey_wanted(restore: bool, differences: bool) -> u8 {
+    u8::from(restore && differences)
+}
+
+/// The row's action has `key` among its default keys.
+fn default_has(row: usize, key: u32) -> bool {
+    row_id(row).and_then(|id| binding(&id)).is_some_and(|b| b.defaults.contains(&Some(key)))
+}
+
+/// The row's action back to its default keys (Backspace on the row).
+fn reset_row(row: usize) {
+    let Some(id) = row_id(row) else { return };
+    if binding(&id).is_some_and(|b| b.keys == b.defaults) {
+        return;
+    }
+    if let Err(e) = crate::keymap::reset(&id) {
+        tracing::warn!(id, error = %e, "keymap screen: K4 crate::keymap refused the reset");
+        return;
+    }
+    forget_snapshot();
+    tracing::info!(id, keys = %keys_text(keys_of(row)), "keymap screen: K4 action back to its default keys (Backspace)");
+    after_change();
+    refresh_row(row as u32);
+}
+
 /// After a change: the mapper compiles again, the file 1.5 s later.
 fn after_change() {
     forget_snapshot();
     let found = compute_conflicts();
+    note_differences();
     tracing::info!(conflicts = found, "keymap screen: K4 conflicts after the change (rows in red)");
     refresh_all();
     let applied = crate::keymap::apply();
@@ -3317,6 +4391,7 @@ pub unsafe fn install(base: usize) {
     LazyLock::force(&CELLS);
     LazyLock::force(&TAB_ON);
     LazyLock::force(&OWN_TAB);
+    LazyLock::force(&WIDE);
     LazyLock::force(&CONFLICT_RED);
     LazyLock::force(&REBUILD_ON_CHANGE);
     LazyLock::force(&BUTTON_ALWAYS);
@@ -3371,6 +4446,7 @@ pub unsafe fn install(base: usize) {
         cells = on && *CELLS && mnk,
         button = on && *TAB_ON,
         own_tab = *OWN_TAB,
+        wide = *WIDE,
         button_always = *BUTTON_ALWAYS,
         cols = ?*COLS,
         tabstops = ?*TABSTOPS,
@@ -3385,6 +4461,12 @@ pub unsafe fn install(base: usize) {
         tracing::info!("keymap screen: K3 off: LARP_CONTROLS=pad (the cells keep the pad)");
     }
     K3_LIVE.store(on && *CELLS && mnk, Ordering::Release);
+    if on && (*TAB_ON || *OWN_TAB) {
+        // The native row of the page (`LARP_KEYMAP_ROW_STAGE`), its hooks
+        // after this module's.
+        // SAFETY: the caller's promise.
+        unsafe { crate::keymaprow::install(base) };
+    }
 }
 
 /// K3 rewrites (not only logs) the cells.
@@ -3404,11 +4486,94 @@ mod tests {
         for (id, e) in PAGE.iter() {
             assert!(id.starts_with("INPUT_"), "{id}");
             assert!(SECTIONS.iter().any(|s| s.0 == e.section), "{id}: {}", e.section);
-            assert!(!e.pt.is_empty() && !e.en.is_empty(), "{id}");
-            assert!(!e.pt.contains('\t') && !e.pt.contains('<'), "{id}");
+            // English and pt-BR always have a description, and a name of
+            // ours or the title's key of one.
+            for l in [0, 1] {
+                assert!(!e.descs[l].is_empty(), "{id}: {}", LANGS[l]);
+                assert!(!e.names[l].is_empty() || e.title_key.is_some() || e.name_ref != 0, "{id}: {}", LANGS[l]);
+            }
+            assert!(!e.names[1].contains('<'), "{id}");
+            // Nothing shown names an action id (a title phrase's `~INPUT_X~`
+            // is made a key by `with_keys`).
+            for text in e.names.iter().chain(e.descs.iter()) {
+                let shown: String = text.split('~').enumerate().filter(|(i, _)| i % 2 == 0).map(|(_, s)| s).collect();
+                assert!(!shown.contains("INPUT_"), "{id}: {text}");
+            }
+        }
+        assert_eq!(
+            PAGE.get("INPUT_OPEN_VEHICLE_TRUNK_MENU").map(|e| e.names[LANG_PT]),
+            Some("Inventário do veículo (porta-malas/capô)")
+        );
+        assert_eq!(PAGE.get("INPUT_OPEN_VEHICLE_TRUNK_MENU").map(|e| e.names[LANG_EN]), Some("Vehicle inventory (trunk/hood)"));
+        // The language probes tell the 13 languages apart, and the page's
+        // words are in the layer's catalogs.
+        let probes: std::collections::HashSet<(u32, u32)> = PROBE_DISPLAY.iter().copied().zip(PROBE_DEFAULT.iter().copied()).collect();
+        assert_eq!(probes.len(), LANGS.len());
+        for tag in LOCALE_OF {
+            for key in ["default", "key", "help_short", "backspace_default", "use_here_short", "section.a_pe"] {
+                assert!(larp_core::i18n::lookup_for(tag, &format!("keymap_page.{key}")).is_some(), "{tag}: {key}");
+            }
         }
         assert_eq!(PAGE.get("INPUT_SPRINT").and_then(|e| e.title_key), Some("SETTINGS_CONTROLS_SPRINT"));
         assert_eq!(PAGE.get("INPUT_SPRINT").map(|e| e.section), Some("a_pe"));
+    }
+
+    #[test]
+    fn title_texts_are_made_page_texts() {
+        assert_eq!(page_text("Hold ~INPUT_SPRINT|1~ to run.  ~n~  Again.", true).as_deref(), Some("Hold ~INPUT_SPRINT~ to run. Again."));
+        assert_eq!(page_text(" Run ", false).as_deref(), Some("Run"));
+        // A name with a token, an empty or undecoded text: none.
+        assert_eq!(page_text("Run ~INPUT_SPRINT~", false), None);
+        assert_eq!(page_text("  ", true), None);
+        assert_eq!(page_text("R\u{fffd}n", false), None);
+    }
+
+    #[test]
+    fn key_names_are_short_and_localised() {
+        assert_eq!(key_name(0x0d), "Enter");
+        assert_eq!(key_name(0x1b), "Esc");
+        assert_eq!(key_name(u32::from(b'A')), "A");
+        assert_eq!(key_name(0x70), "F1");
+        assert_eq!(key_name(0x60), "Num 0");
+        for (tag, space) in [("en", "Space"), ("pt-BR", "Espaço")] {
+            assert_eq!(larp_core::i18n::lookup_for(tag, "keymap_page.key.space"), Some(space));
+        }
+    }
+
+    #[test]
+    fn a_row_starts_press_a_key_only_while_editing() {
+        assert_eq!(start_of(false, true, true), Start::PressAKey);
+        assert_eq!(start_of(false, true, false), Start::PressAKey);
+        assert_eq!(start_of(false, false, true), Start::Nothing);
+    }
+
+    #[test]
+    fn held_modifiers_are_their_left_keys() {
+        assert_eq!(normal(0x10), LSHIFT);
+        assert_eq!(normal(0x11), LCONTROL);
+        assert_eq!(normal(0x12), 0xa4);
+        assert_eq!(normal(b'Q'), u32::from(b'Q'));
+    }
+
+    #[test]
+    fn the_restore_row_asks_only_while_restoring() {
+        assert_eq!(start_of(true, true, true), Start::AskRestore);
+        assert_eq!(start_of(true, false, true), Start::AskRestore);
+        assert_eq!(start_of(true, true, false), Start::Nothing);
+    }
+
+    #[test]
+    fn the_restore_hotkey_lights_only_with_differences() {
+        assert_eq!(hotkey_wanted(true, true), 1);
+        assert_eq!(hotkey_wanted(true, false), 0);
+        assert_eq!(hotkey_wanted(false, true), 0);
+    }
+
+    #[test]
+    fn wide_page_falls_back_unless_wider() {
+        assert!(wider(0.30, 0.45));
+        assert!(!wider(0.30, 0.32));
+        assert!(!wider(0.45, 0.30));
     }
 
     #[test]

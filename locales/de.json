@@ -538,6 +538,9 @@
         "keymap_page.title": "Tastaturbelegung",
         "keymap_page.use_here": "Enter: hier verwenden  Esc: abbrechen",
         "keymap_page.use_it_for": "Verwenden für",
-        "keymap_page.used_by": "wird verwendet von"
+        "keymap_page.used_by": "wird verwendet von",
+        "keymap_page.use_here_short": "Enter: hier verwenden · Esc: abbrechen",
+        "keymap_page.backspace_default": "Rücktaste: Standard",
+        "keymap_page.help_short": "Enter/Klick: ändern · ←/→: Taste 1 oder 2 · Entf/Rechtsklick: löschen"
     }
 }

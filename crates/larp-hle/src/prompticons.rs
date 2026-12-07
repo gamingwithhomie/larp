@@ -65,18 +65,40 @@
 //!   `crate::keymap::pad_keys_off`), the key it binds to that button shows,
 //!   else the pad's button. With the pad in use the title's own icon is
 //!   returned, untouched.
+//! - `0x85ea30` (the title's "controller" event; `0x85e800` runs it each
+//!   frame right after `0x2232ff0`, under the same lock): when the device
+//!   byte of `[0xab7b114]` changes it sends `0xcebcfd68` through
+//!   `0x140d8f300(0xcebcfd68, 0, &kind, 0)` (`kind` = `0x85ece0` of the
+//!   device `0x74a830` gives) and keeps the device it announced at
+//!   `[0x68becc4]`; the screens build their prompts again on that event. It
+//!   returns first while `0x3884a0()` is false (no user engaged yet: the
+//!   start screen), so there a prompt kept the device it was built with
+//!   (measured: no icon lookup after a change). In place of it: the
+//!   title's, then, on a change of the device in use, one line with
+//!   `0x3884a0()` and who sent the event; when the title did not and no
+//!   user is engaged, or the source of the device in use is a `KEY_*` or
+//!   `MOUSE_*` (which `0x85ea30` never announces: `0x85ea6d` `test param,
+//!   0xe000`; its interval `[0x76cf4f8]` is 0 in 1.0.2.1, read in the running
+//!   title), the layer sends the same event, once per change, with the same
+//!   arguments and on the same thread, and keeps the device as announced at
+//!   `[0x68becc4]` as `0x85ea30` does after its send (`device_event_step`).
 //!
 //! The device: the title's device in use (a `PAD_*` last input counts as
 //! the keyboard when the host has no pad, since only the keyboard's
 //! stand-in pad can send it).
 //!
-//! What is written of the title's: the order of two entries of the
+//! What is written of the title's: the announced device `[0x68becc4]` after
+//! the layer's own send of the "controller" event (as `0x85ea30` writes it);
+//! the order of two entries of the
 //! temporary vector `0x50c420` keeps on its own stack (through
 //! `crate::memcheck`'s guarded writes, the action key compared, on the thread
 //! that owns it; same entries, same references), and the icon numbers the
 //! icon function returns (never more than the list's room). The bindings,
 //! their sources, the list's count and the action record are only read,
-//! through `crate::memcheck`'s guarded copies.
+//! through `crate::memcheck`'s guarded copies. Of the "controller" event,
+//! the device list is only read and the announced device is written only
+//! after the layer's own send (above); the event the layer sends goes
+//! through the title's own functions.
 //!
 //! Hook patterns as `crate::menumappings`, whose mouse handling is ported
 //! from Darner (GPL-3.0, TrustNo1, git.gtahub.st/trustno1/Darner, release
@@ -84,7 +106,7 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
@@ -206,6 +228,77 @@ const ACTION_RECORDS: usize = 0x0ab7_7bd8;
 const ACTION_RECORD_SIZE: usize = 0x160;
 const ACTION_RECORD_HASH: usize = 0x128;
 const CURRENT_USER: usize = 0x0ab7_a315;
+
+/// The title's "controller" event (`0x85e800` runs it each frame right
+/// after `0x2232ff0`), detoured. Compared up to the event's send and the
+/// device it keeps.
+const DEVICE_EVENT: usize = 0x0085_ea30;
+/// `push r14; push rsi; push rdi; push rbx`.
+const DEVICE_EVENT_PROLOGUE: [u8; 5] = [0x41, 0x56, 0x56, 0x57, 0x53];
+const DEVICE_EVENT_CODE: [u8; 0x14e] = [
+    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x38, 0xe8, 0x52, 0x9a, 0xb2, 0xff, 0x84, 0xc0,
+    0x0f, 0x84, 0xef, 0x00, 0x00, 0x00, 0xe8, 0x35, 0xd0, 0x5e, 0x04, 0x69, 0x0d, 0xa3, 0x0a, 0xe7,
+    0x06, 0xe8, 0x03, 0x00, 0x00, 0x89, 0xc6, 0x2b, 0x05, 0x6b, 0x02, 0x06, 0x06, 0x39, 0xc8, 0x0f,
+    0x82, 0xd0, 0x00, 0x00, 0x00, 0x8b, 0x3d, 0xa9, 0xc6, 0x31, 0x0a, 0x89, 0xf8, 0xc1, 0xe8, 0x08,
+    0xa9, 0x00, 0xe0, 0x00, 0x00, 0x0f, 0x84, 0xba, 0x00, 0x00, 0x00, 0x40, 0x80, 0xff, 0x1f, 0x0f,
+    0x87, 0xfb, 0x00, 0x00, 0x00, 0x89, 0xf8, 0x48, 0x8d, 0x0d, 0x3a, 0x2a, 0x25, 0x09, 0x83, 0xe0,
+    0x1f, 0x48, 0x83, 0x3c, 0xc1, 0x00, 0x0f, 0x84, 0xe4, 0x00, 0x00, 0x00, 0x89, 0xf9, 0xe8, 0x8d,
+    0xbd, 0xee, 0xff, 0x48, 0x89, 0xc3, 0x4c, 0x8d, 0x74, 0x24, 0x34, 0x48, 0x89, 0xda, 0x4c, 0x89,
+    0xf1, 0xe8, 0x2a, 0x02, 0x00, 0x00, 0x41, 0x8b, 0x06, 0x89, 0xf1, 0x2b, 0x0d, 0x0b, 0x02, 0x06,
+    0x06, 0x48, 0x89, 0x44, 0x24, 0x28, 0x3b, 0x0d, 0x64, 0x0a, 0xe7, 0x06, 0x76, 0x0d, 0x80, 0x3d,
+    0xf0, 0x01, 0x06, 0x06, 0x00, 0x0f, 0x84, 0xac, 0x00, 0x00, 0x00, 0x40, 0x80, 0xff, 0xff, 0x74,
+    0x33, 0x48, 0x85, 0xdb, 0x74, 0x2e, 0x48, 0x89, 0xd9, 0xe8, 0x32, 0x01, 0x00, 0x00, 0x48, 0x85,
+    0xc0, 0x74, 0x10, 0x48, 0x89, 0xc1, 0xe8, 0x55, 0x02, 0x00, 0x00, 0x84, 0xc0, 0x0f, 0x85, 0xe4,
+    0x00, 0x00, 0x00, 0x48, 0x89, 0xd9, 0xe8, 0x85, 0x01, 0x00, 0x00, 0x48, 0x85, 0xc0, 0x0f, 0x85,
+    0x98, 0x00, 0x00, 0x00, 0x8a, 0x05, 0xaa, 0x01, 0x06, 0x06, 0x40, 0x80, 0xff, 0xff, 0x0f, 0x94,
+    0xc1, 0x40, 0x38, 0xf8, 0x0f, 0x94, 0xc2, 0x08, 0xca, 0x80, 0xfa, 0x01, 0x75, 0x11, 0x40, 0x88,
+    0x3d, 0x8f, 0x01, 0x06, 0x06, 0x48, 0x83, 0xc4, 0x38, 0x5b, 0x5f, 0x5e, 0x41, 0x5e, 0xc3, 0x83,
+    0x3d, 0x82, 0x01, 0x06, 0x06, 0x00, 0x75, 0x10, 0xb9, 0x03, 0x40, 0xaa, 0x84, 0xe8, 0xce, 0x02,
+    0x00, 0x00, 0x8a, 0x05, 0x6c, 0x01, 0x06, 0x06, 0x40, 0x38, 0xf8, 0x74, 0x14, 0x4c, 0x8d, 0x44,
+    0x24, 0x28, 0xb9, 0x68, 0xfd, 0xbc, 0xce, 0x31, 0xd2, 0x45, 0x31, 0xc9, 0xe8, 0x8f, 0x07, 0x53,
+    0x00, 0x40, 0x88, 0x3d, 0x4c, 0x01, 0x06, 0x06, 0x89, 0x35, 0x4a, 0x01, 0x06, 0x06,
+];
+const ENGAGED_JUMP_CODE: [u8; 5] = [0xe9, 0x0b, 0x00, 0x00, 0x00];
+const ENGAGED_CODE: [u8; 0x22] = [
+    0x48, 0x83, 0xec, 0x28, 0xe8, 0x67, 0x01, 0xee, 0x04, 0xa8, 0xfc, 0x75, 0x0e, 0x83, 0xe0, 0x03,
+    0x89, 0xc1, 0x48, 0x83, 0xc4, 0x28, 0xe9, 0x55, 0x11, 0xea, 0x04, 0x31, 0xc0, 0x48, 0x83, 0xc4,
+    0x28, 0xc3,
+];
+const DEVICE_OBJECT_CODE: [u8; 0x41] = [
+    0x56, 0x53, 0x48, 0x83, 0xec, 0x28, 0x89, 0xcb, 0x48, 0x8d, 0x0d, 0x89, 0x6d, 0x36, 0x09, 0xe8,
+    0xfc, 0xa2, 0x8b, 0xff, 0x80, 0xfb, 0x1f, 0x77, 0x10, 0x0f, 0xb6, 0xc3, 0x48, 0x8d, 0x0d, 0x75,
+    0x6c, 0x36, 0x09, 0x48, 0x8b, 0x34, 0xc1, 0xeb, 0x02, 0x31, 0xf6, 0x48, 0x8d, 0x0d, 0x66, 0x6d,
+    0x36, 0x09, 0xe8, 0x49, 0x32, 0x65, 0x04, 0x48, 0x89, 0xf0, 0x48, 0x83, 0xc4, 0x28, 0x5b, 0x5e,
+    0xc3,
+];
+const DEVICE_KIND_CODE: [u8; 0x6c] = [
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce, 0x48, 0x85, 0xd2, 0x74, 0x3c, 0x48,
+    0x89, 0xd1, 0x48, 0x89, 0xd3, 0xe8, 0x26, 0xff, 0xff, 0xff, 0x48, 0x89, 0xd9, 0x48, 0x89, 0xc7,
+    0xe8, 0x8b, 0xff, 0xff, 0xff, 0x48, 0x85, 0xff, 0x74, 0x28, 0x48, 0x8b, 0x07, 0x48, 0x89, 0xf9,
+    0xff, 0x50, 0x68, 0xb9, 0x3b, 0xbc, 0xa2, 0x49, 0x83, 0xf8, 0x06, 0x73, 0x25, 0x89, 0xc0, 0x48,
+    0x8d, 0x0d, 0x5a, 0x64, 0x9a, 0x05, 0x8b, 0x0c, 0x81, 0xeb, 0x17, 0xb9, 0xeb, 0xfc, 0x8f, 0x2e,
+    0xeb, 0x10, 0x48, 0x85, 0xc0, 0xb8, 0xeb, 0xfc, 0x8f, 0x2e, 0xb9, 0x69, 0xba, 0x73, 0x35, 0x0f,
+    0x44, 0xc8, 0x89, 0x0e, 0x48, 0x83, 0xc4, 0x20, 0x5b, 0x5f, 0x5e, 0xc3,
+];
+/// `0x388490` (what `0x85ea30` calls first) jumps to `0x3884a0`: a user is
+/// engaged.
+const ENGAGED_JUMP: usize = 0x0038_8490;
+const ENGAGED: usize = 0x0038_84a0;
+/// A device's object by its byte (`ecx`), under the devices' lock.
+const DEVICE_OBJECT: usize = 0x0074_a830;
+/// A device's kind, the event's argument (`rcx` = out `u32`, `rdx` = device).
+const DEVICE_KIND: usize = 0x0085_ece0;
+/// The title's event send (`ecx` = event, `rdx`, `r8` = argument, `r9`), as
+/// `0x85ea30` calls it (the call is in its compared code).
+const SEND_EVENT: usize = 0x00d8_f300;
+/// The "controller" event.
+const CONTROLLER_EVENT: u32 = 0xcebc_fd68;
+/// The device `0x85ea30` announced last (a byte).
+const ANNOUNCED_DEVICE: usize = 0x068b_ecc4;
+/// The title's device list (32 pointers), as `0x85ea30` checks a device.
+const DEVICE_LIST: usize = 0x09ab_14c8;
+/// No device.
+const NO_DEVICE: u8 = 0xff;
 
 /// The list's room (6 icons) and where its count is.
 const LIST_ROOM: i32 = 6;
@@ -783,6 +876,23 @@ unsafe fn pick(sources: usize, walk: &mut Walk) {
 // The detours.
 // ---------------------------------------------------------------------------
 
+/// The hooks that stand in for the title's lookups (`0x1b4e3d0`,
+/// `0x1b4e4a0`, `0x22d9860`, `0x50c420`, `0x3d3f80`): their entries, and the
+/// calls of the title's own function they make. Each entry calls it exactly
+/// once, so the ~5 s line shows both counts equal.
+static LOOKUP_ENTRIES: AtomicU64 = AtomicU64::new(0);
+static LOOKUP_ORIGINAL_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// A hook of [`LOOKUP_ENTRIES`] entered.
+fn lookup_entered() {
+    LOOKUP_ENTRIES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The title's own function called by a hook of [`LOOKUP_ENTRIES`].
+fn original_called() {
+    LOOKUP_ORIGINAL_CALLS.fetch_add(1, Ordering::Relaxed);
+}
+
 type PairIconsFn = unsafe extern "C" fn(u32, u32, usize, u32) -> u32;
 type SourcesFn = unsafe extern "C" fn(usize, usize, u32) -> u32;
 type IconFn = unsafe extern "C" fn(u32, u32, u32) -> i32;
@@ -794,6 +904,8 @@ type CombinedFn = unsafe extern "C" fn(u32, u32) -> i32;
 /// the stand-in pad's keys stand in), -1, so the pad pair goes through
 /// [`icon_hook`] (dropped, or the stand-in pad's key of each).
 unsafe extern "C" fn combined_hook(param: u32, param2: u32) -> i32 {
+    lookup_entered();
+    original_called();
     // SAFETY: the copy of the function's first instructions, with the title's arguments.
     let title = unsafe { std::mem::transmute::<usize, CombinedFn>(ORIGINAL_COMBINED.load(Ordering::Acquire))(param, param2) };
     let walk = WALK.with(Cell::get);
@@ -805,9 +917,11 @@ unsafe extern "C" fn combined_hook(param: u32, param2: u32) -> i32 {
 
 /// In place of `0x1b4e3d0`: notes the action for the thread, then the title's.
 unsafe extern "C" fn pair_icons_hook(id: u32, user: u32, list: usize, flag: u32) -> u32 {
+    lookup_entered();
     let before = ACTION.with(|a| a.replace(Some(((id & 0xffff) as u16, (user & 0xff) as u8))));
     // SAFETY: the detour stored the copy before the hook could be reached;
     // the title's arguments.
+    original_called();
     let given = unsafe { std::mem::transmute::<usize, PairIconsFn>(ORIGINAL_PAIR_ICONS.load(Ordering::Acquire))(id, user, list, flag) };
     ACTION.with(|a| a.set(before));
     given
@@ -830,6 +944,7 @@ unsafe extern "C" fn first_binding_entry() {
 /// counter before it returns; `0x22dd3c0` hands it to `0x6fa320`, which
 /// does the same).
 unsafe extern "C" fn first_binding_from(manager: usize, out: usize, key: usize, caller: usize) -> usize {
+    lookup_entered();
     // SAFETY: every address here is an argument of this hooked `0x50c420` call (the action key)
     // and what is read out of it, title memory alive for the call; the UI or game thread running
     // that title call is inside this hook.
@@ -847,6 +962,7 @@ unsafe extern "C" fn first_binding_from(manager: usize, out: usize, key: usize, 
             }
             pair.is_some()
         };
+        original_called();
         // SAFETY: the copy of the function's first instructions, with the title's arguments.
         let given = std::mem::transmute::<usize, FirstBindingFn>(original)(manager, out, key);
         if armed {
@@ -859,6 +975,8 @@ unsafe extern "C" fn first_binding_from(manager: usize, out: usize, key: usize, 
 /// In place of `0x3d3f80`: the title's collection of every binding of the
 /// action; inside an armed icon lookup, then [`put_key_binding_first`].
 unsafe extern "C" fn bindings_hook(mapper: usize, key: usize, vector: usize) -> usize {
+    lookup_entered();
+    original_called();
     // SAFETY: the copy of the function's first instructions, with the title's arguments.
     let given = unsafe { std::mem::transmute::<usize, BindingsFn>(ORIGINAL_BINDINGS.load(Ordering::Acquire))(mapper, key, vector) };
     if let Some(armed) = ARMED.with(Cell::take) {
@@ -1097,6 +1215,7 @@ fn tally_lookup(armed: Armed, seen: &[Option<BindingSeen>], picked: Option<usize
 
 /// In place of `0x1b4e4a0`: picks the key source, the title's walk, the line.
 unsafe extern "C" fn sources_hook(sources: usize, list: usize, flag: u32) -> u32 {
+    lookup_entered();
     let original = ORIGINAL_SOURCES.load(Ordering::Acquire);
     crate::lastinput::start_on_keyboard();
     let keyboard = keyboard_in_use();
@@ -1112,6 +1231,7 @@ unsafe extern "C" fn sources_hook(sources: usize, list: usize, flag: u32) -> u32
         unsafe { pick(sources, &mut walk) };
     }
     let before = WALK.with(|w| w.replace(walk));
+    original_called();
     // SAFETY: as above.
     let count = unsafe { std::mem::transmute::<usize, SourcesFn>(original)(sources, list, flag) };
     let done = WALK.with(|w| w.replace(before));
@@ -1351,6 +1471,8 @@ fn summary_if_due() {
         key_binding_first_already = key_first_already,
         key_binding_moved_first = key_moved_first,
         no_key_binding,
+        lookup_hook_entries = LOOKUP_ENTRIES.swap(0, Ordering::Relaxed),
+        lookup_original_calls = LOOKUP_ORIGINAL_CALLS.swap(0, Ordering::Relaxed),
         actions,
         lines_in_run = lines,
         device = match LAST_DEVICE.load(Ordering::Relaxed) {
@@ -1360,6 +1482,299 @@ fn summary_if_due() {
         },
         frame = larp_gpu::frame::current(),
         "prompt icons: the last ~5 s"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The title's "controller" event (the start screen's prompts).
+// ---------------------------------------------------------------------------
+
+type DeviceEventFn = unsafe extern "C" fn();
+type EngagedFn = unsafe extern "C" fn() -> u8;
+type DeviceObjectFn = unsafe extern "C" fn(u32) -> usize;
+type DeviceKindFn = unsafe extern "C" fn(*mut u32, usize);
+type SendEventFn = unsafe extern "C" fn(u32, usize, *const u64, usize);
+
+static ORIGINAL_DEVICE_EVENT: AtomicUsize = AtomicUsize::new(0);
+/// The device byte of `[0xab7b114]` the hook saw last (`u32::MAX`: none yet).
+static DEVICE_SEEN: AtomicU32 = AtomicU32::new(u32::MAX);
+
+fn read_u8(rva: usize) -> u8 {
+    // SAFETY: an RVA inside the mapped image (checked against its size at install).
+    unsafe { ((base() + rva) as *const u8).read_volatile() }
+}
+
+/// The device `0x85ea30` keeps as announced (`[0x68becc4]`, in `.data`;
+/// the title writes it the same way after its own send).
+fn write_u8(rva: usize, value: u8) {
+    // SAFETY: an RVA inside the mapped image (checked at install), a byte
+    // the title itself writes on this thread under the same lock.
+    unsafe { ((base() + rva) as *mut u8).write_volatile(value) };
+}
+
+/// The title's device list holds an entry at `device` (as `0x85ea30` checks it).
+fn device_listed(device: u8) -> bool {
+    // SAFETY: one of the list's 32 pointers, inside the image (checked at install).
+    device < 0x20 && unsafe { ((base() + DEVICE_LIST + usize::from(device) * 8) as *const usize).read_volatile() } != 0
+}
+
+/// The title announced a device in this pass of `0x85ea30`: the device it
+/// keeps at `[0x68becc4]` became another device (it writes one there only
+/// with the event; `0xff` it writes without).
+fn title_announced(before: u8, after: u8) -> bool {
+    before != after && after != NO_DEVICE
+}
+
+/// What one pass of `0x85ea30` does about the "controller" event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeviceEventStep {
+    /// No change of the device in use (or the first one seen) and no event of the title's.
+    Nothing,
+    /// The title sent the event.
+    TitleSent,
+    /// The device in use changed and the title did not send the event; why the layer does not either.
+    NotSent(&'static str),
+    /// The device in use changed, the title did not send the event and no user is engaged: the layer sends it.
+    Send,
+}
+
+/// The decision for one pass: `seen` = the device byte of the pass before,
+/// `now` = this pass's, `title_sent` = [`title_announced`], `listed` = the
+/// title's list holds `now`, `engaged` = `0x3884a0()`, `key_or_mouse` = the
+/// source of the device in use is a `KEY_*` or `MOUSE_*` (`param & 0xe000 ==
+/// 0`), which `0x85ea30` never announces (`0x85ea6d`: `test param, 0xe000`;
+/// the interval `[0x76cf4f8]` is 0 in 1.0.2.1, read in the running title).
+fn device_event_step(seen: Option<u8>, now: u8, title_sent: bool, listed: bool, engaged: bool, key_or_mouse: bool) -> DeviceEventStep {
+    if title_sent {
+        return DeviceEventStep::TitleSent;
+    }
+    if seen.is_none_or(|seen| seen == now) {
+        return DeviceEventStep::Nothing;
+    }
+    if now == NO_DEVICE || !listed {
+        return DeviceEventStep::NotSent("not a device of the title's list");
+    }
+    if engaged && !key_or_mouse {
+        return DeviceEventStep::NotSent("a user is engaged and the source is the cursor or a pad: the title announces those itself (the device it keeps was this one already)");
+    }
+    DeviceEventStep::Send
+}
+
+/// The source of `{param << 8 | device}` is one `0x85ea30` leaves out.
+fn key_or_mouse_source(last: u32) -> bool {
+    (last >> 8) & 0xe000 == 0
+}
+
+/// Sends the title's "controller" event for `device` as `0x85ea30` does,
+/// `0x140d8f300(0xcebcfd68, 0, &kind, 0)` with `kind` = `0x85ece0` of
+/// `0x74a830(device)`, and gives `kind`.
+///
+/// # Safety
+/// Build 1.0.2.1's functions (compared at install), called from the hook of
+/// `0x85ea30`: the title's own thread and lock for that event.
+unsafe fn send_controller_event(device: u8) -> u32 {
+    let base = base();
+    let mut kind = 0u32;
+    // SAFETY: the caller's promise; the same calls, arguments and order as
+    // `0x85ea30`'s own send.
+    unsafe {
+        let object = std::mem::transmute::<usize, DeviceObjectFn>(base + DEVICE_OBJECT)(u32::from(device));
+        std::mem::transmute::<usize, DeviceKindFn>(base + DEVICE_KIND)(&mut kind, object);
+        let argument = u64::from(kind);
+        std::mem::transmute::<usize, SendEventFn>(base + SEND_EVENT)(CONTROLLER_EVENT, 0, &argument, 0);
+    }
+    kind
+}
+
+/// In place of `0x85ea30`: the title's, then [`device_event_step`].
+unsafe extern "C" fn device_event_hook() {
+    let _timed = crate::memcheck::timed(crate::memcheck::Hook::PromptIcons);
+    let before = read_u8(ANNOUNCED_DEVICE);
+    // SAFETY: the detour stored the copy before the hook could be reached.
+    unsafe { std::mem::transmute::<usize, DeviceEventFn>(ORIGINAL_DEVICE_EVENT.load(Ordering::Acquire))() };
+    let after = read_u8(ANNOUNCED_DEVICE);
+    let title_sent = title_announced(before, after);
+    let now = (read_u32(LAST_INPUT_FRAME) & 0xff) as u8;
+    let seen = match DEVICE_SEEN.swap(u32::from(now), Ordering::Relaxed) {
+        u32::MAX => None,
+        seen => Some(seen as u8),
+    };
+    let source_ok = PROMPT_SOURCE_OK.load(Ordering::Relaxed) && prompt_source_made();
+    if bump_prompt_source(seen, now, source_ok) {
+        bump_prompt_source_now(now);
+    }
+    // The text elements built once (the start screen) lay out again
+    // (`crate::promptrelayout`, `LARP_PROMPT_RELAYOUT`).
+    if seen.is_some_and(|seen| seen != now) && now != NO_DEVICE {
+        crate::promptrelayout::after_device_change(now);
+    }
+    crate::promptrelayout::tick(now);
+    if !title_sent && seen.is_none_or(|seen| seen == now) {
+        return;
+    }
+    // SAFETY: build 1.0.2.1's query (compared at install), which `0x85ea30`
+    // itself makes first on this thread.
+    let engaged = unsafe { std::mem::transmute::<usize, EngagedFn>(base() + ENGAGED)() } != 0;
+    let previous = seen.map_or(-1, i32::from);
+    let last = read_u32(LAST_INPUT_FRAME);
+    match device_event_step(seen, now, title_sent, device_listed(now), engaged, key_or_mouse_source(last)) {
+        DeviceEventStep::Nothing => {}
+        DeviceEventStep::TitleSent => tracing::info!(
+            device = now,
+            previous,
+            announced_before = before,
+            engaged,
+            sent_by = "title",
+            sent_by_us = false,
+            frame = larp_gpu::frame::current(),
+            "prompt icons: the title sent its \"controller\" event 0xcebcfd68 (0x85ea30; engaged = 0x3884a0())"
+        ),
+        DeviceEventStep::NotSent(why) => tracing::info!(
+            device = now,
+            previous,
+            engaged,
+            sent_by = "nobody",
+            sent_by_us = false,
+            why,
+            frame = larp_gpu::frame::current(),
+            "prompt icons: the device in use changed and the title did not send its \"controller\" event 0xcebcfd68 (0x85ea30; engaged = 0x3884a0())"
+        ),
+        DeviceEventStep::Send => {
+            // SAFETY: inside the hook of `0x85ea30`, after the title's pass.
+            let kind = unsafe { send_controller_event(now) };
+            // As `0x85ea30` after its send (`0x85eb71`): the device it
+            // announced, so a pad pressed next is a change the title itself
+            // announces (it compares with this byte).
+            write_u8(ANNOUNCED_DEVICE, now);
+            tracing::info!(
+                device = now,
+                previous,
+                engaged,
+                source = %param_label(last >> 8),
+                sent_by = "us",
+                sent_by_us = true,
+                kind = format_args!("{kind:#010x}"),
+                why = if engaged { "a key or mouse source: 0x85ea30 does not announce it (test param, 0xe000)" } else { "no user engaged (0x3884a0() false)" },
+                frame = larp_gpu::frame::current(),
+                "prompt icons: the device in use changed and the title did not announce it: the title's \"controller\" event 0xcebcfd68 sent once, as 0x85ea30 sends it"
+            );
+        }
+    }
+}
+
+/// The frontend prompts' data source (`0x74dbb28`, vtable `0x6195cd0`): its
+/// fill (slot +8, `0x59d960`) runs again only when its versions `+0x9c` /
+/// `+0xa0` go up. Its own update (`0xcaba10`) bumps them when the prompts'
+/// actions change (a focus move on the Terms screen), never for a change of
+/// the device in use, so a screen whose actions stay (the start screen) kept
+/// the icons of the device it was built with (07/12, part 4 of the report
+/// `RE/ui/pad-tela-inicial-analise-2.md`). `0x22603d0` (its slots +0x20 to
+/// +0x38) is the title's own bump: `lock inc [rcx+0x9c]; lock inc
+/// [rcx+0xa0]; ret`.
+const PROMPT_SOURCE: usize = 0x074d_bb28;
+const PROMPT_SOURCE_VTABLE: usize = 0x0619_5cd0;
+const PROMPT_SOURCE_BUMP: usize = 0x0226_03d0;
+const PROMPT_SOURCE_BUMP_CODE: [u8; 15] = [
+    0xf0, 0xff, 0x81, 0x9c, 0x00, 0x00, 0x00, 0xf0, 0xff, 0x81, 0xa0, 0x00, 0x00, 0x00, 0xc3,
+];
+/// The versions' offsets in the source.
+const PROMPT_SOURCE_VERSION: usize = 0x9c;
+const PROMPT_SOURCE_VERSION_2: usize = 0xa0;
+/// The bump's code and the vtable's slot +0x20 pointing at it were compared at install.
+static PROMPT_SOURCE_OK: AtomicBool = AtomicBool::new(false);
+static PROMPT_SOURCE_LINES: AtomicU64 = AtomicU64::new(0);
+
+type BumpFn = unsafe extern "C" fn(usize);
+
+/// The source object is made (its vtable is `0x6195cd0`).
+fn prompt_source_made() -> bool {
+    // SAFETY: a pointer-sized read inside the image (checked at install).
+    unsafe { ((base() + PROMPT_SOURCE) as *const usize).read_volatile() == base() + PROMPT_SOURCE_VTABLE }
+}
+
+/// Once per change of the device in use (`seen` = the device byte of the
+/// pass before, `now` = this pass's), with the source checked (`source_ok`):
+/// tell the prompts' data source it changed, so the screens fill their
+/// prompts again with the icons of the device in use.
+fn bump_prompt_source(seen: Option<u8>, now: u8, source_ok: bool) -> bool {
+    source_ok && now != NO_DEVICE && seen.is_some_and(|seen| seen != now)
+}
+
+/// Calls the title's `0x22603d0` on the source (inside the hook of
+/// `0x85ea30`, on the title's thread; the increments are `lock`ed).
+fn bump_prompt_source_now(device: u8) {
+    let source = base() + PROMPT_SOURCE;
+    let versions = || {
+        // SAFETY: two `u32`s of the source object inside the image (checked at install).
+        unsafe {
+            (
+                ((source + PROMPT_SOURCE_VERSION) as *const u32).read_volatile(),
+                ((source + PROMPT_SOURCE_VERSION_2) as *const u32).read_volatile(),
+            )
+        }
+    };
+    let before = versions();
+    // SAFETY: build 1.0.2.1's function (bytes compared at install) on its
+    // own object (vtable checked just now).
+    unsafe { std::mem::transmute::<usize, BumpFn>(base() + PROMPT_SOURCE_BUMP)(source) };
+    let after = versions();
+    if PROMPT_SOURCE_LINES.fetch_add(1, Ordering::Relaxed) < 64 {
+        tracing::info!(
+            device,
+            versions = format_args!("{}/{} -> {}/{}", before.0, before.1, after.0, after.1),
+            frame = larp_gpu::frame::current(),
+            "prompt icons: the prompt bar's source told it changed (0x22603d0 on 0x74dbb28: versions +0x9c/+0xa0 a->b)"
+        );
+    }
+}
+
+/// Hooks `0x85ea30` when it and the functions the layer calls are build
+/// 1.0.2.1's; otherwise nothing changes for that event.
+///
+/// # Safety
+/// As [`install`], with the module's base stored.
+unsafe fn install_device_event(base: usize, size: usize) {
+    let checks: [(&str, usize, &[u8]); 5] = [
+        ("85ea30 (the \"controller\" event)", DEVICE_EVENT, &DEVICE_EVENT_CODE),
+        ("388490 (to 0x3884a0)", ENGAGED_JUMP, &ENGAGED_JUMP_CODE),
+        ("3884a0 (a user is engaged)", ENGAGED, &ENGAGED_CODE),
+        ("74a830 (a device's object)", DEVICE_OBJECT, &DEVICE_OBJECT_CODE),
+        ("85ece0 (a device's kind)", DEVICE_KIND, &DEVICE_KIND_CODE),
+    ];
+    if let Some(&(what, rva, _)) = checks.iter().find(|&&(_, rva, code)| !bytes_match(base, rva, code)) {
+        tracing::warn!(
+            at = format_args!("{:#x}", PREFERRED + rva),
+            function = what,
+            "prompt icons: not build 1.0.2.1's code: the title's \"controller\" event is left alone"
+        );
+        return;
+    }
+    if [ANNOUNCED_DEVICE + 1, DEVICE_LIST + 0x20 * 8].iter().any(|&end| end > size) {
+        tracing::warn!("prompt icons: the image is too small for build 1.0.2.1: the title's \"controller\" event is left alone");
+        return;
+    }
+    // The prompts' data source's bump (optional: without it the rest stays).
+    let slot = (PROMPT_SOURCE_VTABLE + 0x28 <= size)
+        // SAFETY: inside the image (checked).
+        .then(|| unsafe { ((base + PROMPT_SOURCE_VTABLE + 0x20) as *const usize).read_unaligned() });
+    let source_ok = bytes_match(base, PROMPT_SOURCE_BUMP, &PROMPT_SOURCE_BUMP_CODE)
+        && slot == Some(base + PROMPT_SOURCE_BUMP)
+        && PROMPT_SOURCE + PROMPT_SOURCE_VERSION_2 + 4 <= size;
+    PROMPT_SOURCE_OK.store(source_ok, Ordering::Relaxed);
+    if !source_ok {
+        tracing::warn!("prompt icons: the prompts' data source 0x74dbb28 / its bump 0x22603d0 are not build 1.0.2.1's: the screens are not told of a device change");
+    }
+    // SAFETY: the caller's promise; whole instructions without branches or
+    // RIP-relative operands, at the function's entry.
+    if let Err(e) = unsafe {
+        larp_loader::detour(base + DEVICE_EVENT, &DEVICE_EVENT_PROLOGUE, &[], device_event_hook as *const () as usize, &ORIGINAL_DEVICE_EVENT)
+    } {
+        tracing::warn!(function = "85ea30", error = %e, "prompt icons: hook not placed: the title's \"controller\" event is left alone");
+        return;
+    }
+    tracing::info!(
+        at = format_args!("{:#x}", PREFERRED + DEVICE_EVENT),
+        "prompt icons: 0x85ea30 hooked: each change of the device in use is logged with 0x3884a0() and who sent the \"controller\" event; with no user engaged the layer sends it once"
     );
 }
 
@@ -1473,6 +1888,8 @@ pub unsafe fn install(base: usize) {
         axis_key_sets = axis_sets,
         "prompt icons: hooks placed (LARP_PROMPT_ICONS): with the keyboard and mouse in use, a prompt shows the key of its action"
     );
+    // SAFETY: the caller's promise; the base is stored.
+    unsafe { install_device_event(base, size) };
 }
 
 #[cfg(test)]
@@ -1501,5 +1918,81 @@ mod tests {
         assert!(!is_key_or_mouse(0x2000));
         assert!(!is_key_or_mouse(0x3005));
         assert!(!is_key_or_mouse(0xf000));
+    }
+}
+
+#[cfg(test)]
+mod device_event_tests {
+    use super::{DeviceEventStep, NO_DEVICE, bump_prompt_source, device_event_step, key_or_mouse_source, title_announced};
+
+    /// The source is told once per change of the device in use, never for
+    /// the first device seen, the same device again, "none", or unchecked code.
+    #[test]
+    fn the_prompt_source_is_bumped_once_per_device_change() {
+        assert!(bump_prompt_source(Some(0), 1, true));
+        assert!(bump_prompt_source(Some(1), 0, true));
+        assert!(!bump_prompt_source(Some(1), 1, true));
+        assert!(!bump_prompt_source(None, 1, true));
+        assert!(!bump_prompt_source(Some(1), NO_DEVICE, true));
+        assert!(!bump_prompt_source(Some(0), 1, false));
+    }
+
+    #[test]
+    fn the_title_announces_when_its_kept_device_becomes_another_device() {
+        assert!(title_announced(1, 0));
+        assert!(title_announced(NO_DEVICE, 2));
+        assert!(!title_announced(1, 1));
+        assert!(!title_announced(1, NO_DEVICE));
+    }
+
+    #[test]
+    fn a_change_without_a_user_and_without_the_titles_event_is_sent_once() {
+        assert_eq!(device_event_step(Some(1), 0, false, true, false, false), DeviceEventStep::Send);
+        // The next pass sees the same device: nothing more.
+        assert_eq!(device_event_step(Some(0), 0, false, true, false, false), DeviceEventStep::Nothing);
+        // And back: once again.
+        assert_eq!(device_event_step(Some(0), 1, false, true, false, false), DeviceEventStep::Send);
+    }
+
+    #[test]
+    fn the_first_device_seen_is_only_noted() {
+        assert_eq!(device_event_step(None, 1, false, true, false, false), DeviceEventStep::Nothing);
+    }
+
+    #[test]
+    fn the_titles_own_event_is_never_doubled() {
+        assert_eq!(device_event_step(Some(1), 0, true, true, true, false), DeviceEventStep::TitleSent);
+        assert_eq!(device_event_step(Some(1), 0, true, true, false, false), DeviceEventStep::TitleSent);
+        assert_eq!(device_event_step(Some(0), 0, true, true, true, false), DeviceEventStep::TitleSent);
+    }
+
+    #[test]
+    fn with_a_user_engaged_the_title_decides_the_cursor_and_the_pad() {
+        assert!(matches!(device_event_step(Some(1), 0, false, true, true, false), DeviceEventStep::NotSent(_)));
+    }
+
+    /// 07/12: back to the keyboard by a key or the mouse (`MOUSE_X/Y`,
+    /// `KEY_*`), the title sent nothing (`sent_by="nobody"`, frames 11778,
+    /// 11980, 12159): the layer sends it, once per change.
+    #[test]
+    fn a_key_or_mouse_change_with_a_user_engaged_is_sent_once() {
+        assert_eq!(device_event_step(Some(1), 0, false, true, true, true), DeviceEventStep::Send);
+        assert_eq!(device_event_step(Some(0), 0, false, true, true, true), DeviceEventStep::Nothing);
+        assert!(matches!(device_event_step(Some(1), 5, false, false, true, true), DeviceEventStep::NotSent(_)));
+    }
+
+    #[test]
+    fn keys_and_the_mouse_are_the_sources_the_title_leaves_out() {
+        assert!(key_or_mouse_source(0x0000_0d00));
+        assert!(key_or_mouse_source(0x0010_0a00));
+        assert!(key_or_mouse_source(0x0000_e800));
+        assert!(!key_or_mouse_source(0x0020_0000));
+        assert!(!key_or_mouse_source(0x0030_0201));
+    }
+
+    #[test]
+    fn no_device_or_one_off_the_list_is_not_sent() {
+        assert!(matches!(device_event_step(Some(1), NO_DEVICE, false, false, false, false), DeviceEventStep::NotSent(_)));
+        assert!(matches!(device_event_step(Some(1), 5, false, false, false, false), DeviceEventStep::NotSent(_)));
     }
 }

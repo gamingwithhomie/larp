@@ -535,6 +535,9 @@
         "keymap_page.title": "Keyboard mapping",
         "keymap_page.use_here": "Enter: use here  Esc: cancel",
         "keymap_page.use_it_for": "Use it for",
-        "keymap_page.used_by": "is used by"
+        "keymap_page.used_by": "is used by",
+        "keymap_page.use_here_short": "Enter: use here · Esc: cancel",
+        "keymap_page.backspace_default": "Backspace: default",
+        "keymap_page.help_short": "Enter/click: change · ←/→: key 1 or 2 · Delete/right click: clear"
     }
 }

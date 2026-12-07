@@ -535,6 +535,9 @@
         "keymap_page.title": "Tuş ataması",
         "keymap_page.use_here": "Enter: burada kullan  Esc: iptal",
         "keymap_page.use_it_for": "Şunun için kullan:",
-        "keymap_page.used_by": "şurada kullanılıyor:"
+        "keymap_page.used_by": "şurada kullanılıyor:",
+        "keymap_page.use_here_short": "Enter: burada kullan · Esc: iptal",
+        "keymap_page.backspace_default": "Geri: varsayılan",
+        "keymap_page.help_short": "Enter/tıklama: değiştir · ←/→: 1. veya 2. tuş · Delete/sağ tık: temizle"
     }
 }

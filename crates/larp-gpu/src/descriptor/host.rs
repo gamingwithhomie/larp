@@ -22,6 +22,121 @@ use stripes::Stripes;
 #[repr(align(64))]
 struct MadeStripe(Mutex<()>);
 
+/// Number of cache-line-isolated reader slots for [`SamplerSync`]. Recording
+/// threads each pin one slot in TLS so shared fast-path sampler reads never
+/// bounce an atomic counter across cores.
+const SAMPLER_READER_SLOTS: usize = 64;
+
+#[repr(align(64))]
+struct ReaderSlot(std::sync::atomic::AtomicU32);
+
+/// Reader/writer exclusion protocol for sampler heaps (`HostHeap::sampler`):
+/// readers hold a [`SamplerReadGuard`] spanning descriptor validation and the
+/// draw/dispatch consumption window, while writers wait for active readers to
+/// exit before mutating host descriptor slots (`CreateSampler` / `null_sampler`).
+pub(crate) struct SamplerSync {
+    writers_active: std::sync::atomic::AtomicU32,
+    readers: Box<[ReaderSlot]>,
+    quiesce: Mutex<()>,
+    wake: std::sync::Condvar,
+}
+
+impl SamplerSync {
+    fn new() -> std::sync::Arc<Self> {
+        let readers = (0..SAMPLER_READER_SLOTS)
+            .map(|_| ReaderSlot(std::sync::atomic::AtomicU32::new(0)))
+            .collect();
+        std::sync::Arc::new(Self {
+            writers_active: std::sync::atomic::AtomicU32::new(0),
+            readers,
+            quiesce: Mutex::new(()),
+            wake: std::sync::Condvar::new(),
+        })
+    }
+
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    fn read(self: &std::sync::Arc<Self>) -> SamplerReadGuard {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
+        std::thread_local! {
+            static READER_SLOT: usize = NEXT_SLOT.fetch_add(1, Ordering::Relaxed) % SAMPLER_READER_SLOTS;
+        }
+        let slot_idx = READER_SLOT.with(|&s| s);
+        loop {
+            if self.writers_active.load(Ordering::Acquire) != 0 {
+                let mut g = self.quiesce.lock().unwrap_or_else(|e| e.into_inner());
+                while self.writers_active.load(Ordering::Acquire) != 0 {
+                    g = self.wake.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+            // Dekker/SeqCst handshake: announce this thread's active reader count
+            // before observing `writers_active`. Any writer incrementing `writers_active`
+            // in total order either precedes our check (causing us to retract and wait)
+            // or sees our incremented slot count and waits for `SamplerReadGuard` drop.
+            self.readers[slot_idx].0.fetch_add(1, Ordering::SeqCst);
+            if self.writers_active.load(Ordering::SeqCst) == 0 {
+                return SamplerReadGuard { sync: std::sync::Arc::clone(self), slot_idx };
+            }
+            self.readers[slot_idx].0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn begin_write(&self) -> SamplerWriteGuard<'_> {
+        use std::sync::atomic::Ordering;
+        self.writers_active.fetch_add(1, Ordering::SeqCst);
+        let mut waited = false;
+        let mut spins = 0u32;
+        for slot in self.readers.iter() {
+            while slot.0.load(Ordering::SeqCst) != 0 {
+                waited = true;
+                spins = spins.wrapping_add(1);
+                if spins & 255 == 0 {
+                    std::thread::yield_now();
+                } else {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+        SamplerWriteGuard { sync: self, waited }
+    }
+}
+
+/// Active reader guard for a sampler [`HostHeap`]; prevents concurrent
+/// `HostHeap::mirror` writers from mutating sampler slots until dropped.
+pub(crate) struct SamplerReadGuard {
+    sync: std::sync::Arc<SamplerSync>,
+    slot_idx: usize,
+}
+
+impl SamplerReadGuard {
+    #[inline]
+    fn belongs_to(&self, sync: &std::sync::Arc<SamplerSync>) -> bool {
+        std::sync::Arc::ptr_eq(&self.sync, sync)
+    }
+}
+
+impl Drop for SamplerReadGuard {
+    fn drop(&mut self) {
+        self.sync.readers[self.slot_idx]
+            .0
+            .fetch_sub(1, std::sync::atomic::Ordering::Release);
+    }
+}
+
+struct SamplerWriteGuard<'a> {
+    sync: &'a SamplerSync,
+    waited: bool,
+}
+
+impl Drop for SamplerWriteGuard<'_> {
+    fn drop(&mut self) {
+        let _g = self.sync.quiesce.lock().unwrap_or_else(|e| e.into_inner());
+        if self.sync.writers_active.fetch_sub(1, std::sync::atomic::Ordering::Release) == 1 {
+            self.sync.wake.notify_all();
+        }
+    }
+}
+
 /// Compact tag for the null descriptor kind currently resident in a title slot
 /// (`0` = non-null or texture-specific null, `1` = null CBV, `2` = null buffer
 /// SRV, `3` = null typed buffer UAV of unsigned channels, `4` = default null
@@ -85,6 +200,8 @@ pub(crate) struct HostHeap {
     stripes: Stripes,
     made_locks: Box<[MadeStripe]>,
     made: Box<[std::sync::atomic::AtomicU64]>,
+    /// Reader/writer synchronization for lock-free sampler hit checks (None on view heaps).
+    sampler_sync: Option<std::sync::Arc<SamplerSync>>,
     /// Per-slot null descriptor kind (protected by the same stripe)
     /// so repeated `By::Write` buffer views skip redundant `null_for` driver calls.
     null_kind: Box<[std::sync::atomic::AtomicU8]>,
@@ -542,6 +659,7 @@ impl HostHeap {
             made: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
+            sampler_sync: sampler.then(SamplerSync::new),
             null_kind: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
                 .collect(),
@@ -1798,7 +1916,8 @@ impl HostHeap {
                         });
                     }
                 }
-                self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+                self.made[index as usize].store(0, std::sync::atomic::Ordering::Release);
+                let _sampler_write = self.sampler_sync.as_deref().map(SamplerSync::begin_write);
                 self.null_kind[index as usize].store(
                     if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
                     std::sync::atomic::Ordering::Relaxed,
@@ -1806,6 +1925,7 @@ impl HostHeap {
                 self.make_null(index);
                 self.note_buffer(index, None);
                 crate::texevents::not_shown(handle);
+                let _ = _sampler_write.as_ref().map(|w| w.waited);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
                 self.note_buffer(index, None);
@@ -1901,12 +2021,16 @@ impl HostHeap {
             }
             let later = !for_draw && (view.is_buffer() || waiting.is_some());
             if self.sampler {
-                // Invalidate lock-free sampler readers before mutating the host slot so
-                // no concurrent `mirror_sampler_fast` returns while `CreateSampler` runs.
+                // Invalidate new fast-path hits before waiting for active
+                // `SamplerReadGuard` consumers to exit (`SamplerSync::begin_write`),
+                // then keep writers exclusive across `CreateSampler` until the
+                // new key is published below.
                 self.made[index as usize].store(0, std::sync::atomic::Ordering::Release);
             } else {
                 self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Relaxed);
             }
+            let _sampler_write = self.sampler_sync.as_deref().map(SamplerSync::begin_write);
+            let _ = _sampler_write.as_ref().map(|w| w.waited);
             #[cfg(feature = "diagnostics")]
             let _making = for_draw.then(|| {
                 drawstat::add(drawstat::MADE_BUFFERS, u64::from(view.is_buffer()));
@@ -1989,6 +2113,7 @@ impl HostHeap {
             if self.sampler {
                 self.made[index as usize].store(if later { 0 } else { key }, std::sync::atomic::Ordering::Release);
             }
+            drop(_sampler_write);
         }
         Some(view)
     }
@@ -2000,19 +2125,24 @@ impl HostHeap {
         if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(i) } else { 0 }
     }
 
-    /// Lock-free fast check for a sampler descriptor slot already mirrored from
-    /// the current record key; falls back to [`HostHeap::mirror`] on miss.
+    /// Acquires a reader guard protecting all sampler slots of `self` from
+    /// concurrent `HostHeap::mirror` writes while the returned guard stays live.
     #[cfg_attr(feature = "diagnostics", allow(dead_code))]
-    pub(crate) fn mirror_sampler_fast(&self, index: u32, handle: u64) {
-        if !self.sampler || index >= self.count {
-            let _ = self.mirror(index, handle, false);
-            return;
+    pub(crate) fn sampler_read_guard(&self) -> Option<SamplerReadGuard> {
+        self.sampler_sync.as_ref().map(SamplerSync::read)
+    }
+
+    /// Fast check under an active [`SamplerReadGuard`] that sampler slot `index`
+    /// already mirrors the current record at `handle`. While `guard` remains
+    /// alive, a `true` return guarantees no writer mutates `self.cpu(index)`.
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    pub(crate) fn check_sampler_fast(&self, guard: &SamplerReadGuard, index: u32, handle: u64) -> bool {
+        debug_assert!(self.sampler && self.sampler_sync.as_ref().is_some_and(|s| guard.belongs_to(s)));
+        if index >= self.count {
+            return true;
         }
         let key = Self::sampler_record_key(handle);
-        if key != 0 && self.made[index as usize].load(std::sync::atomic::Ordering::Acquire) == key {
-            return;
-        }
-        let _ = self.mirror(index, handle, false);
+        key != 0 && self.made[index as usize].load(std::sync::atomic::Ordering::Acquire) == key
     }
 
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
@@ -5087,7 +5217,7 @@ mod tests {
     #[test]
     fn sampler_fast_path_concurrent_rewrite_stress() {
         use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-        use std::sync::{Arc, Mutex};
+        use std::sync::{Arc, Barrier, Mutex};
 
         struct SimSamplerSlot {
             rec_tag: AtomicU32,
@@ -5095,7 +5225,9 @@ mod tests {
             rec_gen: AtomicU32,
             made: AtomicU64,
             host_key: AtomicU64,
+            in_create_sampler: AtomicBool,
             slot_lock: Mutex<u64>,
+            sync: Arc<super::SamplerSync>,
         }
 
         impl SimSamplerSlot {
@@ -5110,30 +5242,67 @@ mod tests {
                 }
             }
 
-            fn mirror_locked(&self) {
+            fn mirror_locked(&self) -> bool {
                 let mut guard = self.slot_lock.lock().unwrap();
-                // Pre-invalidation before rewriting host slot, matching HostHeap::mirror.
+                // Pre-invalidation before waiting for active readers and rewriting host slot,
+                // matching HostHeap::make_from.
                 self.made.store(0, Ordering::Release);
+                let write = self.sync.begin_write();
+                assert!(
+                    !self.in_create_sampler.swap(true, Ordering::AcqRel),
+                    "overlapping CreateSampler writers"
+                );
                 let key = self.read_key();
+                std::thread::yield_now();
                 *guard = key;
                 self.host_key.store(key, Ordering::Release);
+                assert!(
+                    self.in_create_sampler.swap(false, Ordering::AcqRel),
+                    "in_create_sampler cleared early"
+                );
                 self.made.store(key, Ordering::Release);
                 assert_eq!(*guard, key);
                 assert_eq!(self.made.load(Ordering::Acquire), key);
+                write.waited
             }
 
-            fn mirror_fast(&self) -> (bool, u64) {
-                let key = self.read_key();
-                if key != 0 && self.made.load(Ordering::Acquire) == key {
-                    let observed_host = self.host_key.load(Ordering::Acquire);
-                    assert!(
-                        observed_host >= key,
-                        "fast path hit stale host slot: key={key:#x} observed_host={observed_host:#x}"
-                    );
-                    return (true, key);
+            fn check_fast(&self, _guard: &super::SamplerReadGuard, key: u64) -> bool {
+                key != 0 && self.made.load(Ordering::Acquire) == key
+            }
+
+            /// Models the caller path (`bind` -> `Draw*`/`Dispatch*`): every returned hit must
+            /// keep `host_key == key` invariant across a multi-step consumer use window while
+            /// holding `SamplerReadGuard`.
+            fn bind_and_consume(&self) -> (bool, u64, u64) {
+                let mut used_fast = true;
+                let mut writer_waits = 0u64;
+                loop {
+                    let guard = self.sync.read();
+                    let key = self.read_key();
+                    if self.check_fast(&guard, key) {
+                        for step in 0..3 {
+                            assert!(
+                                !self.in_create_sampler.load(Ordering::Acquire),
+                                "writer entered CreateSampler during guarded use window step={step}"
+                            );
+                            let observed_host = self.host_key.load(Ordering::Acquire);
+                            assert_eq!(
+                                observed_host, key,
+                                "host slot drifted during guarded consumer use window step={step}: key={key:#x} observed_host={observed_host:#x}"
+                            );
+                            if step == 0 {
+                                std::thread::yield_now();
+                            }
+                        }
+                        return (used_fast, 3, writer_waits);
+                    }
+                    // Never wait in `mirror_locked` -> `begin_write` while holding our own read guard.
+                    drop(guard);
+                    used_fast = false;
+                    if self.mirror_locked() {
+                        writer_waits += 1;
+                    }
                 }
-                self.mirror_locked();
-                (false, key)
             }
         }
 
@@ -5143,22 +5312,81 @@ mod tests {
             rec_gen: AtomicU32::new(1),
             made: AtomicU64::new(0),
             host_key: AtomicU64::new(0),
+            in_create_sampler: AtomicBool::new(false),
             slot_lock: Mutex::new(0),
+            sync: super::SamplerSync::new(),
         });
         slot.mirror_locked();
 
+        // Part 1: Deterministic barrier test proving an already-checked reader holding
+        // `SamplerReadGuard` excludes `begin_write()` across its entire post-check use window.
+        let key1 = (1u64 << 32) | 1;
+        let key2 = (2u64 << 32) | 1;
+        let reader_checked = Arc::new(Barrier::new(2));
+        let writer_invalidated = Arc::new(AtomicBool::new(false));
+        let writer_finished = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let slot_r = slot.clone();
+            let rc_r = reader_checked.clone();
+            let wi_r = writer_invalidated.clone();
+            let wf_r = writer_finished.clone();
+            scope.spawn(move || {
+                let guard = slot_r.sync.read();
+                let key = slot_r.read_key();
+                assert_eq!(key, key1);
+                assert!(slot_r.check_fast(&guard, key));
+                // Handshake: reader already completed its `made` load and entered use window.
+                rc_r.wait();
+                while !wi_r.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                // Give the writer time to reach `begin_write()` and verify it stays blocked.
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                assert!(!wf_r.load(Ordering::Acquire), "writer bypassed active read guard");
+                assert!(!slot_r.in_create_sampler.load(Ordering::Acquire));
+                assert_eq!(slot_r.host_key.load(Ordering::Acquire), key1);
+                drop(guard);
+            });
+
+            reader_checked.wait();
+            slot.rec_gen.store(2, Ordering::Release);
+            let mut slot_guard = slot.slot_lock.lock().unwrap();
+            slot.made.store(0, Ordering::Release);
+            writer_invalidated.store(true, Ordering::Release);
+            let write = slot.sync.begin_write();
+            assert!(write.waited, "writer should have quiesced for active read guard");
+            *slot_guard = key2;
+            slot.host_key.store(key2, Ordering::Release);
+            slot.made.store(key2, Ordering::Release);
+            writer_finished.store(true, Ordering::Release);
+            drop(write);
+            drop(slot_guard);
+        });
+        assert_eq!(slot.host_key.load(Ordering::Acquire), key2);
+        assert_eq!(slot.made.load(Ordering::Acquire), key2);
+
+        // Part 2: Concurrent multi-reader / writer stress verifying exact equality across
+        // consumer use windows under continuous rewrites and slow fallbacks.
         let done = Arc::new(AtomicBool::new(false));
         let fast_hits = Arc::new(AtomicU64::new(0));
         let slow_mirrors = Arc::new(AtomicU64::new(0));
+        let window_checks = Arc::new(AtomicU64::new(0));
+        let writer_waits = Arc::new(AtomicU64::new(0));
 
         std::thread::scope(|scope| {
             let slot_w = slot.clone();
             let done_w = done.clone();
+            let ww_w = writer_waits.clone();
             scope.spawn(move || {
-                for g in 2u32..=25_001 {
+                for g in 3u32..=4_002 {
                     slot_w.rec_gen.store(g, Ordering::Release);
                     if g % 4 == 0 {
-                        slot_w.mirror_locked();
+                        if slot_w.mirror_locked() {
+                            ww_w.fetch_add(1, Ordering::Relaxed);
+                        }
+                        for _ in 0..32 {
+                            std::hint::spin_loop();
+                        }
                     }
                 }
                 done_w.store(true, Ordering::Release);
@@ -5169,9 +5397,13 @@ mod tests {
                 let done_r = done.clone();
                 let fh = fast_hits.clone();
                 let sm = slow_mirrors.clone();
+                let wc = window_checks.clone();
+                let ww = writer_waits.clone();
                 scope.spawn(move || {
                     while !done_r.load(Ordering::Acquire) {
-                        let (hit, _) = slot_r.mirror_fast();
+                        let (hit, checks, waits) = slot_r.bind_and_consume();
+                        wc.fetch_add(checks, Ordering::Relaxed);
+                        ww.fetch_add(waits, Ordering::Relaxed);
                         if hit {
                             fh.fetch_add(1, Ordering::Relaxed);
                         } else {
@@ -5183,54 +5415,113 @@ mod tests {
         });
 
         slot.mirror_locked();
-        let final_key = (25_001u64 << 32) | 1;
+        let final_key = (4_002u64 << 32) | 1;
         assert_eq!(slot.host_key.load(Ordering::Acquire), final_key);
         assert_eq!(slot.made.load(Ordering::Acquire), final_key);
         assert!(fast_hits.load(Ordering::Relaxed) > 0, "expected fast-path hits");
         assert!(slow_mirrors.load(Ordering::Relaxed) > 0, "expected slow fallback mirrors");
+        assert!(window_checks.load(Ordering::Relaxed) > 0, "expected consumer window checks");
+        assert!(writer_waits.load(Ordering::Relaxed) > 0, "expected writer waits on active guards");
     }
 
     #[test]
     #[ignore = "benchmark"]
     fn benchmark_sampler_fast_hit_vs_mutex() {
         use std::hint::black_box;
-        use std::sync::Mutex;
         use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
         use std::time::Instant;
 
-        const ITERS: u64 = 2_000_000;
+        const DRAWS: u64 = 500_000;
+        const SAMPLERS_PER_DRAW: u64 = 8;
         let key = (42u64 << 32) | 7;
-        let made = AtomicU64::new(key);
-        let mtx = Mutex::new(key);
+        let made = Arc::new(AtomicU64::new(key));
+        let mtx = Arc::new(Mutex::new(key));
+        let sync = super::SamplerSync::new();
 
+        // Single-thread batched draw: 1 `SamplerSync::read()` + 8 `Acquire` checks vs 8 `Mutex` locks.
         let t0 = Instant::now();
-        let mut hits = 0u64;
-        for _ in 0..ITERS {
-            if black_box(made.load(Ordering::Acquire)) == black_box(key) {
-                hits += 1;
+        let mut guard_hits = 0u64;
+        for _ in 0..DRAWS {
+            let _guard = sync.read();
+            for _ in 0..SAMPLERS_PER_DRAW {
+                if black_box(made.load(Ordering::Acquire)) == black_box(key) {
+                    guard_hits += 1;
+                }
             }
         }
-        let fast_ns = t0.elapsed().as_nanos() as f64;
-        black_box(hits);
+        let guard_ns = t0.elapsed().as_nanos() as f64;
+        black_box(guard_hits);
 
         let t1 = Instant::now();
-        let mut locked_hits = 0u64;
-        for _ in 0..ITERS {
-            let g = mtx.lock().unwrap();
-            if black_box(*g) == black_box(key) {
-                locked_hits += 1;
+        let mut mutex_hits = 0u64;
+        for _ in 0..DRAWS {
+            for _ in 0..SAMPLERS_PER_DRAW {
+                let g = mtx.lock().unwrap();
+                if black_box(*g) == black_box(key) {
+                    mutex_hits += 1;
+                }
             }
         }
         let mutex_ns = t1.elapsed().as_nanos() as f64;
-        black_box(locked_hits);
+        black_box(mutex_hits);
+
+        // 4-thread concurrent read throughput.
+        const THREADS: u64 = 4;
+        let t2 = Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                let sync_t = Arc::clone(&sync);
+                let made_t = Arc::clone(&made);
+                scope.spawn(move || {
+                    let mut h = 0u64;
+                    for _ in 0..DRAWS {
+                        let _guard = sync_t.read();
+                        for _ in 0..SAMPLERS_PER_DRAW {
+                            if black_box(made_t.load(Ordering::Acquire)) == black_box(key) {
+                                h += 1;
+                            }
+                        }
+                    }
+                    black_box(h);
+                });
+            }
+        });
+        let mt_guard_ns = t2.elapsed().as_nanos() as f64;
+
+        let t3 = Instant::now();
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                let mtx_t = Arc::clone(&mtx);
+                scope.spawn(move || {
+                    let mut h = 0u64;
+                    for _ in 0..DRAWS {
+                        for _ in 0..SAMPLERS_PER_DRAW {
+                            let g = mtx_t.lock().unwrap();
+                            if black_box(*g) == black_box(key) {
+                                h += 1;
+                            }
+                        }
+                    }
+                    black_box(h);
+                });
+            }
+        });
+        let mt_mutex_ns = t3.elapsed().as_nanos() as f64;
 
         println!(
-            "sampler_fast_hit_vs_mutex ({ITERS} iters): mutex={:.2} ms ({:.2} ns/op), lock_free_acquire={:.2} ms ({:.2} ns/op), speedup={:.2}x",
+            "sampler_fast_hit_vs_mutex 1T ({DRAWS} draws x {SAMPLERS_PER_DRAW} samplers): mutex={:.2} ms ({:.2} ns/draw), guarded_fast={:.2} ms ({:.2} ns/draw), speedup={:.2}x",
             mutex_ns / 1e6,
-            mutex_ns / ITERS as f64,
-            fast_ns / 1e6,
-            fast_ns / ITERS as f64,
-            mutex_ns / fast_ns.max(1.0),
+            mutex_ns / DRAWS as f64,
+            guard_ns / 1e6,
+            guard_ns / DRAWS as f64,
+            mutex_ns / guard_ns.max(1.0),
+        );
+        println!(
+            "sampler_fast_hit_vs_mutex 4T ({DRAWS} draws/thread x {SAMPLERS_PER_DRAW} samplers): mutex={:.2} ms, guarded_fast={:.2} ms, speedup={:.2}x",
+            mt_mutex_ns / 1e6,
+            mt_guard_ns / 1e6,
+            mt_mutex_ns / mt_guard_ns.max(1.0),
         );
     }
 

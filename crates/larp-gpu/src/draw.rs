@@ -2247,6 +2247,46 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) {
     roots[slot] = root;
 }
 
+/// Active reader guards holding `SamplerSync` slots across descriptor
+/// preparation and draw/dispatch recording so concurrent `HostHeap::mirror`
+/// rewrites wait before entering `CreateSampler`.
+pub(crate) struct SamplerGuards {
+    inline: [Option<(usize, crate::descriptor::host::SamplerReadGuard)>; 2],
+    extra: Vec<(usize, crate::descriptor::host::SamplerReadGuard)>,
+}
+
+impl SamplerGuards {
+    fn new() -> Self {
+        Self { inline: [None, None], extra: Vec::new() }
+    }
+
+    fn acquire(&mut self, host: &crate::descriptor::host::HostHeap) -> Option<&crate::descriptor::host::SamplerReadGuard> {
+        let key = std::ptr::from_ref(host) as usize;
+        for i in 0..self.inline.len() {
+            if matches!(&self.inline[i], Some((k, _)) if *k == key) {
+                return self.inline[i].as_ref().map(|(_, g)| g);
+            }
+        }
+        if let Some(pos) = self.extra.iter().position(|(k, _)| *k == key) {
+            return Some(&self.extra[pos].1);
+        }
+        let guard = host.sampler_read_guard()?;
+        for i in 0..self.inline.len() {
+            if self.inline[i].is_none() {
+                self.inline[i] = Some((key, guard));
+                return self.inline[i].as_ref().map(|(_, g)| g);
+            }
+        }
+        self.extra.push((key, guard));
+        self.extra.last().map(|(_, g)| g)
+    }
+
+    fn release_all(&mut self) {
+        self.inline = [None, None];
+        self.extra.clear();
+    }
+}
+
 impl State {
     fn bind_root_if_changed(&mut self, compute: bool, root: usize, set: impl FnOnce()) {
         if self.host_roots[usize::from(compute)] != root {
@@ -3050,32 +3090,30 @@ impl State {
 
     /// Brings the host list up to date for a draw; false if the draw cannot
     /// run on the host.
-    fn prepare(&mut self, list: &HostList, indexed: bool) -> bool {
+    fn prepare(&mut self, list: &HostList, indexed: bool) -> Option<SamplerGuards> {
         self.prepare_for(list, indexed, false)
     }
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
-    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+    fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> Option<SamplerGuards> {
         if crate::pipeline::is_skipped(self.pipeline as This) {
-            return false;
+            return None;
         }
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            return false;
+            return None;
         };
         if p.compute || p.mesh != mesh {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
-            return false;
+            return None;
         }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
-        if !self.bind(list, p, false) {
-            return false;
-        }
+        let sampler_guards = self.bind(list, p, false)?;
         if !self.input_buffers(list, p.slots, indexed) {
-            return false;
+            return None;
         }
         self.targets_used(list);
         #[cfg(feature = "diagnostics")]
@@ -3085,7 +3123,7 @@ impl State {
             (&self.target_handles, self.depth_handle).hash(&mut key);
             crate::barriers::drawn(list, key.finish());
         }
-        true
+        Some(sampler_guards)
     }
 
     /// The vertex buffers the pipeline's input layout reads (`slots`) and,
@@ -3240,7 +3278,12 @@ impl State {
     /// descriptors its tables hold.
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
-    pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+    pub(crate) fn bind(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        compute: bool,
+    ) -> Option<SamplerGuards> {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
@@ -3303,6 +3346,8 @@ impl State {
             list.keep(&p.pso);
             list.keep(&p.root);
         }
+        let mut sampler_guards = SamplerGuards::new();
+        let mut samplers_unbroken = true;
         for stage in &p.stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -3320,7 +3365,7 @@ impl State {
             // Structures it picks from the view heap: kept for the list, or the dispatch is
             // dropped before the host side is ready.
             if stage.heap_structures && !crate::rt::heap_structures(list, &stage.shader.hash) {
-                return false;
+                return None;
             }
             // A program that reads title memory by address and traces no host structure walks
             // the console's structures, which nothing builds.
@@ -3335,7 +3380,15 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
-                match self.table_lists(list, t, plan, compute, &mut made) {
+                match self.table_lists(
+                    list,
+                    t,
+                    plan,
+                    compute,
+                    &mut made,
+                    &mut sampler_guards,
+                    &mut samplers_unbroken,
+                ) {
                     Some(view) => Some(view),
                     None => {
                         made.clear();
@@ -3348,7 +3401,9 @@ impl State {
                 if !plan.table_used.is_empty() {
                     crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_NONE, 1);
                 }
-                self.sampler_tables(list, &plan.table_used, compute);
+                if !self.sampler_tables(list, &plan.table_used, compute, &mut sampler_guards) {
+                    samplers_unbroken = false;
+                }
                 None
             };
             #[cfg(feature = "diagnostics")]
@@ -3359,7 +3414,7 @@ impl State {
                     "draw: dropped, its tables' lists could not be made (a table nothing described, no scratch memory or \
                      no free slot)"
                 );
-                return false;
+                return None;
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
@@ -3372,7 +3427,7 @@ impl State {
                 let writes = writes && t.stores_by_address;
                 let Some(ready) = self.memory_ready(list, compute, writes) else {
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
-                    return false;
+                    return None;
                 };
                 Some(ready)
             } else {
@@ -3428,7 +3483,7 @@ impl State {
                         let title = plan.structure_user[k as usize]
                             .and_then(|(slot, dword)| self.structure_view_address(compute, slot, dword));
                         let Some((gpu, array)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
-                            return false;
+                            return None;
                         };
                         // (its instance array, from the same look-up, for `u<SLOT_INSTANCES + k>`)
                         arrays[k as usize] = Some(array);
@@ -3473,7 +3528,7 @@ impl State {
                         once!(slot, "root view: a shader reads one the title did not set");
                         // A root view left unset is undefined: zeros.
                         if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
-                            return false;
+                            return None;
                         }
                         continue;
                     };
@@ -3483,7 +3538,7 @@ impl State {
                         // The shader adds the bytes a raw view begins early by.
                         let gpu = self.root_srv(list, address, size, plan.biased(slot));
                         if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
-                            return false;
+                            return None;
                         }
                         #[cfg(feature = "diagnostics")]
                         crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
@@ -3512,7 +3567,7 @@ impl State {
                     };
                     let Some(gpu) = gpu else {
                         once!(slot, "dispatch: dropped, its shader reads positions the host side does not have (or its structure view is not bound)");
-                        return false;
+                        return None;
                     };
                     // SAFETY: an open list; the pool lives as long as the process, the array
                     // while the list holds it.
@@ -3521,7 +3576,7 @@ impl State {
                 }
                 if slot == larp_shader::emit::sites::SLOT_RT_COUNTS {
                     // Ours: comparison mode's counters (`crate::rt`).
-                    let Some(gpu) = crate::rt::counters() else { return false };
+                    let Some(gpu) = crate::rt::counters() else { return None };
                     // SAFETY: an open list; the buffer lives as long as the process.
                     unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
                     continue;
@@ -3545,17 +3600,20 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::clear();
                 if !self.root_uav(list, address, param, compute, writes) {
-                    return false;
+                    return None;
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
         }
+        if !samplers_unbroken && !self.reverify_samplers(p, compute, &mut sampler_guards) {
+            return None;
+        }
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {
             crate::formatviews::both_ways(&p.name);
         }
-        true
+        Some(sampler_guards)
     }
 
     /// Binds a root UAV: a raw unordered access view of the title buffer's
@@ -4217,10 +4275,10 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
-        if !self.bind(list, p, true) {
+        let Some(_sampler_guards) = self.bind(list, p, true) else {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
-        }
+        };
         let asked = [x, y, z];
         let [x, y, z] = if threads { groups_of(p, asked) } else { asked };
         #[cfg(feature = "diagnostics")]
@@ -5055,7 +5113,8 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true)
+        let _sampler_guards = self.prepare_for(list, false, true);
+        let ran = _sampler_guards.is_some()
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
@@ -5152,93 +5211,141 @@ impl State {
     /// records. (The translator reads every view descriptor of a table
     /// through the stage's lists; such a stage reads samplers alone through
     /// its tables.)
-    fn mirror_sampler_used(&self, list: &HostList, used: &[UsedResource], compute: bool) {
-        #[cfg(not(feature = "diagnostics"))]
-        {
-            let mut cached: Option<(usize, &crate::descriptor::Heap, &crate::descriptor::host::HostHeap)> = None;
+    fn ensure_sampler_entries(
+        &self,
+        diagnostics_list: Option<&HostList>,
+        used: &[UsedResource],
+        compute: bool,
+        samplers_only: bool,
+        guards: &mut SamplerGuards,
+    ) -> bool {
+        #[cfg(feature = "diagnostics")]
+        if let Some(list) = diagnostics_list {
+            guards.release_all();
             let roots = self.roots_ref(compute);
             for u in used {
-                let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
-                    continue;
-                };
-                let handle = table + u64::from(u.table_offset_dwords) * 4;
-                let (heap, host) = match cached {
-                    Some((k, h, hh)) if k == self.heaps[1] && h.index(handle).is_some() => (h, hh),
-                    _ => {
-                        let Some(h) = self.heap_of(handle) else { continue };
-                        let Some(hh) = h.host() else { continue };
-                        if self.heaps[1] != 0 && std::ptr::from_ref(h) as usize == self.heaps[1] {
-                            cached = Some((self.heaps[1], h, hh));
-                        }
-                        (h, hh)
+                if samplers_only {
+                    let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                        continue;
+                    };
+                    if self.heap_of(table).is_some_and(|h| h.samplers()) && !self.past_host(u, compute) {
+                        self.table_entry(list, u, compute);
                     }
-                };
-                let Some(index) = heap.index(handle) else { continue };
-                if index < host.count() {
-                    host.mirror_sampler_fast(index, handle);
+                } else if !self.past_host(u, compute) {
+                    self.table_entry(list, u, compute);
                 }
             }
-            let _ = list;
-            return;
+            return false;
         }
-        #[cfg(feature = "diagnostics")]
+        let mut unbroken = true;
+        let mut cached: Option<(usize, &crate::descriptor::Heap, &crate::descriptor::host::HostHeap)> = None;
+        let roots = self.roots_ref(compute);
         for u in used {
-            if !self.past_host(u, compute) {
-                self.table_entry(list, u, compute);
+            let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                continue;
+            };
+            let handle = table + u64::from(u.table_offset_dwords) * 4;
+            let (heap, host) = match cached {
+                Some((k, h, hh)) if k == self.heaps[1] && h.index(handle).is_some() => (h, hh),
+                _ => {
+                    let look = if samplers_only { table } else { handle };
+                    let Some(h) = self.heap_of(look) else { continue };
+                    if samplers_only && !h.samplers() {
+                        continue;
+                    }
+                    let Some(hh) = h.host() else { continue };
+                    if self.heaps[1] != 0 && std::ptr::from_ref(h) as usize == self.heaps[1] {
+                        cached = Some((self.heaps[1], h, hh));
+                    }
+                    (h, hh)
+                }
+            };
+            let Some(index) = heap.index(handle) else { continue };
+            if !heap.samplers() {
+                if !samplers_only && let Some(list) = diagnostics_list {
+                    guards.release_all();
+                    unbroken = false;
+                    self.table_entry(list, u, compute);
+                }
+                continue;
+            }
+            if index >= host.count() {
+                continue;
+            }
+            let hit = guards
+                .acquire(host)
+                .is_some_and(|guard| host.check_sampler_fast(guard, index, handle));
+            if !hit {
+                // Drop every active read guard before `HostHeap::mirror` -> `SamplerSync::begin_write()`
+                // so a writer never waits on this thread's own reader slot.
+                guards.release_all();
+                unbroken = false;
+                host.mirror(index, handle, false);
             }
         }
+        unbroken
     }
 
-    fn sampler_tables(&self, list: &HostList, used: &[UsedResource], compute: bool) {
+    fn mirror_sampler_used(
+        &self,
+        list: &HostList,
+        used: &[UsedResource],
+        compute: bool,
+        guards: &mut SamplerGuards,
+    ) -> bool {
+        self.ensure_sampler_entries(Some(list), used, compute, false, guards)
+    }
+
+    fn sampler_tables(
+        &self,
+        list: &HostList,
+        used: &[UsedResource],
+        compute: bool,
+        guards: &mut SamplerGuards,
+    ) -> bool {
         #[cfg(feature = "diagnostics")]
         let _whole = {
             use crate::descriptor::host::drawstat;
             drawstat::span(drawstat::TABLES, drawstat::TABLES_T)
         };
-        #[cfg(not(feature = "diagnostics"))]
-        {
-            let mut cached: Option<(usize, &crate::descriptor::Heap, &crate::descriptor::host::HostHeap)> = None;
-            let roots = self.roots_ref(compute);
-            for u in used {
-                let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
-                    continue;
-                };
-                let handle = table + u64::from(u.table_offset_dwords) * 4;
-                let (heap, host) = match cached {
-                    Some((k, h, hh)) if k == self.heaps[1] && h.index(handle).is_some() => (h, hh),
-                    _ => {
-                        let Some(h) = self.heap_of(table) else { continue };
-                        if !h.samplers() {
-                            continue;
-                        }
-                        let Some(hh) = h.host() else { continue };
-                        if self.heaps[1] != 0 && std::ptr::from_ref(h) as usize == self.heaps[1] {
-                            cached = Some((self.heaps[1], h, hh));
-                        }
-                        (h, hh)
-                    }
-                };
-                if !heap.samplers() {
-                    continue;
-                }
-                let Some(index) = heap.index(handle) else { continue };
-                if index < host.count() {
-                    host.mirror_sampler_fast(index, handle);
-                }
-            }
-            let _ = list;
-            return;
-        }
         // (The plan's entries read through tables.)
-        #[cfg(feature = "diagnostics")]
-        for u in used {
-            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
-                continue;
-            };
-            if self.heap_of(table).is_some_and(|h| h.samplers()) && !self.past_host(u, compute) {
-                self.table_entry(list, u, compute);
+        self.ensure_sampler_entries(Some(list), used, compute, true, guards)
+    }
+
+    fn reverify_samplers(&self, p: &HostPipeline, compute: bool, guards: &mut SamplerGuards) -> bool {
+        let view_heap = match self.heaps[0] {
+            0 => None,
+            h => Some(crate::descriptor::heap(h as This)),
+        };
+        let roots = self.roots_ref(compute);
+        for attempt in 0..64u32 {
+            let mut unbroken = true;
+            for stage in &p.stages {
+                let plan = &stage.plan;
+                if plan.lists {
+                    for table_plan in &plan.tables {
+                        let Some(&Root::Table(table)) = roots.get(usize::from(table_plan.slot)) else {
+                            continue;
+                        };
+                        if view_heap.and_then(|vh| vh.index(table)).is_none()
+                            && !self.ensure_sampler_entries(None, &table_plan.used, compute, false, guards)
+                        {
+                            unbroken = false;
+                        }
+                    }
+                } else if !self.ensure_sampler_entries(None, &plan.table_used, compute, true, guards) {
+                    unbroken = false;
+                }
+            }
+            if unbroken {
+                return true;
+            }
+            if attempt >= 2 {
+                std::thread::yield_now();
             }
         }
+        once!("draw: dropped, concurrent sampler rewrites prevented a stable read guard");
+        false
     }
 
     /// The view tables the stage of `t` reads, as lists of host view slots
@@ -5256,6 +5363,8 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
+        sampler_guards: &mut SamplerGuards,
+        samplers_unbroken: &mut bool,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -5267,7 +5376,7 @@ impl State {
         words.clear();
         starts.clear();
         let lists = (&mut words, &mut starts, &mut selected);
-        let handle = self.stage_lists(list, t, plan, compute, made, lists);
+        let handle = self.stage_lists(list, t, plan, compute, made, sampler_guards, samplers_unbroken, lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
@@ -5301,6 +5410,8 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
+        sampler_guards: &mut SamplerGuards,
+        samplers_unbroken: &mut bool,
         (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
@@ -5349,7 +5460,9 @@ impl State {
             // is a sampler heap: the table is of the view heap exactly
             // when it lies in it.)
             let Some(first) = heap.index(table) else {
-                self.mirror_sampler_used(list, &table_plan.used, compute);
+                if !self.mirror_sampler_used(list, &table_plan.used, compute, sampler_guards) {
+                    *samplers_unbroken = false;
+                }
                 continue;
             };
             #[cfg(feature = "diagnostics")]
@@ -6483,7 +6596,8 @@ impl State {
         if crate::hudless::wanted() {
             self.before_shown_target(list, vertices == 3 && instances == 1);
         }
-        let ready = self.prepare(list, false);
+        let _sampler_guards = self.prepare(list, false);
+        let ready = _sampler_guards.is_some();
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
@@ -6797,7 +6911,8 @@ impl State {
         if crate::hudless::wanted() {
             self.before_shown_target(list, false);
         }
-        let ran = !lost && self.prepare(list, true);
+        let _sampler_guards = (!lost).then(|| self.prepare(list, true)).flatten();
+        let ran = _sampler_guards.is_some();
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
@@ -6997,13 +7112,13 @@ impl State {
             // scratch buffer, or in the host copy itself.
             (bounded, at)
         };
-        let ran = match kind {
+        let _sampler_guards = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
             DISPATCH => self.bind(list, p, true),
-            _ => false,
+            _ => None,
         };
-        if !ran {
+        if _sampler_guards.is_none() {
             why("prepare failed");
             return false;
         }

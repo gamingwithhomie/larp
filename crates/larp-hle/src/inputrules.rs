@@ -312,7 +312,7 @@ pub(crate) mod tests {
     }
 
     /// What changes on purpose: a context of play that has
-    /// the pad's B as "cancel" of its own takes Esc too, as on the PC reference.
+    /// the pad's B as "cancel" of its own takes Esc too, as PC layouts usually do.
     #[test]
     fn esc_cancels_the_multi_input_interaction() {
         assert_eq!(

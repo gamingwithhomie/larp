@@ -307,6 +307,13 @@ pub unsafe fn install(base: usize) {
         tracing::warn!("ui cursor probe: the thunks could not be made executable: no hook");
         return;
     }
+    // The thunks were written as data: the instruction cache must see
+    // them before any vtable points at them.
+    // SAFETY: a flush of our own finished page.
+    if unsafe { windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache(windows_sys::Win32::System::Threading::GetCurrentProcess(), page as _, bytes) } == 0 {
+        tracing::warn!("ui cursor probe: the thunks' instruction cache could not be flushed: no hook");
+        return;
+    }
     BASE.store(base, Ordering::Release);
     let mut written = 0;
     for (i, &(_, _, at, original)) in slots.iter().enumerate() {

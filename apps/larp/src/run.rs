@@ -267,12 +267,6 @@ pub fn run(
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
-    // The list row prefab probe (`LARP_KEYMAP_ROW_PROBE=1`, log only;
-    // `diagnostics` builds; build 1.0.2.1 only): the list's type -> prefab
-    // lookup `0x230eaa0` and the prefab registry `0x18e4f70`.
-    #[cfg(feature = "diagnostics")]
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::rowprobe::install(image.base()) };
     crate::hooks::rain_height_range(&hash, image.base());
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
@@ -342,6 +336,15 @@ pub fn run(
     // experimental; build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::keymapscreen::install(image.base()) };
+    // The list row prefab probe (`LARP_KEYMAP_ROW_PROBE=1`, log only;
+    // `diagnostics` builds; build 1.0.2.1 only): the list's type -> prefab
+    // lookup `0x230eaa0` and the prefab registry `0x18e4f70`. After the key
+    // page: when the page's native row took `0x230eaa0`
+    // (`keymaprow::owns_lookup`), the probe logs from that detour instead of
+    // placing its own on the same function.
+    #[cfg(feature = "diagnostics")]
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::rowprobe::install(image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());

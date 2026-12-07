@@ -1016,7 +1016,7 @@ mod tests {
             file: file::File::parse(""),
             opts: SETTINGS
                 .iter()
-                .map(|def| crate::settings::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .map(|def| crate::settings::Opt { def, wanted: None, running: None, queued: None, title: None, env: None, host: None })
                 .collect(),
             menu: menu::Menu::default(),
             manager: None,

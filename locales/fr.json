@@ -482,6 +482,7 @@
         "status.texture_drop_inactive": "inactif : choix de bande du titre non remplacé dans cette version",
         "status.upscaler_missing": "{0} indisponible : {1}.",
         "status.waits_frame_reset": "En attente de réinitialisation d'image du titre.",
+        "keymap_page.another_action": "une autre action",
         "keymap_page.button": "Clavier et souris",
         "keymap_page.button_desc": "Personnalisez l'affectation du clavier et de la souris.",
         "keymap_page.default": "Par défaut",

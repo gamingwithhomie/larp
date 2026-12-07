@@ -1860,6 +1860,16 @@ fn conflict_map<'a>(pairs: impl Iterator<Item = (&'a str, &'a str)>) -> HashMap<
     map
 }
 
+/// The other action of a conflict as the player reads it: its name here,
+/// else "another action" (an action without a name is a hash: never shown).
+fn other_label(id: &str) -> String {
+    let label = action_label(id);
+    if id.split(':').next().unwrap_or(id).starts_with("0x") && label == pretty(id) {
+        return say("another_action");
+    }
+    label
+}
+
 fn conflicts_of_row(id: &str) -> Vec<String> {
     CONFLICTS.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned().unwrap_or_default()
 }
@@ -1944,7 +1954,7 @@ fn desc_words(i: u32) -> String {
             "{}(!) {}: {}{}   ·   ",
             if *CONFLICT_RED { RED_ON } else { "" },
             say("same_key_as"),
-            others.iter().map(|o| action_label(o)).collect::<Vec<_>>().join(", "),
+            others.iter().map(|o| other_label(o)).collect::<Vec<_>>().join(", "),
             if *CONFLICT_RED { COLOR_OFF } else { "" }
         )
     };
@@ -3012,6 +3022,13 @@ mod tests {
             assert!(GROUPS.contains(&b.group.as_str()) || b.group == GROUP_OTHERS, "{}: {}", b.id, b.group);
         }
         assert_eq!(section_of("INPUT_PHOTO_MODE_TAKE", "PhotoMode"), "modo_foto");
+    }
+
+    #[test]
+    fn the_other_action_is_never_a_raw_hash() {
+        assert!(!other_label("0x1708C8B9").starts_with("0x"));
+        assert!(!other_label("0x1708C8B9:UP").starts_with("0x"));
+        assert_eq!(other_label("INPUT_JUMP"), action_label("INPUT_JUMP"));
     }
 
     #[test]

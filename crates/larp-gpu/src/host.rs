@@ -2416,6 +2416,18 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
     }
 }
 
+/// Ends the run on an injected fault (`crate::faults`): its one report
+/// line, then the process with the fault's documented code. Nothing else of
+/// the host's runs.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn fault_exit(fired: &crate::faults::Fired) -> ! {
+    crate::faults::report(fired);
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    // SAFETY: ends our own process, with no destructors and no further host work.
+    unsafe { TerminateProcess(GetCurrentProcess(), fired.code() as u32) };
+    unreachable!("the process has ended")
+}
+
 /// Whether the failure text already includes a DRED report from a submission path.
 fn has_dred_report(text: &str) -> bool {
     [
@@ -7139,7 +7151,7 @@ fn relay_worker() {
                 // SAFETY: the flight's queue's fence and this thread's event.
                 let waited = unsafe {
                     host.fences[queue].SetEventOnCompletion(target, event).map(|()| {
-                        wait_card(event, "the relay");
+                        wait_card(event, "the relay", "relay");
                     })
                 };
                 if waited.is_err() {
@@ -9787,6 +9799,14 @@ impl Host {
                 })
                 .collect();
             if !flights.is_empty() {
+                #[cfg(feature = "diagnostics")]
+                if let Some(fired) = crate::faults::hit(
+                    crate::faults::Kind::DeviceRemoval,
+                    "land",
+                    || format!("landing {} flights", flights.len()),
+                ) {
+                    fault_exit(&fired);
+                }
                 // SAFETY: a plain query.
                 if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
                     // A removed device's fences read as reached (vkd3d-proton
@@ -9995,7 +10015,7 @@ impl Host {
                     let value = self.signal(submitted, crate::queues::GRAPHICS)?;
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
                     let was_working = working(false);
-                    wait_card(self.event, "a submission waited for at once");
+                    wait_card(self.event, "a submission waited for at once", "submit");
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -11340,6 +11360,14 @@ impl Host {
                 .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
                 .collect();
             tracing::warn!(ms = gpu.as_millis(), lists = runs.len(), ?pipelines, "host submission: slow, over 250 ms");
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(fired) = crate::faults::hit(
+            crate::faults::Kind::DeviceRemoval,
+            "submit",
+            || format!("a submission of {} lists", runs.len()),
+        ) {
+            fault_exit(&fired);
         }
         // SAFETY: a plain query.
         if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
@@ -13935,7 +13963,15 @@ fn wait_long(event: HANDLE, what: &str) {
 /// line then shows whether the card is what it waits for (a shader that
 /// does not end, a fence nothing signals) or not; a removed device found
 /// after that ends the run ([`wait_long`]).
-fn wait_card(event: HANDLE, what: &'static str) {
+fn wait_card(event: HANDLE, what: &'static str, target: &'static str) {
+    #[cfg(feature = "diagnostics")]
+    if let Some(fired) = crate::faults::hit(crate::faults::Kind::FenceHang, target, || {
+        format!("waiting for {what}")
+    }) {
+        fault_exit(&fired);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = target;
     let _noted = crate::stall::doing(crate::stall::Doing::CardWait, 0);
     #[cfg(feature = "diagnostics")]
     {

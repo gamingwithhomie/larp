@@ -185,6 +185,9 @@ pub fn run(
         }) {
             tracing::warn!(why, "pause menu: installation skipped");
         }
+        // Exit Game's receiver on the same hook; its menu item is shown only
+        // when the hook is in place (`LARP_EXIT_GAME=0` turns it off).
+        larp_hle::exitgame::install(events.is_ok());
     }
     // Reserve a virtual-only cushion below 4 GiB before the host D3D12 device
     // (e.g. AMD `amdxc64.dll`) is created, so the title's 32-bit descriptor

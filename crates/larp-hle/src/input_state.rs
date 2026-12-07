@@ -294,6 +294,12 @@ fn client_norm(hwnd: HWND, x: i32, y: i32) -> Option<[f32; 2]> {
     })
 }
 
+/// A mouse message marks the window focused only when it is the foreground
+/// window (the focus messages say the rest).
+fn mouse_message_focuses(window_is_foreground: bool) -> bool {
+    window_is_foreground
+}
+
 /// The window's messages (its thread), before `gameinput::mouse` sees them:
 /// the position, the buttons, the wheel and the focus, once a module keeps
 /// the mouse ([`track_mouse`]).
@@ -331,7 +337,14 @@ pub(crate) fn note_message(hwnd: HWND, message: u32, wparam: usize, lparam: isiz
                 CURSOR_NY.store(ny.to_bits(), Ordering::Relaxed);
                 HAVE_POSITION.store(true, Ordering::Relaxed);
             }
-            FOCUSED.store(true, Ordering::Relaxed);
+            // Windows sends the mouse's messages to the window under the
+            // cursor without the focus too (measured 07/12 16:19:17: a
+            // CURSOR_X with the terminal in front): only the foreground
+            // window's count as the focus.
+            // SAFETY: plain query.
+            if mouse_message_focuses(unsafe { wm::GetForegroundWindow() } == hwnd) {
+                FOCUSED.store(true, Ordering::Relaxed);
+            }
             match message {
                 wm::WM_LBUTTONDOWN => press(BUTTON_LEFT),
                 wm::WM_LBUTTONUP => release(BUTTON_LEFT),
@@ -497,6 +510,13 @@ pub fn bits_text(bits: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The mouse over the window without the focus does not give it the focus.
+    #[test]
+    fn only_the_foreground_window_takes_the_focus_from_the_mouse() {
+        assert!(mouse_message_focuses(true));
+        assert!(!mouse_message_focuses(false));
+    }
 
     /// With no native input switch on (none is set in the tests, nor on
     /// main) no module keeps the window's mouse: its messages leave nothing

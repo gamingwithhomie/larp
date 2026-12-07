@@ -28,7 +28,11 @@
 //!   buttons are nothing here.
 //! With the keys by action (`LARP_NATIVE_KEYMAP=1`) no pad is pressed;
 //! otherwise (the default) the clicks keep their pad pulses (A/B/X/LB/RB/LT/RT)
-//! as before; `LARP_MAP_MOUSE_PAD=1`/`0` picks either way.
+//! as before; `LARP_MAP_MOUSE_PAD=1`/`0` picks either way. Without the
+//! pad pulses the right click is left to the key table only when a native
+//! mouse route carries `MOUSE_RIGHT` to the title (`LARP_NATIVE_KBM_MOUSE`
+//! or `LARP_MENU_MAPPINGS`); with neither, it keeps the pad's B, so the map's
+//! back never goes missing ([`back_pulse`]).
 //!
 //! `LARP_MAP_MOUSE=wheel` keeps only the wheel: the mouse is not let go, no
 //! cursor shows, moving the mouse does nothing on the map, the map is moved
@@ -146,8 +150,34 @@ fn var_is(name: &str, value: &str) -> bool {
 /// unless the keys go by action (`LARP_NATIVE_KEYMAP=1`): then the clicks go
 /// to the map cursor's own handler and no pad is pressed. `LARP_MAP_MOUSE_PAD`
 /// = `1` / `0` sets it either way.
-static PAD_PULSES: LazyLock<bool> =
-    LazyLock::new(|| larp_core::switch::tri("LARP_MAP_MOUSE_PAD").unwrap_or_else(|| !crate::keymap::requested()));
+static PAD_PULSES: LazyLock<bool> = LazyLock::new(|| {
+    pad_pulses(
+        larp_core::switch::tri("LARP_MAP_MOUSE_PAD"),
+        crate::keymap::requested(),
+    )
+});
+
+/// The right click's pad B (the map's back): with the pad pulses, or without
+/// them while no native mouse route sends `MOUSE_RIGHT` ([`back_pulse`]).
+static BACK_PULSE: LazyLock<bool> = LazyLock::new(|| {
+    let gates = crate::input_gates::gates();
+    back_pulse(*PAD_PULSES, gates.kbm_mouse, gates.menu_mappings)
+});
+
+/// `LARP_MAP_MOUSE_PAD` as asked (`None`: unset) and whether the keys go by
+/// action: the clicks' pad pulses.
+fn pad_pulses(asked: Option<bool>, keymap: bool) -> bool {
+    asked.unwrap_or(!keymap)
+}
+
+/// Whether the right click presses the pad's B. Without the pad pulses the
+/// back is the key table's `INPUT_MAP_MENU_CANCEL` = `MOUSE_RIGHT`, which
+/// reaches the title only through a native mouse route: the device's real
+/// mouse (`kbm_mouse`) or the menu mouse events (`menu_mappings`). With
+/// neither, nothing would replace B, so B stays.
+fn back_pulse(pad_pulses: bool, kbm_mouse: bool, menu_mappings: bool) -> bool {
+    pad_pulses || !(kbm_mouse || menu_mappings)
+}
 
 /// What the mouse does on the world map (`LARP_MAP_MOUSE`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1074,9 +1104,10 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             }
         }
         // The right click is the key table's (`INPUT_MAP_MENU_CANCEL` =
-        // `MOUSE_RIGHT`, the device's mouse): only the old pad pulse here.
+        // `MOUSE_RIGHT`) when a native mouse route carries it; otherwise the
+        // old pad pulse (`BACK_PULSE`).
         wm::WM_RBUTTONDOWN => {
-            if *PAD_PULSES && !ui.swallow_rmb {
+            if *BACK_PULSE && !ui.swallow_rmb {
                 ui.push(Press::B, now);
             }
         }
@@ -1305,15 +1336,49 @@ pub unsafe fn install(base: usize) {
         helpers_ok,
         native_clicks = native_ok,
         pad_pulses = *PAD_PULSES,
+        back_pulse = *BACK_PULSE,
         cursor_kept,
         drag_sens = *DRAG_SENS,
-        "mouse and keyboard: map mouse hooks installed (drag pans, wheel zooms; with pad_pulses the clicks press A/X/B as before, without them click = MapAddWaypoint and middle = MapAddPlayerMarker to the map cursor's own handler 0x23236e0, right click = the key table's INPUT_MAP_MENU_CANCEL)"
+        "mouse and keyboard: map mouse hooks installed (drag pans, wheel zooms; with pad_pulses the clicks press A/X/B as before, without them click = MapAddWaypoint and middle = MapAddPlayerMarker to the map cursor's own handler 0x23236e0, right click = the key table's INPUT_MAP_MENU_CANCEL, or B while no native mouse route is on)"
     );
+    if !*PAD_PULSES && *BACK_PULSE {
+        tracing::warn!(
+            "mouse and keyboard: LARP_MAP_MOUSE_PAD=0 without a native mouse route (LARP_NATIVE_KBM_MOUSE, LARP_MENU_MAPPINGS): the map's right click keeps the pad's B (back)"
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_clicks_pulse_the_pad_unless_the_keys_go_by_action_or_the_switch_says() {
+        assert!(pad_pulses(None, false));
+        assert!(!pad_pulses(None, true));
+        assert!(pad_pulses(Some(true), true));
+        assert!(!pad_pulses(Some(false), false));
+    }
+
+    #[test]
+    fn the_right_click_keeps_b_while_no_native_mouse_route_replaces_it() {
+        // LARP_MAP_MOUSE_PAD=0 with both routes off: B stays (the map's back).
+        assert!(back_pulse(pad_pulses(Some(false), false), false, false));
+        // Either route on: the key table's MOUSE_RIGHT is the back, no B.
+        assert!(!back_pulse(pad_pulses(Some(false), false), true, false));
+        assert!(!back_pulse(pad_pulses(Some(false), false), false, true));
+        assert!(!back_pulse(pad_pulses(Some(false), false), true, true));
+        // The default (pad pulses on): B, whatever the routes.
+        let default = pad_pulses(None, false);
+        let routes = [(false, false), (true, false), (false, true), (true, true)];
+        for (kbm_mouse, menu_mappings) in routes {
+            assert!(back_pulse(default, kbm_mouse, menu_mappings));
+        }
+        // LARP_NATIVE_KEYMAP=1 (unset switch): the keymap brings the device's
+        // mouse (`input_gates`: `kbm_mouse` follows it), so no B, as before.
+        assert!(!back_pulse(pad_pulses(None, true), true, false));
+        assert!(!back_pulse(pad_pulses(None, true), true, true));
+    }
 
     #[test]
     fn map_mouse_is_full_unless_set_to_0_or_wheel() {

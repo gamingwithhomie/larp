@@ -95,6 +95,8 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_DLSS_NR_BACKEND` | `auto`, `direct`, `ngx` | `auto` | `auto` tries official driver NGX Feature 18 first and falls back to the direct `openNR` compatibility loader on RTX 40/30/20 once DLSS 5 is enabled. |
 | `LARP_DLSS_NR_ALLOW_UNVERIFIED` | `0`, `1` | `0` | Explicit opt-in override allowing a local `nvngx_dlssnr.dll` whose SHA-256 is not in the project-pinned allowlist (`crates/larp-gpu/src/dlssnr/runtime.rs`). |
 | `LARP_DLSS_NR_PRESET` / `STYLE` / `INTENSITY` / `LOCAL_TONE` / `LOCAL_STRUCTURE` / `SKIN_STRUCTURE` / `AUTO_MASK` / `MASK_BLEND` / `PASSES` / `FORMAT` / `BLEND` / `MIX` / `DEPTH` / `MVEC` / `SPLIT` | see [docs/dlss5.md](docs/dlss5.md) | `B` / `natural` / `1.0` / `0.0` / `0.8` / `0.5` / `on` / `min` / `1` / `fp16` / `mix` / `0.6` / `engine` / `engine` / `0.0` | Startup overrides for DLSS 5 Neural Rendering knobs (also tunable live in `F10 -> DLSS 5` and `dlss5.ini`; `Ctrl+F11` toggles 50% split-screen A/B). |
+| `LARP_DLSS_NR_HDR` | `0`, `1`, `off`, `on` | `0` (`off`) | Opt-in HDR bridge for DLSS 5 NR (`hdr_bridge` in `dlss5.ini`). Only acts with `LARP_HDR=1` on an HDR10 output whose picture is `R10G10B10A2`: NR gets a tone-mapped SDR copy and only its change is brought back in linear light, faded out from 1x to 2x paper white. See [docs/dlss5.md](docs/dlss5.md#hdr10-bridge). |
+| `LARP_DLSS_NR_HDR_CURVE` | `channel`, `maxrgb` | `channel` | Shoulder of the bridge's tone map (`hdr_bridge_curve`). `maxrgb` scales the three channels by the largest one's factor, so NR's saturation change is not amplified above the knee. |
 
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |

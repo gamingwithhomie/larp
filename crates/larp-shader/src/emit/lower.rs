@@ -15896,13 +15896,14 @@ mod int_image_load_tests {
         // Two nested loops, each with a conditional exit and a back edge.
         // The inner back edge targets word 1; the outer back edge targets word 0.
         let body = [
+            0xBF80_0000, // s_nop 0: keep the outer loop header off program entry
             0xBF06_0100, // s_cmp_eq_u32 s0, s1: dynamic root-constant condition
             0xBF06_0100, // s_cmp_eq_u32 s0, s1: inner-loop condition
             0xBF84_0001, // s_cbranch_scc0 +1: leave the inner loop
-            0xBF82_FFFD, // s_branch -3: inner back edge to word 1
+            0xBF82_FFFD, // s_branch -3: inner back edge to word 2
             0xBF06_0100, // s_cmp_eq_u32 s0, s1: outer-loop exit condition
             0xBF84_0001, // s_cbranch_scc0 +1: leave the outer loop
-            0xBF82_FFF9, // s_branch -7: outer back edge to word 0
+            0xBF82_FFF9, // s_branch -7: outer back edge to word 1
         ];
         let mut code = Vec::new();
         for word in body.into_iter().chain([S_ENDPGM]) {

@@ -8310,6 +8310,7 @@ mod sampler_guards_tests {
         let val_b = Arc::new(AtomicU64::new(1));
 
         let readers_hold_first = Arc::new(Barrier::new(4));
+        let both_readers_saw_writers = Arc::new(Barrier::new(2));
 
         let mut ordered = [(key_a, &sync_a), (key_b, &sync_b)];
         ordered.sort_unstable_by_key(|&(k, _)| k);
@@ -8321,13 +8322,15 @@ mod sampler_guards_tests {
             let iw_a_r1 = Arc::clone(&in_write_a);
             let iw_b_r1 = Arc::clone(&in_write_b);
             let b_r1 = Arc::clone(&readers_hold_first);
+            let bw_r1 = Arc::clone(&both_readers_saw_writers);
             scope.spawn(move || {
                 let mut guards = SamplerGuards::new();
                 assert!(matches!(guards.acquire_sync(key_a, &sa_r1), GuardAcquire::Guard(_)));
                 b_r1.wait();
-                while sa_r1.writers_active_count() == 0 || sb_r1.writers_active_count() == 0 {
+                while sa_r1.writers_active_count() == 0 {
                     std::thread::yield_now();
                 }
+                bw_r1.wait();
                 assert!(matches!(guards.acquire_sync(key_b, &sb_r1), GuardAcquire::Contended));
                 guards.release_all();
                 while !guards.acquire_all_ordered(&ordered) {
@@ -8343,13 +8346,15 @@ mod sampler_guards_tests {
             let iw_a_r2 = Arc::clone(&in_write_a);
             let iw_b_r2 = Arc::clone(&in_write_b);
             let b_r2 = Arc::clone(&readers_hold_first);
+            let bw_r2 = Arc::clone(&both_readers_saw_writers);
             scope.spawn(move || {
                 let mut guards = SamplerGuards::new();
                 assert!(matches!(guards.acquire_sync(key_b, &sb_r2), GuardAcquire::Guard(_)));
                 b_r2.wait();
-                while sa_r2.writers_active_count() == 0 || sb_r2.writers_active_count() == 0 {
+                while sb_r2.writers_active_count() == 0 {
                     std::thread::yield_now();
                 }
+                bw_r2.wait();
                 assert!(matches!(guards.acquire_sync(key_a, &sa_r2), GuardAcquire::Contended));
                 guards.release_all();
                 while !guards.acquire_all_ordered(&ordered) {

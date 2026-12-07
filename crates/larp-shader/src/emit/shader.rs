@@ -1362,8 +1362,8 @@ mod tests {
                 .terminate(shader.entry, Term::CondBr(condition, discard, normal));
             let kill = shader.m.bool(true);
             shader.op(discard, "discard", Attr::NoUnwind, shader.t.void, 82, &[kill]);
-            shader.m.ret(discard);
-            shader.m.ret(normal);
+            shader.m.terminate(discard, Term::Ret);
+            shader.m.terminate(normal, Term::Ret);
             shader
         }
 

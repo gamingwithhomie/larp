@@ -337,7 +337,7 @@ const _: () = assert!(joaat("DEFAULT") == STYLE_DEFAULT);
 
 /// The `crate::keymap` groups the page shows (the context an action shows
 /// under). The group `Outros` (actions of no menu context, mostly without a
-/// name) is left out unless `LARP_KEYMAP_SCREEN_ALL=1`.
+/// name) is left out.
 const GROUPS: [&str; 10] = [
     "OnFoot",
     "InVehicle",
@@ -373,7 +373,7 @@ const PROBE_DEFAULT: [u32; 13] = [0x3c5fe332, 0xb9361175, 0xec0da0c9, 0x8c36cf96
 struct Row {
     /// `INPUT_JUMP`, `INPUT_MOVE_UD:UP`.
     id: String,
-    /// Its section ([`SECTIONS`]).
+    /// Its section: the `crate::keymap` group it shows under.
     group: String,
 }
 
@@ -614,19 +614,15 @@ static CELLS: LazyLock<bool> = LazyLock::new(|| sub_switch("LARP_KEYMAP_CELLS"))
 /// "PRÉVIA", opens the page (`LARP_KEYMAP_ROWS=0` leaves it out).
 static TAB_ON: LazyLock<bool> = LazyLock::new(|| sub_switch("LARP_KEYMAP_ROWS"));
 
-/// The Controls list was built with our button.
-static ROWS_IN_CONTROLS: AtomicBool = AtomicBool::new(false);
 /// The page is open: the Controls tab's list is built with [`TAB_ID`]
 /// (`0x239d3de`). Opened by our button's link, closed by `back`, by another
-/// tab, and when the screen opens again.
+/// tab, and with the screen: when its update stops ([`screen_live`]) and
+/// when it opens again ([`page_flags_reset`]).
 static PAGE_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Asked by [`link_site`] (inside an activation), done by the screen's next
 /// update: open, close.
 static PAGE_OPEN: AtomicBool = AtomicBool::new(false);
 static PAGE_CLOSE: AtomicBool = AtomicBool::new(false);
-
-/// The tab the screen shows (its id).
-static CURRENT_TAB: AtomicU32 = AtomicU32::new(0);
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -652,14 +648,10 @@ const ICON_DRAW_CODE: [u8; 0x13] = [
     0x00, 0x00, 0x00,
 ];
 
-/// Our tab is the one shown, and the action of the
-/// focused row (-1: none of ours).
+/// Our tab is the one shown.
 static TAB_SHOWN: AtomicBool = AtomicBool::new(false);
-static FOCUSED: AtomicI64 = AtomicI64::new(NONE);
 /// No row of ours is focused.
 const NONE: i64 = -1;
-/// The tab is to be rebuilt by the screen's next update.
-static REBUILD: AtomicBool = AtomicBool::new(false);
 
 fn base() -> usize {
     BASE.load(Ordering::Acquire)
@@ -1172,6 +1164,18 @@ fn controls_shown() -> bool {
 fn controls_fresh(updated: u64, now: u64) -> bool {
     now.saturating_sub(updated) <= CONTROLS_FRAMES
 }
+
+/// The settings screen is updating now (its update stamped one of the last
+/// few frames): the page's `back` is the screen's.
+fn screen_live() -> bool {
+    controls_fresh(CONTROLS_FRAME.load(Ordering::Acquire), larp_gpu::frame::current())
+}
+
+/// An update after the screen's updates stopped for a while (it was closed,
+/// or never ran): the page's flags of before are not this screen's.
+fn page_flags_reset(last_update: u64, now: u64) -> bool {
+    !controls_fresh(last_update, now)
+}
 /// The title's last input (`[0xab7b114]`, `{param << 8 | device}`).
 const LAST_INPUT_FRAME: usize = 0x0ab7_b114;
 
@@ -1664,7 +1668,6 @@ unsafe extern "C" fn preview_section_site(list: usize, id: *const [u32; 2]) -> u
             && list != 0
             && peek::<u32>(list + LIST_TAB) == Some(CONTROLS_TAB)
             && peek::<u32>(id as usize) == Some(PREVIEW_SECTION_TEXT);
-        ROWS_IN_CONTROLS.store(ours, Ordering::Release);
         if ours {
             // SAFETY: the list `0x239d470` is building, on its thread.
             let added = add_button(list);
@@ -1768,6 +1771,7 @@ unsafe extern "C" fn link_site(ctx: usize, link: u32) -> u8 {
         if link == BACK_LINK
             && PAGE_ACTIVE.load(Ordering::Acquire)
             && TAB_SHOWN.load(Ordering::Acquire)
+            && screen_live()
         {
             PAGE_CLOSE.store(true, Ordering::Release);
             tracing::info!("keymap screen: K4 back on the page (FlowOp link back at 0x230bbba): back to the Controls tab, the settings stay open");
@@ -1800,7 +1804,7 @@ unsafe extern "C" fn tab_build_site(list: usize, tab: *const u32) -> u64 {
 static LAST_FOCUSED: AtomicI64 = AtomicI64::new(-2);
 
 /// In place of `0x2350ff0`: the title's update, then the focused row of our
-/// tab and a rebuild asked for.
+/// tab.
 unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
     // SAFETY: the title's own arguments of this call (or the caller's promise)
     // and objects read out of them or of its image, read through
@@ -1811,6 +1815,15 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
         let r = std::mem::transmute::<usize, ScreenUpdateFn>(original)(screen);
         if screen == 0 || !ACTIVE.load(Ordering::Acquire) {
             return r;
+        }
+        // The screen opened again (its update stopped for a while): the page
+        // it showed is closed, and nothing asked before is done.
+        if page_flags_reset(CONTROLS_FRAME.load(Ordering::Acquire), larp_gpu::frame::current())
+            && (PAGE_ACTIVE.swap(false, Ordering::AcqRel) | TAB_SHOWN.swap(false, Ordering::AcqRel))
+        {
+            PAGE_OPEN.store(false, Ordering::Release);
+            PAGE_CLOSE.store(false, Ordering::Release);
+            tracing::info!("keymap screen: K4 the settings screen closed with the page shown: the page is closed");
         }
         if !*TAB_ON {
             // No page: only whether the Controls tab is shown, for the cells' icons.
@@ -1834,7 +1847,6 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
         let close = PAGE_CLOSE.swap(false, Ordering::AcqRel);
         if (open && tab == CONTROLS_TAB && !PAGE_ACTIVE.load(Ordering::Acquire)) || (close && PAGE_ACTIVE.load(Ordering::Acquire)) {
             PAGE_ACTIVE.store(open, Ordering::Release);
-            REBUILD.store(false, Ordering::Release);
             // SAFETY: the title's rebuild of the current tab (Controls), with its
             // provider, on the UI thread inside the screen's update; its list
             // build at `0x239d3de` takes our id while the page is open.
@@ -1852,7 +1864,6 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
             index = peek::<u32>(provider + PROVIDER_FOCUSED).unwrap_or(index);
         }
         let controls = tab == CONTROLS_TAB;
-        CURRENT_TAB.store(tab, Ordering::Release);
         // The page keeps the Controls tab's preview on the right (its layout is
         // the tab's): its cells keep the keys' icons too (a run: with the
         // page open they showed the pad's LB, D-pad and B again).
@@ -1863,24 +1874,7 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
             tracing::info!(shown, "keymap screen: K4 the keyboard page is {}", if shown { "shown" } else { "left" });
         }
         if !shown {
-            FOCUSED.store(NONE, Ordering::Release);
-            if controls && REBUILD.swap(false, Ordering::AcqRel) {
-                // SAFETY: the title's rebuild of the current tab, with its
-                // provider, on the UI thread inside the screen's update.
-                std::mem::transmute::<usize, BuildTabFn>(base + BUILD_TAB)(provider);
-            }
             return r;
-        }
-        if REBUILD.swap(false, Ordering::AcqRel) {
-            // SAFETY: the title's rebuild of the current tab, with its provider,
-            // on the UI thread inside the screen's update.
-            std::mem::transmute::<usize, BuildTabFn>(base + BUILD_TAB)(provider);
-            // The list's index is not written back (a run: a stale index left
-            // the page's focus on another row than the title's).
-            let after = peek::<u32>(provider + PROVIDER_FOCUSED).unwrap_or(u32::MAX);
-            if say_once("rebuild") || after != index {
-                tracing::info!(focused_before = index, focused_after = after, "keymap screen: K4 the tab was rebuilt by the title's 0x239d1b0 (focus kept if both are equal)");
-            }
         }
         let mut row = 0usize;
         let mut a = 0u64;
@@ -1896,7 +1890,6 @@ unsafe extern "C" fn screen_update_hook(screen: usize) -> u64 {
         } else {
             NONE
         };
-        FOCUSED.store(focused, Ordering::Release);
         let before_focus = LAST_FOCUSED.swap(focused, Ordering::Relaxed);
         if before_focus != focused {
             if before_focus >= 0 {
@@ -1923,12 +1916,11 @@ type PoolSizeFn = unsafe extern "C" fn(usize, u32, u32, u32) -> u32;
 unsafe extern "C" fn pool_size_site(table: usize, buckets: u32, hash: u32, default: u32) -> u32 {
     // SAFETY: the title's lookup with its caller's arguments.
     let size = unsafe { std::mem::transmute::<usize, PoolSizeFn>(base() + POOL_SIZE_LOOKUP)(table, buckets, hash, default) };
-    if hash != POOL_SIZE_HASH || size >= ROW_POOL_WANTED {
+    if hash != POOL_SIZE_HASH || size >= ROW_POOL_WANTED || !ACTIVE.load(Ordering::Acquire) {
         return size;
     }
     let because: Vec<&str> = [
         ("LARP_KEYMAP_ROWS", *TAB_ON),
-        ("LARP_KEYMAP_SCREEN", *MODE != Mode::Off),
     ]
     .into_iter()
     .filter_map(|(var, on)| on.then_some(var))
@@ -2128,6 +2120,15 @@ fn k3_live() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_pages_flags_end_with_the_screen() {
+        // Updating: `back` is the page's; after a gap the flags are reset.
+        assert!(!page_flags_reset(100, 100 + CONTROLS_FRAMES));
+        assert!(page_flags_reset(100, 101 + CONTROLS_FRAMES));
+        // Never updated yet (stamp 0, frames later): reset, nothing to take.
+        assert!(page_flags_reset(0, 1000));
+    }
 
     #[test]
     fn the_controls_flag_lapses_when_the_screen_stops_updating() {

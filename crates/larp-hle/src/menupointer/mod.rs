@@ -1607,6 +1607,13 @@ pub unsafe fn install(base: usize) {
             tracing::warn!("menu pointer: the thunks could not be made executable: no mouse on the menus' items");
             return;
         }
+        // The thunks were written as data: the instruction cache must see
+        // them before any vtable points at them.
+        // SAFETY: a flush of our own finished page.
+        if windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache(windows_sys::Win32::System::Threading::GetCurrentProcess(), page as _, bytes) == 0 {
+            tracing::warn!("menu pointer: the thunks' instruction cache could not be flushed: no hook");
+            return;
+        }
         let _ = SECTIONS.set(sections);
         BASE.store(base, Ordering::Release);
         let mut written = 0;

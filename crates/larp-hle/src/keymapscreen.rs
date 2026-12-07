@@ -1393,7 +1393,9 @@ unsafe extern "C" fn icon_number_hook(n: u32) -> u8 {
     let original = ORIGINAL_ICON_NUMBER.load(Ordering::Acquire);
     // SAFETY: the detour stored the copy before the hook could be reached.
     let title = unsafe { std::mem::transmute::<usize, IconNumberFn>(original)(n) };
-    if title & 1 != 0 || !ACTIVE.load(Ordering::Acquire) || !k3_live() {
+    // The cells (K3) and the page's rows ([`key_token`]) name key icons; in
+    // `log` mode neither is on.
+    if title & 1 != 0 || !ACTIVE.load(Ordering::Acquire) || !(k3_live() || *TAB_ON || *OWN_TAB) {
         return title;
     }
     let Some(param) = icon_param(n) else { return title };

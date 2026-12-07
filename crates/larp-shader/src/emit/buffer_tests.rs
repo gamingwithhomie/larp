@@ -1108,6 +1108,29 @@ mod gpu {
                 }
             }
         }
+
+        #[test]
+        fn wave32_non_nvidia_keeps_host_float_disabled_while_nvidia_enables_it() {
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b111, false), 0);
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b111, true), 0b111);
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b101, true), 0b101);
+
+            let max_body = [vop2(0x10, 0, 2, vgpr(1))];
+            let prev_wave = crate::emit::lower::TEST_HOST_WAVE32.replace(Some(true));
+            let base_w32 = with_float_bits(0, || build_valu_cs(&max_body).dxil);
+            let non_nv_w32 = with_float_bits(
+                crate::emit::lower::resolve_host_float_bits(0b111, false),
+                || build_valu_cs(&max_body).dxil,
+            );
+            let nv_w32 = with_float_bits(
+                crate::emit::lower::resolve_host_float_bits(0b111, true),
+                || build_valu_cs(&max_body).dxil,
+            );
+            crate::emit::lower::TEST_HOST_WAVE32.set(prev_wave);
+
+            assert_eq!(base_w32, non_nv_w32, "wave32 non-NVIDIA must match baseline DXIL");
+            assert_ne!(base_w32, nv_w32, "wave32 NVIDIA with LARP_HOST_FLOAT must emit optimized DXIL");
+        }
     }
 
     const VCC_LO: u32 = 106;

@@ -482,6 +482,7 @@
         "status.waits_frame_reset": "Espera al reinicio de fotograma del juego.",
         "keymap_page.already_used_by": "ya la usa",
         "keymap_page.answer_on_screen": "responde en pantalla",
+        "keymap_page.another_action": "otra acción",
         "keymap_page.button": "Teclado y ratón",
         "keymap_page.button_desc": "Personaliza la asignación del teclado y el ratón.",
         "keymap_page.default": "Predeterminada",
@@ -539,6 +540,6 @@
         "keymap_page.used_by": "la usa",
         "keymap_page.use_here_short": "Enter: usar aquí · Esc: cancelar",
         "keymap_page.backspace_default": "Retroceso: predeterminada",
-        "keymap_page.help_short": "Enter/clic: cambiar · ←/→: tecla 1 o 2 · Supr/clic derecho: borrar"
+        "keymap_page.help_short": "Enter: cambiar · ←/→: tecla 1 o 2 · Supr: borrar"
     }
 }

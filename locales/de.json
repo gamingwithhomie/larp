@@ -484,6 +484,7 @@
         "status.waits_frame_reset": "Wartet auf Frame-Reset des Titels.",
         "keymap_page.already_used_by": "wird bereits verwendet von",
         "keymap_page.answer_on_screen": "auf dem Bildschirm antworten",
+        "keymap_page.another_action": "eine andere Aktion",
         "keymap_page.button": "Tastatur und Maus",
         "keymap_page.button_desc": "Tastatur- und Mausbelegung anpassen.",
         "keymap_page.default": "Standard",
@@ -541,6 +542,6 @@
         "keymap_page.used_by": "wird verwendet von",
         "keymap_page.use_here_short": "Enter: hier verwenden · Esc: abbrechen",
         "keymap_page.backspace_default": "Rücktaste: Standard",
-        "keymap_page.help_short": "Enter/Klick: ändern · ←/→: Taste 1 oder 2 · Entf/Rechtsklick: löschen"
+        "keymap_page.help_short": "Enter: ändern · ←/→: Taste 1 oder 2 · Entf: löschen"
     }
 }

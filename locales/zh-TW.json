@@ -483,6 +483,7 @@
         "status.waits_frame_reset": "等待遊戲幀重置。",
         "keymap_page.already_used_by": "已被用於",
         "keymap_page.answer_on_screen": "請在畫面上回答",
+        "keymap_page.another_action": "另一個操作",
         "keymap_page.button": "鍵盤與滑鼠",
         "keymap_page.button_desc": "自訂鍵盤與滑鼠的按鍵。",
         "keymap_page.default": "預設",
@@ -540,6 +541,6 @@
         "keymap_page.used_by": "已用於",
         "keymap_page.use_here_short": "Enter：用於此處 · Esc：取消",
         "keymap_page.backspace_default": "Backspace：預設",
-        "keymap_page.help_short": "Enter/點擊：變更 · ←/→：按鍵 1 或 2 · Delete/右鍵：清除"
+        "keymap_page.help_short": "Enter：變更 · ←/→：按鍵 1 或 2 · Delete：清除"
     }
 }

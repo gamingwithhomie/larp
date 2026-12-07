@@ -2653,6 +2653,44 @@ pub fn speech(blake3_hex: &str, base: usize) {
     }
 }
 
+/// What stands there on a host without `clzero`: the same bytes zeroed by
+/// one `rep stosb` (`rdi` and `rcx` kept in `r8` and `r9`, which the routine
+/// leaves dead), then a jump behind the loops. Nothing on the stack.
+#[rustfmt::skip]
+const STATE_RESET_CODE: [u8; 30] = [
+    0x49, 0x89, 0xf8,             // mov r8, rdi
+    0x49, 0x89, 0xc9,             // mov r9, rcx
+    0x48, 0x89, 0xc7,             // mov rdi, rax
+    0x48, 0x83, 0xe7, 0xc0,       // and rdi, -64
+    0xb9, 0x00, 0x74, 0x00, 0x00, // mov ecx, 7400h
+    0x31, 0xc0,                   // xor eax, eax
+    0xf3, 0xaa,                   // rep stosb
+    0x4c, 0x89, 0xc7,             // mov rdi, r8
+    0x4c, 0x89, 0xc9,             // mov rcx, r9
+    0xeb, 0x6e,                   // jmp short 0x4e8aafc
+];
+
+/// Replaces the `clzero` loops of the title's state-block reset in the image
+/// at `base` on a processor without `clzero` (any but AMD's Zen and later:
+/// CPUID 0x8000_0008, EBX bit 0), where each loop is an illegal-instruction
+/// exception that the loader's handler does in software. Call before the
+/// title runs.
+pub fn state_reset_zeroing(blake3_hex: &str, base: usize) {
+    use std::arch::x86_64::__cpuid;
+    #[allow(unused_unsafe)]
+    let clzero = unsafe { __cpuid(0x8000_0000).eax >= 0x8000_0008 && __cpuid(0x8000_0008).ebx & 1 != 0 };
+    if blake3_hex != RETAIL_BUILD || clzero {
+        return;
+    }
+    // The first of the routine's five loops (build 1.0.2.1), entered with `rax = rcx + 0x40`.
+    let at = base + 0x04e8_aa70;
+    let done = unsafe { larp_loader::patch(at, &(at as *const [u8; 30]).read_unaligned(), &STATE_RESET_CODE) };
+    match done {
+        Ok(()) => tracing::info!("hook: patch clzero in the state-reset loop"),
+        Err(e) => tracing::warn!("hook: the state reset's clzero loops not replaced: {e}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::map_upscaler_mode;

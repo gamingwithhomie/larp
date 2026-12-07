@@ -92,8 +92,8 @@
 //!   contexts where they match, the classic PC layout's 13 `MappingScreensSections`'
 //!   order) and rows. The screen's `back` link on the page goes back to the
 //!   Controls tab. Each row: action | key 1 | key 2 by the label's rich text
-//!   (`TEXTFORMAT TABSTOPS`, `LARP_KEYMAP_COLS`), each action named by its
-//!   id made readable.
+//!   (`TEXTFORMAT TABSTOPS`, `LARP_KEYMAP_COLS`), names from
+//!   `pagina_teclas.tsv` (the title's `SETTINGS_CONTROLS_*`, else ours).
 //! - The separate tab goes right after `inputs` ("CONTROLE"): a rotation of the
 //!   provider's tab vector after the title's registrations; its text is in
 //!   the title's language (read from its own `Display` tab text).
@@ -412,8 +412,165 @@ const LOCALE_OF: [&str; 13] = ["en", "pt-BR", "fr", "de", "en", "es", "es", "en"
 const PROBE_DISPLAY: [u32; 13] = [0x8cb118f1, 0xf8eec510, 0x0f9c6a2f, 0x7c7b5391, 0x65fe0ec2, 0x674dc6fd, 0x674dc6fd, 0xd057be03, 0x69d17db8, 0xe9b3a9ec, 0xbe69f038, 0x4ff9965d, 0x085a2d01];
 const PROBE_DEFAULT: [u32; 13] = [0x3c5fe332, 0xb9361175, 0xec0da0c9, 0x8c36cf96, 0xf1c3555a, 0x8bba1725, 0x1727d947, 0xf78cc546, 0x4c1f8e38, 0x6545da9f, 0xf935ec08, 0xace218e3, 0xbf1770e0];
 
-/// The section of a binding: by its group and name, else "outros".
+/// The page's table (`pagina_teclas.tsv`): per binding its section, the
+/// title's `SETTINGS_CONTROLS_*` key (its name, read in the game's
+/// language), the hashes of the title's own text keys of a name and of a
+/// help phrase (read at run time for the languages other than English and
+/// pt-BR), and our name and what it does in English and pt-BR. No word of
+/// the title is in the table: the title's are read from its own text
+/// databases when the page is built. A title's help phrase may hold
+/// `~INPUT_X~`: [`with_keys`] shows the key there.
+const PAGE_TABLE: &str = include_str!("pagina_teclas.tsv");
+
+struct PageEntry {
+    section: &'static str,
+    title_key: Option<&'static str>,
+    /// The title's text keys (hashes) of a name and of a help phrase (0: none).
+    name_ref: u32,
+    phrase_ref: u32,
+    /// Ours: English, pt-BR.
+    names: [&'static str; 2],
+    descs: [&'static str; 2],
+}
+
+/// The title's own name and help phrase of each binding, in the game's
+/// language (read when the page is built, UI thread).
+static TITLE_TEXTS: LazyLock<Mutex<HashMap<&'static str, (Option<String>, Option<String>)>>> = LazyLock::new(Default::default);
+
+impl PageEntry {
+    /// The action's name in the game's language: ours in English and pt-BR
+    /// where the table has it; else the title's own, else ours in English,
+    /// else the id made readable.
+    fn name(&self, id: &str) -> String {
+        self.pick(id, &self.names, |t| t.0.clone()).unwrap_or_else(|| pretty(id))
+    }
+
+    /// What the action does, as [`Self::name`] (empty: nothing to say).
+    fn desc(&self, id: &str) -> String {
+        self.pick(id, &self.descs, |t| t.1.clone()).unwrap_or_default()
+    }
+
+    fn pick(&self, id: &str, ours: &[&'static str; 2], title: impl Fn(&(Option<String>, Option<String>)) -> Option<String>) -> Option<String> {
+        let mine = match lang() {
+            LANG_EN => ours[0],
+            LANG_PT => ours[1],
+            _ => "",
+        };
+        if !mine.is_empty() {
+            return Some(mine.to_owned());
+        }
+        TITLE_TEXTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .and_then(title)
+            .or_else(|| (!ours[0].is_empty()).then(|| ours[0].to_owned()))
+    }
+}
+
+/// A title text for the page: its line breaks made spaces and a token's
+/// modifiers dropped (`~INPUT_X|..~` -> `~INPUT_X~`); `None` for one that did
+/// not decode, or a name with a token.
+fn page_text(raw: &str, phrase: bool) -> Option<String> {
+    if raw.contains('\u{fffd}') || raw.trim().is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut after_break = false;
+    for (i, part) in raw.trim().split('~').enumerate() {
+        if i % 2 == 0 {
+            out.push_str(if after_break { part.trim_start() } else { part });
+            after_break = false;
+        } else if part == "n" {
+            out.truncate(out.trim_end().len());
+            out.push(' ');
+            after_break = true;
+        } else if phrase && part.starts_with("INPUT_") {
+            out.push('~');
+            out.push_str(part.split('|').next().unwrap_or(part));
+            out.push('~');
+        } else if phrase {
+            out.push('~');
+            out.push_str(part);
+            out.push('~');
+        } else {
+            return None;
+        }
+    }
+    Some(out.trim().to_owned())
+}
+
+/// A text with the title's `~INPUT_X~` tokens (the title's own help phrases)
+/// made the current key of action `X` (its name; without a key the action's
+/// name on this page in brackets): no action id is ever shown.
+fn with_keys(text: &str) -> String {
+    if !text.contains("~INPUT_") {
+        return text.to_owned();
+    }
+    let (all, _) = snapshot();
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find("~INPUT_") {
+        out.push_str(&rest[..at]);
+        let token = &rest[at + 1..];
+        let Some(end) = token.find('~') else {
+            out.push_str(&rest[at..]);
+            return out;
+        };
+        let action = token[..end].split('|').next().unwrap_or("");
+        if action[6..].bytes().all(|c| c.is_ascii_digit()) {
+            // `~INPUT_<icon number>~`: the title's icon token, kept.
+            out.push_str(&rest[at..at + end + 2]);
+        } else {
+            // The action's key; none: its name on this page, in brackets.
+            let bound = all.iter().filter(|b| b.action == action);
+            let key = bound.clone().find_map(|b| b.keys[0].or(b.keys[1]));
+            out.push_str(&key.map(key_name).unwrap_or_else(|| {
+                bound.clone().next().map_or_else(|| "—".to_owned(), |b| format!("[{}]", action_label(&b.id)))
+            }));
+        }
+        rest = &token[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `LARP_KEYMAP_SCREEN_DEBUG=1`: the panel also names the action's id
+/// (`INPUT_*`); off, no id is shown.
+static SHOW_IDS: LazyLock<bool> =
+    LazyLock::new(|| larp_core::switch::on("LARP_KEYMAP_SCREEN_DEBUG"));
+
+static PAGE: LazyLock<HashMap<&'static str, PageEntry>> = LazyLock::new(|| {
+    PAGE_TABLE
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .filter_map(|l| {
+            let mut c = l.split('\t');
+            let (id, section, key, name_ref, phrase_ref, _origin) = (c.next()?, c.next()?, c.next()?, c.next()?, c.next()?, c.next()?);
+            let (name_en, desc_en, name_pt, desc_pt) = (c.next()?, c.next()?, c.next()?, c.next()?);
+            let hash = |h: &str| u32::from_str_radix(h, 16).unwrap_or(0);
+            let section = SECTIONS.iter().find(|s| s.0 == section).map_or("outros", |s| s.0);
+            Some((
+                id,
+                PageEntry {
+                    section,
+                    title_key: (!key.is_empty()).then_some(key),
+                    name_ref: hash(name_ref),
+                    phrase_ref: hash(phrase_ref),
+                    names: [name_en, name_pt],
+                    descs: [desc_en, desc_pt],
+                },
+            ))
+        })
+        .collect()
+});
+
+/// The section of a binding: the table's, else by its group and name (the
+/// generator's rule), else "outros".
 fn section_of(id: &str, group: &str) -> &'static str {
+    if let Some(e) = PAGE.get(id) {
+        return e.section;
+    }
     let a = id.split(':').next().unwrap_or(id).trim_start_matches("INPUT_");
     let has = |words: &[&str]| words.iter().any(|w| a.contains(w));
     if has(&["MELEE"]) {
@@ -1573,6 +1730,10 @@ unsafe fn place_after_inputs(provider: usize) -> String {
 /// What the last build of our list made (the count for `0x5a0eca0`).
 static BUILT_VISIBLE: AtomicU32 = AtomicU32::new(u32::MAX);
 static BUILDS: AtomicU64 = AtomicU64::new(0);
+/// The title's own names of the page's actions (their `SETTINGS_CONTROLS_*`
+/// keys in [`PAGE_TABLE`], looked up on the UI thread: the game's language).
+static TITLE_LABELS: LazyLock<Mutex<HashMap<&'static str, String>>> = LazyLock::new(Default::default);
+static TITLE_LABELS_READ: AtomicBool = AtomicBool::new(false);
 
 fn row_key(i: u32) -> u32 {
     joaat(&format!("larp_km_row_{i}"))
@@ -1584,9 +1745,14 @@ fn section_key(g: &str) -> u32 {
     joaat(&format!("larp_km_section_{g}"))
 }
 
-/// An action's name: its id made readable.
+/// An action's name: the title's own (`SETTINGS_CONTROLS_*`), else the
+/// table's (ours, or the title's own words) in the title's language, else its
+/// name made readable.
 fn action_label(id: &str) -> String {
-    pretty(id)
+    if let Some(l) = TITLE_LABELS.lock().unwrap_or_else(|e| e.into_inner()).get(id) {
+        return l.clone();
+    }
+    PAGE.get(id).map_or_else(|| pretty(id), |e| e.name(id))
 }
 
 /// The bindings in conflict now (`crate::keymap::conflicts`: the same key
@@ -1701,14 +1867,18 @@ fn desc_words(i: u32) -> String {
             if *CONFLICT_RED { COLOR_OFF } else { "" }
         )
     };
-    // In the game's language (English where it has none): the keys and
-    // where the action works.
+    // Three lines (`~n~`), all in the game's language (English where it has
+    // none): what the action does, the keys and where the action works, then
+    // how to use the row. The id only with `LARP_KEYMAP_SCREEN_DEBUG=1`.
+    let what = with_keys(&PAGE.get(b.id.as_str()).map_or_else(String::new, |e| e.desc(&b.id)));
+    let id = if *SHOW_IDS { format!(" · {}", b.id) } else { String::new() };
     // "Key 1" in English and pt-BR; a language without our word: "1".
     let key_word = |n: u32| {
         if matches!(lang(), LANG_EN | LANG_PT) || TITLE_LANGUAGE.load(Ordering::Acquire) == 0 { format!("{} {n}", say("key")) } else { n.to_string() }
     };
     format!(
-        "{conflict}{}: {} · {}: {} · {}: {} · {}~n~{}",
+        "{}{conflict}{}: {} · {}: {} · {}: {} · {}{id}~n~{}",
+        if what.is_empty() { String::new() } else { format!("{what}~n~") },
         key_word(1),
         one(b.keys[0]),
         key_word(2),
@@ -1775,6 +1945,87 @@ unsafe fn build_rows(list: usize) -> (u32, u32, u32) {
                 tracing::warn!(element, "keymap screen: K4 the rows' pool is not laid out as build 1.0.2.1's (element size): no rows");
             }
             return (0, 0, 0);
+        }
+        if !TITLE_LABELS_READ.swap(true, Ordering::AcqRel) {
+            let mut labels = TITLE_LABELS.lock().unwrap_or_else(|e| e.into_inner());
+            for (&id, e) in PAGE.iter() {
+                if let Some(key) = e.title_key {
+                    // SAFETY: the UI thread.
+                    if let Some(t) = title_text(joaat(key)).or_else(|| title_text(joaat_exact(key))) {
+                        labels.insert(id, t);
+                    }
+                }
+            }
+            // The title's own name and help phrase of each binding, for the
+            // languages other than English and pt-BR (only hashes in the table).
+            let mut texts = TITLE_TEXTS.lock().unwrap_or_else(|e| e.into_inner());
+            for (&id, e) in PAGE.iter() {
+                let read = |key: u32, phrase: bool| {
+                    // SAFETY: the UI thread.
+                    (key != 0).then(|| title_text(key)).flatten().and_then(|t| page_text(&t, phrase))
+                };
+                let name = read(e.name_ref, false);
+                let phrase = read(e.phrase_ref, true);
+                if name.is_some() || phrase.is_some() {
+                    texts.insert(id, (name, phrase));
+                }
+            }
+            drop(texts);
+            // Where each row's name and description come from in the game's
+            // language (the fallbacks of `PageEntry::pick`), for the logs.
+            let texts = TITLE_TEXTS.lock().unwrap_or_else(|e| e.into_inner());
+            let mine = |ours: &[&str; 2]| match lang() {
+                LANG_EN => !ours[0].is_empty(),
+                LANG_PT => !ours[1].is_empty(),
+                _ => false,
+            };
+            let (mut n_label, mut n_ours, mut n_title, mut n_english, mut n_id) = (0, 0, 0, 0, 0);
+            let (mut d_ours, mut d_title, mut d_english, mut d_none) = (0, 0, 0, 0);
+            for (&id, e) in PAGE.iter() {
+                let title = texts.get(id);
+                if labels.contains_key(id) {
+                    n_label += 1;
+                } else if mine(&e.names) {
+                    n_ours += 1;
+                } else if title.is_some_and(|t| t.0.is_some()) {
+                    n_title += 1;
+                } else if !e.names[0].is_empty() {
+                    n_english += 1;
+                } else {
+                    n_id += 1;
+                }
+                if mine(&e.descs) {
+                    d_ours += 1;
+                } else if title.is_some_and(|t| t.1.is_some()) {
+                    d_title += 1;
+                } else if !e.descs[0].is_empty() {
+                    d_english += 1;
+                } else {
+                    d_none += 1;
+                }
+            }
+            drop(texts);
+            tracing::info!(
+                language = LANGS[lang()],
+                names_title_label = n_label,
+                names_ours = n_ours,
+                names_title_text = n_title,
+                names_english = n_english,
+                names_id = n_id,
+                descriptions_ours = d_ours,
+                descriptions_title_phrase = d_title,
+                descriptions_english = d_english,
+                descriptions_none = d_none,
+                "keymap screen: K4 where the page's names and descriptions come from in the game's language (ours in English and pt-BR; else the title's own, else English)"
+            );
+            let ours = PAGE.values().filter(|e| e.title_key.is_none()).count();
+            tracing::info!(
+                title_names = labels.len(),
+                title_texts = TITLE_TEXTS.lock().unwrap_or_else(|e| e.into_inner()).len(),
+                table = PAGE.len(),
+                ours,
+                "keymap screen: K4 the page's names: the title's own SETTINGS_CONTROLS_* texts looked up, and its names and help phrases for the other languages; ours from pagina_teclas.tsv in English and pt-BR"
+            );
         }
         let found = compute_conflicts();
         if say_once("conflicts first") || found > 0 {
@@ -2471,6 +2722,7 @@ pub unsafe fn install(base: usize) {
     LazyLock::force(&COLS);
     LazyLock::force(&TABSTOPS);
     LazyLock::force(&CELL_SPLIT);
+    LazyLock::force(&PAGE);
     let mnk = crate::modules::gameinput::mouse::mnk_enabled();
 
     // Call sites (the calls go on to the title's function, or to the
@@ -2520,6 +2772,7 @@ pub unsafe fn install(base: usize) {
         cols = ?*COLS,
         tabstops = ?*TABSTOPS,
         cell_split = *CELL_SPLIT,
+        page_table = PAGE.len(),
         keyboard_and_mouse = mnk,
         keymap = crate::keymap::requested(),
         "keymap screen: hooks placed (K3 cells of the Controls tab, K4 button and keyboard page; build 1.0.2.1)"
@@ -2540,6 +2793,54 @@ fn k3_live() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_table_parses_into_known_sections() {
+        assert!(PAGE.len() > 300, "pagina_teclas.tsv has {} rows", PAGE.len());
+        for (id, e) in PAGE.iter() {
+            assert!(id.starts_with("INPUT_"), "{id}");
+            assert!(SECTIONS.iter().any(|s| s.0 == e.section), "{id}: {}", e.section);
+            // English and pt-BR always have a description, and a name of
+            // ours or the title's key of one.
+            for l in [0, 1] {
+                assert!(!e.descs[l].is_empty(), "{id}: {}", LANGS[l]);
+                assert!(!e.names[l].is_empty() || e.title_key.is_some() || e.name_ref != 0, "{id}: {}", LANGS[l]);
+            }
+            assert!(!e.names[1].contains('<'), "{id}");
+            // Nothing shown names an action id (a title phrase's `~INPUT_X~`
+            // is made a key by `with_keys`).
+            for text in e.names.iter().chain(e.descs.iter()) {
+                let shown: String = text.split('~').enumerate().filter(|(i, _)| i % 2 == 0).map(|(_, s)| s).collect();
+                assert!(!shown.contains("INPUT_"), "{id}: {text}");
+            }
+        }
+        assert_eq!(
+            PAGE.get("INPUT_OPEN_VEHICLE_TRUNK_MENU").map(|e| e.names[LANG_PT]),
+            Some("Inventário do veículo (porta-malas/capô)")
+        );
+        assert_eq!(PAGE.get("INPUT_OPEN_VEHICLE_TRUNK_MENU").map(|e| e.names[LANG_EN]), Some("Vehicle inventory (trunk/hood)"));
+        // The language probes tell the 13 languages apart, and the page's
+        // words are in the layer's catalogs.
+        let probes: std::collections::HashSet<(u32, u32)> = PROBE_DISPLAY.iter().copied().zip(PROBE_DEFAULT.iter().copied()).collect();
+        assert_eq!(probes.len(), LANGS.len());
+        for tag in LOCALE_OF {
+            for key in ["default", "key", "help_short", "backspace_default", "use_here_short", "section.a_pe"] {
+                assert!(larp_core::i18n::lookup_for(tag, &format!("keymap_page.{key}")).is_some(), "{tag}: {key}");
+            }
+        }
+        assert_eq!(PAGE.get("INPUT_SPRINT").and_then(|e| e.title_key), Some("SETTINGS_CONTROLS_SPRINT"));
+        assert_eq!(PAGE.get("INPUT_SPRINT").map(|e| e.section), Some("a_pe"));
+    }
+
+    #[test]
+    fn title_texts_are_made_page_texts() {
+        assert_eq!(page_text("Hold ~INPUT_SPRINT|1~ to run.  ~n~  Again.", true).as_deref(), Some("Hold ~INPUT_SPRINT~ to run. Again."));
+        assert_eq!(page_text(" Run ", false).as_deref(), Some("Run"));
+        // A name with a token, an empty or undecoded text: none.
+        assert_eq!(page_text("Run ~INPUT_SPRINT~", false), None);
+        assert_eq!(page_text("  ", true), None);
+        assert_eq!(page_text("R\u{fffd}n", false), None);
+    }
 
     #[test]
     fn key_names_are_short_and_localised() {

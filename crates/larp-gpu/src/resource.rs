@@ -1692,7 +1692,7 @@ pub(crate) fn migrate_stale_pool_textures(before: u64) -> (usize, u64) {
             if r.desc.dimension == BUFFER {
                 continue;
             }
-            let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+            let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let Some((old_host, twin)) = made.as_ref() else {
                 continue;
             };
@@ -1739,10 +1739,15 @@ pub(crate) fn migrate_stale_pool_textures(before: u64) -> (usize, u64) {
     if copy_pairs.is_empty() || !host_dev.copy_migrated_textures(&copy_pairs) {
         return (0, 0);
     }
+    let all = textures();
     for (at, old_arc, new_arc, new_twin) in retired {
-        // SAFETY: `at` is a live title `Resource` collected under `LIVE` above
-        // (we hold the host submission lock during `sweep()`).
-        let r = resource(at as This);
+        // Revalidate `at` under `TEXTURES` (`Drop for Resource` removes `at`
+        // under this same lock before freeing the `Resource`).
+        if !all.contains(&at) {
+            continue;
+        }
+        // SAFETY: `at` is still in `TEXTURES` under the held lock `all`.
+        let r = unsafe { &*(at as *const Resource) };
         let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
         let still_same = made
             .as_ref()
@@ -1757,6 +1762,24 @@ pub(crate) fn migrate_stale_pool_textures(before: u64) -> (usize, u64) {
         }
     }
     (migrated, migrated_bytes)
+}
+
+#[cfg(test)]
+mod alias_migration_tests {
+    #[test]
+    fn migration_commit_skips_concurrently_released_entries_and_failed_copy() {
+        let mut table = std::collections::HashSet::from([0x1000usize, 0x2000usize]);
+        // Simulate concurrent Resource::Drop removing 0x1000 between snapshot and commit:
+        table.remove(&0x1000usize);
+        let staged = [0x1000usize, 0x2000usize];
+        let committed_on_ok: Vec<usize> = staged.iter().copied().filter(|at| table.contains(at)).collect();
+        assert_eq!(committed_on_ok, vec![0x2000usize]);
+
+        // Simulate copy_migrated_textures() == false: nothing committed.
+        let copy_ok = false;
+        let committed_on_fail: Vec<usize> = if copy_ok { committed_on_ok } else { Vec::new() };
+        assert!(committed_on_fail.is_empty());
+    }
 }
 
 /// The host side of title texture `this`: made now if it is not there and

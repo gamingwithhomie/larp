@@ -145,7 +145,9 @@ unsafe extern "C" fn lookup_hook(map: usize, default: u32, out: *mut u32, key: u
     ret
 }
 
-/// The probe is on (`LARP_KEYMAP_ROW_PROBE=1`).
+/// The probe is on (`LARP_KEYMAP_ROW_PROBE=1`). Its only reader is the key
+/// page's native row, in `diagnostics` builds.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn probing() -> bool {
     *ON
 }

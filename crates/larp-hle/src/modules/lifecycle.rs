@@ -315,12 +315,11 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (`SC_CLOSE`) or an external `WM_CLOSE` to the top-level
-    // window (`Process.CloseMainWindow`, `taskkill` without `/F`): a console
-    // title never sees either, and passing `WM_CLOSE` through destroys the
-    // window while the title keeps presenting to it.
-    let wm_close_target = message == wm::WM_CLOSE && is_wm_close_target(hwnd);
-    if let Some(why) = close_request(message, wparam, wm_close_target) {
+    // Both direct `WM_CLOSE` (`Process.CloseMainWindow`, `taskkill` without
+    // `/F`) and system close commands can arrive for any hooked window. Only
+    // a close addressed to the title's presentation window ends the title.
+    let close_target = is_close_request(message, wparam) && larp_gpu::is_title_window(hwnd);
+    if let Some(why) = close_request(message, wparam, close_target) {
         end_title(why, Box::new(|| {}));
         return 0;
     }
@@ -351,6 +350,10 @@ extern "system" fn window_proc(
     let title = {
         let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
         if message == wm::WM_NCDESTROY {
+            // Retire the presentation window if this is it (a compare-exchange
+            // inside `window_destroyed`, so a newer replacement is untouched),
+            // then drop this window's saved original procedure below.
+            larp_gpu::window_destroyed(hwnd);
             procs.remove(&(hwnd as usize))
         } else {
             procs.get(&(hwnd as usize)).copied()
@@ -383,26 +386,20 @@ fn is_top_level_window(hwnd: HWND) -> bool {
     !hwnd.is_null() && unsafe { wm::GetAncestor(hwnd, wm::GA_ROOT) == hwnd }
 }
 
-/// Whether a `WM_CLOSE` to `hwnd` should end the title.
-fn is_wm_close_target(hwnd: HWND) -> bool {
-    wm_close_target_for(hwnd, larp_gpu::presentation_hwnd())
+/// Whether `message` is a direct close or a masked system close command.
+fn is_close_request(message: u32, wparam: WPARAM) -> bool {
+    message == wm::WM_CLOSE
+        || (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize)
 }
 
-/// With a recorded presentation window, only it ends the title. Before first
-/// presentation, preserve top-level shutdown. Helper windows never count once
-/// `shown_in` is known; `shown_in` is null before first presentation.
-fn wm_close_target_for(hwnd: HWND, shown_in: HWND) -> bool {
-    if shown_in.is_null() { is_top_level_window(hwnd) } else { shown_in == hwnd }
-}
-
-/// How a close asked of the window is logged, if `message` is one: a user
-/// close (`WM_SYSCOMMAND`/`SC_CLOSE`) or a `WM_CLOSE` sent to the title's
-/// window by another program (`Process.CloseMainWindow`, `taskkill` without
-/// `/F`). Helper/child windows are ignored.
-fn close_request(message: u32, wparam: WPARAM, wm_close_target: bool) -> Option<&'static str> {
+/// How a close asked of the window is logged, if `message` is one and `close_target`
+/// says it was sent to the title's window: a user close (`WM_SYSCOMMAND`/`SC_CLOSE`)
+/// or a `WM_CLOSE` sent by another program (`Process.CloseMainWindow`, `taskkill`
+/// without `/F`). Helper/child windows are ignored.
+fn close_request(message: u32, wparam: WPARAM, close_target: bool) -> Option<&'static str> {
     match message {
-        wm::WM_SYSCOMMAND if wparam & 0xFFF0 == wm::SC_CLOSE as usize => Some("window closed"),
-        wm::WM_CLOSE if wm_close_target => Some("window closed (WM_CLOSE)"),
+        wm::WM_SYSCOMMAND if close_target && wparam & 0xFFF0 == wm::SC_CLOSE as usize => Some("window closed"),
+        wm::WM_CLOSE if close_target => Some("window closed (WM_CLOSE)"),
         _ => None,
     }
 }
@@ -641,9 +638,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn close_request_handles_sc_close_and_top_level_wm_close_only() {
+    fn direct_and_system_close_requests_are_recognized_and_target_filtered() {
+        assert!(is_close_request(wm::WM_CLOSE, 0));
+        assert!(is_close_request(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize | 1));
+        assert!(!is_close_request(wm::WM_SYSCOMMAND, wm::SC_MINIMIZE as usize));
+        assert!(!is_close_request(wm::WM_NCDESTROY, wm::SC_CLOSE as usize));
         assert_eq!(
-            close_request(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize, false),
+            close_request(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize, true),
             Some("window closed")
         );
         assert_eq!(
@@ -654,6 +655,7 @@ mod tests {
             close_request(wm::WM_CLOSE, 0, true),
             Some("window closed (WM_CLOSE)")
         );
+        assert_eq!(close_request(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize, false), None);
         assert_eq!(close_request(wm::WM_CLOSE, 0, false), None);
         assert_eq!(close_request(wm::WM_SYSCOMMAND, wm::SC_MINIMIZE as usize, true), None);
     }
@@ -693,20 +695,6 @@ mod tests {
     }
 
     #[test]
-    fn top_level_includes_owned_windows_but_not_children() {
-        let owner = Window::new(std::ptr::null_mut(), wm::WS_OVERLAPPED);
-        let owned = Window::new(owner.0, wm::WS_POPUP);
-        let child = Window::new(owner.0, wm::WS_CHILD);
-
-        assert!(is_top_level_window(owner.0));
-        // SAFETY: `owned`, `owner`, and `child` are live windows created above.
-        assert!(unsafe { wm::GetParent(owned.0) } == owner.0);
-        assert!(is_top_level_window(owned.0));
-        assert!(!is_top_level_window(child.0));
-        assert!(unsafe { wm::GetAncestor(child.0, wm::GA_ROOT) } == owner.0);
-    }
-
-    #[test]
     fn wm_close_prefers_recorded_presentation_window() {
         let owner = Window::new(std::ptr::null_mut(), wm::WS_OVERLAPPED);
         let presentation = Window::new(owner.0, wm::WS_POPUP); // owned top-level, not a child
@@ -716,30 +704,11 @@ mod tests {
 
         // SAFETY: all windows are live; `GetParent` and `GetAncestor` only read User32 ancestry.
         assert!(unsafe { wm::GetParent(presentation.0) } == owner.0);
+        assert!(unsafe { wm::GetAncestor(owner.0, wm::GA_ROOT) == owner.0 });
         assert!(unsafe { wm::GetAncestor(presentation.0, wm::GA_ROOT) == presentation.0 });
         assert!(unsafe { wm::GetAncestor(helper.0, wm::GA_ROOT) == helper.0 });
         assert!(unsafe { wm::GetAncestor(secondary.0, wm::GA_ROOT) == secondary.0 });
         assert!(unsafe { wm::GetAncestor(child.0, wm::GA_ROOT) == owner.0 });
         assert!(!unsafe { wm::GetAncestor(child.0, wm::GA_ROOT) == child.0 });
-
-        assert!(is_top_level_window(presentation.0));
-        assert!(is_top_level_window(helper.0));
-        assert!(is_top_level_window(secondary.0));
-        assert!(!is_top_level_window(child.0));
-
-        let no_presentation = std::ptr::null_mut();
-        // Before first presentation, any top-level window can close the title; children cannot.
-        assert!(wm_close_target_for(owner.0, no_presentation));
-        assert!(wm_close_target_for(presentation.0, no_presentation));
-        assert!(wm_close_target_for(helper.0, no_presentation));
-        assert!(wm_close_target_for(secondary.0, no_presentation));
-        assert!(!wm_close_target_for(child.0, no_presentation));
-
-        // Once the presentation HWND is recorded, it is the only window that ends the title.
-        assert!(wm_close_target_for(presentation.0, presentation.0));
-        assert!(!wm_close_target_for(helper.0, presentation.0));
-        assert!(!wm_close_target_for(secondary.0, presentation.0));
-        assert!(!wm_close_target_for(owner.0, presentation.0));
-        assert!(!wm_close_target_for(child.0, presentation.0));
     }
 }

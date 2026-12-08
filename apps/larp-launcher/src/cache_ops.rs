@@ -150,8 +150,10 @@ fn ensure_not_system_or_profile_root(resolved: &Path) -> Result<()> {
             blocked.push(normalize_path(Path::new(&val)));
         }
     }
+    let temp_root = normalize_path(&std::env::temp_dir());
+    let in_os_temp = norm.starts_with(&temp_root) && norm != temp_root;
     for f in blocked {
-        if norm == f || f.starts_with(&norm) {
+        if norm == f || f.starts_with(&norm) || (!in_os_temp && norm.starts_with(&f)) {
             bail!("refusing protected system or user-profile directory {}", resolved.display());
         }
     }
@@ -375,9 +377,9 @@ pub fn clear_pipeline_history_only(
 
     let mut targets = vec![default_pipelines.clone()];
     if let Some(custom) = custom_pipeline_dir {
-        ensure_safe_delete_target(custom, root, data_dir)?;
-        if normalize_path(custom) != normalize_path(&default_pipelines) {
-            targets.push(custom.to_path_buf());
+        let validated = resolve_safe_custom_pipeline_dir(custom, root, cache_dir, data_dir)?;
+        if normalize_path(&validated) != normalize_path(&default_pipelines) {
+            targets.push(validated);
         }
     }
 
@@ -559,6 +561,39 @@ mod tests {
         let report = rebuild_all_shaders(&root, &cache, &data, Some(&valid_custom)).unwrap();
         assert_eq!(report.files_removed, 1);
         assert!(!valid_custom.join("pso.blob").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn history_only_clear_rejects_external_and_protected_dirs() {
+        let root = temp_workspace("hist-sec");
+        let cache = root.join("cache");
+        let data = root.join("data");
+        let outside = root.join("outside_history");
+        std::fs::create_dir_all(cache.join("pipelines")).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let outside_hist = outside.join("drawn-pipelines.txt");
+        std::fs::write(&outside_hist, b"keep-me").unwrap();
+
+        // Refuses custom dir outside cache/ and leaves file untouched
+        assert!(
+            clear_pipeline_history_only(&root, &cache, &data, Some(&outside)).is_err()
+        );
+        assert!(outside_hist.is_file());
+
+        // Refuses descendant inside protected system root (e.g. C:\Windows\Temp\foo)
+        assert!(
+            clear_pipeline_history_only(
+                &root,
+                &cache,
+                &data,
+                Some(Path::new(r"C:\Windows\Temp\larp_test_foo")),
+            )
+            .is_err()
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

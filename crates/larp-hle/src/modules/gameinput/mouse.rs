@@ -3812,6 +3812,24 @@ fn radial_wheel_output(pos: (f32, f32)) -> (f32, f32) {
     (pos.0 / len * out, pos.1 / len * out)
 }
 
+fn radial_wheel_selector_active(
+    wheel_open: bool,
+    captured: bool,
+    map_open: bool,
+    right_drag_held: bool,
+    left_drag_held: bool,
+    flight_mouse: bool,
+    rs_mouse_held: bool,
+) -> bool {
+    wheel_open
+        && captured
+        && !map_open
+        && !right_drag_held
+        && !left_drag_held
+        && !flight_mouse
+        && !rs_mouse_held
+}
+
 /// Advances the radial wheel selector: while `active`, starts at center `(0, 0)`
 /// and integrates raw mouse counts `(dx, -dy)` (never Y-inverted) onto the unit
 /// circle; when `active` becomes `false`, resets to `None` and reports whether
@@ -4154,8 +4172,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         let mut d = DRAG.lock().unwrap_or_else(|e| e.into_inner());
         advance_drags(&mut d, left_drag_held, right_drag_held, dx, dy, drag_range(), invert_y)
     };
-    let wheel_active =
-        wheel_open && captured && !map_open && !right_drag_held && !left_drag_held && !flight_mouse;
+    let wheel_active = radial_wheel_selector_active(
+        wheel_open,
+        captured,
+        map_open,
+        right_drag_held,
+        left_drag_held,
+        flight_mouse,
+        rs_mouse_held,
+    );
     let (wheel_stick, wheel_just_closed) = {
         let mut w = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
         advance_radial_wheel(&mut w, wheel_active, dx, dy, radial_wheel_range(look_sensitivity()))
@@ -7118,5 +7143,15 @@ mod tests {
         assert!(radial_wheel_range(0.5) > radial_wheel_range(1.0));
         assert!(radial_wheel_range(100.0) >= 35.0);
         assert!(radial_wheel_range(0.01) <= 500.0);
+    }
+
+    #[test]
+    fn radial_wheel_selector_yields_to_flight_mouse_and_rs_mouse_override() {
+        assert!(radial_wheel_selector_active(true, true, false, false, false, false, false));
+        assert!(!radial_wheel_selector_active(true, true, false, false, false, true, false));
+        assert!(!radial_wheel_selector_active(true, true, false, false, false, false, true));
+        assert!(!radial_wheel_selector_active(false, true, false, false, false, false, false));
+        assert!(!radial_wheel_selector_active(true, false, false, false, false, false, false));
+        assert!(!radial_wheel_selector_active(true, true, true, false, false, false, false));
     }
 }

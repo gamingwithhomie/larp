@@ -82,6 +82,7 @@ struct LaunchState {
     phase: LaunchPhase,
     running: bool,
     child_pid: Option<u32>,
+    stop_requested: bool,
     started_at: Option<Instant>,
     finished_elapsed: f32,
     status_line: String,
@@ -95,6 +96,7 @@ impl LaunchState {
             phase: LaunchPhase::Idle,
             running: false,
             child_pid: None,
+            stop_requested: false,
             started_at: None,
             finished_elapsed: 0.0,
             status_line: "Ready to launch".to_owned(),
@@ -338,7 +340,27 @@ pub(crate) fn diagnostic_hint(exit_code: i32, error_lines: &[String]) -> Option<
 
 /// Extracts exact non-empty diagnostic error lines from `logs/play.log.err`,
 /// falling back to captured stderr lines or relevant tail lines from `logs/play.log`.
-pub(crate) fn collect_error_lines(
+pub(crate) fn strip_ansi_codes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                let _ = chars.next();
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn collect_error_lines(
     err_log_path: &Path,
     play_log_path: &Path,
     captured_stderr: &[String],
@@ -351,7 +373,7 @@ pub(crate) fn collect_error_lines(
             .lines()
             .map(str::trim_end)
             .filter(|l| !l.trim().is_empty())
-            .map(str::to_owned)
+            .map(strip_ansi_codes)
             .collect();
         if !lines.is_empty() {
             let start = lines.len().saturating_sub(MAX_ERR_LINES);
@@ -363,7 +385,7 @@ pub(crate) fn collect_error_lines(
         .iter()
         .map(|l| l.trim_end())
         .filter(|l| !l.trim().is_empty())
-        .map(str::to_owned)
+        .map(strip_ansi_codes)
         .collect();
     if !stderr_clean.is_empty() {
         let start = stderr_clean.len().saturating_sub(MAX_ERR_LINES);
@@ -384,7 +406,7 @@ pub(crate) fn collect_error_lines(
                 || lc.contains("device removed")
                 || lc.contains("exception")
         })
-        .map(str::to_owned)
+        .map(strip_ansi_codes)
         .collect();
     if !highlighted.is_empty() {
         return highlighted;
@@ -396,7 +418,7 @@ pub(crate) fn collect_error_lines(
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
-        .map(str::to_owned)
+        .map(strip_ansi_codes)
         .collect()
 }
 
@@ -481,6 +503,7 @@ impl LaunchController {
             if !guard.running {
                 return;
             }
+            guard.stop_requested = true;
             guard.status_line = "Stopping game process...".to_owned();
             guard.child_pid
         };
@@ -554,6 +577,7 @@ impl LaunchController {
             guard.phase = LaunchPhase::Launching;
             guard.running = true;
             guard.child_pid = Some(child.id());
+            guard.stop_requested = false;
             guard.started_at = Some(started_at);
             guard.finished_elapsed = 0.0;
             guard.status_line = format!("Launching {}...", profile.label());
@@ -692,6 +716,15 @@ impl LaunchController {
                         guard.phase = LaunchPhase::FinishedOk;
                         guard.status_line = "Session exited cleanly.".to_owned();
                     }
+                    Ok(_) if state.lock().unwrap_or_else(|e| e.into_inner()).stop_requested => {
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.running = false;
+                        guard.child_pid = None;
+                        guard.stop_requested = false;
+                        guard.finished_elapsed = elapsed;
+                        guard.phase = LaunchPhase::Idle;
+                        guard.status_line = "Stopped by user.".to_owned();
+                    }
                     Ok(status) => {
                         let code = status.code().unwrap_or(-1);
                         let hex_code = format!("0x{:08X}", code as u32);
@@ -742,6 +775,10 @@ impl LaunchController {
 /// Reads up to the last `max_lines` lines of a log file without loading huge
 /// logs entirely into memory.
 pub fn read_log_tail(path: &Path, max_lines: usize) -> String {
+    strip_ansi_codes(&read_log_tail_raw(path, max_lines))
+}
+
+fn read_log_tail_raw(path: &Path, max_lines: usize) -> String {
     const MAX_TAIL_BYTES: u64 = 256 * 1024;
     if max_lines == 0 {
         return String::new();

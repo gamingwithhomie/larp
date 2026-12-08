@@ -289,12 +289,36 @@ impl Module {
             }
         }
 
-        // what the rewrite cannot carry
+        // One invocation-private loop budget may be shared by the two console lanes carried
+        // by a host thread. It counts pair iterations, so its effective per-lane ceiling can
+        // be up to 2x the configured budget. All other mutable state remains unsupported.
+        let mut lane_pair_shared_global = None;
+        for (i, global) in self.globals.iter().enumerate() {
+            if global.lane_pair_shared {
+                if !global.mutable
+                    || global.space != 0
+                    || global.init.is_none()
+                    || lane_pair_shared_global.replace(i as u32).is_some()
+                {
+                    return Err(MEMORY);
+                }
+            }
+        }
         let mut ballots: HashSet<u32> = HashSet::new();
         for &b in &rpo {
             for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
                 let inst = &self.insts[i as usize];
-                if matches!(inst.op, Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..)) {
+                let shared_budget_store = matches!(
+                    &inst.op,
+                    Op::Store(V::Global(global), _) if Some(*global) == lane_pair_shared_global
+                );
+                // The shared counter is sound only when both console lanes take the store.
+                if shared_budget_store && head[b].is_some() {
+                    return Err(MEMORY);
+                }
+                if (matches!(inst.op, Op::Store(..)) && !shared_budget_store)
+                    || matches!(inst.op, Op::AtomicRmw(..) | Op::CmpXchg(..))
+                {
                     return Err(MEMORY);
                 }
                 let Some(code) = self.dx_code(i) else { continue };
@@ -830,10 +854,9 @@ impl Pairing<'_> {
 
 #[cfg(test)]
 mod private_global_tests {
-    use super::super::{Module, Term};
+    use super::super::{Module, Op, Term, V};
 
-    #[test]
-    fn mutable_invocation_state_prevents_lane_pairing() {
+    fn module_with_private_store(name: &str, lane_pair_shared: bool) -> Module {
         let mut m = Module::default();
         let void = m.void();
         let main_ty = m.func_ty(void, vec![]);
@@ -842,10 +865,50 @@ mod private_global_tests {
         let block = m.new_block();
         let zero = m.i32(0);
         let one = m.i32(1);
-        let budget = m.private_global("loop_budget", zero);
-        m.store(block, budget, one);
-        let _ = m.load(block, budget);
+        let state = if lane_pair_shared {
+            m.private_lane_pair_global(name, zero)
+        } else {
+            m.private_global(name, zero)
+        };
+        m.store(block, state, one);
+        let _ = m.load(block, state);
         m.terminate(block, Term::Ret);
+        m
+    }
+
+    #[test]
+    fn loop_budget_private_global_can_be_carried_by_lane_pairing() {
+        let mut m = module_with_private_store("loop_budget", true);
+        m.pair_lanes(None)
+            .expect("lane pairing must carry the shared invocation-private loop budget");
+        let budget = m
+            .globals
+            .iter()
+            .position(|global| global.name == "loop_budget")
+            .expect("loop budget global survives pairing") as u32;
+        assert_eq!(
+            m.insts
+                .iter()
+                .filter(
+                    |inst| matches!(&inst.op, Op::Store(V::Global(global), _) if *global == budget),
+                )
+                .count(),
+            1,
+            "the paired module must retain the shared loop-budget store"
+        );
+    }
+
+    #[test]
+    fn other_mutable_invocation_state_prevents_lane_pairing() {
+        let mut m = module_with_private_store("other_state", false);
+        assert_eq!(m.pair_lanes(None), Err(super::MEMORY));
+    }
+
+    #[test]
+    fn duplicate_loop_budget_globals_prevent_lane_pairing() {
+        let mut m = module_with_private_store("loop_budget", true);
+        let zero = m.i32(0);
+        let _duplicate = m.private_lane_pair_global("loop_budget", zero);
         assert_eq!(m.pair_lanes(None), Err(super::MEMORY));
     }
 }

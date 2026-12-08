@@ -14833,7 +14833,7 @@ impl<'a> Lower<'a> {
                 Some(g) => g,
                 None => {
                     let zero = self.s.m.i32(0);
-                    let g = self.s.m.private_global("loop_budget", zero);
+                    let g = self.s.m.private_lane_pair_global("loop_budget", zero);
                     self.budget = Some(g);
                     g
                 }
@@ -15466,7 +15466,11 @@ mod int_image_load_tests {
         ]
     }
 
-    fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {
+    fn emit_image_load_cs_with_wave64(
+        load: [u32; 2],
+        body: &[u32],
+        wave64: bool,
+    ) -> Vec<u8> {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -15483,7 +15487,7 @@ mod int_image_load_tests {
 
         let native = NativeProgram {
             stage: HwStage::Cs,
-            wave64: false,
+            wave64,
             vgprs: 8,
             layout: vec![
                 RootParam {
@@ -15535,7 +15539,7 @@ mod int_image_load_tests {
             ],
             io: StageIo::Cs(ComputeIo {
                 rsrc2: 7 << 1,
-                threads: [1, 1, 1],
+                threads: [if wave64 { 64 } else { 1 }, 1, 1],
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
@@ -15557,6 +15561,10 @@ mod int_image_load_tests {
         })
         .expect("lower");
         lowered.dxil
+    }
+
+    fn emit_image_load_cs_with(load: [u32; 2], body: &[u32]) -> Vec<u8> {
+        emit_image_load_cs_with_wave64(load, body, false)
     }
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
@@ -15938,6 +15946,35 @@ mod int_image_load_tests {
                 .count(),
             1,
             "nested loops must share one invocation-private counter: {names:?}"
+        );
+    }
+
+    #[test]
+    fn nested_loop_budget_preserves_wave64_lane_pairing() {
+        let previous = super::super::set_test_loop_budget(Some(65_536));
+        let body = [
+            0xBF80_0000, // s_nop 0: keep the outer loop header off program entry
+            0xBF06_0100, // s_cmp_eq_u32 s0, s1: dynamic root-constant condition
+            0xBF06_0100, // s_cmp_eq_u32 s0, s1: inner-loop condition
+            0xBF84_0001, // s_cbranch_scc0 +1: leave the inner loop
+            0xBF82_FFFD, // s_branch -3: inner back edge to word 2
+            0xBF06_0100, // s_cmp_eq_u32 s0, s1: outer-loop exit condition
+            0xBF84_0001, // s_cbranch_scc0 +1: leave the outer loop
+            0xBF82_FFF9, // s_branch -7: outer back edge to word 1
+        ];
+        let dxil = super::with_lane_pairs(|| {
+            emit_image_load_cs_with_wave64(image_load_2d(5, 1, 16, 1), &body, true)
+        });
+        super::super::set_test_loop_budget(previous);
+
+        let names = dxil_names(&dxil);
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| name.as_str() == "loop_budget")
+                .count(),
+            1,
+            "lane-paired wave64 shaders must retain one shared loop-budget counter: {names:?}"
         );
     }
 }

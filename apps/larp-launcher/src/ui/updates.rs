@@ -3,7 +3,7 @@ use eframe::egui::{
     Ui, Vec2,
 };
 use larp_launcher::cache_ops;
-use larp_launcher::updater::{self, ReleaseAsset, UpdateStage};
+use larp_launcher::updater::{self, PlatformTarget, ReleaseAsset, UpdateStage};
 
 use crate::theme;
 use crate::ui::LauncherApp;
@@ -106,10 +106,15 @@ fn show_status_card(app: &mut LauncherApp, ui: &mut Ui) {
                 ui.label(RichText::new("|").size(11.5).color(theme::BORDER));
             }
 
+            let target_color = if app.platform_target == PlatformTarget::Unknown {
+                theme::STATUS_WARN
+            } else {
+                theme::TEXT_MUTED
+            };
             ui.label(
                 RichText::new(format!("Target: {}", app.platform_target.label()))
                     .size(12.2)
-                    .color(theme::TEXT_MUTED),
+                    .color(target_color),
             );
             ui.label(RichText::new("|").size(11.5).color(theme::BORDER));
             ui.label(
@@ -234,14 +239,24 @@ fn show_install_status_card(app: &mut LauncherApp, ui: &mut Ui) {
     }
 
     if let Some(err) = &app.updates_install_error {
+        let is_larp_locked =
+            err.contains("larp.exe") && (err.contains("running") || err.contains("locked"));
+        let badge_label = if is_larp_locked {
+            "LARP.EXE RUNNING"
+        } else {
+            "INSTALL FAILED"
+        };
         theme::callout_frame(theme::STATUS_ERR).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                theme::badge_pill(ui, "INSTALL FAILED", theme::STATUS_ERR);
-                ui.label(
-                    RichText::new(err)
-                        .size(12.5)
-                        .color(theme::TEXT_PRIMARY),
+                theme::badge_pill(ui, badge_label, theme::STATUS_ERR);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(err)
+                            .size(12.5)
+                            .color(theme::TEXT_PRIMARY),
+                    )
+                    .wrap(),
                 );
             });
         });
@@ -334,10 +349,11 @@ fn show_releases_section(app: &mut LauncherApp, ui: &mut Ui) {
 
     for release in &app.updates_releases {
         let recommended_idx = updater::recommend_asset(&release.assets, platform_target);
-        let selected_idx = *app
+        let selected_idx: Option<usize> = app
             .updates_selected_assets
-            .entry(release.tag_name.clone())
-            .or_insert_with(|| recommended_idx.unwrap_or(0));
+            .get(&release.tag_name)
+            .copied()
+            .filter(|&idx| idx < release.assets.len());
 
         let is_installed = installed_version
             .as_deref()
@@ -413,7 +429,7 @@ fn show_releases_section(app: &mut LauncherApp, ui: &mut Ui) {
                 ui.spacing_mut().item_spacing.y = 5.0;
                 for (idx, asset) in release.assets.iter().enumerate() {
                     let is_recommended = recommended_idx == Some(idx);
-                    let is_selected = selected_idx == idx;
+                    let is_selected = selected_idx == Some(idx);
 
                     let border_col = if is_selected {
                         theme::ACCENT_PINK
@@ -491,13 +507,15 @@ fn show_releases_section(app: &mut LauncherApp, ui: &mut Ui) {
 
                 // Install button row
                 ui.horizontal(|ui| {
-                    let chosen = release.assets.get(selected_idx).or_else(|| release.assets.first());
+                    let chosen = selected_idx.and_then(|idx| release.assets.get(idx));
                     let can_install = !game_running && !installing && chosen.is_some();
 
                     let btn_label = if installing {
                         "Installing..."
                     } else if game_running {
                         "Stop Game to Install"
+                    } else if chosen.is_none() {
+                        "Select a Package"
                     } else {
                         "Download & Install"
                     };
@@ -531,6 +549,10 @@ fn show_releases_section(app: &mut LauncherApp, ui: &mut Ui) {
                         resp = resp.on_hover_text(
                             "Cannot install an update while the game is running.",
                         );
+                    } else if !installing && chosen.is_none() {
+                        resp = resp.on_hover_text(
+                            "Select the *-UPDATE.zip package matching your GPU/platform first.",
+                        );
                     }
 
                     if resp.clicked()
@@ -545,6 +567,12 @@ fn show_releases_section(app: &mut LauncherApp, ui: &mut Ui) {
                                 .size(11.8)
                                 .monospace()
                                 .color(theme::TEXT_DIM),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("Select the matching *-UPDATE.zip package above")
+                                .size(11.8)
+                                .color(theme::STATUS_WARN),
                         );
                     }
                 });

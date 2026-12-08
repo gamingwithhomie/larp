@@ -6,6 +6,8 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 
@@ -43,15 +45,18 @@ pub enum PlatformTarget {
     WindowsNvidia,
     WindowsAmd,
     LinuxProton,
+    Unknown,
 }
 
 impl PlatformTarget {
-    /// Expected asset filename suffix for this platform target.
-    pub fn asset_hint(self) -> &'static str {
+    /// Expected asset filename suffix for this platform target, or `None` when
+    /// the host GPU/platform could not be determined unambiguously.
+    pub fn asset_hint(self) -> Option<&'static str> {
         match self {
-            Self::WindowsNvidia => "windows-nvidia-update.zip",
-            Self::WindowsAmd => "windows-amd-update.zip",
-            Self::LinuxProton => "linux-proton-update.zip",
+            Self::WindowsNvidia => Some("windows-nvidia-update.zip"),
+            Self::WindowsAmd => Some("windows-amd-update.zip"),
+            Self::LinuxProton => Some("linux-proton-update.zip"),
+            Self::Unknown => None,
         }
     }
 
@@ -61,6 +66,7 @@ impl PlatformTarget {
             Self::WindowsNvidia => "Windows (NVIDIA)",
             Self::WindowsAmd => "Windows (AMD)",
             Self::LinuxProton => "Linux / Proton",
+            Self::Unknown => "Unknown (select manually)",
         }
     }
 }
@@ -214,7 +220,36 @@ fn extract_version_from_text(text: &str) -> Option<String> {
     None
 }
 
+/// Parses GPU controller output from PowerShell `Get-CimInstance Win32_VideoController`
+/// (`Name` and `AdapterCompatibility`) into a `PlatformTarget`.
+///
+/// Returns `None` when the output is empty, contains neither NVIDIA nor AMD
+/// (e.g. Intel-only or Microsoft Basic Display Adapter), or contains both
+/// NVIDIA and AMD (ambiguous hybrid system) so we never guess a wrong target.
+pub fn parse_gpu_vendor_output(output: &str) -> Option<PlatformTarget> {
+    let lower = output.to_ascii_lowercase();
+    let has_nvidia = lower.contains("nvidia")
+        || lower.contains("geforce")
+        || lower.contains("quadro")
+        || lower.contains("rtx");
+    let has_amd = lower.contains("amd")
+        || lower.contains("radeon")
+        || lower.contains("advanced micro devices")
+        || lower.contains("ati technologies");
+
+    match (has_nvidia, has_amd) {
+        (true, false) => Some(PlatformTarget::WindowsNvidia),
+        (false, true) => Some(PlatformTarget::WindowsAmd),
+        _ => None,
+    }
+}
+
 /// Detects the recommended platform/GPU asset target for the current host.
+///
+/// On Windows, queries `Win32_VideoController` (`Name`, `AdapterCompatibility`)
+/// via PowerShell `Get-CimInstance` without spawning a console window. Returns
+/// [`PlatformTarget::Unknown`] if detection fails or is ambiguous rather than
+/// guessing NVIDIA.
 pub fn detect_platform_target() -> PlatformTarget {
     if cfg!(target_os = "linux") {
         return PlatformTarget::LinuxProton;
@@ -222,28 +257,32 @@ pub fn detect_platform_target() -> PlatformTarget {
 
     #[cfg(windows)]
     {
-        // Best-effort GPU vendor check via PowerShell/CIM or WMIC without spawning a window.
-        let mut cmd = Command::new("wmic");
-        cmd.args(["path", "win32_VideoController", "get", "name"]);
+        let mut cmd = Command::new("powershell");
+        cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-CimInstance Win32_VideoController | Select-Object Name, AdapterCompatibility | Format-List",
+        ]);
+        cmd.stdin(Stdio::null());
         cmd.creation_flags(CREATE_NO_WINDOW);
         if let Ok(output) = cmd.output()
             && output.status.success()
         {
-            let text = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
-            let has_nvidia = text.contains("nvidia") || text.contains("geforce") || text.contains("rtx");
-            let has_amd = text.contains("amd") || text.contains("radeon");
-            if has_amd && !has_nvidia {
-                return PlatformTarget::WindowsAmd;
+            let text = String::from_utf8_lossy(&output.stdout);
+            if let Some(target) = parse_gpu_vendor_output(&text) {
+                return target;
             }
         }
     }
 
-    PlatformTarget::WindowsNvidia
+    PlatformTarget::Unknown
 }
 
 /// Returns the index of the recommended asset for `target`, if present.
+/// Always returns `None` when `target` is [`PlatformTarget::Unknown`].
 pub fn recommend_asset(assets: &[ReleaseAsset], target: PlatformTarget) -> Option<usize> {
-    let hint = target.asset_hint();
+    let hint = target.asset_hint()?;
     assets
         .iter()
         .position(|a| a.name.to_ascii_lowercase().ends_with(hint))
@@ -252,6 +291,7 @@ pub fn recommend_asset(assets: &[ReleaseAsset], target: PlatformTarget) -> Optio
                 PlatformTarget::WindowsNvidia => "nvidia",
                 PlatformTarget::WindowsAmd => "amd",
                 PlatformTarget::LinuxProton => "linux",
+                PlatformTarget::Unknown => return None,
             };
             assets
                 .iter()
@@ -826,6 +866,95 @@ pub fn download_asset(
     bail!("Too many redirects while downloading {}", asset.name);
 }
 
+/// Parses `tasklist /FI "IMAGENAME eq larp.exe" /NH` (table or CSV) output and
+/// returns `true` if a running `larp.exe` process is listed.
+pub fn parse_tasklist_has_larp(output: &str) -> bool {
+    output.lines().any(|line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let first_csv = trimmed
+            .split(',')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches('"');
+        if first_csv.eq_ignore_ascii_case("larp.exe") {
+            return true;
+        }
+        trimmed
+            .split_whitespace()
+            .next()
+            .is_some_and(|tok| tok.eq_ignore_ascii_case("larp.exe"))
+    })
+}
+
+/// Returns `true` if `root/bin/larp.exe` exists and cannot be opened
+/// exclusively for writing (e.g. it is currently running or held open).
+pub fn is_larp_exe_locked(root: &Path) -> bool {
+    let larp_exe = root.join("bin").join("larp.exe");
+    if !larp_exe.is_file() {
+        return false;
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&larp_exe)
+            .is_err()
+    }
+
+    #[cfg(not(windows))]
+    {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&larp_exe)
+            .is_err()
+    }
+}
+
+/// Checks whether `larp.exe` is currently running externally (via `tasklist`
+/// on Windows) or whether `root/bin/larp.exe` is locked against exclusive writes.
+pub fn is_larp_running_or_locked(root: &Path) -> bool {
+    if is_larp_exe_locked(root) {
+        return true;
+    }
+
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("tasklist");
+        cmd.args(["/FI", "IMAGENAME eq larp.exe", "/NH"]);
+        cmd.stdin(Stdio::null());
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        if let Ok(output) = cmd.output()
+            && output.status.success()
+        {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if parse_tasklist_has_larp(&stdout) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Refuses update installation if the launcher knows the game is running or if
+/// an external `larp.exe` process is running / holds a lock on `bin/larp.exe`.
+pub fn ensure_larp_not_running(root: &Path, game_running: bool) -> Result<()> {
+    if game_running || is_larp_running_or_locked(root) {
+        bail!(
+            "Cannot install update while LarpCity (larp.exe) is running or locked. Close the game first."
+        );
+    }
+    Ok(())
+}
+
 /// Downloads and installs a release asset into `paths.root`.
 pub fn install_update(
     paths: &LarpPaths,
@@ -833,9 +962,7 @@ pub fn install_update(
     game_running: bool,
     mut on_progress: impl FnMut(UpdateProgress),
 ) -> Result<InstallSummary> {
-    if game_running {
-        bail!("Cannot install update while LarpCity is running. Stop the game first.");
-    }
+    ensure_larp_not_running(&paths.root, game_running)?;
     let zip_bytes = download_asset(asset, &mut on_progress)?;
     extract_update_zip(&zip_bytes, &paths.root, game_running, on_progress)
 }
@@ -1100,31 +1227,91 @@ fn read_zip_entry_data(zip: &[u8], entry: &ZipEntry) -> Result<Vec<u8>> {
     }
 }
 
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard for a temporary update staging directory; removes it on drop
+/// whether extraction succeeds or fails.
+struct StagingDirGuard {
+    path: PathBuf,
+}
+
+impl StagingDirGuard {
+    fn create_in(parent: &Path) -> Result<Self> {
+        let pid = std::process::id();
+        let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = parent.join(format!(".larp_update_staging_{pid}_{nanos}_{seq}"));
+        fs::create_dir_all(&path).with_context(|| {
+            format!(
+                "failed to create update staging directory {}",
+                path.display()
+            )
+        })?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for StagingDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn is_launcher_exe_path(rel_path: &Path) -> bool {
+    rel_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("LarpLauncher.exe"))
+}
+
 /// Extracts a LarpCity update ZIP archive into `root`, merging folders,
 /// overwriting runtime files, stripping a single top-level wrapper folder,
 /// preserving protected user files, and safely renaming `LarpLauncher.exe`
 /// to `LarpLauncher.exe.old` on Windows if replaced.
+///
+/// Extraction is staged into a temporary directory first and validated
+/// completely before `root` is modified or `LarpLauncher.exe` is renamed.
 pub fn extract_update_zip(
     zip_bytes: &[u8],
     root: &Path,
     game_running: bool,
+    on_progress: impl FnMut(UpdateProgress),
+) -> Result<InstallSummary> {
+    extract_update_zip_with_staging_parent(
+        zip_bytes,
+        root,
+        &std::env::temp_dir(),
+        game_running,
+        on_progress,
+    )
+}
+
+fn extract_update_zip_with_staging_parent(
+    zip_bytes: &[u8],
+    root: &Path,
+    staging_parent: &Path,
+    game_running: bool,
     mut on_progress: impl FnMut(UpdateProgress),
 ) -> Result<InstallSummary> {
-    if game_running {
-        bail!("Cannot install update while LarpCity is running. Stop the game first.");
-    }
+    ensure_larp_not_running(root, game_running)?;
 
     let entries = parse_zip_entries(zip_bytes)?;
     let wrapper = detect_single_top_level_wrapper(&entries);
     let total_files = entries.iter().filter(|e| !e.is_dir).count();
 
-    fs::create_dir_all(root)
-        .with_context(|| format!("failed to ensure root directory {}", root.display()))?;
-
-    let mut files_written = 0usize;
+    // Phase 1: Stage and validate every entry inside a temporary directory
+    // before touching `root` or renaming `LarpLauncher.exe`.
+    let staging = StagingDirGuard::create_in(staging_parent)?;
+    let mut staged_dirs: Vec<PathBuf> = Vec::new();
+    let mut staged_files: Vec<PathBuf> = Vec::new();
     let mut files_skipped_protected = 0usize;
-    let mut self_updated = false;
-    let mut processed_files = 0usize;
 
     for entry in &entries {
         let rel_path = if let Some(ref prefix) = wrapper {
@@ -1139,31 +1326,65 @@ pub fn extract_update_zip(
         if is_protected_user_path(&rel_path) {
             if !entry.is_dir {
                 files_skipped_protected += 1;
-                processed_files += 1;
             }
             continue;
         }
 
-        let dest = root.join(&rel_path);
+        let staged_dest = staging.path().join(&rel_path);
         if entry.is_dir {
-            fs::create_dir_all(&dest)
-                .with_context(|| format!("failed to create directory {}", dest.display()))?;
+            fs::create_dir_all(&staged_dest).with_context(|| {
+                format!("failed to create staging directory {}", staged_dest.display())
+            })?;
+            staged_dirs.push(rel_path);
             continue;
         }
+
+        if let Some(parent) = staged_dest.parent() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create staging directory {}", parent.display())
+            })?;
+        }
+
+        let data = read_zip_entry_data(zip_bytes, entry)?;
+        fs::write(&staged_dest, &data).with_context(|| {
+            format!("failed to write staged file {}", staged_dest.display())
+        })?;
+        staged_files.push(rel_path);
+    }
+
+    // Phase 2: Re-check that larp.exe was not launched while staging before
+    // modifying `root` or renaming `LarpLauncher.exe`.
+    ensure_larp_not_running(root, game_running)?;
+
+    // Phase 3: Commit staged files into `root`, copying `LarpLauncher.exe` last
+    // so `.old` renaming happens only after all other files are safely in place.
+    fs::create_dir_all(root)
+        .with_context(|| format!("failed to ensure root directory {}", root.display()))?;
+
+    for rel_dir in &staged_dirs {
+        let dest = root.join(rel_dir);
+        fs::create_dir_all(&dest)
+            .with_context(|| format!("failed to create directory {}", dest.display()))?;
+    }
+
+    let (launcher_files, regular_files): (Vec<&PathBuf>, Vec<&PathBuf>) = staged_files
+        .iter()
+        .partition(|p| is_launcher_exe_path(p));
+
+    let mut files_written = 0usize;
+    let mut self_updated = false;
+    let mut processed_files = files_skipped_protected;
+
+    for rel_path in regular_files.into_iter().chain(launcher_files) {
+        let src = staging.path().join(rel_path);
+        let dest = root.join(rel_path);
 
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create directory {}", parent.display()))?;
         }
 
-        let data = read_zip_entry_data(zip_bytes, entry)?;
-
-        let is_launcher_exe = rel_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("LarpLauncher.exe"));
-
-        if is_launcher_exe && dest.exists() {
+        if is_launcher_exe_path(rel_path) && dest.exists() {
             let old_path = dest.with_extension("exe.old");
             let _ = fs::remove_file(&old_path);
             fs::rename(&dest, &old_path).with_context(|| {
@@ -1176,7 +1397,7 @@ pub fn extract_update_zip(
             self_updated = true;
         }
 
-        fs::write(&dest, &data)
+        fs::copy(&src, &dest)
             .with_context(|| format!("failed to write updated file {}", dest.display()))?;
         // Ensure file is flushed and handle closed.
         let _ = File::open(&dest);
@@ -1192,6 +1413,8 @@ pub fn extract_update_zip(
             current_file: rel_path.to_string_lossy().into_owned(),
         });
     }
+
+    drop(staging);
 
     on_progress(UpdateProgress {
         stage: UpdateStage::Complete,
@@ -1212,14 +1435,14 @@ pub fn extract_update_zip(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_dir(tag: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("larp-launcher-updater-{tag}-{nanos}"));
+        let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("larp-launcher-updater-{tag}-{nanos}-{seq}"));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -1240,37 +1463,45 @@ mod tests {
             }
         }
 
-        fn add_entry(&mut self, name: &str, data: &[u8], version_made_by: u16, external_attr: u32) {
+        fn add_entry_with_method(
+            &mut self,
+            name: &str,
+            compressed: &[u8],
+            uncompressed_size: u32,
+            method: u16,
+            version_made_by: u16,
+            external_attr: u32,
+        ) {
             let local_offset = self.buf.len() as u32;
             let name_bytes = name.as_bytes();
-            let size = data.len() as u32;
+            let comp_size = compressed.len() as u32;
 
-            // Local file header (Stored, method 0)
+            // Local file header
             self.buf.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
             self.buf.extend_from_slice(&20u16.to_le_bytes()); // version needed
             self.buf.extend_from_slice(&0u16.to_le_bytes()); // flags
-            self.buf.extend_from_slice(&0u16.to_le_bytes()); // method: Stored
+            self.buf.extend_from_slice(&method.to_le_bytes()); // method
             self.buf.extend_from_slice(&0u16.to_le_bytes()); // mod time
             self.buf.extend_from_slice(&0u16.to_le_bytes()); // mod date
-            self.buf.extend_from_slice(&0u32.to_le_bytes()); // crc32 (not checked in stored test)
-            self.buf.extend_from_slice(&size.to_le_bytes()); // compressed size
-            self.buf.extend_from_slice(&size.to_le_bytes()); // uncompressed size
+            self.buf.extend_from_slice(&0u32.to_le_bytes()); // crc32
+            self.buf.extend_from_slice(&comp_size.to_le_bytes()); // compressed size
+            self.buf.extend_from_slice(&uncompressed_size.to_le_bytes()); // uncompressed size
             self.buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
             self.buf.extend_from_slice(&0u16.to_le_bytes()); // extra len
             self.buf.extend_from_slice(name_bytes);
-            self.buf.extend_from_slice(data);
+            self.buf.extend_from_slice(compressed);
 
             // Central directory header
             self.central_dir.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
             self.central_dir.extend_from_slice(&version_made_by.to_le_bytes());
             self.central_dir.extend_from_slice(&20u16.to_le_bytes());
             self.central_dir.extend_from_slice(&0u16.to_le_bytes());
-            self.central_dir.extend_from_slice(&0u16.to_le_bytes());
+            self.central_dir.extend_from_slice(&method.to_le_bytes());
             self.central_dir.extend_from_slice(&0u16.to_le_bytes());
             self.central_dir.extend_from_slice(&0u16.to_le_bytes());
             self.central_dir.extend_from_slice(&0u32.to_le_bytes());
-            self.central_dir.extend_from_slice(&size.to_le_bytes());
-            self.central_dir.extend_from_slice(&size.to_le_bytes());
+            self.central_dir.extend_from_slice(&comp_size.to_le_bytes());
+            self.central_dir.extend_from_slice(&uncompressed_size.to_le_bytes());
             self.central_dir.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
             self.central_dir.extend_from_slice(&0u16.to_le_bytes());
             self.central_dir.extend_from_slice(&0u16.to_le_bytes());
@@ -1283,8 +1514,23 @@ mod tests {
             self.count += 1;
         }
 
+        fn add_entry(&mut self, name: &str, data: &[u8], version_made_by: u16, external_attr: u32) {
+            self.add_entry_with_method(name, data, data.len() as u32, 0, version_made_by, external_attr);
+        }
+
         fn add_file(&mut self, name: &str, data: &[u8]) {
             self.add_entry(name, data, 0x031E, 0o100_644 << 16);
+        }
+
+        fn add_corrupt_deflate_file(&mut self, name: &str) {
+            self.add_entry_with_method(
+                name,
+                &[0xFF, 0xFF, 0xFF, 0xFF],
+                64,
+                8,
+                0x031E,
+                0o100_644 << 16,
+            );
         }
 
         fn add_dir(&mut self, name: &str) {
@@ -1522,5 +1768,229 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gpu_vendor_parsing_and_unknown_target_returns_no_recommendation() {
+        // Clear NVIDIA-only output (PowerShell Format-List style)
+        let nvidia_out = "Name                 : NVIDIA GeForce RTX 4090\r\nAdapterCompatibility : NVIDIA\r\n";
+        assert_eq!(
+            parse_gpu_vendor_output(nvidia_out),
+            Some(PlatformTarget::WindowsNvidia)
+        );
+
+        // Clear AMD-only output
+        let amd_out = "Name                 : AMD Radeon RX 7900 XTX\r\nAdapterCompatibility : Advanced Micro Devices, Inc.\r\n";
+        assert_eq!(
+            parse_gpu_vendor_output(amd_out),
+            Some(PlatformTarget::WindowsAmd)
+        );
+
+        // Hybrid Intel iGPU + discrete NVIDIA dGPU -> unambiguously NVIDIA
+        let intel_plus_nvidia = "\
+Name                 : Intel(R) UHD Graphics 770
+AdapterCompatibility : Intel Corporation
+
+Name                 : NVIDIA GeForce RTX 4070
+AdapterCompatibility : NVIDIA
+";
+        assert_eq!(
+            parse_gpu_vendor_output(intel_plus_nvidia),
+            Some(PlatformTarget::WindowsNvidia)
+        );
+
+        // Ambiguous hybrid (both AMD iGPU + NVIDIA dGPU) -> None (never guess)
+        let ambiguous = "\
+Name                 : AMD Radeon(TM) Graphics
+AdapterCompatibility : Advanced Micro Devices, Inc.
+
+Name                 : NVIDIA GeForce RTX 4060 Laptop GPU
+AdapterCompatibility : NVIDIA
+";
+        assert_eq!(parse_gpu_vendor_output(ambiguous), None);
+
+        // Intel-only / empty / unrecognized -> None (never guess NVIDIA)
+        assert_eq!(
+            parse_gpu_vendor_output("Name : Intel(R) Arc(TM) A770\nAdapterCompatibility : Intel Corporation"),
+            None
+        );
+        assert_eq!(
+            parse_gpu_vendor_output("Name : Microsoft Basic Display Adapter\nAdapterCompatibility : (Standard display types)"),
+            None
+        );
+        assert_eq!(parse_gpu_vendor_output(""), None);
+
+        // Unknown target must never pre-select an asset
+        let assets = vec![
+            ReleaseAsset {
+                name: "larp-windows-nvidia-UPDATE.zip".to_owned(),
+                download_url: "https://github.com/larpcity/larp/releases/download/v1/larp-windows-nvidia-UPDATE.zip".to_owned(),
+                size: 100,
+            },
+            ReleaseAsset {
+                name: "larp-windows-amd-UPDATE.zip".to_owned(),
+                download_url: "https://github.com/larpcity/larp/releases/download/v1/larp-windows-amd-UPDATE.zip".to_owned(),
+                size: 100,
+            },
+        ];
+        assert_eq!(PlatformTarget::Unknown.asset_hint(), None);
+        assert_eq!(recommend_asset(&assets, PlatformTarget::Unknown), None);
+    }
+
+    #[test]
+    fn external_larp_running_or_locked_refuses_install_and_leaves_root_untouched() {
+        // Pure tasklist output parsing (table and CSV)
+        assert!(parse_tasklist_has_larp(
+            "larp.exe                     12345 Console                    1     50,000 K\r\n"
+        ));
+        assert!(parse_tasklist_has_larp(
+            "\"larp.exe\",\"12345\",\"Console\",\"1\",\"50,000 K\"\r\n"
+        ));
+        assert!(!parse_tasklist_has_larp(
+            "INFO: No tasks are running which match the specified criteria.\r\n"
+        ));
+        assert!(!parse_tasklist_has_larp(
+            "LarpLauncher.exe             4321 Console                    1     25,000 K\r\n"
+        ));
+        assert!(!parse_tasklist_has_larp(""));
+
+        // Exclusive write-lock check on root/bin/larp.exe
+        let root = temp_dir("larp-locked");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let larp_exe = root.join("bin").join("larp.exe");
+        let launcher_exe = root.join("LarpLauncher.exe");
+        fs::write(&larp_exe, b"old-larp").unwrap();
+        fs::write(&launcher_exe, b"old-launcher").unwrap();
+
+        let mut z = TestZipBuilder::new();
+        z.add_file("LarpLauncher.exe", b"new-launcher");
+        z.add_file("bin/larp.exe", b"new-larp");
+        z.add_file("bin/new_file.dll", b"new-dll");
+        let zip_bytes = z.finish();
+
+        #[cfg(windows)]
+        {
+            // Holding an open handle prevents exclusive write-lock (share_mode(0))
+            let _lock_handle = File::open(&larp_exe).unwrap();
+            assert!(is_larp_exe_locked(&root));
+
+            let err = extract_update_zip(&zip_bytes, &root, false, |_| {}).unwrap_err();
+            assert!(
+                err.to_string().contains("running") || err.to_string().contains("locked"),
+                "unexpected error message: {err}"
+            );
+
+            // Root must remain completely untouched (no .old rename, no new files)
+            assert_eq!(fs::read(&larp_exe).unwrap(), b"old-larp");
+            assert_eq!(fs::read(&launcher_exe).unwrap(), b"old-launcher");
+            assert!(!root.join("LarpLauncher.exe.old").exists());
+            assert!(!root.join("bin").join("new_file.dll").exists());
+
+            drop(_lock_handle);
+            assert!(!is_larp_exe_locked(&root));
+        }
+
+        // Also verify explicit game_running=true refusal leaves root untouched
+        let err = extract_update_zip(&zip_bytes, &root, true, |_| {}).unwrap_err();
+        assert!(err.to_string().contains("running"));
+        assert_eq!(fs::read(&larp_exe).unwrap(), b"old-larp");
+        assert_eq!(fs::read(&launcher_exe).unwrap(), b"old-launcher");
+        assert!(!root.join("LarpLauncher.exe.old").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn staged_zip_extraction_cleans_up_staging_and_aborts_cleanly_on_error() {
+        let staging_parent = temp_dir("staging-parent");
+
+        // 1. Valid ZIP succeeds and cleans up staging directory completely
+        let root_ok = temp_dir("staging-ok");
+        fs::write(root_ok.join("LarpLauncher.exe"), b"old-launcher").unwrap();
+        let mut z_ok = TestZipBuilder::new();
+        z_ok.add_file("LarpLauncher.exe", b"new-launcher");
+        z_ok.add_file("bin/larp.exe", b"new-larp");
+        let zip_ok = z_ok.finish();
+
+        let summary = extract_update_zip_with_staging_parent(
+            &zip_ok,
+            &root_ok,
+            &staging_parent,
+            false,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(summary.files_written, 2);
+        assert!(summary.self_updated);
+        assert_eq!(fs::read(root_ok.join("LarpLauncher.exe")).unwrap(), b"new-launcher");
+        assert_eq!(fs::read(root_ok.join("LarpLauncher.exe.old")).unwrap(), b"old-launcher");
+        assert_eq!(fs::read(root_ok.join("bin").join("larp.exe")).unwrap(), b"new-larp");
+        assert_eq!(
+            fs::read_dir(&staging_parent).unwrap().count(),
+            0,
+            "staging directory must be cleaned up on success"
+        );
+
+        // 2. Valid files followed by a Zip-Slip entry fail and leave root untouched
+        let root_slip = temp_dir("staging-slip");
+        fs::write(root_slip.join("LarpLauncher.exe"), b"old-launcher").unwrap();
+        let mut z_slip = TestZipBuilder::new();
+        z_slip.add_file("LarpLauncher.exe", b"new-launcher");
+        z_slip.add_file("bin/good.dll", b"good-dll");
+        z_slip.add_file("../evil.exe", b"evil");
+        let zip_slip = z_slip.finish();
+
+        assert!(
+            extract_update_zip_with_staging_parent(
+                &zip_slip,
+                &root_slip,
+                &staging_parent,
+                false,
+                |_| {},
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(root_slip.join("LarpLauncher.exe")).unwrap(), b"old-launcher");
+        assert!(!root_slip.join("LarpLauncher.exe.old").exists());
+        assert!(!root_slip.join("bin").join("good.dll").exists());
+        assert_eq!(
+            fs::read_dir(&staging_parent).unwrap().count(),
+            0,
+            "staging directory must be cleaned up on Zip-Slip error"
+        );
+
+        // 3. Valid files followed by a corrupt deflate entry fail DURING staging and leave root untouched
+        let root_corrupt = temp_dir("staging-corrupt");
+        fs::write(root_corrupt.join("LarpLauncher.exe"), b"old-launcher").unwrap();
+        let mut z_corrupt = TestZipBuilder::new();
+        z_corrupt.add_file("LarpLauncher.exe", b"new-launcher");
+        z_corrupt.add_file("bin/good.dll", b"good-dll");
+        z_corrupt.add_corrupt_deflate_file("bin/corrupt.dll");
+        let zip_corrupt = z_corrupt.finish();
+
+        assert!(
+            extract_update_zip_with_staging_parent(
+                &zip_corrupt,
+                &root_corrupt,
+                &staging_parent,
+                false,
+                |_| {},
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(root_corrupt.join("LarpLauncher.exe")).unwrap(), b"old-launcher");
+        assert!(!root_corrupt.join("LarpLauncher.exe.old").exists());
+        assert!(!root_corrupt.join("bin").join("good.dll").exists());
+        assert!(!root_corrupt.join("bin").join("corrupt.dll").exists());
+        assert_eq!(
+            fs::read_dir(&staging_parent).unwrap().count(),
+            0,
+            "staging directory must be cleaned up on corrupt entry error"
+        );
+
+        let _ = fs::remove_dir_all(&root_ok);
+        let _ = fs::remove_dir_all(&root_slip);
+        let _ = fs::remove_dir_all(&root_corrupt);
+        let _ = fs::remove_dir_all(&staging_parent);
     }
 }

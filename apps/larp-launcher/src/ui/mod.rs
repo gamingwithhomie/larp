@@ -503,10 +503,9 @@ impl LauncherApp {
 
     pub fn start_install_update(&mut self, release_tag: String, asset: ReleaseAsset) {
         if self.launch_snapshot.running {
-            self.show_toast(
-                "Cannot install update while the game is running. Stop the game first.",
-                true,
-            );
+            let msg = "Cannot install update while LarpCity (larp.exe) is running or locked. Close the game first.".to_string();
+            self.updates_install_error = Some(msg.clone());
+            self.show_toast(msg, true);
             return;
         }
         if self.updates_installing {
@@ -717,12 +716,13 @@ impl LauncherApp {
             match res {
                 Ok(releases) => {
                     for rel in &releases {
-                        self.updates_selected_assets
-                            .entry(rel.tag_name.clone())
-                            .or_insert_with(|| {
-                                updater::recommend_asset(&rel.assets, self.platform_target)
-                                    .unwrap_or(0)
-                            });
+                        if let Some(rec_idx) =
+                            updater::recommend_asset(&rel.assets, self.platform_target)
+                        {
+                            self.updates_selected_assets
+                                .entry(rel.tag_name.clone())
+                                .or_insert(rec_idx);
+                        }
                     }
                     self.updates_releases = releases;
                     self.updates_fetch_error = None;
@@ -765,8 +765,8 @@ impl LauncherApp {
                 }
                 Err(err) => {
                     let msg = format!("{err:#}");
-                    self.updates_install_error = Some(msg);
-                    self.show_toast(format!("Update failed: {err}"), true);
+                    self.updates_install_error = Some(msg.clone());
+                    self.show_toast(format!("Update failed: {msg}"), true);
                 }
             }
         }

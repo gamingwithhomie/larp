@@ -224,8 +224,10 @@ fn build_launch_plan(
             "LARP_DATA_DIR",
             paths.data_dir.to_string_lossy().into_owned(),
         ),
-        ("LARP_SKIP_INTRO", if skip_intro { "1" } else { "0" }.to_owned()),
     ];
+    if skip_intro {
+        env.push(("LARP_SKIP_INTRO", "1".to_owned()));
+    }
     let dlss_dir = paths.bin_dir.join("dlss");
     if dlss_dir.is_dir() {
         env.push(("LARP_DLSS_PATH", dlss_dir.to_string_lossy().into_owned()));
@@ -578,6 +580,9 @@ impl LaunchController {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if !skip_intro {
+            cmd.env_remove("LARP_SKIP_INTRO");
+        }
         for (k, v) in &plan.env {
             cmd.env(k, v);
         }
@@ -1061,6 +1066,41 @@ mod tests {
         assert!(plan.env.iter().any(|(k, _)| *k == "LARP_FSR_PATH"));
         assert!(plan.env.iter().any(|(k, _)| *k == "LARP_SHADER_REPLACE"));
         assert!(plan.env.iter().any(|(k, _)| *k == "LARP_CONTROLS_INI"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn direct_larp_exe_omits_skip_intro_env_when_disabled_and_sets_one_when_enabled() {
+        let root = temp_root("skip-intro");
+        let bin = root.join("bin");
+        let game = root.join("GameDump");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::write(bin.join("larp.exe"), b"").unwrap();
+        std::fs::write(game.join("game_scarlett_master.exe"), b"").unwrap();
+
+        let paths = LarpPaths::from_root(root.clone());
+        paths.write_game_dir(&game).unwrap();
+
+        let plan_no_skip =
+            build_launch_plan(&paths, ConsoleProfile::SeriesX, false, None, None).unwrap();
+        assert!(
+            !plan_no_skip.env.iter().any(|(k, _)| *k == "LARP_SKIP_INTRO"),
+            "LARP_SKIP_INTRO must be omitted when skip_intro is false"
+        );
+        assert!(!plan_no_skip.args.contains(&"-skipToIIS".to_owned()));
+
+        let plan_skip =
+            build_launch_plan(&paths, ConsoleProfile::SeriesX, true, None, None).unwrap();
+        assert!(
+            plan_skip
+                .env
+                .iter()
+                .any(|(k, v)| *k == "LARP_SKIP_INTRO" && v == "1"),
+            "LARP_SKIP_INTRO must be set to \"1\" when skip_intro is true"
+        );
+        assert!(plan_skip.args.contains(&"-skipToIIS".to_owned()));
 
         let _ = std::fs::remove_dir_all(&root);
     }

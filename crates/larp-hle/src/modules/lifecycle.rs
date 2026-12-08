@@ -636,6 +636,7 @@ mod wndproc_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::core::w;
 
     #[test]
     fn direct_and_system_close_requests_are_recognized_and_target_filtered() {

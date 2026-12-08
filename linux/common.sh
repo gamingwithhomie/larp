@@ -116,6 +116,35 @@ larp_proton_has_fsr4() {
     grep -aq 'UpdateFfxApiProviderEx' "$1/files/lib/wine/x86_64-windows/amdxc64.dll" 2>/dev/null
 }
 
+# FSR 4's own frame generation (4.0.2) offers itself only on Windows 11 (AMD's
+# FidelityFX SDK 2.4.0 docs, frame-interpolation-ml.md, "Limitations"). A Proton
+# prefix reports Windows 10, so the loader offers only the driver's 4.0.1 provider,
+# which refuses larp's 4.0.2 description with FidelityFX 6 (#2984). Wine's
+# per-application version, HKCU\Software\Wine\AppDefaults\<exe>\Version, changes
+# that for one program alone.
+# Whether the prefix at $1 already reports Windows 11 to the program named $2.
+# user.reg spells a key's separators as two backslashes ([Software\\Wine\\...]);
+# the single-quoted key below holds exactly those two, and awk reads it through
+# ENVIRON, which does no escape processing (linux/tests/win11-appdefaults.sh).
+larp_prefix_has_win11() {
+  local reg="$1/pfx/user.reg"
+  [[ -f "$reg" ]] || return 1
+  LARP_REG_KEY='[software\\wine\\appdefaults\\'"${2,,}"']' awk '
+    { line = tolower($0) }
+    line ~ /^\[/ { inkey = (index(line, ENVIRON["LARP_REG_KEY"]) == 1); next }
+    inkey && line ~ /^"version"="win11"/ { found = 1 }
+    END { exit !found }' "$reg"
+}
+
+# Tells Wine that the program named $2 runs on Windows 11 in the prefix at $1,
+# once: nothing runs when the prefix's user.reg already says so. Otherwise
+# umu-run's status.
+larp_prefix_set_win11() {
+  larp_prefix_has_win11 "$1" "$2" && return 0
+  printf 'larp: telling Wine that %s runs on Windows 11, for FSR 4 frame generation (#2984)\n' "$2" >&2
+  WINEPREFIX="$1" umu-run reg add "HKCU\\Software\\Wine\\AppDefaults\\$2" /v Version /t REG_SZ /d win11 /f >/dev/null 2>&1
+}
+
 # Whether a Vulkan ICD manifest file or directory entry selects Mesa RADV.
 larp_icd_entry_is_radv() {
   local entry="$1"

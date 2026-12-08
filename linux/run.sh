@@ -331,6 +331,14 @@ for arg in "${RUN_ARGS[@]}"; do
   fi
 done
 
+# FSR 4 frame generation needs Windows 11 (larp_prefix_has_win11). While Proton's
+# FSR 4 upgrade is on, tell Wine that larp.exe runs on Windows 11, once per prefix
+# (larp_prefix_set_win11). LARP_WINE_WIN11=0 leaves the prefix's Windows version alone.
+if [[ "$DRY_RUN" -eq 0 && "${PROTON_FSR4_UPGRADE:-0}" != "0" && "${LARP_WINE_WIN11:-1}" != "0" ]] &&
+  ! larp_prefix_set_win11 "$WINEPREFIX" larp.exe; then
+  printf 'warning: could not set it; FSR 4 frame generation may fail with FidelityFX 6 (#2984)\n' >&2
+fi
+
 BATCH_FILE="$(mktemp -p "$LARP_LINUX_CACHE" larp-launch.XXXXXX.cmd)"
 BATCH_WIN="$(larp_to_wine_path "$BATCH_FILE")"
 

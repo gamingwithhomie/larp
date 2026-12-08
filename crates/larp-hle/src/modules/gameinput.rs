@@ -1765,6 +1765,9 @@ mod host {
         if PS_SLOT_IDS[slot].load(Ordering::Relaxed) != id {
             ACTIVITY.gone(slot);
             PS_SLOT_IDS[slot].store(id, Ordering::Relaxed);
+            let slots: [u64; PADS] =
+                std::array::from_fn(|i| PS_SLOT_IDS[i].load(Ordering::Relaxed));
+            super::playstation::owners(&slots);
         }
     }
 

@@ -29,10 +29,11 @@
 //! logs the group's state once and the levels and frame counts every few
 //! seconds.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 #[cfg(windows)]
 use std::sync::Condvar;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
+use std::time::Instant;
 
 /// The mixer's per-group output step (title offset) and its first 17 bytes
 /// (`push rsi; push rdi; push rbx; sub rsp, 0xa0; mov rsi, [rcx+0x7b0]`, all
@@ -66,6 +67,10 @@ const RING: usize = 4096;
 /// Most frames kept waiting for the player (~43 ms).
 const BACKLOG: usize = 2048;
 const DEFAULT_GAIN_DB: f32 = 8.0;
+/// Above this peak a `PadHaptics` frame is felt and takes the USB actuators
+/// over rumble emulation for [`HOLD_MS`].
+const FELT: f32 = 1e-3;
+const HOLD_MS: u64 = 300;
 
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
@@ -78,6 +83,25 @@ static LOG: AtomicBool = AtomicBool::new(false);
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
 /// Linear gain, as f32 bits.
 static GAIN: AtomicU32 = AtomicU32::new(0);
+/// True while WASAPI is actively streaming to a 4-channel USB DualSense endpoint.
+static STREAMING: AtomicBool = AtomicBool::new(false);
+/// Milliseconds since [`START`] of the last felt `PadHaptics` frame (0: none yet).
+static FELT_AT: AtomicU64 = AtomicU64::new(0);
+static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+fn now_ms() -> u64 {
+    START.elapsed().as_millis() as u64 + 1
+}
+
+/// Whether USB HD haptics is actively driving the DualSense voice-coil
+/// actuators right now: a 4-channel USB audio endpoint is streaming and
+/// `PadHaptics` produced a felt frame within the last [`HOLD_MS`]. USB HID
+/// output reports omit rumble emulation flags (`0x01 | 0x02`) while this is
+/// true so motor emulation does not override the USB audio channels.
+pub(super) fn active() -> bool {
+    let at = FELT_AT.load(Ordering::Relaxed);
+    STREAMING.load(Ordering::Relaxed) && at != 0 && now_ms().saturating_sub(at) < HOLD_MS
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HapticsSetting {
@@ -272,6 +296,13 @@ unsafe fn take(group: usize) {
         }
         let left = std::slice::from_raw_parts(left, FRAME);
         let right = std::slice::from_raw_parts(right, FRAME);
+        let felt = left
+            .iter()
+            .zip(right)
+            .any(|(&l, &r)| (l.is_finite() && l.abs() > FELT) || (r.is_finite() && r.abs() > FELT));
+        if felt {
+            FELT_AT.store(now_ms(), Ordering::Relaxed);
+        }
         if let Some(ring) = lock().as_mut() {
             ring.push(left, right);
         }
@@ -380,6 +411,7 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
         HapticsSetting::Off => {
             LIVE_DISABLED.store(true, Ordering::Release);
             ACTIVE.store(false, Ordering::Release);
+            FELT_AT.store(0, Ordering::Relaxed);
             if let Some(ring) = lock().as_mut() {
                 ring.clear();
             }
@@ -417,6 +449,7 @@ pub(super) fn set_live_mode(mode: &str) -> bool {
 pub(super) fn stop() {
     STOPPING.store(true, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
+    FELT_AT.store(0, Ordering::Relaxed);
     if let Some(ring) = lock().as_mut() {
         ring.clear();
     }
@@ -722,6 +755,14 @@ mod player {
             let size = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
             client.Start()?;
+            struct StreamGuard;
+            impl Drop for StreamGuard {
+                fn drop(&mut self) {
+                    super::STREAMING.store(false, Ordering::Relaxed);
+                }
+            }
+            super::STREAMING.store(true, Ordering::Relaxed);
+            let _stream_guard = StreamGuard;
             tracing::info!(
                 name,
                 channels,

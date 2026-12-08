@@ -95,6 +95,13 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Exact Cause:** Series S mode does not support native `1920x1080` DLAA (`upscaler_mode = native`).
 - **Fix:** Open `Larp\data\7952987A\settings.ini` and change `upscaler_mode` to `quality` or `performance`, or use `series-x.cmd`.
 
+### `+0x19f4f58` — Crashes About 1.5–2.5 Seconds After Launch (`System Init, Frame 0`)
+- **Registers:** Windows/AMD reports show `r11 = 0xc0000017`; Linux/Proton reports show `r11 = 0x0` or `0x30` with an all-zero TLS block.
+- **Exact Cause:** During System Init the title reserves a 185 MiB descriptor heap in 32-bit address space (an `XMemVirtualAlloc` with the `ADDRESS_32BIT` flag) and asserts here when that does not go its way. The two platforms report different register signatures and different causes:
+  - **Windows / AMD (`r11 = 0xc0000017`):** `amdxc64.dll` fills the low 4 GiB first, leaving no contiguous room below 4 GiB for the title's 185 MiB reservation. Fixed in **v1.1.8** (`#736`), which reserves a 512 MiB virtual-only cushion below 4 GiB before the host D3D12 device is created (`xmem: reserved low-4GiB cushion ...` in `play.log`). **Retest on v1.1.8 or newer**; older builds crash 100%.
+  - **Linux / Proton (`r11 = 0x0` / `0x30`):** the cushion *is* reserved (the log line above appears) yet the crash persists on every build from v1.0.11 through v1.2.4-linux, with no `XMemVirtualAlloc: failed` line and no cushion-release line — so this signature is **not** the low-4GiB exhaustion the v1.1.8 cushion targets, and the root cause is unresolved. Do not treat it as a duplicate of the Windows/AMD case.
+- **To report it:** attach `zip-logs` (`logs/play.log`, `crashes.log`) plus `BUILD.txt`, and say which platform you are on. Check `play.log` for a `XMemVirtualAlloc: failed` line and the `low 4 GiB address space map` dump — a startup map dump is now logged on every run, so the low-4GiB layout before device creation is always visible. For a controlled A/B of the cushion, `set LARP_LOW4G_CUSHION_MB=<MiB>` (default `512`) sizes it and `LARP_LOW4G_CUSHION_MB=0` disables it (on Windows/AMD that re-creates the pre-v1.1.8 crash; on the Linux signature the crash is expected to be unchanged).
+
 ### `+0x2237178` or `+0x2237320` — Crashes Within 1 Second (`System Init, Frame 0`)
 - **Exact Cause:** Package mount failure — `appdata0.rpf` is missing, corrupted, renamed (e.g. `appdata0 (1).rpf`), or `game_scarlett_master.exe` is in a parent folder above the `.rpf` files.
 - **Fix:** Keep `game_scarlett_master.exe` in the exact same directory as `appdata0.rpf` and the other `.rpf` archives, and re-run `configure.cmd`.

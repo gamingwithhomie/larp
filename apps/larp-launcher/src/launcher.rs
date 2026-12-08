@@ -472,6 +472,31 @@ impl LaunchController {
         }
     }
 
+    /// Terminates the active game process tree (`powershell.exe` + `larp.exe`).
+    pub fn stop(&self) {
+        let pid = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.running {
+                return;
+            }
+            guard.status_line = "Stopping game process...".to_owned();
+            guard.child_pid
+        };
+        if let Some(pid) = pid {
+            #[cfg(windows)]
+            {
+                let mut kill_cmd = Command::new("taskkill");
+                kill_cmd.args(["/F", "/T", "/PID", &pid.to_string()]);
+                kill_cmd.creation_flags(CREATE_NO_WINDOW);
+                let _ = kill_cmd.status();
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = Command::new("kill").args(["-TERM", &pid.to_string()]).status();
+            }
+        }
+    }
+
     /// Starts a windowless game launch on a background monitor thread.
     pub fn start(
         &self,
@@ -658,7 +683,7 @@ impl LaunchController {
                 match exit_status {
                     Ok(status) if status.success() => {
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.running = false;
+                        guard.running = false;\n                        guard.child_pid = None;
                         guard.finished_elapsed = elapsed;
                         guard.phase = LaunchPhase::FinishedOk;
                         guard.status_line = "Session exited cleanly.".to_owned();
@@ -674,7 +699,7 @@ impl LaunchController {
                             collect_error_lines(&err_log_path, &play_log_path, &stderr_lines);
                         let hint = diagnostic_hint(code, &error_lines);
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.running = false;
+                        guard.running = false;\n                        guard.child_pid = None;
                         guard.finished_elapsed = elapsed;
                         guard.phase = LaunchPhase::Failed;
                         guard.status_line = format!("Exited with code {code} ({hex_code})");
@@ -688,7 +713,7 @@ impl LaunchController {
                     }
                     Err(e) => {
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.running = false;
+                        guard.running = false;\n                        guard.child_pid = None;
                         guard.finished_elapsed = elapsed;
                         guard.phase = LaunchPhase::Failed;
                         guard.status_line = format!("Failed to monitor process: {e}");

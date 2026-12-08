@@ -1086,6 +1086,13 @@ impl LauncherApp {
                         if play_resp.clicked() {
                             self.trigger_launch();
                         }
+
+                        if running {
+                            ui.add_space(8.0);
+                            if theme::danger_button(ui, "Stop").clicked() {
+                                self.launch_controller.stop();
+                            }
+                        }
                         if !valid_dir {
                             play_resp.on_hover_text(
                                 "Select your game folder containing game_scarlett_master.exe first.",

@@ -596,7 +596,7 @@ pub fn badge_pill(ui: &mut Ui, label: &str, color: Color32) {
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(7, 2))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(label).size(11.0).strong().color(color));
+            ui.add(egui::Label::new(egui::RichText::new(label).size(11.0).strong().color(color)).wrap_mode(egui::TextWrapMode::Extend));
         });
 }
 

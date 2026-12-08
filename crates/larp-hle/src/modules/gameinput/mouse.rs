@@ -3201,6 +3201,23 @@ fn stronger(key: f32, mouse: f32) -> f32 {
     if mouse.abs() > key.abs() { mouse } else { key }
 }
 
+/// Returns whether mouse-wheel scrolling should drive D-Pad Up / Down (scope
+/// zoom) for the current input state: opt-in enabled, on foot (`Seat::None`),
+/// radial wheel and world map closed, and `LT` (aim) held past half-pull.
+fn scroll_scope_zoom_active(
+    enabled: bool,
+    seat: crate::vehicle::Seat,
+    wheel_open: bool,
+    map_open: bool,
+    left_trigger: f32,
+) -> bool {
+    enabled
+        && seat == crate::vehicle::Seat::None
+        && !wheel_open
+        && !map_open
+        && left_trigger > 0.5
+}
+
 /// Maps an accumulated mouse wheel delta to a D-pad button bit. Normally
 /// scrolls D-Pad Left / Right; when `scope_zoom` is active (aiming on foot
 /// with `scroll_scope_zoom = 1` in `controls.ini`), scrolls D-Pad Up / Down.
@@ -3247,8 +3264,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     // Where the player sits, read only when a seat feature is on.
     let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
-    let scroll_zoom_on = SCROLL_SCOPE_ZOOM.load(Ordering::Relaxed);
-    let seat = if !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any() || scroll_zoom_on) {
+    let seat_queried = !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any());
+    let seat = if seat_queried {
         crate::vehicle::seat()
     } else {
         crate::vehicle::Seat::None
@@ -3302,12 +3319,28 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let mut right_trigger = bound_trigger(cfg.right_trigger_vk, MB_LEFT);
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
-    let scope_zoom = scroll_zoom_on
-        && seat == crate::vehicle::Seat::None
-        && !wheel_open
-        && !map_open
-        && left_trigger > 0.5;
-    buttons |= wheel_button_for(wheel, scope_zoom);
+    if wheel != 0 {
+        let scroll_zoom_on = SCROLL_SCOPE_ZOOM.load(Ordering::Relaxed);
+        let zoom_seat = if scroll_zoom_on
+            && !seat_queried
+            && !force_on_foot
+            && !wheel_open
+            && !map_open
+            && left_trigger > 0.5
+        {
+            crate::vehicle::seat()
+        } else {
+            seat
+        };
+        let scope_zoom = scroll_scope_zoom_active(
+            scroll_zoom_on,
+            zoom_seat,
+            wheel_open,
+            map_open,
+            left_trigger,
+        );
+        buttons |= wheel_button_for(wheel, scope_zoom);
+    }
     let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
     let mut left_x = on_any(&cfg.move_right) - on_any(&cfg.move_left);
     if driving {
@@ -5303,5 +5336,30 @@ mod tests {
         assert!(scroll_scope_zoom_from_ini(&parse_ini_text("scroll_scope_zoom = true\n")));
         assert!(!scroll_scope_zoom_from_ini(&parse_ini_text("scroll_scope_zoom = 0\n")));
         assert!(!scroll_scope_zoom_from_ini(&parse_ini_text("")));
+    }
+
+    #[test]
+    fn scroll_scope_zoom_gate_checks_seat_ui_and_trigger_threshold() {
+        use crate::vehicle::Seat;
+
+        // Active only when enabled, on foot, UI closed, and LT > 0.5.
+        assert!(scroll_scope_zoom_active(true, Seat::None, false, false, 1.0));
+        assert!(scroll_scope_zoom_active(true, Seat::None, false, false, 0.51));
+
+        // Disabled option always suppresses scope zoom.
+        assert!(!scroll_scope_zoom_active(false, Seat::None, false, false, 1.0));
+
+        // Any vehicle seat suppresses scope zoom.
+        assert!(!scroll_scope_zoom_active(true, Seat::Driver, false, false, 1.0));
+        assert!(!scroll_scope_zoom_active(true, Seat::AircraftPilot, false, false, 1.0));
+        assert!(!scroll_scope_zoom_active(true, Seat::Passenger, false, false, 1.0));
+
+        // Radial wheel or world map open suppresses scope zoom.
+        assert!(!scroll_scope_zoom_active(true, Seat::None, true, false, 1.0));
+        assert!(!scroll_scope_zoom_active(true, Seat::None, false, true, 1.0));
+
+        // Trigger threshold is strictly > 0.5.
+        assert!(!scroll_scope_zoom_active(true, Seat::None, false, false, 0.0));
+        assert!(!scroll_scope_zoom_active(true, Seat::None, false, false, 0.5));
     }
 }

@@ -224,7 +224,7 @@ pub fn run(
     }
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
-        if uses_native_ultrawide(res) {
+        if larp_game::settings::is_native_ultrawide(res) {
             let retail_series_x = !series_s && hash.as_str() == crate::hooks::RETAIL_BUILD;
             let virtual_hud = larp_hle::modules::d3d12x::virtual_hud();
             let legacy = if virtual_hud && retail_series_x {
@@ -345,14 +345,10 @@ pub fn run(
     Ok(())
 }
 
-fn uses_native_ultrawide(size: (u32, u32)) -> bool {
-    matches!(size, (3440, 1440) | (3840, 1200) | (5120, 1440))
-}
-
 #[cfg(test)]
 #[test]
 fn native_ultrawide_modes_are_explicit_startup_choices() {
-    use larp_game::settings::{SETTINGS, When, size_of};
+    use larp_game::settings::{SETTINGS, When, is_native_ultrawide, size_of};
 
     let setting = SETTINGS.iter().find(|s| s.env == Some("LARP_RESOLUTION")).unwrap();
     assert!(matches!(setting.when, When::Start(_)));
@@ -363,10 +359,10 @@ fn native_ultrawide_modes_are_explicit_startup_choices() {
     ] {
         let choice = setting.choices.iter().find(|c| c.text == label);
         assert_eq!(choice.map(|c| size_of(c.value)), Some(size), "{label}");
-        assert!(uses_native_ultrawide(size), "{label}");
+        assert!(is_native_ultrawide(size), "{label}");
     }
-    assert!(!uses_native_ultrawide((3840, 2160)));
-    assert!(!uses_native_ultrawide((2560, 800)));
+    assert!(!is_native_ultrawide((3840, 2160)));
+    assert!(!is_native_ultrawide((2560, 800)));
     assert!(setting.choices.iter().all(|c| c.text != "2560x800"));
 }
 

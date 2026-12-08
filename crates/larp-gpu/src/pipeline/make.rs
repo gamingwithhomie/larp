@@ -567,6 +567,17 @@ fn compute_on_demand_enabled() -> bool {
     })
 }
 
+/// Both explicit values opt into first-use interval measurements, so the
+/// baseline and experiment incur the same logging overhead. Unset does not.
+fn compute_measurement_requested() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_COMPUTE_ON_DEMAND").ok().is_some_and(|v| matches!(v.trim(), "0" | "1")))
+}
+
+pub(super) fn take_first_compute_requests() -> u64 {
+    FIRST_COMPUTE_REQUESTS.swap(0, Ordering::Relaxed)
+}
+
 fn parse_compute_on_demand(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
 }
@@ -661,6 +672,7 @@ static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static COMPUTE_RELEASED: AtomicU64 = AtomicU64::new(0);
 static COMPUTE_PASSED_OVER: AtomicU64 = AtomicU64::new(0);
+static FIRST_COMPUTE_REQUESTS: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 
 /// Signalled whenever a worker has made a pipeline.
@@ -687,6 +699,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
+        }
+        if p.computes() && compute_measurement_requested() {
+            FIRST_COMPUTE_REQUESTS.fetch_add(1, Ordering::Relaxed);
         }
         if !p.computes() {
             // The next start keeps it resident once made ([`drawn_before`]).

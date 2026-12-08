@@ -1018,6 +1018,12 @@ pub fn save_pipeline_cache() {
     blobs::save_created();
 }
 
+/// First requests observed since the preceding present. Used to mark
+/// present intervals containing first-use activity, not GPU execution.
+pub(crate) fn take_first_compute_requests() -> u64 {
+    make::take_first_compute_requests()
+}
+
 /// Cumulative host PSO retention counters, recorded periodically for A/B.
 pub(crate) fn compute_retention_report() {
     make::compute_retention_report();

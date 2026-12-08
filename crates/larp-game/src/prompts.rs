@@ -25,6 +25,7 @@ use larp_formats::gfx::{
 mod font;
 #[cfg(windows)]
 pub mod hook;
+mod combined;
 mod playstation;
 
 /// What the icon movie's button pictures become.
@@ -34,6 +35,9 @@ pub enum Style {
     KeyCaps,
     /// A PlayStation pad's symbols, in the title's own button frames.
     PlayStation,
+    /// The Xbox button's name in a disc beside the key's cap, for a player
+    /// who changes device while playing.
+    Combined,
 }
 
 impl Style {
@@ -50,6 +54,7 @@ impl Style {
         match self {
             Self::KeyCaps => key_caps(movie, glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
+            Self::Combined => combined::combined(movie, glyph),
         }
     }
 }

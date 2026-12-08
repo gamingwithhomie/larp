@@ -74,6 +74,7 @@
         "look.preset.performance.restore": "Restaurar valores anteriores",
         "look.preset.performance.restored": "As configurações gráficas anteriores foram restauradas.",
         "look.prompts.keys": "Teclado",
+        "look.prompts.combined": "Xbox + Teclado",
         "look.res.needs_upscaler": "Usado só com DLSS ou FSR ativado; caso contrário, a escala de renderização define o tamanho.",
         "look.res.output": "Saída: {0}. Cada valor mostra o tamanho de renderização resultante.",
         "look.res.unused_upscaler": "Sem efeito: DLSS ou FSR está ativado e o modo dele define o tamanho de renderização.",

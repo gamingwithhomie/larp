@@ -23,7 +23,7 @@ use larp_formats::gfx::{self, Contour, Edge, Movie, Point, ShapeBody};
 use super::{CELL_TWIPS, EmPoint, Glyph, Icons, Refusal, controls, read_icons};
 
 /// A point in twips, y down, before it is rounded.
-type Twips = [f64; 2];
+pub(super) type Twips = [f64; 2];
 
 /// The middle of an icon's cell, where the key caps are drawn too.
 const CELL_MIDDLE: Twips = [CELL_TWIPS as f64 / 2.0; 2];
@@ -155,7 +155,7 @@ fn turning(points: &[Twips]) -> f64 {
 
 /// A closed polygon through `points`, turned clockwise for a filled outline
 /// or the other way for a hole, as [`gfx::shape`] fills them.
-fn polygon(points: &[Twips], filled: bool) -> Contour<Twips> {
+pub(super) fn polygon(points: &[Twips], filled: bool) -> Contour<Twips> {
     let mut points = points.to_vec();
     if (turning(&points) > 0.0) != filled {
         points.reverse();
@@ -172,7 +172,7 @@ fn polygon(points: &[Twips], filled: bool) -> Contour<Twips> {
 }
 
 /// A circle of eight curves, clockwise when `filled`.
-fn circle(middle: Twips, radius: f64, filled: bool) -> Contour<Twips> {
+pub(super) fn circle(middle: Twips, radius: f64, filled: bool) -> Contour<Twips> {
     const CURVES: u32 = 8;
     let step = TAU / f64::from(CURVES) * if filled { 1.0 } else { -1.0 };
     let reach = radius / (step / 2.0).cos();
@@ -357,7 +357,7 @@ fn reversed(contour: &Contour<Twips>) -> Contour<Twips> {
 /// (the outline drawn smaller by the band's width) as its hole. Drawn over
 /// the outline's own fill, it is that fill's edge in another colour, and
 /// nothing grows past the outline.
-fn ring(outline: Contour<Twips>, shrunk: &Contour<Twips>) -> Vec<Contour<Twips>> {
+pub(super) fn ring(outline: Contour<Twips>, shrunk: &Contour<Twips>) -> Vec<Contour<Twips>> {
     vec![outline, reversed(shrunk)]
 }
 
@@ -369,7 +369,7 @@ const TOUCHPAD_RING: f64 = 0.06;
 
 /// A filled box around `middle`, `half` its width and height, its corners
 /// rounded by `radius`; clockwise.
-fn rounded_box(middle: Twips, half: [f64; 2], radius: f64) -> Contour<Twips> {
+pub(super) fn rounded_box(middle: Twips, half: [f64; 2], radius: f64) -> Contour<Twips> {
     let [x, y] = middle;
     let (left, right, top, bottom) = (x - half[0], x + half[0], y - half[1], y + half[1]);
     let corner = |control: Twips, to: Twips| Edge::Curve { control, to };
@@ -484,7 +484,7 @@ fn set(text: &str, glyphs: &HashMap<char, Glyph>) -> Option<(Vec<Vec<Contour<EmP
 
 /// `text` from `glyphs`, as large as fits in `room` and centred in it,
 /// each character's contours apart.
-fn lettering(
+pub(super) fn lettering(
     text: &str,
     glyphs: &HashMap<char, Glyph>,
     room: Room,
@@ -504,7 +504,7 @@ fn lettering(
 
 // Every point lies near the title's own icons, so the conversion keeps it.
 #[expect(clippy::cast_possible_truncation, reason = "a position near one icon")]
-fn rounded(contours: &[Contour<Twips>]) -> Vec<Contour> {
+pub(super) fn rounded(contours: &[Contour<Twips>]) -> Vec<Contour> {
     contours
         .iter()
         .map(|contour| {

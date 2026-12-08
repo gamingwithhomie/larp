@@ -77,6 +77,7 @@
         "look.preset.performance.restore": "還原先前設定",
         "look.preset.performance.restored": "已還原先前的圖形設定。",
         "look.prompts.keys": "鍵盤",
+        "look.prompts.combined": "Xbox + 鍵盤",
         "look.res.needs_upscaler": "僅在開啟 DLSS 或 FSR 時使用；否則由渲染比例決定。",
         "look.res.output": "輸出：{0}。每個值顯示對應的渲染解析度。",
         "look.res.unused_upscaler": "無效：DLSS 或 FSR 已開啟，渲染解析度由其模式決定。",

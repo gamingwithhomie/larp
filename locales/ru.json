@@ -72,6 +72,7 @@
     "look.preset.performance.restore": "Вернуть прежние",
     "look.preset.performance.restored": "Прежние настройки графики восстановлены.",
     "look.prompts.keys": "Клавиатура",
+    "look.prompts.combined": "Xbox + Клавиатура",
     "look.res.needs_upscaler": "Используется только при включённом DLSS или FSR; иначе размер задаёт масштаб рендера.",
     "look.res.output": "Вывод: {0}. Рядом указан фактический размер рендера.",
     "look.res.unused_upscaler": "Не используется: включён DLSS или FSR, размер рендера задаётся его режимом.",

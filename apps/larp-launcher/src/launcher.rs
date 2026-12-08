@@ -81,6 +81,7 @@ pub struct LaunchSnapshot {
 struct LaunchState {
     phase: LaunchPhase,
     running: bool,
+    child_pid: Option<u32>,
     started_at: Option<Instant>,
     finished_elapsed: f32,
     status_line: String,
@@ -93,6 +94,7 @@ impl LaunchState {
         Self {
             phase: LaunchPhase::Idle,
             running: false,
+            child_pid: None,
             started_at: None,
             finished_elapsed: 0.0,
             status_line: "Ready to launch".to_owned(),
@@ -259,7 +261,7 @@ fn build_launch_plan(
 
 fn classify_phase_line(line: &str, current: &LaunchPhase) -> Option<LaunchPhase> {
     let lc = line.to_ascii_lowercase();
-    if lc.contains("every queued one is made")
+    if lc.contains("every queued one is made") || lc.contains("first settings apply") || lc.contains("swapchain") || lc.contains("created window")
         || lc.contains("title gets its input")
         || lc.contains("first frame presented")
     {
@@ -551,6 +553,7 @@ impl LaunchController {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.phase = LaunchPhase::Launching;
             guard.running = true;
+            guard.child_pid = Some(child.id());
             guard.started_at = Some(started_at);
             guard.finished_elapsed = 0.0;
             guard.status_line = format!("Launching {}...", profile.label());
@@ -683,7 +686,8 @@ impl LaunchController {
                 match exit_status {
                     Ok(status) if status.success() => {
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.running = false;\n                        guard.child_pid = None;
+                        guard.running = false;
+                        guard.child_pid = None;
                         guard.finished_elapsed = elapsed;
                         guard.phase = LaunchPhase::FinishedOk;
                         guard.status_line = "Session exited cleanly.".to_owned();
@@ -699,7 +703,8 @@ impl LaunchController {
                             collect_error_lines(&err_log_path, &play_log_path, &stderr_lines);
                         let hint = diagnostic_hint(code, &error_lines);
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.running = false;\n                        guard.child_pid = None;
+                        guard.running = false;
+                        guard.child_pid = None;
                         guard.finished_elapsed = elapsed;
                         guard.phase = LaunchPhase::Failed;
                         guard.status_line = format!("Exited with code {code} ({hex_code})");
@@ -713,7 +718,8 @@ impl LaunchController {
                     }
                     Err(e) => {
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.running = false;\n                        guard.child_pid = None;
+                        guard.running = false;
+                        guard.child_pid = None;
                         guard.finished_elapsed = elapsed;
                         guard.phase = LaunchPhase::Failed;
                         guard.status_line = format!("Failed to monitor process: {e}");

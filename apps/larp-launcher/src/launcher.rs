@@ -912,37 +912,31 @@ mod tests {
     }
 
     #[test]
-    fn builds_launch_ps1_plan_with_skip_intro_inspection() {
+    fn builds_launch_ps1_plan_with_series_s_and_intro_switches() {
         let root = temp_root("ps1");
         let bin = root.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(
             bin.join("launch.ps1"),
-            "param([string]$Profile, [switch]$SkipIntro)\n",
+            "param([switch]$Intro, [switch]$SeriesS)\n",
         )
         .unwrap();
 
         let paths = LarpPaths::from_root(root.clone());
+        // Series X with skip_intro = true passes neither -SeriesS nor -Intro
         let plan = build_launch_plan(&paths, ConsoleProfile::SeriesX, true, Some(60), Some(3000))
             .unwrap();
         assert_eq!(plan.program, PathBuf::from("powershell.exe"));
         assert!(plan.args.contains(&"-NoProfile".to_owned()));
         assert!(plan.args.contains(&"-NonInteractive".to_owned()));
-        assert!(plan.args.contains(&"series-x".to_owned()));
-        assert!(plan.args.contains(&"-SkipIntro".to_owned()));
-        assert!(plan.env.contains(&("LARP_SKIP_INTRO", "1".to_owned())));
+        assert!(!plan.args.contains(&"-SeriesS".to_owned()));
+        assert!(!plan.args.contains(&"-Intro".to_owned()));
         assert!(!plan.direct_log_capture);
 
-        // Remaining args fallback when `-SkipIntro` is not declared in launch.ps1
-        std::fs::write(
-            bin.join("launch.ps1"),
-            "param([string]$Profile, [Parameter(ValueFromRemainingArguments=$true)]$Extra)\n",
-        )
-        .unwrap();
-        let plan2 = build_launch_plan(&paths, ConsoleProfile::SeriesS, true, None, None).unwrap();
-        assert!(plan2.args.contains(&"series-s".to_owned()));
-        assert!(plan2.args.contains(&"--".to_owned()));
-        assert!(plan2.args.contains(&"-skipToIIS".to_owned()));
+        // Series S with skip_intro = false passes both -SeriesS and -Intro
+        let plan2 = build_launch_plan(&paths, ConsoleProfile::SeriesS, false, None, None).unwrap();
+        assert!(plan2.args.contains(&"-SeriesS".to_owned()));
+        assert!(plan2.args.contains(&"-Intro".to_owned()));
 
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -29,6 +29,10 @@ pub enum Reg {
     V(u8),
 }
 
+/// The VGPRs the IR can name ([`Reg::V`]): a folded program (`crate::fold`)
+/// keeps its twins below this.
+pub const MAX_VGPRS: u16 = 256;
+
 pub const VCC: u8 = 106;
 pub const M0: u8 = 124;
 pub const EXEC: u8 = 126;
@@ -161,6 +165,15 @@ impl Inst {
 /// ([`ShaderError::Unsupported`]).
 pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
     let mut list = gfx10::decode(code)?;
+    // A folded program's VGPR bases (`crate::fold`)
+    let bases = crate::fold::vgpr_bases(code);
+    if !bases.is_empty() {
+        for inst in &mut list {
+            if let Ok(k) = bases.binary_search_by_key(&inst.offset, |b| b.0) {
+                inst.vgpr_base = bases[k].1;
+            }
+        }
+    }
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
 
@@ -479,6 +492,7 @@ fn unspill(
             encoding,
             opcode,
             words: vec![word],
+            vgpr_base: (0, 0),
         };
     };
     // `s_mov_b32` / `s_mov_b64 dst, src` (SOP1, opcodes 3 and 4); `s_nop`. A code
@@ -1775,6 +1789,13 @@ const DROPPED: &[&str] = &[
 
 /// Registers read, registers written.
 type Effects = (Vec<Reg>, Vec<Reg>);
+
+/// The registers a decoded machine instruction reads and writes, one per
+/// dword (`None`: the IR drops it, or cannot express it).
+pub(crate) fn machine_effects(inst: &Instruction, wave64: bool, vgprs: u16) -> Option<(Vec<Reg>, Vec<Reg>)> {
+    let name = inst.name()?;
+    effects(inst, &inst.fields(wave64), name, 1 + u8::from(wave64), vgprs).ok().flatten()
+}
 
 /// The registers `inst` of `p` reads as operands: its reads without the old
 /// value of a VGPR it only writes.

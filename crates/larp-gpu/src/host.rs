@@ -3218,7 +3218,7 @@ fn create() -> windows::core::Result<Host> {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
         tracing::info!("host device: D3D12 device made");
-        Ok(Host {
+        let host = Host {
             device,
             queues: [queue, compute],
             fences: [fence, compute_fence],
@@ -3241,7 +3241,9 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             pix_queue_events: [Mutex::default(), Mutex::default()],
             adapter,
-        })
+        };
+        crate::heaps::prereserve(&host.device);
+        Ok(host)
     }
 }
 

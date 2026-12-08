@@ -61,6 +61,8 @@ pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
     #[cfg(all(test, windows))]
     pub(super) typed_buffer_accesses: Vec<(String, [i64; 2], Option<i64>)>,
+    #[cfg(test)]
+    pub(super) lds_and_barrier_ops: Vec<super::bitcode::LdsBarrierOp>,
     /// Bit n: immediate sampler n is used for comparisons.
     pub cmp_samplers: u64,
     pub root_cbvs: Vec<u8>,
@@ -3824,6 +3826,8 @@ impl<'a> Lower<'a> {
         let typed_buffer_accesses = self.s.m.typed_buffer_accesses()
             .map(|(name, props, mask)| (name.to_owned(), props, mask))
             .collect();
+        #[cfg(test)]
+        let lds_and_barrier_ops = self.s.m.lds_and_barrier_ops();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish()
@@ -3831,6 +3835,8 @@ impl<'a> Lower<'a> {
         Ok(Lowered {
             #[cfg(all(test, windows))]
             typed_buffer_accesses,
+            #[cfg(test)]
+            lds_and_barrier_ops,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -7501,7 +7507,13 @@ impl<'a> Lower<'a> {
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
-        if live.is_none() || lds_barrier {
+        let intel_tgsm_fence = super::host_vendor() == super::INTEL
+            && !self.split_lds
+            && self.s.lds_dwords > 0
+            && matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_swizzle") || name.contains("permute"))
+            && !name.starts_with("ds_read");
+        if live.is_none() || lds_barrier || intel_tgsm_fence {
             self.close_span();
         }
         if lds_barrier {
@@ -7573,7 +7585,19 @@ impl<'a> Lower<'a> {
             Fields::Image { .. } => self.image(inst, b, i),
             Fields::Buffer { .. } => self.buffer(inst, b, i),
             Fields::Exp { .. } => self.export(b, i),
-            Fields::Ds { .. } => self.ds(inst, b, i),
+            Fields::Ds { .. } => {
+                let res = self.ds(inst, b, i);
+                if res.is_ok() && intel_tgsm_fence {
+                    // On Intel Xe2, a single 32-lane wave executes SLM asynchronously across
+                    // SIMD16 phases; emit a single TGSM memory fence (mode 8, no threadgroup
+                    // sync so divergent control flow cannot deadlock) after each LDS write or
+                    // atomic so subsequent reads/atomics by other lanes see the written data.
+                    let mode = self.s.m.i32(8);
+                    let void = self.s.t.void;
+                    self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                }
+                res
+            }
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),
         };
@@ -16149,6 +16173,100 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    #[test]
+    fn intel_single_wave_lds_emits_tgsm_barrier() {
+        use super::super::bitcode::LdsBarrierOp;
+
+        // Single-wave CS (4x8x1 = 32 lanes, wave32) with ds_write_b32 + ds_read_b32 and no s_barrier:
+        // v_mov_b32 v0, 0; v_mov_b32 v1, 1; ds_write_b32 v0, v1; ds_read_b32 v2, v0; s_endpgm
+        let words: &[u32] = &[
+            vop1(0x001, 0, 128),
+            vop1(0x001, 1, 129),
+            0xD834_0000,
+            0x0000_0100,
+            0xD8D8_0000,
+            0x0200_0000,
+            S_ENDPGM,
+        ];
+        let make_cs = |wave64: bool, threads: [u32; 3]| NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(crate::native::ComputeIo {
+                rsrc2: 1 << 15, // 1 LDS block (512 bytes)
+                threads,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let lower_for = |native: &NativeProgram, vendor: u32| -> Vec<LdsBarrierOp> {
+            // Thread-local scoped vendor override so parallel tests never race.
+            let _guard = crate::emit::ScopedHostVendor::new(vendor);
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let stage_io = io::raise(&p, native).expect("io::raise");
+            let lowered = super::lower(&super::Parts {
+                native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower");
+            lowered.lds_and_barrier_ops
+        };
+
+        // 1. Intel single-wave CS: emits a single TGSM-only fence (mode 8, no
+        //    threadgroup sync bit) at the write-to-read boundary.
+        let single_wave = make_cs(false, [4, 8, 1]);
+        let intel = lower_for(&single_wave, crate::emit::INTEL);
+        assert_eq!(
+            intel,
+            vec![
+                LdsBarrierOp::LdsStore,
+                LdsBarrierOp::Barrier(8),
+                LdsBarrierOp::LdsLoad,
+            ],
+            "expected a single TGSM-only mode-8 fence at the LDS write-to-read boundary on Intel"
+        );
+
+        // 2. Non-Intel (NVIDIA) single-wave CS: no extra barriers emitted.
+        let nvidia = lower_for(&single_wave, 0x10DE);
+        assert_eq!(
+            nvidia,
+            vec![LdsBarrierOp::LdsStore, LdsBarrierOp::LdsLoad],
+            "unexpected barrier on NVIDIA single-wave LDS CS"
+        );
+
+        // 3. Split-LDS negative case: wave64 CS lowered to wave32 host waves
+        //    (split_lds == true) must NOT emit mode-8 Intel TGSM fences (its
+        //    split-LDS path already emits full meeting barriers, mode 9 = 1 | 8).
+        struct ScopedWave32(Option<bool>);
+        impl Drop for ScopedWave32 {
+            fn drop(&mut self) {
+                super::TEST_HOST_WAVE32.set(self.0);
+            }
+        }
+        let _wave32 = ScopedWave32(super::TEST_HOST_WAVE32.replace(Some(true)));
+        let split_wave64 = make_cs(true, [64, 1, 1]);
+        let intel_split = lower_for(&split_wave64, crate::emit::INTEL);
+        assert!(
+            !intel_split.contains(&LdsBarrierOp::Barrier(8)),
+            "split-LDS wave64 CS must not emit mode-8 Intel TGSM fences: {intel_split:?}"
+        );
+        assert!(
+            intel_split.contains(&LdsBarrierOp::Barrier(super::MEETING_MODE)),
+            "expected split-LDS meeting barrier (mode 9) in wave64 CS: {intel_split:?}"
+        );
     }
 }
 

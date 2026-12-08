@@ -3179,6 +3179,12 @@ fn create() -> windows::core::Result<Host> {
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            let luid = device.GetAdapterLuid();
+            let vendor = CreateDXGIFactory1::<IDXGIFactory4>()
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(luid))
+                .and_then(|a| a.GetDesc1())
+                .map_or(0, |d| d.VendorId);
+            larp_shader::emit::set_host_vendor(vendor);
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())

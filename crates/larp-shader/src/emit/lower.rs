@@ -2284,6 +2284,18 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the host GPU is NVIDIA's (not known: no).
+static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The host adapter's DXGI vendor id, for forms meant for one vendor's cards.
+pub fn set_host_vendor(vendor_id: u32) {
+    HOST_NVIDIA.store(vendor_id == 0x10de, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn host_is_nvidia() -> bool {
+    HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };

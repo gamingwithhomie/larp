@@ -99,7 +99,7 @@ pub const SWITCHES: &[&str] = &[
 ];
 
 /// `LARP_SHADER_NV_WAVE64=1` (VIctory 12-07; off by default, keyed in the shader cache by
-/// [`SWITCHES`]): on a host of 32-lane waves (NVIDIA), a console wave64 compute program whose
+/// [`SWITCHES`]): on an NVIDIA host of 32-lane waves, a console wave64 compute program whose
 /// cross-lane code crosses the two halves is first taken as the console runs it: every skip and
 /// early-out kept, the per-lane branches around its cross-lane code taken by the whole console
 /// wave and the two host waves exchanging through group memory only there (`emit::widen` on the

@@ -123,7 +123,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_uses_wave32, set_host_max_wave};
+pub use lower::{host_uses_wave32, set_host_max_wave, set_host_vendor};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -582,7 +582,7 @@ fn emit_forms(
         // `WaveWideMade` do for named programs). Not on a form with skips left out: there a
         // host wave with no lane in EXEC can enter a loop only a lane in EXEC leaves, with its
         // group barriers inside (the card losses `by_hash::Rule::WaveWideMade` names).
-        if crate::nv_wave64() {
+        if nv_wave64_takes(crate::nv_wave64(), lower::host_is_nvidia(), by_hash::rule(c).is_some()) {
             let again = widen(c, native, p, false, None);
             if done(&again) {
                 return again.map(|(shader, _)| shader);
@@ -1239,4 +1239,27 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+/// Whether the `LARP_SHADER_NV_WAVE64` form is tried: the switch on, an NVIDIA host (AMD can
+/// run 32-lane waves too, untested there), and no rule of the program's own in [`by_hash`]
+/// (those stay ahead).
+fn nv_wave64_takes(switch: bool, nvidia: bool, has_rule: bool) -> bool {
+    switch && nvidia && !has_rule
+}
+
+#[cfg(test)]
+mod nv_wave64_tests {
+    use super::nv_wave64_takes;
+
+    #[test]
+    fn only_switched_on_nvidia_without_a_rule_of_its_own() {
+        for switch in [false, true] {
+            for nvidia in [false, true] {
+                for has_rule in [false, true] {
+                    assert_eq!(nv_wave64_takes(switch, nvidia, has_rule), switch && nvidia && !has_rule);
+                }
+            }
+        }
+    }
 }

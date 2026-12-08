@@ -463,14 +463,63 @@ fn refresh_drawn_commit_guard() {
     }
 }
 
+/// NVIDIA's shader heap as read at the start, in MiB: 0 until it is
+/// ([`set_shader_heap`]), `u32::MAX` if there is no NVIDIA driver.
+static SHADER_HEAP_MIB: AtomicU32 = AtomicU32::new(0);
+
+/// The driver's own default heap, in MiB, when the profile sets none.
+const DEFAULT_SHADER_HEAP_MIB: u32 = 512;
+/// From this heap on, every drawn pipeline is kept, as before. (A 2048 MiB
+/// heap ran the whole list without the device removed.)
+const UNCAPPED_SHADER_HEAP_MIB: u32 = 2048;
+/// Kept drawn pipelines per MiB of a smaller shader heap. A starting figure,
+/// not a measured one: the log's `kept resident` line names this cap, the
+/// pipelines listed and the pipelines kept, to tune it from.
+const DRAWN_KEPT_PER_HEAP_MIB: usize = 8;
+
+/// Tells the pipelines the shader heap `larp run` read at the start
+/// (`larp_hle::settings::shader_heap_is`): none if it could not be read (no
+/// NVIDIA driver), else the profile's size in MiB (none: the driver's default).
+/// Before the first pipeline is created.
+pub fn set_shader_heap(read: Option<Option<u32>>) {
+    let mib = match read {
+        None => u32::MAX,
+        Some(None) => DEFAULT_SHADER_HEAP_MIB,
+        Some(Some(mb)) => mb.min(u32::MAX - 1),
+    };
+    SHADER_HEAP_MIB.store(mib, Ordering::Relaxed);
+}
+
+fn shader_heap() -> Option<u32> {
+    match SHADER_HEAP_MIB.load(Ordering::Relaxed) {
+        0 | u32::MAX => None,
+        mib => Some(mib),
+    }
+}
+
+/// How many of the pipelines draws asked for in earlier runs are kept
+/// resident: all of them, unless NVIDIA's shader heap is smaller than
+/// [`UNCAPPED_SHADER_HEAP_MIB`]. The list only grows, every kept pipeline's
+/// code sits in the driver's shader heap, and a full heap is the known cause
+/// of 0x887A0005. A pipeline over the cap is made at its first draw from its
+/// blob on disk, as any pipeline not kept is: the same pipeline, so nothing
+/// about the picture changes, only a first draw that may take a moment longer.
+fn drawn_keep_cap(heap_mib: Option<u32>) -> Option<usize> {
+    let mib = heap_mib.filter(|&mib| mib < UNCAPPED_SHADER_HEAP_MIB)?;
+    Some(mib as usize * DRAWN_KEPT_PER_HEAP_MIB)
+}
+
 fn drawn_before(key: &str) -> bool {
     static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     DRAWN
         .get_or_init(|| {
             refresh_drawn_commit_guard();
-            let drawn = super::created::drawn();
+            let cap = drawn_keep_cap(shader_heap());
+            let (drawn, listed) = super::created::drawn_first(cap);
             tracing::info!(
                 count = drawn.len(),
+                listed,
+                cap = ?cap,
                 "pipelines: graphics pipelines draws asked for in earlier runs are kept resident (LARP_KEEP_DRAWN_PIPELINES=0 to disable)"
             );
             drawn
@@ -2526,6 +2575,29 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn drawn_keep_cap_follows_the_shader_heap() {
+        // Unknown heap or no NVIDIA driver: nothing capped, as before.
+        assert_eq!(drawn_keep_cap(None), None);
+        // The driver's 512 MiB default, and a raised heap below 2048.
+        assert_eq!(drawn_keep_cap(Some(512)), Some(512 * DRAWN_KEPT_PER_HEAP_MIB));
+        assert_eq!(drawn_keep_cap(Some(1024)), Some(1024 * DRAWN_KEPT_PER_HEAP_MIB));
+        // 2048 MiB and up keep every one.
+        assert_eq!(drawn_keep_cap(Some(2047)), Some(2047 * DRAWN_KEPT_PER_HEAP_MIB));
+        assert_eq!(drawn_keep_cap(Some(2048)), None);
+        assert_eq!(drawn_keep_cap(Some(4096)), None);
+    }
+
+    #[test]
+    fn set_shader_heap_reads_as_the_log_line_does() {
+        set_shader_heap(Some(None));
+        assert_eq!(shader_heap(), Some(DEFAULT_SHADER_HEAP_MIB));
+        set_shader_heap(Some(Some(2048)));
+        assert_eq!(shader_heap(), Some(2048));
+        set_shader_heap(None);
+        assert_eq!(shader_heap(), None);
+    }
+
     use super::*;
 
     #[test]

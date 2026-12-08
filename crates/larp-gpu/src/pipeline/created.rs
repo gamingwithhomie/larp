@@ -835,18 +835,51 @@ pub(crate) fn drawn() -> HashSet<String> {
 /// make::key_of emits 32 hex digits. Only a short hex suffix is a torn key.
 /// Preserve complete keys without LF and leave unfamiliar records intact.
 fn drawn_index(bytes: &[u8]) -> (HashSet<String>, usize) {
+    let whole = drawn_whole(bytes);
+    (drawn_keys(&bytes[..whole]).collect(), whole)
+}
+
+/// The length of `bytes` up to its last whole record ([`drawn_index`]).
+fn drawn_whole(bytes: &[u8]) -> usize {
     let start = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     let tail = &bytes[start..];
     let partial = !tail.is_empty() && tail.len() < 32 && tail.iter().all(u8::is_ascii_hexdigit);
-    let whole = if partial { start } else { bytes.len() };
-    let keys = bytes[..whole]
+    if partial { start } else { bytes.len() }
+}
+
+/// The keys of the whole records, in the order the file holds them.
+fn drawn_keys(whole: &[u8]) -> impl Iterator<Item = String> + '_ {
+    whole
         .split(|&b| b == b'\n')
         .filter_map(|line| std::str::from_utf8(line).ok())
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(str::to_owned)
-        .collect();
-    (keys, whole)
+}
+
+/// The first `cap` distinct keys of the file (`None`: all), and how many
+/// distinct keys it lists. Draws append a key the first time they ask for its
+/// pipeline, so the first keys are the ones the title needs soonest
+/// (its menu, then the world's first frames) in every run.
+fn drawn_first_of(bytes: &[u8], cap: Option<usize>) -> (HashSet<String>, usize) {
+    let mut seen = HashSet::new();
+    let mut kept = HashSet::new();
+    for key in drawn_keys(&bytes[..drawn_whole(bytes)]) {
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        if cap.is_none_or(|cap| kept.len() < cap) {
+            kept.insert(key);
+        }
+    }
+    (kept, seen.len())
+}
+
+/// [`drawn`], at most the first `cap` keys; and how many the file lists.
+pub(crate) fn drawn_first(cap: Option<usize>) -> (HashSet<String>, usize) {
+    super::blobs::dir()
+        .and_then(|dir| std::fs::read(dir.join(DRAWN_FILE)).ok())
+        .map_or_else(|| (HashSet::new(), 0), |bytes| drawn_first_of(&bytes, cap))
 }
 
 fn read_key_file(dir: &Path, file: &str) -> HashSet<String> {

@@ -250,3 +250,28 @@ fn catalog_shares_registered_shader_payloads() {
     }
     println!("concurrent registration: two recipes, one stored record for their shared container");
 }
+
+#[test]
+fn drawn_first_keeps_the_keys_drawn_first_and_counts_all() {
+    let key = |n: u32| format!("{n:032x}");
+    let mut file = String::new();
+    for n in 0..10 {
+        file.push_str(&key(n));
+        file.push('\n');
+    }
+    // A repeated key is one key.
+    file.push_str(&key(3));
+    file.push('\n');
+    let (all, listed) = super::drawn_first_of(file.as_bytes(), None);
+    assert_eq!((all.len(), listed), (10, 10));
+    let (some, listed) = super::drawn_first_of(file.as_bytes(), Some(4));
+    assert_eq!(listed, 10);
+    assert_eq!(some, (0..4).map(key).collect());
+    let (none, listed) = super::drawn_first_of(file.as_bytes(), Some(0));
+    assert_eq!((none.len(), listed), (0, 10));
+    // A torn last key is not listed, as in `drawn_index`.
+    let torn = format!("{}\n{}\nabcd", key(1), key(2));
+    let (keys, listed) = super::drawn_first_of(torn.as_bytes(), None);
+    assert_eq!((keys, listed), ([key(1), key(2)].into_iter().collect(), 2));
+    assert_eq!(super::drawn_first_of(b"", Some(3)), (Default::default(), 0));
+}

@@ -273,6 +273,7 @@ fn main() -> Result<()> {
             #[cfg(not(windows))]
             let heap = None;
             larp_hle::settings::shader_heap_is(heap);
+            larp_hle::modules::d3d12x::set_shader_heap(heap);
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);

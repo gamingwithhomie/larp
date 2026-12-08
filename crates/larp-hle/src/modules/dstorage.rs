@@ -498,8 +498,10 @@ fn available_memory_cap(available_gib: Option<u64>) -> usize {
 /// A second cap uses currently available physical RAM at first scheduler use:
 /// 1 worker below 2 GiB, 2 below 4 GiB, and 4 below 8 GiB. If that query fails,
 /// the installed-memory cap remains in effect. Workers run at
-/// `THREAD_PRIORITY_BELOW_NORMAL`. Explicit `LARP_DSTORAGE_WORKERS` /
-/// `DARNER_DSTORAGE_WORKERS` overrides stay uncapped by RAM (`clamp(1, 64)`).
+/// `THREAD_PRIORITY_BELOW_NORMAL` unless `LARP_DSTORAGE_PRIORITY` says
+/// otherwise ([`priority_from`]). Explicit `LARP_DSTORAGE_WORKERS` /
+/// `DARNER_DSTORAGE_WORKERS` counts stay uncapped by RAM (`clamp(1, 64)`);
+/// `auto` is [`shared_workers`] ([`workers_from`]).
 fn dstorage_workers_for(
     ram_gib: Option<u64>,
     available_gib: Option<u64>,
@@ -509,6 +511,46 @@ fn dstorage_workers_for(
         .max(1)
         .min(memory_cap(ram_gib))
         .min(available_memory_cap(available_gib))
+}
+
+/// How many workers decode while sharing the processors with the frame:
+/// a quarter of them, 2 at least and 8 at most.
+///
+/// When the camera turns, the title asks for the textures of what comes into
+/// view, hundreds of requests a second, and every worker decodes at once.
+/// With one worker per processor the frame's threads lose their processors
+/// to them for the length of the burst.
+fn shared_workers(parallelism: usize) -> usize {
+    (parallelism / 4).clamp(2, 8)
+}
+
+/// The worker count from `LARP_DSTORAGE_WORKERS` (or
+/// `DARNER_DSTORAGE_WORKERS`), the processor count and the default
+/// ([`dstorage_workers_for`]).
+///
+/// - `auto`: [`shared_workers`], never above `default`, so it still backs off
+///   when RAM is short.
+/// - a number: itself, clamped to 1..=64 and not capped by RAM (as before).
+/// - unset or anything else: `default`.
+fn workers_from(value: Option<&str>, parallelism: usize, default: usize) -> usize {
+    match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("auto") => {
+            shared_workers(parallelism).min(default.max(1))
+        }
+        Some(v) => v.parse::<usize>().map_or(default, |n| n.clamp(1, 64)),
+        None => default,
+    }
+}
+
+/// The Win32 thread priority each worker takes when it starts, from
+/// `LARP_DSTORAGE_PRIORITY`: an integer clamped to -2..=2 (lowest, below
+/// normal, normal, above normal, highest). Unset or not an integer: -1,
+/// below normal, keeping decompression below the title's threads (#1549).
+fn priority_from(value: Option<&str>) -> i32 {
+    value
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .unwrap_or(-1)
+        .clamp(-2, 2)
 }
 
 /// The scheduler, with its workers started on first use; `None` if not
@@ -542,22 +584,23 @@ fn scheduler() -> Option<&'static Scheduler> {
         let ram_gib = total_ram_gib();
         let available_gib = available_physical_ram_gib();
         let default_workers = dstorage_workers_for(ram_gib, available_gib, parallelism);
-        let workers = std::env::var("LARP_DSTORAGE_WORKERS")
+        let asked = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(1, 64))
-            .unwrap_or(default_workers);
+            .ok();
+        let workers = workers_from(asked.as_deref(), parallelism, default_workers);
+        let priority = priority_from(std::env::var("LARP_DSTORAGE_PRIORITY").ok().as_deref());
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || work(scheduler, priority))
                     .is_ok()
             })
             .count();
         tracing::debug!(
             workers = started,
+            asked = asked.as_deref(),
+            priority,
             default_workers,
             installed_ram_gib = ?ram_gib,
             available_physical_ram_gib = ?available_gib,
@@ -594,16 +637,21 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
-/// A worker: runs the next read of the most deserving queue.
-fn work(scheduler: &'static Scheduler) {
+/// A worker: runs the next read of the most deserving queue, at
+/// `priority` ([`priority_from`]).
+fn work(scheduler: &'static Scheduler, priority: i32) {
     #[cfg(windows)]
-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
-    unsafe {
-        windows_sys::Win32::System::Threading::SetThreadPriority(
-            windows_sys::Win32::System::Threading::GetCurrentThread(),
-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
-        );
+    if priority != 0 {
+        // SAFETY: pseudo-handle is valid for the current thread.
+        unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                priority,
+            );
+        }
     }
+    #[cfg(not(windows))]
+    let _ = priority;
     let mut lanes = scheduler.lock();
     loop {
         let Some(mut job) = lanes.start() else {
@@ -1552,6 +1600,52 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(Some(32), Some(1), 16), 1);
         assert_eq!(dstorage_workers_for(Some(32), Some(0), 16), 1);
         assert_eq!(dstorage_workers_for(Some(32), None, 16), 12);
+    }
+
+    #[test]
+    fn shared_workers_are_a_quarter_of_the_processors_within_bounds() {
+        assert_eq!(shared_workers(16), 4);
+        assert_eq!(shared_workers(12), 3);
+        assert_eq!(shared_workers(8), 2);
+        assert_eq!(shared_workers(4), 2);
+        assert_eq!(shared_workers(1), 2);
+        assert_eq!(shared_workers(0), 2);
+        assert_eq!(shared_workers(32), 8);
+        assert_eq!(shared_workers(64), 8);
+    }
+
+    #[test]
+    fn the_workers_switch_is_auto_a_count_or_the_default() {
+        assert_eq!(workers_from(None, 16, 12), 12, "unset: the default");
+        assert_eq!(workers_from(Some("auto"), 16, 12), 4);
+        assert_eq!(workers_from(Some(" AUTO "), 12, 12), 3, "trimmed, any case");
+        assert_eq!(workers_from(Some("auto"), 64, 24), 8);
+        assert_eq!(workers_from(Some("auto"), 16, 2), 2, "auto stays under the RAM default");
+        assert_eq!(workers_from(Some("auto"), 16, 1), 1);
+        assert_eq!(workers_from(Some("auto"), 16, 0), 1, "never zero workers");
+        assert_eq!(workers_from(Some("4"), 16, 12), 4);
+        assert_eq!(workers_from(Some(" 6 "), 16, 12), 6);
+        assert_eq!(workers_from(Some("1"), 16, 12), 1);
+        assert_eq!(workers_from(Some("20"), 16, 2), 20, "explicit counts are not RAM-capped");
+        assert_eq!(workers_from(Some("64"), 16, 12), 64);
+        assert_eq!(workers_from(Some("65"), 16, 12), 64, "clamped");
+        assert_eq!(workers_from(Some("0"), 16, 12), 1, "clamped, as before");
+        assert_eq!(workers_from(Some("-3"), 16, 12), 12, "not a count: the default");
+        assert_eq!(workers_from(Some("many"), 16, 12), 12);
+        assert_eq!(workers_from(Some(""), 16, 12), 12);
+    }
+
+    #[test]
+    fn the_priority_switch_defaults_below_normal_and_is_clamped() {
+        assert_eq!(priority_from(None), -1, "unset: below normal, as #1549");
+        assert_eq!(priority_from(Some("")), -1);
+        assert_eq!(priority_from(Some("high")), -1, "not an integer: below normal");
+        assert_eq!(priority_from(Some("0")), 0);
+        assert_eq!(priority_from(Some(" 1 ")), 1);
+        assert_eq!(priority_from(Some("-2")), -2);
+        assert_eq!(priority_from(Some("2")), 2);
+        assert_eq!(priority_from(Some("15")), 2, "no time-critical");
+        assert_eq!(priority_from(Some("-15")), -2, "no idle");
     }
 
     #[test]

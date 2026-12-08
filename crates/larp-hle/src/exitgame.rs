@@ -19,6 +19,10 @@
 //! path, then `PREFAB_List_Item_Exit`), `patch_inflated` makes it bind to
 //! `SavingAvailable` (as long a name), so the item shows whenever the game can
 //! be saved, as Save does. Those 15 bytes in memory are all that changes.
+//! A read is searched for the binding's rare 21-byte tail (`memchr`'s SIMD
+//! search) and only checked in full where that is found. A binding split
+//! across two reads would not be found and the item would stay hidden; in
+//! build 1.0.2.1 it lies well inside one 64 KiB chunk of the file.
 //!
 //! The item is only shown once the receiver is registered: without the shared
 //! hook (another build) choosing it would load the last save, so the title is
@@ -85,12 +89,17 @@ pub fn install(dispatching: bool) {
 /// Makes the Exit item bind to `SavingAvailable` when `out`, an inflated
 /// DirectStorage read, holds its binding exactly as the interface file does.
 pub fn patch_inflated(out: &mut [u8]) {
-    if ACTIVE.load(Ordering::Acquire) && rebind(out) {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if ACTIVE.load(Ordering::Acquire) && rebind(out) && !SAID.swap(true, Ordering::Relaxed) {
         tracing::info!(
             "pause menu: the Game page shows its Exit item (ExitGameVisible bound to SavingAvailable)"
         );
     }
 }
+
+/// The binding's last field, the item's name: rare in the title's data, so a
+/// read is searched for it before the whole binding is compared.
+const TAIL: &[u8] = b"PREFAB_List_Item_Exit";
 
 /// Rewrites the binding's name in the first exact copy of [`EXIT_BINDING`] in
 /// `out`; whether it did.
@@ -98,9 +107,10 @@ fn rebind(out: &mut [u8]) -> bool {
     if out.len() < EXIT_BINDING.len() || out.len() > LOOKED_AT {
         return false;
     }
-    let Some(at) = out
-        .windows(EXIT_BINDING.len())
-        .position(|w| w == EXIT_BINDING)
+    let lead = EXIT_BINDING.len() - TAIL.len();
+    let Some(at) = memchr::memmem::find_iter(out, TAIL)
+        .filter_map(|tail| tail.checked_sub(lead))
+        .find(|&at| out[at..].starts_with(EXIT_BINDING))
     else {
         return false;
     };
@@ -133,6 +143,27 @@ mod tests {
                 assert_eq!(a, b, "byte {i} changed outside the name");
             }
         }
+    }
+
+    #[test]
+    fn the_searched_tail_is_the_bindings_end() {
+        assert!(EXIT_BINDING.ends_with(TAIL));
+    }
+
+    #[test]
+    fn stray_copies_of_the_tail_do_not_hide_the_binding() {
+        // One tail too early to have the binding in front of it, one with
+        // other bytes in front, then the binding itself.
+        let mut before = read_with_binding(0x1000, 0x800);
+        before[..TAIL.len()].copy_from_slice(TAIL);
+        before[0x400..0x400 + TAIL.len()].copy_from_slice(TAIL);
+        let mut out = before.clone();
+        assert!(rebind(&mut out));
+        assert_eq!(
+            &out[0x800 + NAME_AT..0x800 + NAME_AT + BOUND_TO.len()],
+            BOUND_TO
+        );
+        assert_eq!(out[..0x800 + NAME_AT], before[..0x800 + NAME_AT]);
     }
 
     #[test]

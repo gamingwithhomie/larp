@@ -287,6 +287,12 @@ const LOW4G_CUSHION_DEFAULT_MB: usize = 512;
 /// `LARP_LOW4G_CUSHION_MB`: the cushion size in MiB the user asks for
 /// (`0` disables the cushion entirely); anything else invalid falls back to
 /// the default with a warning.
+///
+/// Temporary diagnostic: it exists to run the controlled A/B of the cushion
+/// the `+0x19f4f58` startup cluster (the Linux/Proton signature of it in
+/// #822) needs before anyone can root-cause that crash. Once the cluster is
+/// diagnosed and fixed, the knob and the doc entry it added should be
+/// removed again; it has no plan to become a default.
 fn low4g_cushion_mb() -> usize {
     static MB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *MB.get_or_init(|| {

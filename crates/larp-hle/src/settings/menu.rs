@@ -85,6 +85,23 @@ fn clear_mouse_queue() {
     MOUSE_EVENTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
+/// Drops cached hit-testing geometry whenever menu state changes so clicks
+/// arriving before the next overlay redraw miss safely instead of hitting old rows.
+fn invalidate_mouse_layout() {
+    super::look::clear_hits();
+    overlay::clear_middle_layout();
+}
+
+/// Whether the menu is currently inside a sub-view/dialog where right-click
+/// should step back without dismissing the top-level F10 overlay.
+fn in_subview(s: &State) -> bool {
+    if !classic(s) {
+        s.menu.look.ask_reset || s.menu.look.choosing.is_some()
+    } else {
+        s.menu.edit.is_some()
+    }
+}
+
 /// Whether the last press came from a pad (the new look shows its buttons).
 pub fn from_pad(pad: bool) {
     if let Some(s) = state().as_mut() {
@@ -576,6 +593,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             s.menu.open = true;
             s.menu.wheel_rem = 0;
             clear_mouse_queue();
+            invalidate_mouse_layout();
             super::set_menu_open(true);
             #[cfg(windows)]
             mouse::on_settings_opened();
@@ -615,6 +633,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     let mut dirty = false;
     if act != 0 {
         act_on(s, act);
+        invalidate_mouse_layout();
         dirty = true;
     }
     if s.menu.open && drain_mouse(s) {
@@ -638,16 +657,25 @@ fn drain_mouse(s: &mut State) -> bool {
         }
         match ev {
             MouseEvent::LeftClick(nx, ny) => {
-                if !classic(s) {
-                    changed |= super::look::on_mouse_click(s, nx, ny);
+                let hit = if !classic(s) {
+                    super::look::on_mouse_click(s, nx, ny)
                 } else {
-                    changed |= classic_mouse_click(s, nx, ny);
+                    classic_mouse_click(s, nx, ny)
+                };
+                if hit {
+                    invalidate_mouse_layout();
+                    changed = true;
                 }
             }
             MouseEvent::RightClick => {
-                s.menu.look.pad = false;
-                act_on(s, BACK);
-                changed = true;
+                // Cancel open dialogs / option choosers / inline edits, but do not
+                // dismiss the entire F10 overlay on an accidental top-page right click.
+                if in_subview(s) {
+                    s.menu.look.pad = false;
+                    act_on(s, BACK);
+                    invalidate_mouse_layout();
+                    changed = true;
+                }
             }
             MouseEvent::Wheel(delta) => {
                 s.menu.look.pad = false;
@@ -672,6 +700,7 @@ fn drain_mouse(s: &mut State) -> bool {
                         break;
                     }
                     act_on(s, dir);
+                    invalidate_mouse_layout();
                     changed = true;
                 }
             }
@@ -768,7 +797,7 @@ pub(super) fn close(s: &mut State) {
     s.menu.look.choosing = None;
     s.menu.wheel_rem = 0;
     clear_mouse_queue();
-    super::look::clear_hits();
+    invalidate_mouse_layout();
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;
@@ -1839,17 +1868,84 @@ mod dialog_cap_tests {
         }
     }
 
+    fn test_state(menu: Menu) -> super::super::State {
+        super::super::State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts: larp_game::settings::SETTINGS
+                .iter()
+                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .collect(),
+            menu,
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
     #[test]
-    fn right_click_closes_open_menu_and_clears_queue() {
+    fn right_click_cancels_subviews_without_closing_top_page() {
+        let _held = super::super::test_globals();
+        // On top page (classic): right click is consumed without accidentally dismissing F10.
+        let mut menu = Menu::default();
+        menu.open = true;
+        let mut s = test_state(menu);
+        clear_mouse_queue();
+        on_mouse_right_click();
+        assert!(!drain_mouse(&mut s), "top-page right click should not mutate menu");
+        assert!(s.menu.open, "stray right click on top page must not close F10");
+
+        // In classic inline edit: right click cancels edit and leaves F10 open.
+        let mut menu = Menu::default();
+        menu.open = true;
+        menu.edit = Some(1);
+        let mut s = test_state(menu);
+        clear_mouse_queue();
+        on_mouse_right_click();
+        assert!(drain_mouse(&mut s), "right click should cancel classic inline edit");
+        assert!(s.menu.open, "cancelling edit must keep F10 open");
+        assert!(s.menu.edit.is_none(), "right click must cancel classic inline edit");
+
+        // In new-look choosing subview: right click cancels chooser and leaves F10 open.
+        let mut menu = Menu::default();
+        menu.open = true;
+        menu.look.choosing = Some(0);
+        menu.values = Some(std::collections::BTreeMap::from([("style".to_owned(), "new".to_owned())]));
+        let mut s = test_state(menu);
+        clear_mouse_queue();
+        on_mouse_right_click();
+        assert!(drain_mouse(&mut s), "right click should cancel option chooser");
+        assert!(s.menu.open, "cancelling chooser must keep F10 open");
+        assert!(s.menu.look.choosing.is_none(), "right click must cancel option chooser");
+
+        // In new-look ask_reset dialog: right click cancels dialog and leaves F10 open.
+        let mut menu = Menu::default();
+        menu.open = true;
+        menu.look.ask_reset = true;
+        menu.values = Some(std::collections::BTreeMap::from([("style".to_owned(), "new".to_owned())]));
+        let mut s = test_state(menu);
+        clear_mouse_queue();
+        on_mouse_right_click();
+        assert!(drain_mouse(&mut s), "right click should cancel reset confirmation");
+        assert!(s.menu.open, "cancelling reset confirmation must keep F10 open");
+        assert!(!s.menu.look.ask_reset, "right click must clear ask_reset");
+    }
+
+    #[test]
+    fn click_between_state_change_and_redraw_misses_safely() {
         let _held = super::super::test_globals();
         let mut menu = Menu::default();
         menu.open = true;
-        install(menu);
-        super::super::set_menu_open(true);
+        menu.values = Some(std::collections::BTreeMap::from([("style".to_owned(), "new".to_owned())]));
+        let mut s = test_state(menu);
         clear_mouse_queue();
-        on_mouse_right_click();
-        assert!(input_with_state(0, 0, &[]));
-        let s = take_state();
-        assert!(!s.menu.open, "right click should close the F10 menu");
+        // Switch tab and invalidate layout as `input_with_state` does before draining clicks.
+        act_on(&mut s, NEXT_PAGE);
+        invalidate_mouse_layout();
+        on_mouse_click(0.25, 0.25);
+        assert!(!drain_mouse(&mut s), "stale click before redraw must miss safely");
+        assert!(s.menu.open);
+        assert_eq!(s.menu.look.tab, 1, "tab switched by keyboard");
+        assert!(overlay::middle_layout().is_none(), "layout remains cleared until present redraws");
     }
 }

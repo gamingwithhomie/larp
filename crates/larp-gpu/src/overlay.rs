@@ -186,6 +186,9 @@ fn put(place: Place, panel: Panel) {
 }
 
 fn put_content(place: Place, panel: Content) {
+    if place == Place::Middle {
+        clear_middle_layout();
+    }
     let slot = &SLOTS[place as usize];
     let number = NUMBER.fetch_add(1, Ordering::Relaxed) + 1;
     *slot.panel.lock().unwrap_or_else(|e| e.into_inner()) = Some((number, panel));
@@ -216,6 +219,14 @@ pub fn show_painted(painter: Painter) {
 /// output coordinates `[0..=1]`, updated whenever the middle panel redraws so
 /// mouse hit-testing matches the rendered pixels across all resolutions and
 /// ultrawide aspect-squeeze ratios.
+///
+/// The swap chain uses `DXGI_SCALING_STRETCH` (`host.rs`), stretching the full
+/// output buffer onto the full window client rectangle independently on X and Y.
+/// Aspect-mismatched monitors (`16:10`, `21:9`, `32:9`) are compensated by
+/// pre-squeezing the overlay inside the output buffer (`squeeze_of` / `squeeze`)
+/// and centering it there. Because [`record_middle_layout`] records the squeezed
+/// bounds, normalized output coordinates `[0..=1]` equal normalized window client
+/// coordinates `[0..=1]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MiddleLayout {
     /// `[x0, y0, x1, y1]` of the drawn panel/picture inside the output (`0..=1`).
@@ -238,6 +249,12 @@ static MIDDLE_LAYOUT: Mutex<Option<MiddleLayout>> = Mutex::new(None);
 /// Layout of the currently visible middle overlay, if one has been drawn.
 pub fn middle_layout() -> Option<MiddleLayout> {
     MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Clears the cached middle layout so clicks arriving between a menu state
+/// transition and the next present redraw miss safely instead of hitting stale rows.
+pub fn clear_middle_layout() {
+    *MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn compute_panel_grid(panel: &Panel, look: &Look) -> PanelGrid {
@@ -280,7 +297,7 @@ fn record_middle_layout(output: (u32, u32), pic: (u32, u32), grid: Option<PanelG
 
 /// Shows no panel in the middle from the next present on.
 pub fn hide() {
-    *MIDDLE_LAYOUT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    clear_middle_layout();
     take_away(Place::Middle);
 }
 
@@ -1645,5 +1662,41 @@ mod tests {
             let new_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
             eprintln!("{label}: old={old_us:7.1} us, new={new_us:7.1} us ({:.2}x)", old_us / new_us);
         }
+    }
+
+    static MIDDLE_LAYOUT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn show_and_hide_clear_stale_middle_layout() {
+        let _guard = MIDDLE_LAYOUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        super::record_middle_layout((1920, 1080), (1920, 1080), None);
+        assert!(super::middle_layout().is_some());
+        super::show(Panel { columns: 20, rows: vec![row(&[(0, "menu")])] });
+        assert!(super::middle_layout().is_none(), "show() must clear stale middle layout until redraw");
+        super::record_middle_layout((1920, 1080), (1920, 1080), None);
+        assert!(super::middle_layout().is_some());
+        super::hide();
+        assert!(super::middle_layout().is_none(), "hide() must clear middle layout");
+    }
+
+    #[test]
+    fn middle_layout_accounts_for_ultrawide_and_letterbox_squeeze() {
+        let _guard = MIDDLE_LAYOUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 3840x2160 swap chain stretched onto 5120x1440 (32:9): squeeze fx = 0.5 -> 1920x2160 centered.
+        super::record_middle_layout((3840, 2160), (1920, 2160), None);
+        let uw = super::middle_layout().expect("ultrawide layout");
+        assert!((uw.rect[0] - 0.25).abs() < 1e-5);
+        assert!((uw.rect[1] - 0.0).abs() < 1e-5);
+        assert!((uw.rect[2] - 0.75).abs() < 1e-5);
+        assert!((uw.rect[3] - 1.0).abs() < 1e-5);
+
+        // 3840x2160 swap chain stretched onto 1920x1200 (16:10): squeeze fy = 0.9 -> 3840x1944 centered.
+        super::record_middle_layout((3840, 2160), (3840, 1944), None);
+        let lb = super::middle_layout().expect("letterbox layout");
+        assert!((lb.rect[0] - 0.0).abs() < 1e-5);
+        assert!((lb.rect[1] - 0.05).abs() < 1e-5);
+        assert!((lb.rect[2] - 1.0).abs() < 1e-5);
+        assert!((lb.rect[3] - 0.95).abs() < 1e-5);
+        super::clear_middle_layout();
     }
 }

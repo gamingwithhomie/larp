@@ -2909,6 +2909,12 @@ fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool
 
 /// Normalized client coordinates `(nx, ny)` in `[0..=1]` for mouse messages
 /// whose `lparam` carries client-area `(x, y)` pixels.
+///
+/// The presenter swap chain uses `DXGI_SCALING_STRETCH`, so normalized client
+/// coordinates `[0..=1]` match normalized swap-chain output coordinates `[0..=1]`
+/// even when the window and buffer aspect ratios differ (ultrawide/16:10
+/// aspect compensation happens inside `overlay::squeeze`, which is already
+/// reflected in `overlay::MiddleLayout::rect`).
 #[cfg(windows)]
 fn client_norm(hwnd: windows_sys::Win32::Foundation::HWND, lparam: isize) -> Option<(f32, f32)> {
     use windows_sys::Win32::Foundation::RECT;

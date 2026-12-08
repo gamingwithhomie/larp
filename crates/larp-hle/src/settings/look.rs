@@ -26,13 +26,13 @@ use super::menu::{self, BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, 
 /// Where the cursor is in the new look.
 #[derive(Default)]
 pub(super) struct Place {
-    tab: usize,
+    pub(super) tab: usize,
     /// Per tab: the row picked (an index into the tab's rows).
     row: Vec<usize>,
     /// Per tab, the list's vertical offset in the 1920 × 1080 reference layout.
     scroll: Vec<f32>,
     /// Asking whether to reset the tab's options to their defaults.
-    ask_reset: bool,
+    pub(super) ask_reset: bool,
     /// Choosing a value of the row from its list (Enter opened it): the
     /// value the cursor is on.
     pub(super) choosing: Option<usize>,
@@ -1077,20 +1077,19 @@ pub(super) fn clear_hits() {
     *HIT_MAP.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-fn map_to_picture(nx: f32, ny: f32) -> Option<(f32, f32)> {
-    if let Some(layout) = larp_gpu::overlay::middle_layout() {
-        let [x0, y0, x1, y1] = layout.rect;
-        let rw = x1 - x0;
-        let rh = y1 - y0;
-        if rw <= 0.0 || rh <= 0.0 || nx < x0 || nx > x1 || ny < y0 || ny > y1 {
-            return None;
-        }
-        return Some(((nx - x0) / rw, (ny - y0) / rh));
-    }
-    if !(0.0..=1.0).contains(&nx) || !(0.0..=1.0).contains(&ny) {
+fn map_to_picture_in_rect(nx: f32, ny: f32, rect: [f32; 4]) -> Option<(f32, f32)> {
+    let [x0, y0, x1, y1] = rect;
+    let rw = x1 - x0;
+    let rh = y1 - y0;
+    if rw <= 0.0 || rh <= 0.0 || nx < x0 || nx > x1 || ny < y0 || ny > y1 {
         return None;
     }
-    Some((nx, ny))
+    Some(((nx - x0) / rw, (ny - y0) / rh))
+}
+
+fn map_to_picture(nx: f32, ny: f32) -> Option<(f32, f32)> {
+    let layout = larp_gpu::overlay::middle_layout()?;
+    map_to_picture_in_rect(nx, ny, layout.rect)
 }
 
 /// Handles a left mouse click in the new look. Returns `true` if the menu state
@@ -1217,6 +1216,7 @@ pub(super) fn show(s: &mut State) -> bool {
     if paint(&v, 320, 180).is_none() {
         return false;
     }
+    clear_hits();
     larp_gpu::overlay::show_painted(Arc::new(move |w, h| {
         let mut hits = LookHitMap::default();
         let pic = paint_with_hits(&v, w, h, Some(&mut hits))?;
@@ -2353,6 +2353,147 @@ pub(super) mod tests {
             let no = reset_hits.reset_no.expect("no button");
             assert!(yes.x1 < no.x0, "YES sits left of NO at {w}x{h}");
         }
+    }
+
+    #[test]
+    fn every_real_tab_has_exact_non_overlapping_hit_rects_for_all_visible_controls() {
+        let mut s = State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(&super::super::file::default_text()),
+            opts: larp_game::settings::SETTINGS
+                .iter()
+                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .collect(),
+            menu: Default::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let all_tabs = tabs(&s);
+        assert!(!all_tabs.is_empty(), "expected at least one settings tab");
+        s.menu.look.row.resize(all_tabs.len(), 0);
+
+        for tab_idx in 0..all_tabs.len() {
+            s.menu.look.tab = tab_idx;
+            let v = view(&mut s);
+            let mut hits = LookHitMap::default();
+            let _ = paint_with_hits(&v, 1920, 1080, Some(&mut hits)).expect("painted tab");
+
+            // Compute visible Line::Row entries using the same list viewport geometry.
+            let (top, bottom): (f32, f32) = (171.0, 850.0);
+            let mut ys = Vec::with_capacity(v.lines.len());
+            let mut y = top;
+            for (i, l) in v.lines.iter().enumerate() {
+                if matches!(l, Line::Heading(_)) && i > 0 {
+                    y += 30.0;
+                }
+                ys.push((y, y + 68.0));
+                y += 68.0;
+            }
+            let content_end = y;
+            let mut scroll = 0.0f32;
+            if let Some(&(_, end)) = ys.get(v.picked) {
+                let first = if v.picked > 0 && matches!(v.lines[v.picked - 1], Line::Heading(_)) {
+                    v.picked - 1
+                } else {
+                    v.picked
+                };
+                if end > bottom {
+                    scroll = end - bottom;
+                }
+                if ys[first].0 - scroll < top {
+                    scroll = ys[first].0 - top;
+                }
+            }
+            scroll = scroll.clamp(0.0, (content_end - bottom).max(0.0));
+
+            let mut expected_rows = Vec::new();
+            let mut row_counter = 0usize;
+            for (l, &(y0, y1)) in v.lines.iter().zip(&ys) {
+                if let Line::Row { values, control, .. } = l {
+                    let idx = row_counter;
+                    row_counter += 1;
+                    let (ry0, ry1) = (y0 - scroll, y1 - scroll);
+                    if ry0 >= top - 0.5 && ry1 <= bottom + 0.5 {
+                        expected_rows.push((idx, *control, values.len()));
+                    }
+                }
+            }
+
+            assert!(
+                !expected_rows.is_empty(),
+                "tab {tab_idx} ({}) should have visible controls",
+                all_tabs[tab_idx].name
+            );
+            assert_eq!(
+                hits.rows.len(),
+                expected_rows.len(),
+                "tab {tab_idx} ({}) hit-rect count drifted from visible rows",
+                all_tabs[tab_idx].name
+            );
+            for (pair_idx, (hit, &(exp_idx, exp_ctrl, exp_vals))) in
+                hits.rows.iter().zip(&expected_rows).enumerate()
+            {
+                assert_eq!(hit.row_index, exp_idx, "tab {tab_idx} row {pair_idx} index");
+                assert!(
+                    hit.rect.x0 >= 0.0 && hit.rect.x0 < hit.rect.x1 && hit.rect.x1 <= 1.0,
+                    "tab {tab_idx} row {exp_idx} x bounds: {:?}",
+                    hit.rect
+                );
+                assert!(
+                    hit.rect.y0 >= 0.0 && hit.rect.y0 < hit.rect.y1 && hit.rect.y1 <= 1.0,
+                    "tab {tab_idx} row {exp_idx} y bounds: {:?}",
+                    hit.rect
+                );
+                if pair_idx > 0 {
+                    assert!(
+                        hits.rows[pair_idx - 1].rect.y1 <= hit.rect.y0 + 1e-4,
+                        "tab {tab_idx} rows overlap vertically"
+                    );
+                }
+                match exp_ctrl {
+                    Control::Switch(_) => {
+                        assert!(hit.switch.is_some(), "tab {tab_idx} row {exp_idx} missing switch rect");
+                        assert!(hit.left_arrow.is_none() && hit.right_arrow.is_none());
+                    }
+                    Control::Choice if exp_vals > 1 => {
+                        assert!(hit.left_arrow.is_some() && hit.right_arrow.is_some(), "tab {tab_idx} row {exp_idx} missing cycle arrows");
+                        assert!(hit.switch.is_none());
+                    }
+                    Control::Choice => {
+                        assert!(hit.switch.is_none() && hit.left_arrow.is_none() && hit.right_arrow.is_none());
+                    }
+                }
+            }
+
+            assert!(
+                hits.tabs.iter().any(|&(idx, _)| idx == tab_idx),
+                "active tab {tab_idx} missing from tab hit rects"
+            );
+            for w_pair in hits.tabs.windows(2) {
+                assert!(w_pair[0].1.x1 <= w_pair[1].1.x0 + 1e-4, "tab {tab_idx} header rects overlap");
+            }
+            assert_eq!(hits.foot_buttons.len(), v.words.buttons.len(), "tab {tab_idx} footer button count");
+        }
+    }
+
+    #[test]
+    fn ultrawide_and_letterbox_client_coords_map_cleanly_and_bars_miss() {
+        // 32:9 pillarboxed middle rect [0.25..0.75] x [0..1]
+        let uw = [0.25, 0.0, 0.75, 1.0];
+        assert_eq!(map_to_picture_in_rect(0.10, 0.50, uw), None);
+        assert_eq!(map_to_picture_in_rect(0.90, 0.50, uw), None);
+        let (u, v) = map_to_picture_in_rect(0.50, 0.50, uw).unwrap();
+        assert!((u - 0.5).abs() < 1e-5 && (v - 0.5).abs() < 1e-5);
+        let (u_l, _) = map_to_picture_in_rect(0.375, 0.25, uw).unwrap();
+        assert!((u_l - 0.25).abs() < 1e-5);
+
+        // 16:10 letterboxed middle rect [0..1] x [0.05..0.95]
+        let lb = [0.0, 0.05, 1.0, 0.95];
+        assert_eq!(map_to_picture_in_rect(0.50, 0.02, lb), None);
+        assert_eq!(map_to_picture_in_rect(0.50, 0.98, lb), None);
+        let (u, v) = map_to_picture_in_rect(0.50, 0.50, lb).unwrap();
+        assert!((u - 0.5).abs() < 1e-5 && (v - 0.5).abs() < 1e-5);
     }
 
     /// A picture of the look in `LARP_MENU_SHOT` (a .ppm file), to compare with Darner's.

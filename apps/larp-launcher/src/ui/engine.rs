@@ -6,7 +6,10 @@ use eframe::egui::{
 use larp_launcher::settings_ini::{SettingCategory, SettingSection};
 
 use crate::theme;
-use crate::ui::graphics::render_setting_row;
+use crate::ui::graphics::{
+    paint_row_divider, paint_section_rule, render_resource_impact_row, render_setting_row,
+    ImpactLevel, ResourceImpact,
+};
 use crate::ui::{FolderPickTarget, LauncherApp};
 
 const VRAM_PRESETS_MB: [u32; 5] = [2048, 3072, 4096, 6144, 8192];
@@ -32,7 +35,7 @@ fn show_options_ini_card(app: &mut LauncherApp, ui: &mut Ui) {
         ui.horizontal(|ui| {
             theme::section_heading(
                 ui,
-                "Engine & Streaming (options.ini)",
+                "Engine & Streaming",
                 "Controls launch-time frame rate cap and texture/geometry streaming memory budget.",
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -70,25 +73,32 @@ fn show_options_ini_card(app: &mut LauncherApp, ui: &mut Ui) {
             }
         });
 
-        // Frame Rate Cap selector
+        paint_section_rule(ui);
+
+        // Frame Rate Cap flat option row
         let fps_is_custom = app.options_ini.frame_rate.is_some();
-        let fps_border = if fps_is_custom {
-            theme::with_alpha(theme::ACCENT_CYAN, 120)
+        let fps_fill = if fps_is_custom {
+            theme::lerp_color(theme::BG_CARD, theme::ACCENT_AMBER, 0.06)
         } else {
-            theme::BORDER_SUBTLE
+            eframe::egui::Color32::TRANSPARENT
         };
         let fps_frame = Frame::new()
-            .fill(theme::BG_CARD_INNER)
-            .stroke(Stroke::new(1.0_f32, fps_border))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(12, 10))
+            .fill(fps_fill)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(2))
+            .inner_margin(Margin {
+                left: 10,
+                right: 4,
+                top: 8,
+                bottom: 8,
+            })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     let text_max_w = (ui.available_width() - 295.0).max(180.0);
                     ui.vertical(|ui| {
                         ui.set_max_width(text_max_w);
-                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.spacing_mut().item_spacing.y = 4.0;
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new("Frame Rate Cap")
@@ -96,19 +106,27 @@ fn show_options_ini_card(app: &mut LauncherApp, ui: &mut Ui) {
                                     .strong()
                                     .color(theme::TEXT_PRIMARY),
                             );
-                            key_chip(ui, "frame_rate");
                             if let Some(fps) = app.options_ini.frame_rate {
-                                theme::badge_pill(ui, &format!("{fps} FPS"), theme::ACCENT_CYAN);
+                                theme::badge_pill(ui, &format!("{fps} FPS"), theme::ACCENT_AMBER);
                             } else {
-                                theme::badge_pill(ui, "PROFILE DEFAULT", theme::STATUS_OK);
+                                theme::badge_pill(ui, "PROFILE DEFAULT", theme::ACCENT_CYAN);
                             }
                         });
                         ui.label(
                             RichText::new(
-                                "Target frame cadence passed by bin/launch.ps1. Default leaves frame_rate commented out so the title/profile default runs.",
+                                "Target frame rate cap. Leave on Default to use your console profile's default frame rate.",
                             )
                             .size(12.2)
                             .color(theme::TEXT_MUTED),
+                        );
+                        render_resource_impact_row(
+                            ui,
+                            ResourceImpact {
+                                cpu: ImpactLevel::High,
+                                gpu: ImpactLevel::High,
+                                ram: ImpactLevel::Low,
+                                vram: ImpactLevel::Low,
+                            },
                         );
                     });
 
@@ -116,18 +134,18 @@ fn show_options_ini_card(app: &mut LauncherApp, ui: &mut Ui) {
                         let current_fps = app.options_ini.frame_rate;
                         let mut next_fps = current_fps;
                         Frame::new()
-                            .fill(theme::BG_CARD)
+                            .fill(theme::BG_TERMINAL)
                             .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::same(3))
+                            .corner_radius(CornerRadius::same(3))
+                            .inner_margin(Margin::same(2))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    ui.spacing_mut().item_spacing.x = 2.0;
                                     if theme::segmented_pill(
                                         ui,
                                         "Default",
                                         current_fps.is_none(),
-                                        theme::STATUS_OK,
+                                        theme::ACCENT_CYAN,
                                     )
                                     .clicked()
                                     {
@@ -147,7 +165,7 @@ fn show_options_ini_card(app: &mut LauncherApp, ui: &mut Ui) {
                                         ui,
                                         "40 FPS",
                                         current_fps == Some(40),
-                                        theme::ACCENT_PINK,
+                                        theme::ACCENT_CORAL,
                                     )
                                     .clicked()
                                     {
@@ -157,7 +175,7 @@ fn show_options_ini_card(app: &mut LauncherApp, ui: &mut Ui) {
                                         ui,
                                         "60 FPS",
                                         current_fps == Some(60),
-                                        theme::ACCENT_CYAN,
+                                        theme::ACCENT_PINK,
                                     )
                                     .clicked()
                                     {
@@ -175,21 +193,28 @@ fn show_options_ini_card(app: &mut LauncherApp, ui: &mut Ui) {
                 });
             });
         if fps_is_custom {
-            paint_left_accent(ui, fps_frame.response.rect, theme::ACCENT_CYAN);
+            paint_left_accent(ui, fps_frame.response.rect, theme::ACCENT_AMBER);
         }
 
-        // Stream Budget editor
+        paint_row_divider(ui);
+
+        // Stream Budget flat option row
         let budget_is_custom = app.options_ini.stream_budget.is_some();
-        let budget_border = if budget_is_custom {
-            theme::with_alpha(theme::ACCENT_MAGENTA, 120)
+        let budget_fill = if budget_is_custom {
+            theme::lerp_color(theme::BG_CARD, theme::ACCENT_PINK, 0.06)
         } else {
-            theme::BORDER_SUBTLE
+            eframe::egui::Color32::TRANSPARENT
         };
         let budget_frame = Frame::new()
-            .fill(theme::BG_CARD_INNER)
-            .stroke(Stroke::new(1.0_f32, budget_border))
-            .corner_radius(CornerRadius::same(8))
-            .inner_margin(Margin::symmetric(12, 10))
+            .fill(budget_fill)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(2))
+            .inner_margin(Margin {
+                left: 10,
+                right: 4,
+                top: 8,
+                bottom: 8,
+            })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 10.0;
@@ -198,7 +223,7 @@ fn show_options_ini_card(app: &mut LauncherApp, ui: &mut Ui) {
                     let budget_text_w = (ui.available_width() - 205.0).max(180.0);
                     ui.vertical(|ui| {
                         ui.set_max_width(budget_text_w);
-                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.spacing_mut().item_spacing.y = 4.0;
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new("Streaming Memory Budget")
@@ -206,11 +231,10 @@ fn show_options_ini_card(app: &mut LauncherApp, ui: &mut Ui) {
                                     .strong()
                                     .color(theme::TEXT_PRIMARY),
                             );
-                            key_chip(ui, "stream_budget");
                             if let Some(mb) = app.options_ini.stream_budget {
-                                theme::badge_pill(ui, &format!("{mb} MB"), theme::ACCENT_MAGENTA);
+                                theme::badge_pill(ui, &format!("{mb} MB"), theme::ACCENT_PINK);
                             } else {
-                                theme::badge_pill(ui, "PROFILE DEFAULT", theme::STATUS_OK);
+                                theme::badge_pill(ui, "PROFILE DEFAULT", theme::ACCENT_CYAN);
                             }
                         });
                         ui.label(
@@ -220,23 +244,32 @@ fn show_options_ini_card(app: &mut LauncherApp, ui: &mut Ui) {
                             .size(12.2)
                             .color(theme::TEXT_MUTED),
                         );
+                        render_resource_impact_row(
+                            ui,
+                            ResourceImpact {
+                                cpu: ImpactLevel::Med,
+                                gpu: ImpactLevel::Low,
+                                ram: ImpactLevel::High,
+                                vram: ImpactLevel::High,
+                            },
+                        );
                     });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let is_default = app.options_ini.stream_budget.is_none();
                         Frame::new()
-                            .fill(theme::BG_CARD)
+                            .fill(theme::BG_TERMINAL)
                             .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::same(3))
+                            .corner_radius(CornerRadius::same(3))
+                            .inner_margin(Margin::same(2))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    ui.spacing_mut().item_spacing.x = 2.0;
                                     if theme::segmented_pill(
                                         ui,
                                         "Default",
                                         is_default,
-                                        theme::STATUS_OK,
+                                        theme::ACCENT_CYAN,
                                     )
                                     .clicked()
                                         && !is_default
@@ -249,7 +282,7 @@ fn show_options_ini_card(app: &mut LauncherApp, ui: &mut Ui) {
                                         ui,
                                         "Custom MB",
                                         !is_default,
-                                        theme::ACCENT_MAGENTA,
+                                        theme::ACCENT_PINK,
                                     )
                                     .clicked()
                                         && is_default
@@ -299,7 +332,7 @@ fn show_options_ini_card(app: &mut LauncherApp, ui: &mut Ui) {
                                 8192 => "8192 MB (24 GB+)",
                                 _ => "Custom",
                             };
-                            if theme::segmented_pill(ui, hint, val == preset, theme::ACCENT_CYAN)
+                            if theme::segmented_pill(ui, hint, val == preset, theme::ACCENT_AMBER)
                                 .clicked()
                             {
                                 val = preset;
@@ -318,7 +351,7 @@ fn show_options_ini_card(app: &mut LauncherApp, ui: &mut Ui) {
                         ui.set_width(ui.available_width());
                         ui.label(
                             RichText::new(
-                                "Using Profile Default (`stream_budget = default`): larp automatically sizes the streaming pool for your chosen Series S / Series X console profile.",
+                                "Using Profile Default: automatically sizes the streaming pool for your chosen Series S / Series X console profile.",
                             )
                             .size(12.2)
                             .color(theme::TEXT_MUTED),
@@ -327,7 +360,7 @@ fn show_options_ini_card(app: &mut LauncherApp, ui: &mut Ui) {
                 }
             });
         if budget_is_custom {
-            paint_left_accent(ui, budget_frame.response.rect, theme::ACCENT_MAGENTA);
+            paint_left_accent(ui, budget_frame.response.rect, theme::ACCENT_PINK);
         }
     });
 }
@@ -350,9 +383,10 @@ fn show_layer_settings_card(app: &mut LauncherApp, ui: &mut Ui) {
 
         theme::section_heading(
             ui,
-            "Startup Layer Settings ([layer] in settings.ini)",
-            "Persistent layer options read before device & pipeline startup (restart to apply).",
+            "Startup Layer Settings",
+            "Persistent layer options applied on startup.",
         );
+        paint_section_rule(ui);
 
         // 64 GB RAM advisory callout for keep_graphics_pipelines
         theme::callout_frame(theme::STATUS_WARN).show(ui, |ui| {
@@ -360,7 +394,7 @@ fn show_layer_settings_card(app: &mut LauncherApp, ui: &mut Ui) {
             ui.horizontal(|ui| {
                 theme::badge_pill(ui, "64 GB RAM NOTE", theme::STATUS_WARN);
                 ui.label(
-                    RichText::new("keep_graphics_pipelines requires 64 GB+ system RAM")
+                    RichText::new("Keep Graphics Pipelines requires 64 GB+ system RAM")
                         .size(13.0)
                         .strong()
                         .color(theme::STATUS_WARN),
@@ -380,14 +414,15 @@ fn show_layer_settings_card(app: &mut LauncherApp, ui: &mut Ui) {
 
         if layer_indices.is_empty() {
             ui.label(
-                RichText::new("No [layer] settings found in the loaded settings.ini.")
+                RichText::new("No startup layer settings found in the loaded configuration.")
                     .size(12.5)
                     .color(theme::TEXT_DIM),
             );
         } else {
+            ui.spacing_mut().item_spacing.y = 0.0;
             for (pos, idx) in layer_indices.into_iter().enumerate() {
                 if pos > 0 {
-                    ui.add_space(6.0);
+                    paint_row_divider(ui);
                 }
                 render_setting_row(
                     ui,
@@ -412,26 +447,10 @@ fn show_layer_settings_card(app: &mut LauncherApp, ui: &mut Ui) {
     });
 }
 
-fn key_chip(ui: &mut Ui, key: &str) {
-    Frame::new()
-        .fill(theme::BG_TERMINAL)
-        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(5, 1))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(key)
-                    .size(11.0)
-                    .monospace()
-                    .color(theme::TEXT_DIM),
-            );
-        });
-}
-
 fn paint_left_accent(ui: &Ui, rect: Rect, color: eframe::egui::Color32) {
     let bar = Rect::from_min_max(
-        Pos2::new(rect.left() + 1.0, rect.top() + 6.0),
-        Pos2::new(rect.left() + 4.0, rect.bottom() - 6.0),
+        Pos2::new(rect.left(), rect.top() + 5.0),
+        Pos2::new(rect.left() + 3.0, rect.bottom() - 5.0),
     );
-    ui.painter().rect_filled(bar, CornerRadius::same(2), color);
+    ui.painter().rect_filled(bar, CornerRadius::ZERO, color);
 }

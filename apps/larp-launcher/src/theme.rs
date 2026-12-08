@@ -3,29 +3,33 @@ use eframe::egui::{
     Response, Sense, Shape, Stroke, TextStyle, Ui, Vec2,
 };
 
-// Vice City / Neon Sunset Palette
-pub const BG_CANVAS: Color32 = Color32::from_rgb(0x0D, 0x0E, 0x1B);
-pub const BG_SIDEBAR: Color32 = Color32::from_rgb(0x12, 0x14, 0x28);
-pub const BG_CARD: Color32 = Color32::from_rgb(0x18, 0x1B, 0x34);
-pub const BG_CARD_INNER: Color32 = Color32::from_rgb(0x12, 0x15, 0x2B);
-pub const BG_HOVER: Color32 = Color32::from_rgb(0x22, 0x26, 0x47);
-pub const BG_TERMINAL: Color32 = Color32::from_rgb(0x0A, 0x0B, 0x16);
-pub const BORDER: Color32 = Color32::from_rgb(0x2E, 0x33, 0x5C);
-pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x23, 0x27, 0x49);
+// 1986 Miami Art Deco / Classic Vice City Palette — warm matte surfaces, zero sci-fi neon
+pub const BG_CANVAS: Color32 = Color32::from_rgb(0x14, 0x10, 0x19);
+pub const BG_SIDEBAR: Color32 = Color32::from_rgb(0x10, 0x0C, 0x15);
+pub const BG_CARD: Color32 = Color32::from_rgb(0x1C, 0x16, 0x24);
+pub const BG_CARD_INNER: Color32 = Color32::from_rgb(0x24, 0x1D, 0x2E);
+pub const BG_TWILIGHT: Color32 = Color32::from_rgb(0x22, 0x18, 0x2C);
+pub const BG_HOVER: Color32 = Color32::from_rgb(0x2D, 0x24, 0x3A);
+pub const BG_TERMINAL: Color32 = Color32::from_rgb(0x0D, 0x0A, 0x12);
+pub const BORDER: Color32 = Color32::from_rgb(0x34, 0x29, 0x40);
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x28, 0x20, 0x33);
 
-pub const ACCENT_PINK: Color32 = Color32::from_rgb(0xFF, 0x4D, 0x8D);
-pub const ACCENT_CORAL: Color32 = Color32::from_rgb(0xFF, 0x75, 0x55);
-pub const ACCENT_AMBER: Color32 = Color32::from_rgb(0xFF, 0x8C, 0x42);
-pub const ACCENT_MAGENTA: Color32 = Color32::from_rgb(0xC7, 0x38, 0xFF);
-pub const ACCENT_CYAN: Color32 = Color32::from_rgb(0x00, 0xE5, 0xFF);
+// Authentic 1980s Vice City Accents
+pub const ACCENT_PINK: Color32 = Color32::from_rgb(0xE0, 0x5A, 0x8A); // Vice Flamingo Pink
+pub const ACCENT_CORAL: Color32 = Color32::from_rgb(0xDC, 0x6E, 0x56); // Art Deco Coral
+pub const ACCENT_AMBER: Color32 = Color32::from_rgb(0xE4, 0x9A, 0x48); // Miami Mango-Gold
+pub const ACCENT_MAGENTA: Color32 = Color32::from_rgb(0x9B, 0x4A, 0x86); // Vintage Orchid
+pub const ACCENT_CYAN: Color32 = Color32::from_rgb(0x38, 0xA6, 0xA6); // Vintage Ocean-Teal
 
-pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF4, 0xF5, 0xFF);
-pub const TEXT_MUTED: Color32 = Color32::from_rgb(0x9B, 0xA1, 0xC6);
-pub const TEXT_DIM: Color32 = Color32::from_rgb(0x6C, 0x73, 0x9B);
+// Warm Editorial Typography
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF5, 0xEF, 0xE6); // Warm Ivory Cream
+pub const TEXT_MUTED: Color32 = Color32::from_rgb(0xB5, 0xA8, 0xBC); // Warm Sand-Stone
+pub const TEXT_DIM: Color32 = Color32::from_rgb(0x7F, 0x72, 0x89); // Muted Plum-Stone
 
-pub const STATUS_OK: Color32 = Color32::from_rgb(0x2E, 0xE5, 0x9D);
-pub const STATUS_WARN: Color32 = Color32::from_rgb(0xFF, 0xB8, 0x4D);
-pub const STATUS_ERR: Color32 = Color32::from_rgb(0xFF, 0x3B, 0x6B);
+// Grounded Status Tones
+pub const STATUS_OK: Color32 = Color32::from_rgb(0x42, 0xA8, 0x7A);
+pub const STATUS_WARN: Color32 = Color32::from_rgb(0xE4, 0x9A, 0x48);
+pub const STATUS_ERR: Color32 = Color32::from_rgb(0xD1, 0x4D, 0x62);
 
 pub fn with_alpha(color: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
@@ -76,55 +80,55 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.warn_fg_color = STATUS_WARN;
     visuals.error_fg_color = STATUS_ERR;
 
-    visuals.window_corner_radius = CornerRadius::same(12);
-    visuals.menu_corner_radius = CornerRadius::same(8);
+    visuals.window_corner_radius = CornerRadius::same(4);
+    visuals.menu_corner_radius = CornerRadius::same(3);
     visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
     visuals.window_shadow = egui::epaint::Shadow {
-        offset: [0, 8],
-        blur: 24,
-        spread: 2,
-        color: Color32::from_rgba_unmultiplied(0x04, 0x05, 0x10, 175),
-    };
-    visuals.popup_shadow = egui::epaint::Shadow {
         offset: [0, 4],
         blur: 14,
-        spread: 1,
-        color: Color32::from_rgba_unmultiplied(0x04, 0x05, 0x10, 160),
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(0x09, 0x06, 0x0E, 185),
+    };
+    visuals.popup_shadow = egui::epaint::Shadow {
+        offset: [0, 3],
+        blur: 10,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(0x09, 0x06, 0x0E, 170),
     };
 
-    visuals.selection.bg_fill = with_alpha(ACCENT_PINK, 90);
+    visuals.selection.bg_fill = with_alpha(ACCENT_PINK, 75);
     visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_PINK);
-    visuals.text_cursor.stroke = Stroke::new(2.0_f32, ACCENT_CYAN);
+    visuals.text_cursor.stroke = Stroke::new(2.0_f32, ACCENT_AMBER);
 
     visuals.widgets.noninteractive.bg_fill = BG_CARD;
     visuals.widgets.noninteractive.weak_bg_fill = BG_CARD_INNER;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(3);
 
     visuals.widgets.inactive.bg_fill = BG_CARD_INNER;
     visuals.widgets.inactive.weak_bg_fill = BG_CARD_INNER;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(3);
 
     visuals.widgets.hovered.bg_fill = BG_HOVER;
     visuals.widgets.hovered.weak_bg_fill = BG_HOVER;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, with_alpha(ACCENT_PINK, 180));
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, with_alpha(ACCENT_PINK, 185));
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(3);
 
-    visuals.widgets.active.bg_fill = with_alpha(ACCENT_PINK, 60);
-    visuals.widgets.active.weak_bg_fill = with_alpha(ACCENT_PINK, 50);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.2_f32, ACCENT_PINK);
+    visuals.widgets.active.bg_fill = lerp_color(BG_CARD_INNER, ACCENT_PINK, 0.24);
+    visuals.widgets.active.weak_bg_fill = lerp_color(BG_CARD_INNER, ACCENT_PINK, 0.20);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_PINK);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.active.corner_radius = CornerRadius::same(8);
+    visuals.widgets.active.corner_radius = CornerRadius::same(3);
 
     visuals.widgets.open.bg_fill = BG_HOVER;
     visuals.widgets.open.weak_bg_fill = BG_HOVER;
-    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
+    visuals.widgets.open.bg_stroke = Stroke::new(1.0_f32, ACCENT_AMBER);
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.open.corner_radius = CornerRadius::same(8);
+    visuals.widgets.open.corner_radius = CornerRadius::same(3);
 
     style.visuals = visuals;
     ctx.set_style(style);
@@ -134,7 +138,7 @@ pub fn card_frame() -> Frame {
     Frame::new()
         .fill(BG_CARD)
         .stroke(Stroke::new(1.0_f32, BORDER))
-        .corner_radius(CornerRadius::same(10))
+        .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(16, 14))
 }
 
@@ -142,44 +146,67 @@ pub fn inner_card_frame() -> Frame {
     Frame::new()
         .fill(BG_CARD_INNER)
         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(3))
         .inner_margin(Margin::symmetric(12, 10))
 }
 
 pub fn callout_frame(accent: Color32) -> Frame {
     Frame::new()
-        .fill(with_alpha(accent, 22))
-        .stroke(Stroke::new(1.0_f32, with_alpha(accent, 110)))
-        .corner_radius(CornerRadius::same(8))
+        .fill(lerp_color(BG_CARD_INNER, accent, 0.12))
+        .stroke(Stroke::new(1.0_f32, with_alpha(accent, 145)))
+        .corner_radius(CornerRadius::same(3))
         .inner_margin(Margin::symmetric(12, 9))
 }
 
-/// Smooth horizontal multi-stop Vice City sunset gradient ribbon:
-/// `#FF8C42 -> #FF4D8D -> #C738FF -> #00E5FF`.
+/// Crisp 1980s Miami Art Deco 3-band sunset graphic stripe:
+/// Flamingo Pink -> Mango Gold -> Vintage Ocean Teal.
 pub fn paint_sunset_ribbon(painter: &Painter, rect: Rect) {
     if rect.width() <= 0.0 || rect.height() <= 0.0 {
         return;
     }
-    let stops = [
-        (0.0_f32, ACCENT_AMBER),
-        (0.20_f32, ACCENT_CORAL),
-        (0.42_f32, ACCENT_PINK),
-        (0.72_f32, ACCENT_MAGENTA),
-        (1.0_f32, ACCENT_CYAN),
+    let w = rect.width();
+    let x0 = rect.left();
+    let x1 = x0 + w * 0.38;
+    let x2 = x0 + w * 0.72;
+    let x3 = rect.right();
+
+    let bands = [
+        (x0, x1, ACCENT_PINK),
+        (x1, x2, ACCENT_AMBER),
+        (x2, x3, ACCENT_CYAN),
     ];
-    let mut mesh = Mesh::default();
-    for (idx, &(t, color)) in stops.iter().enumerate() {
-        let x = rect.left() + rect.width() * t;
-        let top_idx = mesh.vertices.len() as u32;
-        mesh.colored_vertex(Pos2::new(x, rect.top()), color);
-        mesh.colored_vertex(Pos2::new(x, rect.bottom()), color);
-        if idx > 0 {
-            let prev = top_idx - 2;
-            mesh.add_triangle(prev, prev + 1, top_idx);
-            mesh.add_triangle(prev + 1, top_idx + 1, top_idx);
+    for (left, right, color) in bands {
+        if right > left {
+            let band_rect =
+                Rect::from_min_max(Pos2::new(left, rect.top()), Pos2::new(right, rect.bottom()));
+            painter.rect_filled(band_rect, CornerRadius::ZERO, color);
         }
     }
-    painter.add(Shape::mesh(mesh));
+}
+
+/// Thin Art Deco horizontal divider rule with a short warm flamingo-to-gold editorial accent cap.
+#[allow(dead_code)]
+pub fn paint_deco_rule(painter: &Painter, rect: Rect) {
+    if rect.width() <= 0.0 {
+        return;
+    }
+    let y = rect.center().y;
+    painter.line_segment(
+        [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+        Stroke::new(1.0_f32, BORDER),
+    );
+    if rect.width() >= 48.0 {
+        let cap_w = (rect.width() * 0.14).clamp(18.0, 44.0);
+        let mid = rect.left() + cap_w * 0.55;
+        painter.line_segment(
+            [Pos2::new(rect.left(), y), Pos2::new(mid, y)],
+            Stroke::new(1.5_f32, ACCENT_PINK),
+        );
+        painter.line_segment(
+            [Pos2::new(mid, y), Pos2::new(rect.left() + cap_w, y)],
+            Stroke::new(1.5_f32, ACCENT_AMBER),
+        );
+    }
 }
 
 /// Paints a smooth horizontal two-color gradient clipped to a rounded rectangle.
@@ -194,7 +221,19 @@ pub fn paint_rounded_gradient(
         return;
     }
     let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5).max(0.0);
-    let segs_per_corner: usize = 8;
+    if r <= 0.5 {
+        let mut mesh = Mesh::default();
+        mesh.colored_vertex(rect.left_top(), left_color);
+        mesh.colored_vertex(rect.right_top(), right_color);
+        mesh.colored_vertex(rect.right_bottom(), right_color);
+        mesh.colored_vertex(rect.left_bottom(), left_color);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        painter.add(Shape::mesh(mesh));
+        return;
+    }
+
+    let segs_per_corner: usize = 6;
     let mut perimeter: Vec<Pos2> = Vec::with_capacity(segs_per_corner * 4 + 4);
 
     let corners = [
@@ -240,22 +279,41 @@ pub fn paint_rounded_gradient(
     painter.add(Shape::mesh(mesh));
 }
 
-/// Procedural Vice City coastal twilight sky backdrop with sunset disk,
-/// neon horizon scanline glow, and subtle vector palm silhouettes.
+/// Static 1980s Vice City sunset postcard backdrop (delegates to the main backdrop painter).
 /// 100% original vector geometry (no external assets or trademarked marks).
+#[allow(dead_code)]
 pub fn paint_coastal_sky_backdrop(painter: &Painter, rect: Rect, radius: f32) {
+    paint_leonida_loading_backdrop(painter, rect, radius, 0.0);
+}
+
+/// Iconic 1980s Vice City sunset postcard backdrop:
+/// warm layered dusk sky bands, classic horizontally-sliced retro sunset sun disc,
+/// crisp layered palm tree silhouettes along the horizon, and calm dark-teal ocean water
+/// with a subtle golden sun reflection.
+pub fn paint_leonida_loading_backdrop(
+    painter: &Painter,
+    rect: Rect,
+    radius: f32,
+    time_secs: f64,
+) {
     if rect.width() <= 4.0 || rect.height() <= 4.0 {
         return;
     }
 
-    // Vertical coastal twilight sky gradient:
-    // deep violet-indigo -> warm magenta -> sunset coral-pink -> golden-peach horizon
+    let clipped = painter.with_clip_rect(rect);
+    let horizon_y = rect.top() + rect.height() * 0.72;
+
+    // 1. Warm layered dusk sky (deep plum -> warm orchid -> flamingo coral -> mango dusk)
+    //    and calm dark-teal ocean below the horizon.
     let stops = [
-        (0.0_f32, Color32::from_rgb(0x14, 0x10, 0x30)),
-        (0.45_f32, Color32::from_rgb(0x2E, 0x16, 0x4A)),
-        (0.76_f32, Color32::from_rgb(0x6E, 0x22, 0x58)),
-        (0.92_f32, Color32::from_rgb(0xB8, 0x3C, 0x6A)),
-        (1.0_f32, Color32::from_rgb(0xE0, 0x6E, 0x58)),
+        (0.00_f32, BG_CANVAS),
+        (0.24_f32, BG_TWILIGHT),
+        (0.46_f32, Color32::from_rgb(0x46, 0x22, 0x42)),
+        (0.62_f32, Color32::from_rgb(0x88, 0x3A, 0x5A)),
+        (0.715_f32, Color32::from_rgb(0xC6, 0x6E, 0x4E)),
+        (0.72_f32, Color32::from_rgb(0x16, 0x31, 0x38)),
+        (0.86_f32, Color32::from_rgb(0x11, 0x22, 0x29)),
+        (1.00_f32, Color32::from_rgb(0x0D, 0x15, 0x1C)),
     ];
     let mut mesh = Mesh::default();
     for (idx, &(t, color)) in stops.iter().enumerate() {
@@ -269,86 +327,142 @@ pub fn paint_coastal_sky_backdrop(painter: &Painter, rect: Rect, radius: f32) {
             mesh.add_triangle(prev + 1, left_idx + 1, left_idx);
         }
     }
-    let clipped = painter.with_clip_rect(rect);
     clipped.add(Shape::mesh(mesh));
 
-    // Soft sunset disk on the right-center horizon
-    let sun_r = (rect.height() * 0.44).clamp(24.0, 56.0);
-    let sun_center = Pos2::new(rect.right() - sun_r * 2.1, rect.bottom() - sun_r * 0.45);
-    clipped.circle_filled(sun_center, sun_r * 1.45, with_alpha(ACCENT_PINK, 26));
-    clipped.circle_filled(sun_center, sun_r * 1.15, with_alpha(ACCENT_AMBER, 42));
-    clipped.circle_filled(sun_center, sun_r, with_alpha(ACCENT_AMBER, 155));
-    clipped.circle_filled(
-        Pos2::new(sun_center.x, sun_center.y + sun_r * 0.22),
-        sun_r * 0.88,
-        with_alpha(ACCENT_PINK, 110),
+    // 2. Classic 1980s horizontally-sliced retro sunset sun disc above the horizon
+    let sun_r = (rect.height() * 0.30).clamp(18.0, 46.0);
+    let sun_center = Pos2::new(rect.right() - sun_r * 2.55, horizon_y - sun_r * 0.22);
+
+    // Subtle warm atmospheric bloom behind the sun (soft printed warmth, not neon)
+    clipped.circle_filled(sun_center, sun_r * 1.45, with_alpha(ACCENT_CORAL, 24));
+    clipped.circle_filled(sun_center, sun_r * 1.15, with_alpha(ACCENT_AMBER, 34));
+
+    // Draw the sun as crisp horizontal strips so the classic retro slices are sharp and authentic
+    let sun_top = sun_center.y - sun_r;
+    let sun_bottom = (sun_center.y + sun_r).min(horizon_y);
+    let strip_step = 1.5_f32;
+    let mut y = sun_top;
+    while y < sun_bottom {
+        let mid_y = y + strip_step * 0.5;
+        let dy = mid_y - sun_center.y;
+        let v = ((dy + sun_r) / (2.0 * sun_r)).clamp(0.0, 1.0);
+
+        // Classic 80s Miami horizontal cutout bands in the lower half of the sun
+        let in_slice_gap = (v > 0.56 && v < 0.60)
+            || (v > 0.67 && v < 0.72)
+            || (v > 0.79 && v < 0.85)
+            || (v > 0.91 && v < 0.97);
+
+        if !in_slice_gap && dy.abs() < sun_r {
+            let half_chord = (sun_r * sun_r - dy * dy).max(0.0).sqrt();
+            let sun_col = if v < 0.42 {
+                lerp_color(Color32::from_rgb(0xF6, 0xD2, 0x7A), ACCENT_AMBER, v / 0.42)
+            } else if v < 0.76 {
+                lerp_color(ACCENT_AMBER, ACCENT_CORAL, (v - 0.42) / 0.34)
+            } else {
+                lerp_color(ACCENT_CORAL, ACCENT_PINK, (v - 0.76) / 0.24)
+            };
+            let strip_rect = Rect::from_min_max(
+                Pos2::new(sun_center.x - half_chord, y),
+                Pos2::new(sun_center.x + half_chord, (y + strip_step + 0.3).min(horizon_y)),
+            );
+            clipped.rect_filled(strip_rect, CornerRadius::ZERO, sun_col);
+        }
+        y += strip_step;
+    }
+
+    // 3. Crisp warm golden horizon line separating dusk sky and dark-teal ocean
+    clipped.line_segment(
+        [Pos2::new(rect.left(), horizon_y), Pos2::new(rect.right(), horizon_y)],
+        Stroke::new(1.0_f32, with_alpha(ACCENT_AMBER, 130)),
     );
 
-    // Subtle horizontal scanline cuts across the lower sun
-    let horizon_y = rect.bottom() - 10.0;
-    for i in 0..4 {
-        let sy = sun_center.y + 4.0 + i as f32 * 5.5;
-        if sy < rect.bottom() {
-            clipped.line_segment(
-                [Pos2::new(sun_center.x - sun_r, sy), Pos2::new(sun_center.x + sun_r, sy)],
-                Stroke::new(1.5 + i as f32 * 0.35, with_alpha(BG_CANVAS, 130)),
-            );
-        }
+    // 4. Calm dark-teal ocean shimmer with subtle golden sun reflection directly below the sun
+    let water_h = (rect.bottom() - horizon_y).max(1.0);
+    let refl_count = ((water_h / 5.5) as usize).clamp(3, 10);
+    for i in 0..refl_count {
+        let frac = (i as f32 + 0.5) / refl_count as f32;
+        let ry = horizon_y + 3.0 + frac * (water_h - 5.0);
+        let gentle_sway = ((time_secs * 0.45 + i as f64 * 0.9).sin() as f32) * 3.5;
+        let half_w = (sun_r * (1.05 - frac * 0.72)).max(6.0);
+        let alpha = ((1.0 - frac * 0.72) * 115.0) as u8;
+        let refl_col = if i % 2 == 0 {
+            with_alpha(ACCENT_AMBER, alpha)
+        } else {
+            with_alpha(ACCENT_CORAL, (alpha as f32 * 0.85) as u8)
+        };
+        clipped.line_segment(
+            [
+                Pos2::new(sun_center.x - half_w + gentle_sway, ry),
+                Pos2::new(sun_center.x + half_w + gentle_sway, ry),
+            ],
+            Stroke::new(1.5_f32, refl_col),
+        );
     }
 
-    // Procedural vector palm silhouettes near the right edge
-    let silhouette = with_alpha(Color32::from_rgb(0x0B, 0x0A, 0x1A), 215);
-    let palm_bases = [
-        (rect.right() - 44.0, rect.bottom(), rect.height() * 0.72, -14.0_f32),
-        (rect.right() - 18.0, rect.bottom(), rect.height() * 0.54, -8.0_f32),
+    // 5. Crisp layered palm tree silhouettes along the right horizon (postcard composition)
+    let distant_palm = Color32::from_rgb(0x23, 0x16, 0x2C);
+    let fg_palm = Color32::from_rgb(0x11, 0x0C, 0x16);
+    let palm_specs = [
+        (rect.right() - 102.0, horizon_y + 4.0, rect.height() * 0.34, 7.0_f32, distant_palm),
+        (rect.right() - 52.0, rect.bottom(), rect.height() * 0.68, -14.0_f32, fg_palm),
+        (rect.right() - 18.0, rect.bottom(), rect.height() * 0.50, -7.0_f32, fg_palm),
     ];
-    for (bx, by, h, lean) in palm_bases {
-        let top = Pos2::new(bx + lean, by - h);
-        let mid = Pos2::new(bx + lean * 0.45, by - h * 0.55);
-        clipped.line_segment([Pos2::new(bx, by), mid], Stroke::new(3.8_f32, silhouette));
-        clipped.line_segment([mid, top], Stroke::new(2.4_f32, silhouette));
+    for (bx, by, h, lean, col) in palm_specs {
+        if bx < rect.left() + 48.0 {
+            continue;
+        }
+        let base = Pos2::new(bx, by);
+        let mid1 = Pos2::new(bx + lean * 0.30, by - h * 0.36);
+        let mid2 = Pos2::new(bx + lean * 0.68, by - h * 0.72);
+        let crown = Pos2::new(bx + lean, by - h);
+        clipped.line_segment([base, mid1], Stroke::new(3.8_f32, col));
+        clipped.line_segment([mid1, mid2], Stroke::new(2.8_f32, col));
+        clipped.line_segment([mid2, crown], Stroke::new(2.0_f32, col));
 
-        let frond_offsets = [
-            (-26.0, -6.0),
-            (-22.0, 7.0),
-            (-12.0, -14.0),
-            (10.0, -13.0),
-            (22.0, -4.0),
-            (18.0, 8.0),
+        let fronds = [
+            (-26.0, -4.0),
+            (-22.0, 9.0),
+            (-14.0, -14.0),
+            (0.0, -16.0),
+            (13.0, -13.0),
+            (23.0, -3.0),
+            (19.0, 10.0),
         ];
-        for (fx, fy) in frond_offsets {
-            let scale = (h / 72.0).clamp(0.65, 1.15);
-            let tip = Pos2::new(top.x + fx * scale, top.y + fy * scale);
-            let ctrl = Pos2::new(top.x + fx * scale * 0.55, top.y + (fy - 6.0) * scale * 0.55);
-            clipped.line_segment([top, ctrl], Stroke::new(2.2_f32, silhouette));
-            clipped.line_segment([ctrl, tip], Stroke::new(1.5_f32, silhouette));
+        let scale = (h / 72.0).clamp(0.45, 1.05);
+        for (fx, fy) in fronds {
+            let ctrl = Pos2::new(
+                crown.x + fx * scale * 0.52,
+                crown.y + (fy - 6.0) * scale * 0.52,
+            );
+            let tip = Pos2::new(crown.x + fx * scale, crown.y + fy * scale);
+            clipped.line_segment([crown, ctrl], Stroke::new(2.2_f32, col));
+            clipped.line_segment([ctrl, tip], Stroke::new(1.3_f32, col));
         }
     }
 
-    // Dark-slate glass readability scrim on the left side for crisp foreground text
+    // 6. Warm espresso left-side readability scrim for crisp editorial foreground text
+    let frame_r = radius.min(4.0).max(0.0);
     paint_rounded_gradient(
         &clipped,
         rect,
-        radius,
-        with_alpha(BG_CANVAS, 210),
-        with_alpha(BG_CANVAS, 45),
+        frame_r,
+        with_alpha(BG_CANVAS, 222),
+        with_alpha(BG_CANVAS, 30),
     );
 
-    // Neon horizon scanline glow along the bottom edge
-    clipped.line_segment(
-        [Pos2::new(rect.left(), horizon_y), Pos2::new(rect.right(), horizon_y)],
-        Stroke::new(1.0_f32, with_alpha(ACCENT_CYAN, 70)),
-    );
+    // 7. Clean Art Deco 1px border
     clipped.rect_stroke(
         rect,
-        CornerRadius::same(radius.round() as u8),
-        Stroke::new(1.0_f32, with_alpha(ACCENT_PINK, 95)),
+        CornerRadius::same(frame_r.round() as u8),
+        Stroke::new(1.0_f32, BORDER),
         egui::StrokeKind::Inside,
     );
 }
 
-/// Cinematic modern loading-screen progress bar with neon sunset fill and animated shimmer.
-/// Pass `Some(0.0..=1.0)` for determinate progress, or `None` for an indeterminate sweep.
+/// Classic framed rectangular loading progress bar with warm flamingo-to-mango fill
+/// and subtle top edge highlight. Zero sci-fi glow.
+/// Pass `Some(0.0..=1.0)` for determinate progress, or `None` for an indeterminate bar.
 pub fn paint_loading_progress_bar(
     painter: &Painter,
     rect: Rect,
@@ -358,15 +472,14 @@ pub fn paint_loading_progress_bar(
     if rect.width() <= 4.0 || rect.height() <= 2.0 {
         return;
     }
-    let r = (rect.height() * 0.5).min(6.0);
-    let cr = CornerRadius::same(r.round() as u8);
+    let cr = CornerRadius::same(2);
 
-    // Dark glass track
+    // Matte recessed track
     painter.rect_filled(rect, cr, BG_TERMINAL);
     painter.rect_stroke(
         rect,
         cr,
-        Stroke::new(1.0_f32, with_alpha(BORDER, 220)),
+        Stroke::new(1.0_f32, BORDER),
         egui::StrokeKind::Inside,
     );
 
@@ -383,32 +496,38 @@ pub fn paint_loading_progress_bar(
                     inner.min,
                     Pos2::new(inner.left() + inner.width() * p, inner.bottom()),
                 );
-                paint_rounded_gradient(painter, fill_rect, r * 0.8, ACCENT_AMBER, ACCENT_PINK);
-                // Leading neon cyan tip glow
-                let tip_x = fill_rect.right();
-                painter.circle_filled(
-                    Pos2::new(tip_x, fill_rect.center().y),
-                    inner.height() * 0.65,
-                    with_alpha(ACCENT_CYAN, 160),
+                paint_rounded_gradient(painter, fill_rect, 1.0, ACCENT_PINK, ACCENT_AMBER);
+
+                // Subtle 1px warm ivory top sheen for a clean printed/tactile finish
+                painter.line_segment(
+                    [
+                        Pos2::new(fill_rect.left() + 1.0, fill_rect.top() + 0.5),
+                        Pos2::new(fill_rect.right() - 1.0, fill_rect.top() + 0.5),
+                    ],
+                    Stroke::new(1.0_f32, with_alpha(TEXT_PRIMARY, 55)),
                 );
             }
         }
         None => {
-            // Smooth indeterminate Vice City neon sweep
-            let phase = (time_secs * 0.55).fract() as f32;
-            let bar_w = (inner.width() * 0.34).max(36.0);
+            // Steady, grounded indeterminate coral-to-gold bar
+            let phase = (time_secs * 0.42).fract() as f32;
+            let bar_w = (inner.width() * 0.30).max(36.0);
             let travel = inner.width() + bar_w;
             let x0 = (inner.left() - bar_w + travel * phase).max(inner.left());
             let x1 = (inner.left() + travel * phase).min(inner.right());
             if x1 > x0 + 2.0 {
-                let seg = Rect::from_min_max(Pos2::new(x0, inner.top()), Pos2::new(x1, inner.bottom()));
-                paint_rounded_gradient(painter, seg, r * 0.8, ACCENT_MAGENTA, ACCENT_CYAN);
+                let seg = Rect::from_min_max(
+                    Pos2::new(x0, inner.top()),
+                    Pos2::new(x1, inner.bottom()),
+                );
+                paint_rounded_gradient(painter, seg, 1.0, ACCENT_PINK, ACCENT_AMBER);
             }
         }
     }
 }
 
-/// Glowing neon PLAY button (`#FF4D8D -> #FF7555`) with layered hover glow and pulsing running state.
+/// Tactile handcrafted Vice City PLAY button — crisp rectangular Art Deco frame,
+/// warm flamingo-to-gold fill, clear hover/press states, zero outer neon glow.
 pub fn paint_play_button(
     ui: &mut Ui,
     label: &str,
@@ -417,7 +536,7 @@ pub fn paint_play_button(
     enabled: bool,
     time_secs: f64,
 ) -> Response {
-    let desired_size = Vec2::new(186.0, 46.0);
+    let desired_size = Vec2::new(186.0, 44.0);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, response) = ui.allocate_exact_size(desired_size, sense);
 
@@ -425,100 +544,78 @@ pub fn paint_play_button(
         let painter = ui.painter();
         let hovered = enabled && response.hovered();
         let pressed = enabled && response.is_pointer_button_down_on();
-        let pulse = ((time_secs * 3.4).sin() * 0.5 + 0.5) as f32;
+        let cr = CornerRadius::same(3);
 
         if enabled {
-            // Layered soft outer neon halo
-            let glow_color = if running { ACCENT_CYAN } else { ACCENT_PINK };
-            let base_alpha = if running {
-                28.0 + 32.0 * pulse
-            } else if hovered {
-                54.0
-            } else {
-                24.0
-            };
-            painter.rect_filled(
-                rect.expand(8.0),
-                CornerRadius::same(18),
-                with_alpha(glow_color, (base_alpha * 0.22) as u8),
-            );
-            painter.rect_filled(
-                rect.expand(4.5),
-                CornerRadius::same(14),
-                with_alpha(glow_color, (base_alpha * 0.50) as u8),
-            );
-            painter.rect_filled(
-                rect.expand(2.0),
-                CornerRadius::same(12),
-                with_alpha(glow_color, base_alpha as u8),
-            );
-
-            let (left_c, right_c) = if running {
-                let c1 = lerp_color(ACCENT_MAGENTA, ACCENT_PINK, pulse * 0.5);
-                let c2 = lerp_color(ACCENT_CYAN, ACCENT_MAGENTA, pulse * 0.35);
-                (c1, c2)
+            let (left_c, right_c, border_c) = if running {
+                let c1 = Color32::from_rgb(0x28, 0x7A, 0x7A);
+                let c2 = ACCENT_CYAN;
+                let border = if hovered { TEXT_PRIMARY } else { Color32::from_rgb(0x52, 0xC0, 0xC0) };
+                (c1, c2, border)
             } else if pressed {
                 (
-                    Color32::from_rgb(0xDC, 0x35, 0x73),
-                    Color32::from_rgb(0xDF, 0x5D, 0x3E),
+                    Color32::from_rgb(0xB8, 0x42, 0x6C),
+                    Color32::from_rgb(0xBF, 0x7B, 0x34),
+                    ACCENT_AMBER,
                 )
             } else if hovered {
                 (
-                    Color32::from_rgb(0xFF, 0x62, 0x9B),
-                    Color32::from_rgb(0xFF, 0x94, 0x56),
+                    Color32::from_rgb(0xEC, 0x6A, 0x98),
+                    Color32::from_rgb(0xEE, 0xA8, 0x56),
+                    TEXT_PRIMARY,
                 )
             } else {
-                (ACCENT_PINK, ACCENT_CORAL)
+                (ACCENT_PINK, ACCENT_AMBER, with_alpha(TEXT_PRIMARY, 110))
             };
 
-            paint_rounded_gradient(painter, rect, 10.0, left_c, right_c);
+            paint_rounded_gradient(painter, rect, 3.0, left_c, right_c);
 
-            // Crisp specular border highlight
+            // Subtle 1px top highlight inside the button for tactile keycap/card craft
+            painter.line_segment(
+                [
+                    Pos2::new(rect.left() + 2.0, rect.top() + 1.0),
+                    Pos2::new(rect.right() - 2.0, rect.top() + 1.0),
+                ],
+                Stroke::new(1.0_f32, with_alpha(TEXT_PRIMARY, if hovered { 95 } else { 55 })),
+            );
+
             painter.rect_stroke(
-                rect.shrink(0.5),
-                CornerRadius::same(10),
-                Stroke::new(1.0_f32, with_alpha(Color32::WHITE, if hovered { 130 } else { 72 })),
+                rect,
+                cr,
+                Stroke::new(1.0_f32, border_c),
                 egui::StrokeKind::Inside,
             );
         } else {
-            painter.rect_filled(rect, CornerRadius::same(10), BG_HOVER);
+            painter.rect_filled(rect, cr, BG_CARD_INNER);
             painter.rect_stroke(
                 rect,
-                CornerRadius::same(10),
+                cr,
                 Stroke::new(1.0_f32, BORDER),
                 egui::StrokeKind::Inside,
             );
         }
 
-        let fg = if enabled { Color32::WHITE } else { TEXT_DIM };
-        let press_y = if pressed { 0.75 } else { 0.0 };
+        let fg = if enabled { Color32::from_rgb(0xFF, 0xFC, 0xF7) } else { TEXT_DIM };
+        let press_y = if pressed { 1.0 } else { 0.0 };
 
-        // Left icon: play triangle or pulsing live ring
-        let icon_center = Pos2::new(rect.left() + 26.0, rect.center().y + press_y);
+        // Left icon: classic solid play triangle or understated live square indicator
+        let icon_center = Pos2::new(rect.left() + 25.0, rect.center().y + press_y);
         if running {
-            let ripple_alpha = ((1.0 - pulse) * 140.0).clamp(0.0, 140.0) as u8;
-            painter.circle_stroke(
-                icon_center,
-                7.0 + pulse * 4.5,
-                Stroke::new(1.2_f32, with_alpha(Color32::WHITE, ripple_alpha)),
-            );
-            painter.circle_stroke(
-                icon_center,
-                6.8 + pulse * 1.2,
-                Stroke::new(2.0_f32, with_alpha(Color32::WHITE, 230)),
-            );
-            painter.circle_filled(icon_center, 3.2, Color32::WHITE);
+            let breath = ((time_secs * 2.2).sin() * 0.5 + 0.5) as f32;
+            let ind_alpha = (180.0 + 75.0 * breath) as u8;
+            let sq = Rect::from_center_size(icon_center, Vec2::splat(9.0));
+            painter.rect_filled(sq, CornerRadius::same(1), with_alpha(fg, ind_alpha));
         } else {
             let tri = vec![
-                Pos2::new(icon_center.x - 4.5, icon_center.y - 6.5),
+                Pos2::new(icon_center.x - 4.5, icon_center.y - 6.0),
                 Pos2::new(icon_center.x + 6.5, icon_center.y),
-                Pos2::new(icon_center.x - 4.5, icon_center.y + 6.5),
+                Pos2::new(icon_center.x - 4.5, icon_center.y + 6.0),
             ];
             painter.add(Shape::convex_polygon(tri, fg, Stroke::NONE));
         }
 
-        let text_left = rect.left() + 44.0;
-        let shadow_col = with_alpha(BG_TERMINAL, 140);
+        let text_left = rect.left() + 43.0;
+        let shadow_col = with_alpha(BG_TERMINAL, 150);
         if let Some(sub) = sublabel {
             let title_pos = Pos2::new(text_left, rect.center().y - 7.0 + press_y);
             if enabled {
@@ -538,11 +635,11 @@ pub fn paint_play_button(
                 fg,
             );
             painter.text(
-                Pos2::new(text_left, rect.center().y + 9.0 + press_y),
+                Pos2::new(text_left, rect.center().y + 8.5 + press_y),
                 egui::Align2::LEFT_CENTER,
                 sub,
                 FontId::new(11.0, FontFamily::Proportional),
-                with_alpha(fg, 220),
+                with_alpha(fg, 225),
             );
         } else {
             let title_pos = Pos2::new(text_left, rect.center().y + press_y);
@@ -551,7 +648,7 @@ pub fn paint_play_button(
                     title_pos + Vec2::new(0.0, 1.0),
                     egui::Align2::LEFT_CENTER,
                     label,
-                    FontId::new(16.0, FontFamily::Proportional),
+                    FontId::new(15.5, FontFamily::Proportional),
                     shadow_col,
                 );
             }
@@ -559,7 +656,7 @@ pub fn paint_play_button(
                 title_pos,
                 egui::Align2::LEFT_CENTER,
                 label,
-                FontId::new(16.0, FontFamily::Proportional),
+                FontId::new(15.5, FontFamily::Proportional),
                 fg,
             );
         }
@@ -572,39 +669,50 @@ pub fn paint_play_button(
     }
 }
 
+/// Crisp, flat editorial status tag (3px corners, 1px border, solid square indicator).
 pub fn status_pill(ui: &mut Ui, label: &str, color: Color32) {
     Frame::new()
-        .fill(with_alpha(color, 26))
-        .stroke(Stroke::new(1.0_f32, with_alpha(color, 115)))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(Margin::symmetric(9, 3))
+        .fill(lerp_color(BG_CARD_INNER, color, 0.14))
+        .stroke(Stroke::new(1.0_f32, with_alpha(color, 150)))
+        .corner_radius(CornerRadius::same(3))
+        .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
-                ui.painter().circle_filled(dot_rect.center(), 4.5, with_alpha(color, 55));
-                ui.painter().circle_filled(dot_rect.center(), 3.0, color);
-                ui.add(egui::Label::new(egui::RichText::new(label).size(12.0).strong().color(color)).wrap_mode(egui::TextWrapMode::Extend));
+                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                let sq = Rect::from_center_size(dot_rect.center(), Vec2::splat(5.0));
+                ui.painter().rect_filled(sq, CornerRadius::same(1), color);
+                ui.add(
+                    egui::Label::new(egui::RichText::new(label).size(12.0).color(TEXT_PRIMARY))
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                );
             });
         });
 }
 
+/// Crisp, flat editorial tag (3px corners, subtle 1px border, high-contrast ivory text).
 pub fn badge_pill(ui: &mut Ui, label: &str, color: Color32) {
     Frame::new()
-        .fill(with_alpha(color, 28))
-        .stroke(Stroke::new(1.0_f32, with_alpha(color, 110)))
-        .corner_radius(CornerRadius::same(10))
+        .fill(lerp_color(BG_CARD_INNER, color, 0.16))
+        .stroke(Stroke::new(1.0_f32, with_alpha(color, 145)))
+        .corner_radius(CornerRadius::same(3))
         .inner_margin(Margin::symmetric(7, 2))
         .show(ui, |ui| {
-            ui.add(egui::Label::new(egui::RichText::new(label).size(11.0).strong().color(color)).wrap_mode(egui::TextWrapMode::Extend));
+            ui.add(
+                egui::Label::new(egui::RichText::new(label).size(11.5).color(TEXT_PRIMARY))
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            );
         });
 }
 
 pub fn accent_button(ui: &mut Ui, label: &str, color: Color32) -> Response {
-    let btn = egui::Button::new(egui::RichText::new(label).strong().color(Color32::WHITE))
-        .fill(with_alpha(color, 195))
-        .stroke(Stroke::new(1.0_f32, with_alpha(color, 255)))
-        .corner_radius(CornerRadius::same(8));
+    let fill = lerp_color(BG_CARD_INNER, color, 0.82);
+    let btn = egui::Button::new(
+        egui::RichText::new(label).strong().color(Color32::from_rgb(0xFF, 0xFC, 0xF7)),
+    )
+    .fill(fill)
+    .stroke(Stroke::new(1.0_f32, color))
+    .corner_radius(CornerRadius::same(3));
     ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -612,26 +720,33 @@ pub fn secondary_button(ui: &mut Ui, label: &str) -> Response {
     let btn = egui::Button::new(egui::RichText::new(label).color(TEXT_PRIMARY))
         .fill(BG_CARD_INNER)
         .stroke(Stroke::new(1.0_f32, BORDER))
-        .corner_radius(CornerRadius::same(8));
+        .corner_radius(CornerRadius::same(3));
     ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub fn danger_button(ui: &mut Ui, label: &str) -> Response {
-    let btn = egui::Button::new(egui::RichText::new(label).strong().color(Color32::WHITE))
-        .fill(with_alpha(STATUS_ERR, 190))
-        .stroke(Stroke::new(1.0_f32, STATUS_ERR))
-        .corner_radius(CornerRadius::same(8));
+    let fill = lerp_color(BG_CARD_INNER, STATUS_ERR, 0.80);
+    let btn = egui::Button::new(
+        egui::RichText::new(label).strong().color(Color32::from_rgb(0xFF, 0xFC, 0xF7)),
+    )
+    .fill(fill)
+    .stroke(Stroke::new(1.0_f32, STATUS_ERR))
+    .corner_radius(CornerRadius::same(3));
     ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub fn segmented_pill(ui: &mut Ui, label: &str, active: bool, accent: Color32) -> Response {
-    let fill = if active { with_alpha(accent, 48) } else { BG_CARD_INNER };
+    let fill = if active { lerp_color(BG_CARD_INNER, accent, 0.22) } else { BG_CARD_INNER };
     let stroke_color = if active { accent } else { BORDER };
     let text_color = if active { TEXT_PRIMARY } else { TEXT_MUTED };
-    let btn = egui::Button::new(egui::RichText::new(label).size(12.5).strong().color(text_color))
+    let mut rt = egui::RichText::new(label).size(12.5).color(text_color);
+    if active {
+        rt = rt.strong();
+    }
+    let btn = egui::Button::new(rt)
         .fill(fill)
-        .stroke(Stroke::new(if active { 1.3 } else { 1.0_f32 }, stroke_color))
-        .corner_radius(CornerRadius::same(7));
+        .stroke(Stroke::new(if active { 1.4 } else { 1.0_f32 }, stroke_color))
+        .corner_radius(CornerRadius::same(3));
     ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -642,7 +757,7 @@ pub fn section_heading(ui: &mut Ui, title: &str, subtitle: &str) {
     }
 }
 
-/// Procedural 32x32 RGBA Vice City sunset circle app icon (no external asset files).
+/// Procedural 32x32 RGBA 1980s Vice City sunset circle app icon (no external asset files).
 pub fn generate_app_icon() -> egui::IconData {
     let size: u32 = 32;
     let mut rgba = vec![0u8; (size * size * 4) as usize];
@@ -666,37 +781,33 @@ pub fn generate_app_icon() -> egui::IconData {
             let t_y = (y as f32 / (size - 1) as f32).clamp(0.0, 1.0);
             let t_x = (x as f32 / (size - 1) as f32).clamp(0.0, 1.0);
 
-            let sky_color = lerp_color(
-                Color32::from_rgb(0x18, 0x11, 0x36),
-                Color32::from_rgb(0x0B, 0x0C, 0x1A),
-                t_y,
-            );
+            let sky_color = lerp_color(BG_TWILIGHT, BG_CANVAS, t_y);
             let rim_a = lerp_color(ACCENT_AMBER, ACCENT_PINK, t_y);
-            let rim_color = lerp_color(rim_a, ACCENT_CYAN, t_x * 0.72);
+            let rim_color = lerp_color(rim_a, ACCENT_CYAN, t_x * 0.65);
             let rim_blend = ((dist - (ring_inner_r - 0.6)) / 1.2).clamp(0.0, 1.0);
             let mut color = lerp_color(sky_color, rim_color, rim_blend);
 
-            // Subtle sunset aura + central synthwave sunset disk with horizontal scanline cuts
+            // Warm 80s sliced sunset disc
             let sun_dy = dy + 1.0;
             let sun_dist = (dx * dx + sun_dy * sun_dy).sqrt();
             if dist < ring_inner_r {
-                if sun_dist > sun_r && sun_dist < sun_r + 3.5 {
-                    let glow = (1.0 - (sun_dist - sun_r) / 3.5).clamp(0.0, 1.0);
-                    color = lerp_color(color, ACCENT_PINK, glow * glow * 0.32);
+                if sun_dist > sun_r && sun_dist < sun_r + 3.0 {
+                    let glow = (1.0 - (sun_dist - sun_r) / 3.0).clamp(0.0, 1.0);
+                    color = lerp_color(color, ACCENT_CORAL, glow * glow * 0.28);
                 } else if sun_dist <= sun_r {
                     let sun_v = ((sun_dy + sun_r) / (2.0 * sun_r)).clamp(0.0, 1.0);
                     let is_cut = (y == 19) || (y == 22) || (y == 24);
                     if !is_cut {
                         let sun_col = if sun_v < 0.45 {
                             lerp_color(
-                                Color32::from_rgb(0xFF, 0xD6, 0x5C),
+                                Color32::from_rgb(0xF6, 0xD2, 0x7A),
                                 ACCENT_AMBER,
                                 sun_v / 0.45,
                             )
                         } else if sun_v < 0.78 {
-                            lerp_color(ACCENT_AMBER, ACCENT_PINK, (sun_v - 0.45) / 0.33)
+                            lerp_color(ACCENT_AMBER, ACCENT_CORAL, (sun_v - 0.45) / 0.33)
                         } else {
-                            lerp_color(ACCENT_PINK, ACCENT_MAGENTA, (sun_v - 0.78) / 0.22)
+                            lerp_color(ACCENT_CORAL, ACCENT_PINK, (sun_v - 0.78) / 0.22)
                         };
                         let sun_aa = ((sun_r - sun_dist) / 1.1).clamp(0.0, 1.0);
                         color = lerp_color(color, sun_col, sun_aa);
@@ -704,12 +815,12 @@ pub fn generate_app_icon() -> egui::IconData {
                 }
             }
 
-            // Neon cyan horizon line & subtle water shimmer below the sun
+            // Vintage ocean-teal water horizon & golden reflection
             if dist < ring_inner_r - 0.8 {
                 if y == 25 {
-                    color = lerp_color(color, ACCENT_CYAN, 0.88);
-                } else if y == 27 && dx.abs() < 6.5 {
-                    color = lerp_color(color, ACCENT_CYAN, 0.42);
+                    color = lerp_color(color, ACCENT_CYAN, 0.85);
+                } else if y == 27 && dx.abs() < 6.0 {
+                    color = lerp_color(color, ACCENT_AMBER, 0.55);
                 }
             }
 

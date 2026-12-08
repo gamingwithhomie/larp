@@ -3,3 +3,4 @@ pub mod launcher;
 pub mod options_ini;
 pub mod paths;
 pub mod settings_ini;
+pub mod updater;

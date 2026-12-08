@@ -1,6 +1,6 @@
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Stroke,
-    TextEdit, Ui,
+    self, Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, RichText, ScrollArea, Sense,
+    Stroke, TextEdit, Ui, Vec2,
 };
 
 use crate::theme;
@@ -16,17 +16,35 @@ pub fn show(app: &mut LauncherApp, ui: &mut Ui) {
     show_log_viewer_card(app, ui);
 }
 
+fn paint_divider(ui: &mut Ui, deco: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 2.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        if deco {
+            theme::paint_deco_rule(ui.painter(), rect);
+        } else {
+            let y = rect.center().y;
+            ui.painter().line_segment(
+                [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+                Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+            );
+        }
+    }
+}
+
 fn show_tools_card(app: &mut LauncherApp, ui: &mut Ui) {
     theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = 12.0;
+        ui.spacing_mut().item_spacing.y = 11.0;
 
         ui.horizontal(|ui| {
-            theme::section_heading(
-                ui,
-                "Silent Diagnostic Utilities",
-                "Runs larp.exe helper commands silently with zero console popup.",
-            );
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                theme::section_heading(
+                    ui,
+                    "Silent Diagnostic Utilities",
+                    "Runs larp.exe helper commands silently with zero console popup.",
+                );
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if let Some(running_tool) = &app.tool_busy {
                     theme::status_pill(
@@ -38,19 +56,27 @@ fn show_tools_card(app: &mut LauncherApp, ui: &mut Ui) {
             });
         });
 
+        paint_divider(ui, true);
+
         let busy = app.tool_busy.is_some();
+        let btn_fg = Color32::from_rgb(0xFF, 0xFC, 0xF7);
 
         ui.columns(2, |cols| {
             // Left: Check NVIDIA Shader Heap (nv-profile)
             Frame::new()
                 .fill(theme::BG_CARD_INNER)
-                .stroke(Stroke::new(1.0_f32, theme::with_alpha(theme::ACCENT_CYAN, 75)))
-                .corner_radius(CornerRadius::same(8))
+                .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                .corner_radius(CornerRadius::same(3))
                 .inner_margin(Margin::symmetric(14, 12))
                 .show(&mut cols[0], |ui| {
                     ui.set_width(ui.available_width());
-                    ui.set_min_height(112.0);
+                    ui.set_min_height(114.0);
                     ui.spacing_mut().item_spacing.y = 8.0;
+
+                    let (bar_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(ui.available_width(), 2.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(bar_rect, CornerRadius::ZERO, theme::ACCENT_CYAN);
 
                     ui.horizontal(|ui| {
                         ui.label(
@@ -75,13 +101,11 @@ fn show_tools_card(app: &mut LauncherApp, ui: &mut Ui) {
                         .add_enabled(
                             !busy,
                             egui::Button::new(
-                                RichText::new("Run NVIDIA Heap Check")
-                                    .strong()
-                                    .color(Color32::WHITE),
+                                RichText::new("Run NVIDIA Heap Check").strong().color(btn_fg),
                             )
-                            .fill(theme::with_alpha(theme::ACCENT_CYAN, 175))
+                            .fill(theme::lerp_color(theme::BG_CARD_INNER, theme::ACCENT_CYAN, 0.80))
                             .stroke(Stroke::new(1.0_f32, theme::ACCENT_CYAN))
-                            .corner_radius(CornerRadius::same(8)),
+                            .corner_radius(CornerRadius::same(3)),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
@@ -93,13 +117,18 @@ fn show_tools_card(app: &mut LauncherApp, ui: &mut Ui) {
             // Right: Bundle Support Logs (zip-logs)
             Frame::new()
                 .fill(theme::BG_CARD_INNER)
-                .stroke(Stroke::new(1.0_f32, theme::with_alpha(theme::ACCENT_PINK, 75)))
-                .corner_radius(CornerRadius::same(8))
+                .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                .corner_radius(CornerRadius::same(3))
                 .inner_margin(Margin::symmetric(14, 12))
                 .show(&mut cols[1], |ui| {
                     ui.set_width(ui.available_width());
-                    ui.set_min_height(112.0);
+                    ui.set_min_height(114.0);
                     ui.spacing_mut().item_spacing.y = 8.0;
+
+                    let (bar_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(ui.available_width(), 2.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(bar_rect, CornerRadius::ZERO, theme::ACCENT_PINK);
 
                     ui.horizontal(|ui| {
                         ui.label(
@@ -124,13 +153,11 @@ fn show_tools_card(app: &mut LauncherApp, ui: &mut Ui) {
                         .add_enabled(
                             !busy,
                             egui::Button::new(
-                                RichText::new("Bundle Support Logs")
-                                    .strong()
-                                    .color(Color32::WHITE),
+                                RichText::new("Bundle Support Logs").strong().color(btn_fg),
                             )
-                            .fill(theme::with_alpha(theme::ACCENT_PINK, 185))
+                            .fill(theme::lerp_color(theme::BG_CARD_INNER, theme::ACCENT_PINK, 0.82))
                             .stroke(Stroke::new(1.0_f32, theme::ACCENT_PINK))
-                            .corner_radius(CornerRadius::same(8)),
+                            .corner_radius(CornerRadius::same(3)),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
@@ -154,7 +181,7 @@ fn show_log_viewer_card(app: &mut LauncherApp, ui: &mut Ui) {
             Frame::new()
                 .fill(theme::BG_CARD_INNER)
                 .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                .corner_radius(CornerRadius::same(8))
+                .corner_radius(CornerRadius::same(3))
                 .inner_margin(Margin::same(3))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -190,7 +217,7 @@ fn show_log_viewer_card(app: &mut LauncherApp, ui: &mut Ui) {
                             ui,
                             "Tool Output",
                             app.active_log_pane == LogPane::ToolOutput,
-                            theme::ACCENT_MAGENTA,
+                            theme::ACCENT_AMBER,
                         )
                         .clicked()
                         {
@@ -218,6 +245,8 @@ fn show_log_viewer_card(app: &mut LauncherApp, ui: &mut Ui) {
             });
         });
 
+        paint_divider(ui, false);
+
         let raw_content = active_log_content(app);
         let line_count = if raw_content.trim().is_empty() {
             0
@@ -225,11 +254,11 @@ fn show_log_viewer_card(app: &mut LauncherApp, ui: &mut Ui) {
             raw_content.lines().count()
         };
 
-        // Current source caption + line count badge
-        let (caption, pane_accent) = match app.active_log_pane {
+        // Current source caption + matte frame border color
+        let (caption, frame_border) = match app.active_log_pane {
             LogPane::PlayLog => (
                 app.paths.logs_dir.join("play.log").to_string_lossy().into_owned(),
-                theme::ACCENT_CYAN,
+                theme::BORDER,
             ),
             LogPane::ErrorLog => (
                 app.paths
@@ -240,7 +269,7 @@ fn show_log_viewer_card(app: &mut LauncherApp, ui: &mut Ui) {
                 if err_has_content {
                     theme::STATUS_ERR
                 } else {
-                    theme::BORDER_SUBTLE
+                    theme::BORDER
                 },
             ),
             LogPane::ToolOutput => (
@@ -249,7 +278,7 @@ fn show_log_viewer_card(app: &mut LauncherApp, ui: &mut Ui) {
                 } else {
                     format!("Output: {}", app.tool_output_title)
                 },
-                theme::ACCENT_MAGENTA,
+                theme::BORDER,
             ),
         };
 
@@ -262,7 +291,12 @@ fn show_log_viewer_card(app: &mut LauncherApp, ui: &mut Ui) {
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if line_count > 0 {
-                    theme::badge_pill(ui, &format!("{line_count} lines"), pane_accent);
+                    ui.label(
+                        RichText::new(format!("{line_count} lines"))
+                            .size(11.5)
+                            .monospace()
+                            .color(theme::TEXT_MUTED),
+                    );
                 }
             });
         });
@@ -280,10 +314,11 @@ fn show_log_viewer_card(app: &mut LauncherApp, ui: &mut Ui) {
             raw_content
         };
 
+        // Classic console / tool panel monospace viewer
         Frame::new()
             .fill(theme::BG_TERMINAL)
-            .stroke(Stroke::new(1.0_f32, theme::with_alpha(pane_accent, 90)))
-            .corner_radius(CornerRadius::same(8))
+            .stroke(Stroke::new(1.0_f32, frame_border))
+            .corner_radius(CornerRadius::same(3))
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());

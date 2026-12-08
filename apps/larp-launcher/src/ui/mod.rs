@@ -3,7 +3,9 @@ pub mod engine;
 pub mod graphics;
 pub mod launch;
 pub mod logs;
+pub mod updates;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -18,7 +20,10 @@ use larp_launcher::launcher::{
 };
 use larp_launcher::options_ini::OptionsIni;
 use larp_launcher::paths::{self, GameDirStatus, LarpPaths, TitleSettingsFile};
-use larp_launcher::settings_ini::SettingsIniDoc;
+use larp_launcher::settings_ini::{SettingSection, SettingsIniDoc};
+use larp_launcher::updater::{
+    self, InstallSummary, PlatformTarget, ReleaseAsset, ReleaseInfo, UpdateProgress,
+};
 
 use crate::theme;
 
@@ -29,15 +34,17 @@ pub enum NavTab {
     Engine,
     Cache,
     Logs,
+    Updates,
 }
 
 impl NavTab {
-    pub const ALL: [NavTab; 5] = [
+    pub const ALL: [NavTab; 6] = [
         NavTab::Launch,
         NavTab::Graphics,
         NavTab::Engine,
         NavTab::Cache,
         NavTab::Logs,
+        NavTab::Updates,
     ];
 
     pub fn label(self) -> &'static str {
@@ -47,6 +54,7 @@ impl NavTab {
             NavTab::Engine => "Engine & Streaming",
             NavTab::Cache => "Shader Cache",
             NavTab::Logs => "Logs & Tools",
+            NavTab::Updates => "Updates",
         }
     }
 
@@ -57,16 +65,7 @@ impl NavTab {
             NavTab::Engine => "Frame rate cap, streaming memory budget, and startup layer options",
             NavTab::Cache => "Translated shaders, compiled pipelines, and cache maintenance",
             NavTab::Logs => "Live play logs, error diagnostics, and silent larp utilities",
-        }
-    }
-
-    pub fn tag(self) -> &'static str {
-        match self {
-            NavTab::Launch => "01",
-            NavTab::Graphics => "02",
-            NavTab::Engine => "03",
-            NavTab::Cache => "04",
-            NavTab::Logs => "05",
+            NavTab::Updates => "GitHub releases, changelogs, and safe in-place runtime updates",
         }
     }
 }
@@ -104,6 +103,7 @@ pub struct LauncherApp {
     pub settings_files: Vec<TitleSettingsFile>,
     pub selected_settings_idx: usize,
     pub settings_doc: SettingsIniDoc,
+    saved_settings_values: HashMap<String, String>,
     pub settings_dirty: bool,
 
     pub active_tab: NavTab,
@@ -136,6 +136,25 @@ pub struct LauncherApp {
     pub show_error_modal: bool,
     shown_error_key: Option<(i32, usize)>,
     pub show_rebuild_modal: bool,
+    pub show_restart_save_modal: bool,
+    pending_relaunch: bool,
+
+    pub installed_version: Option<String>,
+    pub updates_version_checking: bool,
+    updates_version_rx: Option<Receiver<Option<String>>>,
+    pub platform_target: PlatformTarget,
+    pub updates_releases: Vec<ReleaseInfo>,
+    pub updates_fetching: bool,
+    pub updates_fetch_error: Option<String>,
+    updates_fetch_rx: Option<Receiver<anyhow::Result<Vec<ReleaseInfo>>>>,
+    pub updates_selected_assets: HashMap<String, usize>,
+    pub updates_installing: bool,
+    pub updates_installing_asset: Option<String>,
+    pub updates_progress: Option<UpdateProgress>,
+    pub updates_last_summary: Option<InstallSummary>,
+    pub updates_install_error: Option<String>,
+    updates_progress_rx: Option<Receiver<UpdateProgress>>,
+    updates_install_rx: Option<Receiver<anyhow::Result<InstallSummary>>>,
 
     pub toast: Option<Toast>,
 }
@@ -159,15 +178,17 @@ impl LauncherApp {
             });
         }
         let settings_doc = SettingsIniDoc::load_or_default(&settings_files[0].path);
+        let saved_settings_values = snapshot_settings_values(&settings_doc);
 
         let launch_controller = LaunchController::new();
         let launch_snapshot = launch_controller.snapshot();
+        let profile = load_profile_pref(&paths.root);
 
         let mut app = Self {
             paths,
             game_dir,
             game_dir_status,
-            profile: ConsoleProfile::SeriesX,
+            profile,
             skip_intro: false,
             options_ini,
             options_dirty: false,
@@ -175,6 +196,7 @@ impl LauncherApp {
             settings_files,
             selected_settings_idx: 0,
             settings_doc,
+            saved_settings_values,
             settings_dirty: false,
             active_tab: NavTab::Launch,
             graphics_search: String::new(),
@@ -200,11 +222,31 @@ impl LauncherApp {
             show_error_modal: false,
             shown_error_key: None,
             show_rebuild_modal: false,
+            show_restart_save_modal: false,
+            pending_relaunch: false,
+            installed_version: None,
+            updates_version_checking: false,
+            updates_version_rx: None,
+            platform_target: updater::detect_platform_target(),
+            updates_releases: Vec::new(),
+            updates_fetching: false,
+            updates_fetch_error: None,
+            updates_fetch_rx: None,
+            updates_selected_assets: HashMap::new(),
+            updates_installing: false,
+            updates_installing_asset: None,
+            updates_progress: None,
+            updates_last_summary: None,
+            updates_install_error: None,
+            updates_progress_rx: None,
+            updates_install_rx: None,
             toast: None,
         };
 
         app.start_cache_scan();
         app.refresh_logs();
+        app.refresh_installed_version();
+        app.start_fetch_releases();
         app
     }
 
@@ -217,6 +259,32 @@ impl LauncherApp {
 
     pub fn has_unsaved_changes(&self) -> bool {
         self.options_dirty || self.settings_dirty
+    }
+
+    pub fn has_restart_required_changes(&self) -> bool {
+        if self.options_dirty {
+            return true;
+        }
+        if !self.settings_dirty {
+            return false;
+        }
+        for setting in &self.settings_doc.settings {
+            let prev = self
+                .saved_settings_values
+                .get(&setting.key)
+                .map(String::as_str)
+                .unwrap_or("");
+            if prev != setting.current_value {
+                let note_requires_restart = setting.when_note.as_deref().is_some_and(|n| {
+                    let lc = n.to_ascii_lowercase();
+                    lc.contains("restart") || lc.contains("next launch") || lc.contains("startup")
+                });
+                if note_requires_restart || setting.section == SettingSection::Layer {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn show_toast(&mut self, message: impl Into<String>, is_error: bool) {
@@ -234,6 +302,7 @@ impl LauncherApp {
         self.selected_settings_idx = idx;
         let path = self.active_settings_path();
         self.settings_doc = SettingsIniDoc::load_or_default(&path);
+        self.saved_settings_values = snapshot_settings_values(&self.settings_doc);
         self.settings_dirty = false;
         self.start_cache_scan();
     }
@@ -260,6 +329,7 @@ impl LauncherApp {
                 Ok(()) => {
                     self.settings_dirty = false;
                     self.settings_doc.source_exists = true;
+                    self.saved_settings_values = snapshot_settings_values(&self.settings_doc);
                     if let Some(entry) = self.settings_files.get_mut(self.selected_settings_idx) {
                         entry.exists = true;
                     }
@@ -292,6 +362,7 @@ impl LauncherApp {
         if self.settings_dirty {
             let path = self.active_settings_path();
             self.settings_doc = SettingsIniDoc::load_or_default(&path);
+            self.saved_settings_values = snapshot_settings_values(&self.settings_doc);
             self.settings_dirty = false;
         }
         self.show_toast("Discarded unsaved changes", false);
@@ -395,6 +466,71 @@ impl LauncherApp {
         if let Err(err) = launcher::open_in_explorer(dir) {
             self.show_toast(format!("Could not open folder: {err}"), true);
         }
+    }
+
+    pub fn set_profile(&mut self, profile: ConsoleProfile) {
+        self.profile = profile;
+        save_profile_pref(&self.paths.root, profile);
+    }
+
+    pub fn refresh_installed_version(&mut self) {
+        if self.updates_version_checking {
+            return;
+        }
+        let paths = self.paths.clone();
+        let (tx, rx) = mpsc::channel();
+        self.updates_version_checking = true;
+        self.updates_version_rx = Some(rx);
+        std::thread::spawn(move || {
+            let ver = updater::detect_installed_version(&paths);
+            let _ = tx.send(ver);
+        });
+    }
+
+    pub fn start_fetch_releases(&mut self) {
+        if self.updates_fetching {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.updates_fetching = true;
+        self.updates_fetch_error = None;
+        self.updates_fetch_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = updater::fetch_releases();
+            let _ = tx.send(res);
+        });
+    }
+
+    pub fn start_install_update(&mut self, release_tag: String, asset: ReleaseAsset) {
+        if self.launch_snapshot.running {
+            self.show_toast(
+                "Cannot install update while the game is running. Stop the game first.",
+                true,
+            );
+            return;
+        }
+        if self.updates_installing {
+            return;
+        }
+        let paths = self.paths.clone();
+        let asset_name = asset.name.clone();
+        let (prog_tx, prog_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        self.updates_installing = true;
+        self.updates_installing_asset = Some(asset_name);
+        self.updates_progress = None;
+        self.updates_last_summary = None;
+        self.updates_install_error = None;
+        self.updates_progress_rx = Some(prog_rx);
+        self.updates_install_rx = Some(done_rx);
+
+        std::thread::spawn(move || {
+            let res = updater::install_release(&paths, &release_tag, &asset, false, |progress| {
+                let _ = prog_tx.send(progress);
+            });
+            let _ = done_tx.send(res);
+        });
     }
 
     pub fn trigger_launch(&mut self) {
@@ -551,6 +687,11 @@ impl LauncherApp {
             self.start_cache_scan();
         }
 
+        if self.pending_relaunch && !self.launch_snapshot.running {
+            self.pending_relaunch = false;
+            self.trigger_launch();
+        }
+
         if self.active_tab == NavTab::Logs
             && self.launch_snapshot.running
             && self.last_log_refresh.elapsed() > Duration::from_secs(2)
@@ -558,11 +699,87 @@ impl LauncherApp {
             self.refresh_logs();
         }
 
+        // Updater: installed version check
+        if let Some(rx) = &self.updates_version_rx
+            && let Ok(ver) = rx.try_recv()
+        {
+            self.installed_version = ver;
+            self.updates_version_checking = false;
+            self.updates_version_rx = None;
+        }
+
+        // Updater: GitHub releases fetch
+        if let Some(rx) = &self.updates_fetch_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            self.updates_fetching = false;
+            self.updates_fetch_rx = None;
+            match res {
+                Ok(releases) => {
+                    for rel in &releases {
+                        self.updates_selected_assets
+                            .entry(rel.tag_name.clone())
+                            .or_insert_with(|| {
+                                updater::recommend_asset(&rel.assets, self.platform_target)
+                                    .unwrap_or(0)
+                            });
+                    }
+                    self.updates_releases = releases;
+                    self.updates_fetch_error = None;
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    self.updates_fetch_error = Some(msg.clone());
+                    if self.active_tab == NavTab::Updates {
+                        self.show_toast(format!("Failed to fetch releases: {err}"), true);
+                    }
+                }
+            }
+        }
+
+        // Updater: download / extract progress
+        if let Some(rx) = &self.updates_progress_rx {
+            while let Ok(progress) = rx.try_recv() {
+                self.updates_progress = Some(progress);
+            }
+        }
+
+        // Updater: install completion
+        if let Some(rx) = &self.updates_install_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            self.updates_installing = false;
+            self.updates_installing_asset = None;
+            self.updates_progress_rx = None;
+            self.updates_install_rx = None;
+            match res {
+                Ok(summary) => {
+                    let msg = format!(
+                        "Update installed ({} files updated, {} protected)",
+                        summary.files_written, summary.files_skipped_protected
+                    );
+                    self.updates_last_summary = Some(summary);
+                    self.updates_install_error = None;
+                    self.show_toast(msg, false);
+                    self.refresh_installed_version();
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    self.updates_install_error = Some(msg);
+                    self.show_toast(format!("Update failed: {err}"), true);
+                }
+            }
+        }
+
         if self.launch_snapshot.running
+            || self.pending_relaunch
             || self.cache_scanning
             || self.cache_op_busy
             || self.folder_pick_busy
             || self.tool_busy.is_some()
+            || self.updates_fetching
+            || self.updates_installing
+            || self.updates_version_checking
         {
             ctx.request_repaint_after(Duration::from_millis(90));
         } else if self.toast.is_some() {
@@ -574,27 +791,24 @@ impl LauncherApp {
         egui::TopBottomPanel::top("top_header")
             .frame(Frame::new().fill(theme::BG_SIDEBAR))
             .show(ctx, |ui| {
-                // Full-width Vice City sunset gradient ribbon
+                // Crisp 3-band Vice City sunset stripe across the top edge
                 let (ribbon_rect, _) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), 4.0),
+                    Vec2::new(ui.available_width(), 3.0),
                     Sense::hover(),
                 );
                 theme::paint_sunset_ribbon(ui.painter(), ribbon_rect);
 
-                // Subtle coastal twilight backdrop inside header
-                let header_bg_resp = Frame::new()
-                    .fill(Color32::TRANSPARENT)
-                    .inner_margin(Margin::symmetric(18, 11))
+                // Clean matte editorial header
+                let header_resp = Frame::new()
+                    .fill(theme::BG_SIDEBAR)
+                    .inner_margin(Margin::symmetric(20, 12))
                     .show(ui, |ui| {
-                        let bg_rect = ui.max_rect().expand2(Vec2::new(18.0, 11.0));
-                        paint_twilight_header_backdrop(ui.painter(), bg_rect);
-
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.label(
                                     RichText::new(self.active_tab.label())
-                                        .size(18.5)
+                                        .size(19.0)
                                         .strong()
                                         .color(theme::TEXT_PRIMARY),
                                 );
@@ -610,7 +824,13 @@ impl LauncherApp {
                                     if theme::accent_button(ui, "Save Changes", theme::ACCENT_PINK)
                                         .clicked()
                                     {
-                                        self.save_all_changes();
+                                        if self.launch_snapshot.running
+                                            && self.has_restart_required_changes()
+                                        {
+                                            self.show_restart_save_modal = true;
+                                        } else {
+                                            self.save_all_changes();
+                                        }
                                     }
                                     if theme::secondary_button(ui, "Discard").clicked() {
                                         self.discard_all_changes();
@@ -628,26 +848,24 @@ impl LauncherApp {
                         });
                     });
 
-                // Cinematic loading-screen progress strip while launching / compiling / running
+                // Grounded classic loading bar strip while launching / compiling / running
                 if self.launch_snapshot.running {
                     let time = ctx.input(|i| i.time);
                     self.show_loading_progress_strip(ui, time);
                 } else {
-                    // Crisp neon-tinted bottom divider line
-                    let y = header_bg_resp.response.rect.bottom();
-                    ui.painter().line_segment(
-                        [
-                            Pos2::new(header_bg_resp.response.rect.left(), y),
-                            Pos2::new(header_bg_resp.response.rect.right(), y),
-                        ],
-                        Stroke::new(1.0_f32, theme::BORDER),
+                    // Clean 1px warm Art Deco bottom rule
+                    let y = header_resp.response.rect.bottom();
+                    let rule_rect = Rect::from_min_max(
+                        Pos2::new(header_resp.response.rect.left(), y - 1.0),
+                        Pos2::new(header_resp.response.rect.right(), y),
                     );
+                    theme::paint_deco_rule(ui.painter(), rule_rect);
                 }
             });
     }
 
     fn show_loading_progress_strip(&self, ui: &mut Ui, time_secs: f64) {
-        let strip_h = 30.0;
+        let strip_h = 32.0;
         let (rect, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), strip_h), Sense::hover());
 
@@ -656,12 +874,16 @@ impl LauncherApp {
         }
 
         let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_rgb(0x10, 0x11, 0x24));
+        painter.rect_filled(rect, CornerRadius::ZERO, theme::BG_CARD);
+        painter.line_segment(
+            [Pos2::new(rect.left(), rect.top()), Pos2::new(rect.right(), rect.top())],
+            Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+        );
 
-        // Cinematic loading-screen progress bar along the bottom edge of the strip
+        // Grounded rectangular loading bar along the lower edge of the strip
         let track_rect = Rect::from_min_max(
-            Pos2::new(rect.left() + 18.0, rect.bottom() - 7.0),
-            Pos2::new(rect.right() - 18.0, rect.bottom() - 2.0),
+            Pos2::new(rect.left() + 20.0, rect.bottom() - 8.0),
+            Pos2::new(rect.right() - 20.0, rect.bottom() - 3.0),
         );
         let progress = match &self.launch_snapshot.phase {
             LaunchPhase::Launching => None,
@@ -672,39 +894,33 @@ impl LauncherApp {
         };
         theme::paint_loading_progress_bar(painter, track_rect, progress, time_secs);
 
-        // Left status text + pulsing neon dot
-        let pulse = ((time_secs * 4.0).sin() * 0.5 + 0.5) as f32;
-        let dot_color = match &self.launch_snapshot.phase {
+        // Flat square phase marker + clean uppercase status text (no pulsing radar dot)
+        let phase_color = match &self.launch_snapshot.phase {
             LaunchPhase::Running => theme::STATUS_OK,
-            LaunchPhase::CompilingShaders(_) => theme::ACCENT_MAGENTA,
+            LaunchPhase::CompilingShaders(_) => theme::ACCENT_PINK,
             _ => theme::ACCENT_AMBER,
         };
-        let text_y = rect.top() + 11.0;
-        let dot_pos = Pos2::new(rect.left() + 22.0, text_y);
-        painter.circle_filled(
-            dot_pos,
-            5.0 + pulse * 1.5,
-            theme::with_alpha(dot_color, (45.0 + pulse * 45.0) as u8),
-        );
-        painter.circle_filled(dot_pos, 3.0, dot_color);
+        let text_y = rect.top() + 12.0;
+        let marker_rect = Rect::from_center_size(Pos2::new(rect.left() + 23.0, text_y), Vec2::splat(5.0));
+        painter.rect_filled(marker_rect, CornerRadius::ZERO, phase_color);
 
         let phase_label = match &self.launch_snapshot.phase {
             LaunchPhase::Launching => "LAUNCHING TITLE".to_string(),
             LaunchPhase::LoadingImage => "LOADING CONSOLE IMAGE".to_string(),
             LaunchPhase::CompilingShaders(p) if !p.is_empty() => {
-                format!("COMPILING SHADERS • {p}")
+                format!("COMPILING SHADERS · {p}")
             }
             LaunchPhase::CompilingShaders(_) => "COMPILING SHADERS".to_string(),
-            LaunchPhase::Running => "IN GAME • RUNNING".to_string(),
+            LaunchPhase::Running => "IN GAME · RUNNING".to_string(),
             _ => "ACTIVE".to_string(),
         };
 
         painter.text(
-            Pos2::new(rect.left() + 35.0, text_y),
+            Pos2::new(rect.left() + 34.0, text_y),
             Align2::LEFT_CENTER,
             phase_label,
-            egui::FontId::new(10.8, egui::FontFamily::Proportional),
-            dot_color,
+            egui::FontId::new(11.0, egui::FontFamily::Proportional),
+            phase_color,
         );
 
         let status_summary = truncate_middle(&self.launch_snapshot.status_line, 68);
@@ -717,67 +933,113 @@ impl LauncherApp {
         );
 
         painter.text(
-            Pos2::new(rect.right() - 18.0, text_y),
+            Pos2::new(rect.right() - 20.0, text_y),
             Align2::RIGHT_CENTER,
             format!("{:.1}s", self.launch_snapshot.elapsed_secs),
             egui::FontId::new(11.2, egui::FontFamily::Monospace),
-            theme::ACCENT_CYAN,
+            theme::ACCENT_AMBER,
+        );
+
+        painter.line_segment(
+            [Pos2::new(rect.left(), rect.bottom()), Pos2::new(rect.right(), rect.bottom())],
+            Stroke::new(1.0_f32, theme::BORDER),
         );
     }
 
     fn show_sidebar(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("nav_sidebar")
-            .exact_width(222.0)
+            .exact_width(220.0)
             .resizable(false)
             .frame(
                 Frame::new()
                     .fill(theme::BG_SIDEBAR)
-                    .inner_margin(Margin::symmetric(12, 14)),
+                    .inner_margin(Margin::symmetric(14, 16)),
             )
             .show(ctx, |ui| {
-                // Subtle twilight vertical backdrop wash
-                let panel_rect = ui.max_rect().expand2(Vec2::new(12.0, 14.0));
-                paint_sidebar_twilight_backdrop(ui.painter(), panel_rect);
-
-                // Brand wordmark with procedural mini coastal sunset emblem
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
-                    let (emblem_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
-                    paint_mini_sunset_emblem(ui.painter(), emblem_rect);
-
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 0.0;
-                            ui.label(
-                                RichText::new("LARP")
-                                    .size(21.0)
-                                    .strong()
-                                    .color(theme::ACCENT_PINK),
-                            );
-                            ui.label(
-                                RichText::new("CITY")
-                                    .size(21.0)
-                                    .strong()
-                                    .color(theme::ACCENT_CYAN),
-                            );
-                        });
+                // Classic 80s Vice City title card wordmark
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
                         ui.label(
-                            RichText::new("NATIVE LAUNCHER")
-                                .size(10.0)
+                            RichText::new("LARP")
+                                .size(23.0)
                                 .strong()
-                                .color(theme::TEXT_DIM),
+                                .italics()
+                                .color(theme::ACCENT_PINK),
+                        );
+                        ui.label(
+                            RichText::new("CITY")
+                                .size(23.0)
+                                .strong()
+                                .italics()
+                                .color(theme::ACCENT_AMBER),
                         );
                     });
+                    ui.label(
+                        RichText::new(format!("LAUNCHER  v{}", env!("CARGO_PKG_VERSION")))
+                            .size(10.0)
+                            .strong()
+                            .color(theme::TEXT_DIM),
+                    );
                 });
 
-                ui.add_space(6.0);
+                ui.add_space(8.0);
+                // Clean retro sunset stripe directly below title card
                 let (bar_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 2.5), Sense::hover());
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 3.0), Sense::hover());
                 theme::paint_sunset_ribbon(ui.painter(), bar_rect);
 
-                ui.add_space(14.0);
+                ui.add_space(8.0);
+                // Understated installed & latest GitHub release version lines (no bulky glowing pills)
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let latest_tag = self.updates_releases.first().map(|r| r.tag_name.as_str());
+                    let (ver_text, ver_color) = if self.updates_version_checking {
+                        ("Checking...".to_string(), theme::TEXT_MUTED)
+                    } else if let Some(ver) = &self.installed_version {
+                        (truncate_middle(ver, 18), theme::TEXT_PRIMARY)
+                    } else {
+                        ("Unknown".to_string(), theme::TEXT_DIM)
+                    };
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        ui.label(
+                            RichText::new("Release:")
+                                .size(11.5)
+                                .color(theme::TEXT_DIM),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(ver_text)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(ver_color),
+                            )
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                        );
+                    });
+
+                    if let Some(latest) = latest_tag {
+                        let up_to_date = self
+                            .installed_version
+                            .as_deref()
+                            .is_some_and(|v| v == latest || v.contains(latest));
+                        if !up_to_date {
+                            ui.label(
+                                RichText::new(format!("Latest: {}", truncate_middle(latest, 20)))
+                                    .size(11.0)
+                                    .color(theme::ACCENT_AMBER),
+                            );
+                        }
+                    }
+                });
+
+                ui.add_space(10.0);
+                let (rule_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().rect_filled(rule_rect, CornerRadius::ZERO, theme::BORDER_SUBTLE);
+                ui.add_space(10.0);
 
                 // Navigation items
                 let f10_modified = self.settings_doc.modified_count();
@@ -796,13 +1058,16 @@ impl LauncherApp {
                             Some((f10_modified.to_string(), theme::ACCENT_PINK))
                         }
                         NavTab::Engine if engine_modified > 0 => {
-                            Some((engine_modified.to_string(), theme::ACCENT_CYAN))
+                            Some((engine_modified.to_string(), theme::ACCENT_AMBER))
                         }
                         NavTab::Cache => cache_badge
                             .as_ref()
-                            .map(|txt| (txt.clone(), theme::ACCENT_AMBER)),
+                            .map(|txt| (txt.clone(), theme::TEXT_DIM)),
                         NavTab::Logs if has_err_log => {
                             Some(("ERR".to_string(), theme::STATUS_ERR))
+                        }
+                        NavTab::Updates if self.updates_installing => {
+                            Some(("...".to_string(), theme::ACCENT_CYAN))
                         }
                         _ => None,
                     };
@@ -813,7 +1078,7 @@ impl LauncherApp {
                             self.refresh_logs();
                         }
                     }
-                    ui.add_space(3.0);
+                    ui.add_space(2.0);
                 }
 
                 // Bottom summary card anchored at bottom of sidebar
@@ -867,8 +1132,8 @@ impl LauncherApp {
                 let rect = ui.max_rect();
                 ui.painter().line_segment(
                     [
-                        Pos2::new(rect.right() + 12.0, rect.top() - 14.0),
-                        Pos2::new(rect.right() + 12.0, rect.bottom() + 14.0),
+                        Pos2::new(rect.right() + 14.0, rect.top() - 16.0),
+                        Pos2::new(rect.right() + 14.0, rect.bottom() + 16.0),
                     ],
                     Stroke::new(1.0_f32, theme::BORDER),
                 );
@@ -882,89 +1147,45 @@ impl LauncherApp {
         active: bool,
         badge: Option<&(String, Color32)>,
     ) -> bool {
-        let size = Vec2::new(ui.available_width(), 38.0);
+        let size = Vec2::new(ui.available_width(), 36.0);
         let (rect, response) = ui.allocate_exact_size(size, Sense::click());
         let hovered = response.hovered();
 
         if ui.is_rect_visible(rect) {
             let painter = ui.painter();
             if active {
-                painter.rect_filled(
-                    rect,
-                    CornerRadius::same(8),
-                    theme::with_alpha(theme::ACCENT_PINK, 32),
-                );
-                painter.rect_stroke(
-                    rect,
-                    CornerRadius::same(8),
-                    Stroke::new(1.0_f32, theme::with_alpha(theme::ACCENT_PINK, 110)),
-                    egui::StrokeKind::Inside,
-                );
-                // Left neon active indicator bar
+                painter.rect_filled(rect, CornerRadius::same(2), theme::BG_CARD);
+                // Crisp 3px vertical Flamingo-Pink left accent bar
                 let indicator = Rect::from_min_max(
-                    Pos2::new(rect.left() + 2.0, rect.top() + 7.0),
-                    Pos2::new(rect.left() + 5.5, rect.bottom() - 7.0),
+                    Pos2::new(rect.left(), rect.top() + 3.0),
+                    Pos2::new(rect.left() + 3.0, rect.bottom() - 3.0),
                 );
-                painter.rect_filled(indicator, CornerRadius::same(2), theme::ACCENT_PINK);
+                painter.rect_filled(indicator, CornerRadius::ZERO, theme::ACCENT_PINK);
             } else if hovered {
-                painter.rect_filled(rect, CornerRadius::same(8), theme::BG_HOVER);
+                painter.rect_filled(rect, CornerRadius::same(2), theme::BG_HOVER);
             }
-
-            let tag_color = if active {
-                theme::ACCENT_CYAN
-            } else {
-                theme::TEXT_DIM
-            };
-            painter.text(
-                Pos2::new(rect.left() + 13.0, rect.center().y),
-                Align2::LEFT_CENTER,
-                tab.tag(),
-                egui::FontId::new(10.5, egui::FontFamily::Monospace),
-                tag_color,
-            );
 
             let label_color = if active || hovered {
                 theme::TEXT_PRIMARY
             } else {
                 theme::TEXT_MUTED
             };
+            let label_size = if active { 13.5 } else { 13.0 };
             painter.text(
-                Pos2::new(rect.left() + 34.0, rect.center().y),
+                Pos2::new(rect.left() + 13.0, rect.center().y),
                 Align2::LEFT_CENTER,
                 tab.label(),
-                egui::FontId::new(13.0, egui::FontFamily::Proportional),
+                egui::FontId::new(label_size, egui::FontFamily::Proportional),
                 label_color,
             );
 
+            // Subtle understated inline count/text tag on the right (no glowing bubbles)
             if let Some((badge_text, badge_color)) = badge {
-                let galley = painter.layout_no_wrap(
-                    badge_text.clone(),
-                    egui::FontId::new(10.5, egui::FontFamily::Proportional),
-                    *badge_color,
-                );
-                let pill_w = galley.size().x + 10.0;
-                let pill_h = 17.0;
-                let pill_rect = Rect::from_min_size(
-                    Pos2::new(rect.right() - pill_w - 7.0, rect.center().y - pill_h * 0.5),
-                    Vec2::new(pill_w, pill_h),
-                );
-                painter.rect_filled(
-                    pill_rect,
-                    CornerRadius::same(8),
-                    theme::with_alpha(*badge_color, 34),
-                );
-                painter.rect_stroke(
-                    pill_rect,
-                    CornerRadius::same(8),
-                    Stroke::new(0.8_f32, theme::with_alpha(*badge_color, 130)),
-                    egui::StrokeKind::Inside,
-                );
-                painter.galley(
-                    Pos2::new(
-                        pill_rect.center().x - galley.size().x * 0.5,
-                        pill_rect.center().y - galley.size().y * 0.5,
-                    ),
-                    galley,
+                painter.text(
+                    Pos2::new(rect.right() - 8.0, rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    badge_text,
+                    egui::FontId::new(11.0, egui::FontFamily::Monospace),
                     *badge_color,
                 );
             }
@@ -1029,7 +1250,7 @@ impl LauncherApp {
                                     )
                                     .fill(theme::BG_CARD_INNER)
                                     .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                                    .corner_radius(CornerRadius::same(7)),
+                                    .corner_radius(CornerRadius::same(3)),
                                 )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
@@ -1124,7 +1345,7 @@ impl LauncherApp {
                         Frame::new()
                             .fill(theme::BG_CARD_INNER)
                             .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                            .corner_radius(CornerRadius::same(9))
+                            .corner_radius(CornerRadius::same(3))
                             .inner_margin(Margin::same(3))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
@@ -1137,7 +1358,7 @@ impl LauncherApp {
                                     )
                                     .clicked()
                                     {
-                                        self.profile = ConsoleProfile::SeriesX;
+                                        self.set_profile(ConsoleProfile::SeriesX);
                                     }
                                     if theme::segmented_pill(
                                         ui,
@@ -1147,7 +1368,7 @@ impl LauncherApp {
                                     )
                                     .clicked()
                                     {
-                                        self.profile = ConsoleProfile::SeriesS;
+                                        self.set_profile(ConsoleProfile::SeriesS);
                                     }
                                 });
                             });
@@ -1162,6 +1383,9 @@ impl LauncherApp {
         }
         if self.show_rebuild_modal {
             self.show_rebuild_confirmation_modal(ctx);
+        }
+        if self.show_restart_save_modal {
+            self.show_restart_save_confirmation_modal(ctx);
         }
     }
 
@@ -1180,7 +1404,7 @@ impl LauncherApp {
                 Frame::new()
                     .fill(theme::BG_CARD)
                     .stroke(Stroke::new(1.5_f32, theme::STATUS_ERR))
-                    .corner_radius(CornerRadius::same(12))
+                    .corner_radius(CornerRadius::same(4))
                     .inner_margin(Margin::same(20))
                     .show(ui, |ui| {
                         ui.set_width(640.0);
@@ -1249,7 +1473,7 @@ impl LauncherApp {
                         Frame::new()
                             .fill(theme::BG_TERMINAL)
                             .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                            .corner_radius(CornerRadius::same(8))
+                            .corner_radius(CornerRadius::same(3))
                             .inner_margin(Margin::same(10))
                             .show(ui, |ui| {
                                 ScrollArea::vertical()
@@ -1305,7 +1529,7 @@ impl LauncherApp {
                 Frame::new()
                     .fill(theme::BG_CARD)
                     .stroke(Stroke::new(1.5_f32, theme::ACCENT_AMBER))
-                    .corner_radius(CornerRadius::same(12))
+                    .corner_radius(CornerRadius::same(4))
                     .inner_margin(Margin::same(22))
                     .show(ui, |ui| {
                         ui.set_width(500.0);
@@ -1406,6 +1630,70 @@ impl LauncherApp {
                     });
             });
     }
+
+    fn show_restart_save_confirmation_modal(&mut self, ctx: &egui::Context) {
+        paint_modal_backdrop(ctx, "restart_save_modal_backdrop");
+
+        egui::Area::new(Id::new("restart_save_modal"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(theme::BG_CARD)
+                    .stroke(Stroke::new(1.5_f32, theme::ACCENT_AMBER))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::same(22))
+                    .show(ui, |ui| {
+                        ui.set_width(480.0);
+                        ui.spacing_mut().item_spacing.y = 12.0;
+
+                        ui.horizontal(|ui| {
+                            theme::status_pill(ui, "RESTART REQUIRED", theme::ACCENT_AMBER);
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("Restart Game to Apply Changes?")
+                                    .size(18.0)
+                                    .strong()
+                                    .color(theme::TEXT_PRIMARY),
+                            );
+                        });
+
+                        ui.label(
+                            RichText::new(
+                                "One or more modified settings require a restart. Clicking Save & Restart Game will save your changes and automatically restart the game.",
+                            )
+                            .size(13.5)
+                            .color(theme::TEXT_MUTED),
+                        );
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if theme::accent_button(
+                                    ui,
+                                    "Save & Restart Game",
+                                    theme::ACCENT_PINK,
+                                )
+                                .clicked()
+                                {
+                                    self.show_restart_save_modal = false;
+                                    if self.save_all_changes() {
+                                        self.pending_relaunch = true;
+                                        self.launch_controller.stop();
+                                        self.show_toast(
+                                            "Restarting game to apply changes...",
+                                            false,
+                                        );
+                                    }
+                                }
+                                if theme::secondary_button(ui, "Cancel").clicked() {
+                                    self.show_restart_save_modal = false;
+                                }
+                            });
+                        });
+                    });
+            });
+    }
 }
 
 impl eframe::App for LauncherApp {
@@ -1434,6 +1722,7 @@ impl eframe::App for LauncherApp {
                             NavTab::Engine => engine::show(self, ui),
                             NavTab::Cache => cache::show(self, ui),
                             NavTab::Logs => logs::show(self, ui),
+                            NavTab::Updates => updates::show(self, ui),
                         }
                         ui.add_space(12.0);
                     });
@@ -1453,121 +1742,9 @@ fn paint_modal_backdrop(ctx: &egui::Context, id_name: &str) {
             ui.painter().rect_filled(
                 rect,
                 CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(8, 7, 20, 198),
+                Color32::from_rgba_unmultiplied(12, 8, 16, 205),
             );
         });
-}
-
-fn paint_twilight_header_backdrop(painter: &egui::Painter, rect: Rect) {
-    if rect.width() <= 1.0 || rect.height() <= 1.0 {
-        return;
-    }
-    let left_top = Color32::from_rgb(0x14, 0x13, 0x2C);
-    let mid_top = Color32::from_rgb(0x1A, 0x15, 0x36);
-    let right_top = Color32::from_rgb(0x23, 0x16, 0x38);
-    let left_bot = Color32::from_rgb(0x11, 0x13, 0x26);
-    let mid_bot = Color32::from_rgb(0x15, 0x14, 0x2C);
-    let right_bot = Color32::from_rgb(0x1E, 0x15, 0x31);
-
-    let mid_x = rect.left() + rect.width() * 0.58;
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(Pos2::new(rect.left(), rect.top()), left_top);
-    mesh.colored_vertex(Pos2::new(rect.left(), rect.bottom()), left_bot);
-    mesh.colored_vertex(Pos2::new(mid_x, rect.top()), mid_top);
-    mesh.colored_vertex(Pos2::new(mid_x, rect.bottom()), mid_bot);
-    mesh.colored_vertex(Pos2::new(rect.right(), rect.top()), right_top);
-    mesh.colored_vertex(Pos2::new(rect.right(), rect.bottom()), right_bot);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(1, 3, 2);
-    mesh.add_triangle(2, 3, 4);
-    mesh.add_triangle(3, 5, 4);
-    painter.add(egui::Shape::mesh(mesh));
-
-    // Subtle neon horizon glow line along lower right edge
-    let glow_y = rect.bottom() - 2.0;
-    painter.line_segment(
-        [
-            Pos2::new(rect.left() + rect.width() * 0.45, glow_y),
-            Pos2::new(rect.right(), glow_y),
-        ],
-        Stroke::new(1.0_f32, theme::with_alpha(theme::ACCENT_PINK, 55)),
-    );
-}
-
-fn paint_sidebar_twilight_backdrop(painter: &egui::Painter, rect: Rect) {
-    if rect.width() <= 1.0 || rect.height() <= 1.0 {
-        return;
-    }
-    let top_col = Color32::from_rgb(0x17, 0x14, 0x32);
-    let mid_col = Color32::from_rgb(0x12, 0x14, 0x28);
-    let bot_col = Color32::from_rgb(0x0E, 0x10, 0x21);
-    let mid_y = rect.top() + rect.height() * 0.42;
-
-    let mut mesh = egui::Mesh::default();
-    mesh.colored_vertex(Pos2::new(rect.left(), rect.top()), top_col);
-    mesh.colored_vertex(Pos2::new(rect.right(), rect.top()), top_col);
-    mesh.colored_vertex(Pos2::new(rect.left(), mid_y), mid_col);
-    mesh.colored_vertex(Pos2::new(rect.right(), mid_y), mid_col);
-    mesh.colored_vertex(Pos2::new(rect.left(), rect.bottom()), bot_col);
-    mesh.colored_vertex(Pos2::new(rect.right(), rect.bottom()), bot_col);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(1, 3, 2);
-    mesh.add_triangle(2, 3, 4);
-    mesh.add_triangle(3, 5, 4);
-    painter.add(egui::Shape::mesh(mesh));
-}
-
-/// Original procedural vector sunset & coastal palm-silhouette emblem for the sidebar brand mark.
-fn paint_mini_sunset_emblem(painter: &egui::Painter, rect: Rect) {
-    let center = rect.center();
-    let r = rect.width().min(rect.height()) * 0.48;
-
-    // Deep twilight medallion + neon rim
-    painter.circle_filled(center, r, Color32::from_rgb(0x14, 0x10, 0x2E));
-    painter.circle_stroke(center, r, Stroke::new(1.3_f32, theme::with_alpha(theme::ACCENT_CYAN, 190)));
-
-    // Sunset sun disk with layered warm glow
-    let sun_center = Pos2::new(center.x, center.y - 1.5);
-    painter.circle_filled(sun_center, r * 0.72, theme::with_alpha(theme::ACCENT_PINK, 45));
-    painter.circle_filled(sun_center, r * 0.56, theme::ACCENT_AMBER);
-    painter.circle_filled(
-        Pos2::new(sun_center.x, sun_center.y + r * 0.14),
-        r * 0.48,
-        theme::with_alpha(theme::ACCENT_PINK, 185),
-    );
-
-    // Classic horizontal scanline horizon cuts
-    let bg_cut = Color32::from_rgb(0x14, 0x10, 0x2E);
-    for dy in [3.2_f32, 5.8_f32] {
-        painter.line_segment(
-            [
-                Pos2::new(center.x - r * 0.68, center.y + dy),
-                Pos2::new(center.x + r * 0.68, center.y + dy),
-            ],
-            Stroke::new(1.4_f32, bg_cut),
-        );
-    }
-
-    // Minimalist vector palm trunk + fronds silhouette on lower-right rim
-    let sil = Color32::from_rgb(0x0B, 0x0A, 0x18);
-    let base = Pos2::new(center.x + r * 0.34, center.y + r * 0.68);
-    let crown = Pos2::new(center.x + r * 0.18, center.y - r * 0.05);
-    painter.line_segment([base, crown], Stroke::new(1.8_f32, sil));
-    for (dx, dy) in [(-5.5_f32, -2.0_f32), (-4.0, 2.5), (4.8, -1.8), (4.2, 2.2), (0.0, -4.6)] {
-        painter.line_segment(
-            [crown, Pos2::new(crown.x + dx, crown.y + dy)],
-            Stroke::new(1.3_f32, sil),
-        );
-    }
-
-    // Cyan coastal horizon line
-    painter.line_segment(
-        [
-            Pos2::new(center.x - r * 0.68, center.y + r * 0.56),
-            Pos2::new(center.x + r * 0.68, center.y + r * 0.56),
-        ],
-        Stroke::new(1.1_f32, theme::with_alpha(theme::ACCENT_CYAN, 210)),
-    );
 }
 
 fn parse_shader_progress(progress: &str) -> Option<f32> {
@@ -1597,4 +1774,40 @@ pub fn truncate_middle(input: &str, max_chars: usize) -> String {
     let head: String = input.chars().take(keep_head).collect();
     let tail: String = input.chars().skip(count - keep_tail).collect();
     format!("{head}...{tail}")
+}
+
+fn snapshot_settings_values(doc: &SettingsIniDoc) -> HashMap<String, String> {
+    doc.settings
+        .iter()
+        .map(|s| (s.key.clone(), s.current_value.clone()))
+        .collect()
+}
+
+fn load_profile_pref(root: &Path) -> ConsoleProfile {
+    let path = root.join("launcher_prefs.ini");
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return ConsoleProfile::SeriesX;
+    };
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some((k, v)) = trimmed.split_once('=')
+            && k.trim().eq_ignore_ascii_case("profile")
+        {
+            return match v.trim().to_ascii_lowercase().as_str() {
+                "series-s" => ConsoleProfile::SeriesS,
+                "series-x" => ConsoleProfile::SeriesX,
+                _ => ConsoleProfile::SeriesX,
+            };
+        }
+    }
+    ConsoleProfile::SeriesX
+}
+
+fn save_profile_pref(root: &Path, profile: ConsoleProfile) {
+    let value = match profile {
+        ConsoleProfile::SeriesS => "series-s",
+        ConsoleProfile::SeriesX => "series-x",
+    };
+    let path = root.join("launcher_prefs.ini");
+    let _ = std::fs::write(path, format!("profile={value}\n"));
 }

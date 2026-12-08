@@ -20,17 +20,35 @@ pub fn show(app: &mut LauncherApp, ui: &mut Ui) {
     show_explorer_shortcuts(app, ui);
 }
 
+fn paint_divider(ui: &mut Ui, deco: bool) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 2.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        if deco {
+            theme::paint_deco_rule(ui.painter(), rect);
+        } else {
+            let y = rect.center().y;
+            ui.painter().line_segment(
+                [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+                Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+            );
+        }
+    }
+}
+
 fn show_cache_overview(app: &mut LauncherApp, ui: &mut Ui) {
     theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 12.0;
 
         ui.horizontal(|ui| {
-            theme::section_heading(
-                ui,
-                "Shader & Pipeline Cache Overview",
-                "Live disk usage and file counts scanned asynchronously in the background.",
-            );
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                theme::section_heading(
+                    ui,
+                    "Shader & Pipeline Cache Overview",
+                    "Live disk usage and file counts scanned asynchronously in the background.",
+                );
+            });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let btn_text = if app.cache_scanning {
                     "Scanning..."
@@ -43,7 +61,7 @@ fn show_cache_overview(app: &mut LauncherApp, ui: &mut Ui) {
                         egui::Button::new(RichText::new(btn_text).color(theme::TEXT_PRIMARY))
                             .fill(theme::BG_CARD_INNER)
                             .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                            .corner_radius(CornerRadius::same(8)),
+                            .corner_radius(CornerRadius::same(3)),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
@@ -56,6 +74,8 @@ fn show_cache_overview(app: &mut LauncherApp, ui: &mut Ui) {
                 }
             });
         });
+
+        paint_divider(ui, true);
 
         let (
             total_bytes,
@@ -150,22 +170,27 @@ fn show_cache_overview(app: &mut LauncherApp, ui: &mut Ui) {
 
         if other_files > 0 || custom_dir.is_some() {
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
                 if other_files > 0 {
-                    theme::badge_pill(
-                        ui,
-                        &format!(
+                    ui.label(
+                        RichText::new(format!(
                             "Other cache files: {} ({} files)",
                             cache_ops::format_bytes(other_bytes),
                             other_files
-                        ),
-                        theme::TEXT_MUTED,
+                        ))
+                        .size(11.8)
+                        .color(theme::TEXT_MUTED),
                     );
                 }
+                if other_files > 0 && custom_dir.is_some() {
+                    ui.label(RichText::new("|").size(11.5).color(theme::BORDER));
+                }
                 if let Some(dir) = custom_dir {
-                    theme::badge_pill(
-                        ui,
-                        &format!("Custom pipeline_cache_dir: {}", dir.display()),
-                        theme::ACCENT_CYAN,
+                    ui.label(
+                        RichText::new(format!("Custom pipeline_cache_dir: {}", dir.display()))
+                            .size(11.8)
+                            .monospace()
+                            .color(theme::ACCENT_CYAN),
                     );
                 }
             });
@@ -195,18 +220,18 @@ fn show_cache_overview(app: &mut LauncherApp, ui: &mut Ui) {
 fn cache_metric_card(ui: &mut Ui, title: &str, big: &str, detail: &str, accent: Color32) {
     Frame::new()
         .fill(theme::BG_CARD_INNER)
-        .stroke(Stroke::new(1.0_f32, theme::with_alpha(accent, 75)))
-        .corner_radius(CornerRadius::same(8))
+        .stroke(Stroke::new(1.0_f32, theme::BORDER))
+        .corner_radius(CornerRadius::same(3))
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.set_min_height(80.0);
 
-            // Top neon accent bar
+            // Crisp Art Deco top accent rule
             let (bar_rect, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 2.5), Sense::hover());
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 2.0), Sense::hover());
             ui.painter()
-                .rect_filled(bar_rect, CornerRadius::same(2), accent);
+                .rect_filled(bar_rect, CornerRadius::ZERO, accent);
 
             ui.add_space(6.0);
             ui.label(
@@ -216,7 +241,12 @@ fn cache_metric_card(ui: &mut Ui, title: &str, big: &str, detail: &str, accent: 
                     .color(theme::TEXT_DIM),
             );
             ui.add_space(3.0);
-            ui.label(RichText::new(big).size(19.0).strong().color(accent));
+            ui.label(
+                RichText::new(big)
+                    .size(19.0)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            );
             ui.add_space(2.0);
             ui.label(RichText::new(detail).size(11.5).color(theme::TEXT_MUTED));
         });
@@ -234,34 +264,41 @@ fn paint_storage_breakdown_bar(
     let pipelines_frac = (pipelines as f32 / total_f).clamp(0.0, 1.0 - shaders_frac);
     let other_frac = (other as f32 / total_f).clamp(0.0, (1.0 - shaders_frac - pipelines_frac).max(0.0));
 
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 6.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 7.0), Sense::hover());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
-        painter.rect_filled(rect, CornerRadius::same(3), theme::BG_TERMINAL);
+        painter.rect_filled(rect, CornerRadius::same(2), theme::BG_TERMINAL);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(2),
+            Stroke::new(1.0_f32, theme::BORDER),
+            egui::StrokeKind::Inside,
+        );
 
-        let mut x = rect.left();
-        let w = rect.width();
+        let inner = rect.shrink(1.0);
+        let mut x = inner.left();
+        let w = inner.width();
 
         if shaders_frac > 0.002 {
             let seg_w = w * shaders_frac;
-            let seg = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(x + seg_w, rect.bottom()));
-            painter.rect_filled(seg, CornerRadius::same(3), theme::ACCENT_CYAN);
+            let seg = Rect::from_min_max(Pos2::new(x, inner.top()), Pos2::new(x + seg_w, inner.bottom()));
+            painter.rect_filled(seg, CornerRadius::ZERO, theme::ACCENT_CYAN);
             x += seg_w;
         }
         if pipelines_frac > 0.002 {
             let seg_w = w * pipelines_frac;
-            let seg = Rect::from_min_max(Pos2::new(x, rect.top()), Pos2::new(x + seg_w, rect.bottom()));
-            painter.rect_filled(seg, CornerRadius::same(3), theme::ACCENT_PINK);
+            let seg = Rect::from_min_max(Pos2::new(x, inner.top()), Pos2::new(x + seg_w, inner.bottom()));
+            painter.rect_filled(seg, CornerRadius::ZERO, theme::ACCENT_PINK);
             x += seg_w;
         }
         if other_frac > 0.002 {
-            let seg_w = (w * other_frac).min(rect.right() - x);
+            let seg_w = (w * other_frac).min(inner.right() - x);
             if seg_w > 0.5 {
                 let seg = Rect::from_min_max(
-                    Pos2::new(x, rect.top()),
-                    Pos2::new(x + seg_w, rect.bottom()),
+                    Pos2::new(x, inner.top()),
+                    Pos2::new(x + seg_w, inner.bottom()),
                 );
-                painter.rect_filled(seg, CornerRadius::same(3), theme::TEXT_DIM);
+                painter.rect_filled(seg, CornerRadius::ZERO, theme::TEXT_DIM);
             }
         }
     }
@@ -270,7 +307,7 @@ fn paint_storage_breakdown_bar(
 fn show_cache_actions(app: &mut LauncherApp, ui: &mut Ui) {
     theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = 12.0;
+        ui.spacing_mut().item_spacing.y = 11.0;
 
         theme::section_heading(
             ui,
@@ -278,19 +315,27 @@ fn show_cache_actions(app: &mut LauncherApp, ui: &mut Ui) {
             "Recover from GPU driver updates, stale warm lists, or shader glitches without risking saves.",
         );
 
+        paint_divider(ui, true);
+
         let busy = app.cache_op_busy || app.launch_snapshot.running;
+        let btn_fg = Color32::from_rgb(0xFF, 0xFC, 0xF7);
 
         ui.columns(2, |cols| {
             // Left: Clear Pipeline History Only
             Frame::new()
                 .fill(theme::BG_CARD_INNER)
-                .stroke(Stroke::new(1.0_f32, theme::with_alpha(theme::ACCENT_CYAN, 80)))
-                .corner_radius(CornerRadius::same(8))
+                .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                .corner_radius(CornerRadius::same(3))
                 .inner_margin(Margin::symmetric(14, 12))
                 .show(&mut cols[0], |ui| {
                     ui.set_width(ui.available_width());
-                    ui.set_min_height(164.0);
+                    ui.set_min_height(158.0);
                     ui.spacing_mut().item_spacing.y = 8.0;
+
+                    let (bar_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(ui.available_width(), 2.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(bar_rect, CornerRadius::ZERO, theme::ACCENT_CYAN);
 
                     ui.horizontal(|ui| {
                         ui.label(
@@ -310,13 +355,11 @@ fn show_cache_actions(app: &mut LauncherApp, ui: &mut Ui) {
                         .color(theme::TEXT_MUTED),
                     );
 
-                    ui.horizontal_wrapped(|ui| {
-                        theme::badge_pill(
-                            ui,
-                            "Preserves translated shaders & PSO blobs",
-                            theme::STATUS_OK,
-                        );
-                    });
+                    ui.label(
+                        RichText::new("Preserves translated shaders & PSO blobs.")
+                            .size(11.8)
+                            .color(theme::STATUS_OK),
+                    );
 
                     ui.add_space(4.0);
                     if ui
@@ -329,11 +372,11 @@ fn show_cache_actions(app: &mut LauncherApp, ui: &mut Ui) {
                                     "Clear Pipeline History Only"
                                 })
                                 .strong()
-                                .color(Color32::WHITE),
+                                .color(btn_fg),
                             )
-                            .fill(theme::with_alpha(theme::ACCENT_CYAN, 175))
+                            .fill(theme::lerp_color(theme::BG_CARD_INNER, theme::ACCENT_CYAN, 0.80))
                             .stroke(Stroke::new(1.0_f32, theme::ACCENT_CYAN))
-                            .corner_radius(CornerRadius::same(8)),
+                            .corner_radius(CornerRadius::same(3)),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
@@ -345,13 +388,18 @@ fn show_cache_actions(app: &mut LauncherApp, ui: &mut Ui) {
             // Right: Rebuild All Shaders (opens confirmation modal)
             Frame::new()
                 .fill(theme::BG_CARD_INNER)
-                .stroke(Stroke::new(1.0_f32, theme::with_alpha(theme::STATUS_ERR, 85)))
-                .corner_radius(CornerRadius::same(8))
+                .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                .corner_radius(CornerRadius::same(3))
                 .inner_margin(Margin::symmetric(14, 12))
                 .show(&mut cols[1], |ui| {
                     ui.set_width(ui.available_width());
-                    ui.set_min_height(164.0);
+                    ui.set_min_height(158.0);
                     ui.spacing_mut().item_spacing.y = 8.0;
+
+                    let (bar_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(ui.available_width(), 2.0), Sense::hover());
+                    ui.painter()
+                        .rect_filled(bar_rect, CornerRadius::ZERO, theme::STATUS_ERR);
 
                     ui.horizontal(|ui| {
                         ui.label(
@@ -371,13 +419,11 @@ fn show_cache_actions(app: &mut LauncherApp, ui: &mut Ui) {
                         .color(theme::TEXT_MUTED),
                     );
 
-                    ui.horizontal_wrapped(|ui| {
-                        theme::badge_pill(
-                            ui,
-                            "data/ saves & settings.ini strictly protected",
-                            theme::STATUS_OK,
-                        );
-                    });
+                    ui.label(
+                        RichText::new("data/ saves & settings.ini strictly protected.")
+                            .size(11.8)
+                            .color(theme::STATUS_OK),
+                    );
 
                     ui.add_space(4.0);
                     if ui
@@ -386,11 +432,11 @@ fn show_cache_actions(app: &mut LauncherApp, ui: &mut Ui) {
                             egui::Button::new(
                                 RichText::new("Rebuild All Shaders...")
                                     .strong()
-                                    .color(Color32::WHITE),
+                                    .color(btn_fg),
                             )
-                            .fill(theme::with_alpha(theme::STATUS_ERR, 190))
+                            .fill(theme::lerp_color(theme::BG_CARD_INNER, theme::STATUS_ERR, 0.80))
                             .stroke(Stroke::new(1.0_f32, theme::STATUS_ERR))
-                            .corner_radius(CornerRadius::same(8)),
+                            .corner_radius(CornerRadius::same(3)),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
@@ -423,6 +469,8 @@ fn show_explorer_shortcuts(app: &mut LauncherApp, ui: &mut Ui) {
             "Quick File Explorer Folders",
             "Open key Larp directories directly in Windows File Explorer.",
         );
+
+        paint_divider(ui, true);
 
         let cache_dir = app.paths.cache_dir.clone();
         let logs_dir = app.paths.logs_dir.clone();
@@ -467,8 +515,8 @@ fn folder_shortcut_card(
 ) {
     Frame::new()
         .fill(theme::BG_CARD_INNER)
-        .stroke(Stroke::new(1.0_f32, theme::with_alpha(accent, 65)))
-        .corner_radius(CornerRadius::same(8))
+        .stroke(Stroke::new(1.0_f32, theme::BORDER))
+        .corner_radius(CornerRadius::same(3))
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());

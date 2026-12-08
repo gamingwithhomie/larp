@@ -1233,6 +1233,7 @@ dependencies = [
  "larp-game",
  "walkdir",
  "windows",
+ "zlib-rs",
 ]
 
 [[package]]

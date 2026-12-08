@@ -522,6 +522,25 @@ impl LaunchController {
         }
     }
 
+    /// Terminates the active game process tree and waits up to `timeout` for
+    /// the monitor thread to observe process exit (`running == false`).
+    pub fn stop_and_wait(&self, timeout: Duration) -> bool {
+        self.stop();
+        let deadline = Instant::now() + timeout;
+        loop {
+            {
+                let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !guard.running {
+                    return true;
+                }
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// Starts a windowless game launch on a background monitor thread.
     pub fn start(
         &self,

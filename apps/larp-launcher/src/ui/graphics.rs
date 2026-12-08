@@ -9,6 +9,204 @@ use larp_launcher::settings_ini::{ParsedSetting, SettingCategory, SettingSection
 use crate::theme;
 use crate::ui::{FolderPickTarget, LauncherApp};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImpactLevel {
+    Low,
+    Med,
+    High,
+}
+
+impl ImpactLevel {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Med => "Med",
+            Self::High => "High",
+        }
+    }
+
+    fn color(self) -> eframe::egui::Color32 {
+        match self {
+            Self::Low => theme::ACCENT_CYAN,
+            Self::Med => theme::ACCENT_AMBER,
+            Self::High => theme::ACCENT_PINK,
+        }
+    }
+
+    fn filled_bars(self) -> usize {
+        match self {
+            Self::Low => 1,
+            Self::Med => 2,
+            Self::High => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourceImpact {
+    pub cpu: ImpactLevel,
+    pub gpu: ImpactLevel,
+    pub ram: ImpactLevel,
+    pub vram: ImpactLevel,
+}
+
+/// Crisp 1px warm horizontal divider between flat option rows.
+pub fn paint_row_divider(ui: &mut Ui) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(width, 1.0), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let y = rect.center().y;
+        ui.painter().line_segment(
+            [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+            Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+        );
+    }
+}
+
+/// Thin Art Deco horizontal section rule spanning the available width.
+pub fn paint_section_rule(ui: &mut Ui) {
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(width, 2.0), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        theme::paint_deco_rule(ui.painter(), rect);
+    }
+}
+
+/// Classic PC game-menu inline hardware impact strip:
+/// `CPU ▪▫▫ Low | GPU ▪▪▪ High | RAM ▪▫▫ Low | VRAM ▪▪▫ Med`
+pub fn render_resource_impact_row(ui: &mut Ui, impact: ResourceImpact) {
+    let items = [
+        ("CPU", impact.cpu),
+        ("GPU", impact.gpu),
+        ("RAM", impact.ram),
+        ("VRAM", impact.vram),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.spacing_mut().item_spacing.y = 3.0;
+        for (idx, (metric, level)) in items.iter().enumerate() {
+            if idx > 0 {
+                let (sep_rect, _) =
+                    ui.allocate_exact_size(egui::Vec2::new(1.0, 10.0), egui::Sense::hover());
+                if ui.is_rect_visible(sep_rect) {
+                    let x = sep_rect.center().x;
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(x, sep_rect.top() + 1.0),
+                            Pos2::new(x, sep_rect.bottom() - 1.0),
+                        ],
+                        Stroke::new(1.0_f32, theme::BORDER),
+                    );
+                }
+            }
+
+            let accent = level.color();
+            let filled = level.filled_bars();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(*metric)
+                            .size(10.5)
+                            .strong()
+                            .color(theme::TEXT_DIM),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend),
+                );
+
+                // 3-bar segmented level tick meter drawn directly with the painter
+                let bar_w = 4.0_f32;
+                let bar_h = 7.0_f32;
+                let gap = 1.5_f32;
+                let total_w = bar_w * 3.0 + gap * 2.0;
+                let (bars_rect, bars_resp) = ui.allocate_exact_size(
+                    egui::Vec2::new(total_w, bar_h + 2.0),
+                    egui::Sense::hover(),
+                );
+                if ui.is_rect_visible(bars_rect) {
+                    let top = bars_rect.center().y - bar_h * 0.5;
+                    for b in 0..3 {
+                        let bx = bars_rect.left() + b as f32 * (bar_w + gap);
+                        let seg = Rect::from_min_size(
+                            Pos2::new(bx, top),
+                            egui::Vec2::new(bar_w, bar_h),
+                        );
+                        let seg_color = if b < filled {
+                            accent
+                        } else {
+                            theme::with_alpha(theme::BORDER, 180)
+                        };
+                        ui.painter()
+                            .rect_filled(seg, CornerRadius::same(1), seg_color);
+                    }
+                }
+                bars_resp.on_hover_text(format!("{metric} impact: {}", level.label()));
+
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(level.label())
+                            .size(10.5)
+                            .color(theme::lerp_color(theme::TEXT_MUTED, accent, 0.55)),
+                    )
+                    .wrap_mode(egui::TextWrapMode::Extend),
+                );
+            });
+        }
+    });
+}
+
+fn setting_resource_impact(setting: &ParsedSetting) -> ResourceImpact {
+    use ImpactLevel::{High, Low, Med};
+
+    let k = setting.key.to_ascii_lowercase();
+    if k.contains("keep_graphics_pipelines") {
+        return ResourceImpact { cpu: Med, gpu: Low, ram: High, vram: Med };
+    }
+    if k.contains("pipeline_cache") || k.contains("shader") {
+        return ResourceImpact { cpu: Med, gpu: Low, ram: Med, vram: Low };
+    }
+    if k.contains("ray_trac") || k.contains("rt_") || k.contains("rtx") || k.contains("gi_") || k.contains("global_illum") {
+        return ResourceImpact { cpu: Med, gpu: High, ram: Med, vram: High };
+    }
+    if k.contains("shadow") {
+        return ResourceImpact { cpu: Med, gpu: High, ram: Low, vram: Med };
+    }
+    if k.contains("reflection") {
+        return ResourceImpact { cpu: Low, gpu: High, ram: Low, vram: Med };
+    }
+    if k.contains("volumetric") || k.contains("fog") || k.contains("cloud") || k.contains("water") {
+        return ResourceImpact { cpu: Low, gpu: High, ram: Low, vram: Med };
+    }
+    if k.contains("texture") || k.contains("aniso") || k.contains("mip") {
+        return ResourceImpact { cpu: Low, gpu: Med, ram: Med, vram: High };
+    }
+    if k.contains("lod") || k.contains("distance") || k.contains("foliage") || k.contains("grass") || k.contains("crowd") || k.contains("density") {
+        return ResourceImpact { cpu: High, gpu: High, ram: Med, vram: Med };
+    }
+    if k.contains("upscal") || k.contains("dlss") || k.contains("fsr") || k.contains("xess") || k.contains("resolution") || k.contains("scale") {
+        return ResourceImpact { cpu: Low, gpu: High, ram: Low, vram: Med };
+    }
+    if k.contains("frame_gen") || k.contains("fg_") || k.contains("reflex") || k.contains("latency") {
+        return ResourceImpact { cpu: Med, gpu: High, ram: Low, vram: Med };
+    }
+    if k.contains("hdr") || k.contains("gamma") || k.contains("sharp") || k.contains("bloom") || k.contains("grain") || k.contains("vignette") || k.contains("fov") || k.contains("vsync") {
+        return ResourceImpact { cpu: Low, gpu: Low, ram: Low, vram: Low };
+    }
+
+    match setting.category {
+        SettingCategory::UntestedShadowsRt => ResourceImpact { cpu: Med, gpu: High, ram: Low, vram: High },
+        SettingCategory::UntestedTexturesLod => ResourceImpact { cpu: Med, gpu: Med, ram: Med, vram: High },
+        SettingCategory::UntestedWaterVolumetrics => ResourceImpact { cpu: Low, gpu: High, ram: Low, vram: Med },
+        SettingCategory::UntestedWorldQuality => ResourceImpact { cpu: High, gpu: High, ram: Med, vram: Med },
+        SettingCategory::UpscalingSharpening => ResourceImpact { cpu: Low, gpu: High, ram: Low, vram: Med },
+        SettingCategory::FrameGenLatency => ResourceImpact { cpu: Med, gpu: High, ram: Low, vram: Med },
+        SettingCategory::DisplayOutput
+        | SettingCategory::CameraHardware
+        | SettingCategory::LayerStartup
+        | SettingCategory::Other => ResourceImpact { cpu: Low, gpu: Low, ram: Low, vram: Low },
+    }
+}
+
 const PICTURE_CATEGORIES: [SettingCategory; 4] = [
     SettingCategory::DisplayOutput,
     SettingCategory::UpscalingSharpening,
@@ -104,12 +302,12 @@ pub fn show(app: &mut LauncherApp, ui: &mut Ui) {
 
     if has_untested {
         ui.add_space(4.0);
-        theme::callout_frame(theme::ACCENT_MAGENTA).show(ui, |ui| {
+        theme::callout_frame(theme::ACCENT_AMBER).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                theme::badge_pill(ui, "[untested]", theme::ACCENT_MAGENTA);
+                theme::badge_pill(ui, "EXPERIMENTAL", theme::ACCENT_AMBER);
                 ui.label(
-                    RichText::new("Experimental Engine Overrides")
+                    RichText::new("Extended Graphics Overrides")
                         .size(14.0)
                         .strong()
                         .color(theme::TEXT_PRIMARY),
@@ -117,7 +315,7 @@ pub fn show(app: &mut LauncherApp, ui: &mut Ui) {
             });
             ui.label(
                 RichText::new(
-                    "Extended console cvars exposed by the F10 menu. Most apply on restart; leave at default if unsure.",
+                    "Additional graphics options exposed by the engine. Most apply on restart; leave at default if unsure.",
                 )
                 .size(12.0)
                 .color(theme::TEXT_MUTED),
@@ -215,7 +413,7 @@ fn show_toolbar(app: &mut LauncherApp, ui: &mut Ui, shown_count: usize) {
             ui.add(
                 TextEdit::singleline(&mut app.graphics_search)
                     .desired_width(search_w)
-                    .hint_text("Search F10 settings by key, label, description, or value..."),
+                    .hint_text("Search settings by name, description, or value..."),
             );
             if !app.graphics_search.is_empty()
                 && theme::secondary_button(ui, "Clear")
@@ -333,27 +531,35 @@ fn render_category_card(
         .filter(|&&i| settings[i].is_modified())
         .count();
     let accent = if category.is_untested() {
-        theme::ACCENT_MAGENTA
+        theme::ACCENT_AMBER
     } else {
-        theme::ACCENT_CYAN
+        theme::TEXT_PRIMARY
     };
 
     theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
         let header_title = if mod_in_cat > 0 {
-            format!("{}  ({} items • {} modified)", category.title(), indices.len(), mod_in_cat)
+            format!(
+                "{}  ·  {} options ({} modified)",
+                category.title(),
+                indices.len(),
+                mod_in_cat
+            )
         } else {
-            format!("{}  ({} items)", category.title(), indices.len())
+            format!("{}  ·  {} options", category.title(), indices.len())
         };
 
         CollapsingHeader::new(RichText::new(header_title).size(15.0).strong().color(accent))
             .id_salt(("settings_cat", category))
             .default_open(default_open)
             .show(ui, |ui| {
-                ui.add_space(6.0);
+                ui.add_space(4.0);
+                paint_section_rule(ui);
+                ui.add_space(2.0);
+                ui.spacing_mut().item_spacing.y = 0.0;
                 for (pos, &idx) in indices.iter().enumerate() {
                     if pos > 0 {
-                        ui.add_space(6.0);
+                        paint_row_divider(ui);
                     }
                     render_setting_row(ui, &settings[idx], pending_changes, pending_browse);
                 }
@@ -368,21 +574,26 @@ pub fn render_setting_row(
     pending_browse: &mut Option<(String, Option<PathBuf>)>,
 ) {
     let is_mod = setting.is_modified();
-    let border = if is_mod {
-        theme::with_alpha(theme::ACCENT_PINK, 120)
+    let row_fill = if is_mod {
+        theme::lerp_color(theme::BG_CARD, theme::ACCENT_PINK, 0.06)
     } else {
-        theme::BORDER_SUBTLE
+        egui::Color32::TRANSPARENT
     };
 
     let frame_resp = Frame::new()
-        .fill(theme::BG_CARD_INNER)
-        .stroke(Stroke::new(1.0_f32, border))
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(12, 10))
+        .fill(row_fill)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(2))
+        .inner_margin(Margin {
+            left: 10,
+            right: 4,
+            top: 9,
+            bottom: 9,
+        })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                // Left column: label, key, modified pill, description, metadata hints
+                // Left column: title, modified tag, plain-English description, inline hardware impact strip
                 let control_width = 276.0;
                 let info_width = (ui.available_width() - control_width - 14.0).max(200.0);
 
@@ -398,19 +609,6 @@ pub fn render_setting_row(
                                     .strong()
                                     .color(theme::TEXT_PRIMARY),
                             );
-                            Frame::new()
-                                .fill(theme::BG_TERMINAL)
-                                .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
-                                .corner_radius(CornerRadius::same(4))
-                                .inner_margin(Margin::symmetric(5, 1))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(&setting.key)
-                                            .size(11.0)
-                                            .monospace()
-                                            .color(theme::TEXT_DIM),
-                                    );
-                                });
                             if is_mod {
                                 theme::badge_pill(ui, "MODIFIED", theme::ACCENT_PINK);
                             }
@@ -424,16 +622,7 @@ pub fn render_setting_row(
                             );
                         }
 
-                        if setting.when_note.is_some() || setting.env_override.is_some() {
-                            ui.horizontal_wrapped(|ui| {
-                                if let Some(when) = &setting.when_note {
-                                    theme::badge_pill(ui, when, theme::ACCENT_CYAN);
-                                }
-                                if let Some(env_hint) = &setting.env_override {
-                                    theme::badge_pill(ui, env_hint, theme::ACCENT_AMBER);
-                                }
-                            });
-                        }
+                        render_resource_impact_row(ui, setting_resource_impact(setting));
                     },
                 );
 
@@ -451,16 +640,16 @@ pub fn render_setting_row(
                                         theme::TEXT_DIM
                                     }),
                             )
-                            .fill(theme::BG_CARD)
+                            .fill(theme::BG_CARD_INNER)
                             .stroke(Stroke::new(
                                 1.0_f32,
                                 if is_mod {
-                                    theme::with_alpha(theme::ACCENT_PINK, 130)
+                                    theme::with_alpha(theme::ACCENT_PINK, 160)
                                 } else {
                                     theme::BORDER
                                 },
                             ))
-                            .corner_radius(CornerRadius::same(7)),
+                            .corner_radius(CornerRadius::same(3)),
                         )
                         .on_hover_text(if is_mod {
                             "Reset this setting to default"
@@ -475,18 +664,18 @@ pub fn render_setting_row(
                         ValueKind::Toggle => {
                             let cur = setting.current_value.trim().to_ascii_lowercase();
                             Frame::new()
-                                .fill(theme::BG_CARD)
+                                .fill(theme::BG_TERMINAL)
                                 .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                                .corner_radius(CornerRadius::same(8))
+                                .corner_radius(CornerRadius::same(3))
                                 .inner_margin(Margin::same(2))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 2.0;
                                         if theme::segmented_pill(
                                             ui,
-                                            "on",
+                                            "On",
                                             cur == "on",
-                                            theme::STATUS_OK,
+                                            theme::ACCENT_CYAN,
                                         )
                                         .clicked()
                                         {
@@ -495,7 +684,7 @@ pub fn render_setting_row(
                                         }
                                         if theme::segmented_pill(
                                             ui,
-                                            "off",
+                                            "Off",
                                             cur == "off",
                                             theme::ACCENT_AMBER,
                                         )
@@ -506,9 +695,9 @@ pub fn render_setting_row(
                                         }
                                         if theme::segmented_pill(
                                             ui,
-                                            "default",
+                                            "Default",
                                             cur == "default" || cur.is_empty(),
-                                            theme::ACCENT_CYAN,
+                                            theme::ACCENT_PINK,
                                         )
                                         .clicked()
                                         {
@@ -589,10 +778,10 @@ pub fn render_setting_row(
     if is_mod {
         let rect = frame_resp.response.rect;
         let bar = Rect::from_min_max(
-            Pos2::new(rect.left() + 1.0, rect.top() + 6.0),
-            Pos2::new(rect.left() + 4.0, rect.bottom() - 6.0),
+            Pos2::new(rect.left(), rect.top() + 5.0),
+            Pos2::new(rect.left() + 3.0, rect.bottom() - 5.0),
         );
         ui.painter()
-            .rect_filled(bar, CornerRadius::same(2), theme::ACCENT_PINK);
+            .rect_filled(bar, CornerRadius::ZERO, theme::ACCENT_PINK);
     }
 }

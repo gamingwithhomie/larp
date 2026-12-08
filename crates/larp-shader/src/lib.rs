@@ -6,6 +6,7 @@
 //! (compiler options) and the zlib-compressed GFX10 code. The bitcode may use
 //! console-only intrinsics, so the GFX10 code is translated in general.
 
+pub mod adapter;
 pub mod bvh;
 pub mod dxbc;
 pub mod dxil;
@@ -47,6 +48,7 @@ pub enum ShaderError {
 /// ([`emit::rules_for`]).
 pub fn sources() -> &'static [&'static str] {
     &[
+        include_str!("adapter.rs"),
         include_str!("bvh.rs"),
         include_str!("dxbc.rs"),
         include_str!("dxil.rs"),

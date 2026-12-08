@@ -2053,64 +2053,6 @@ fn windows_pipeline_identity_uses_device_instance_across_luid_changes() {
     assert!(adapter_identity(&desc, &[65, 0], 0, false).is_none());
 }
 
-/// Whether `desc` is a software adapter (Microsoft's Basic Render Driver or
-/// WARP), which is no hardware device.
-fn software_adapter(desc: &DXGI_ADAPTER_DESC1) -> bool {
-    desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c)
-}
-
-/// Whether `name` at `index` is the adapter `requested` names: a DXGI index
-/// or a part of its name (case-insensitive).
-fn adapter_matches(requested: &str, index: u32, name: &str) -> bool {
-    if let Ok(wanted) = requested.parse::<u32>() {
-        wanted == index
-    } else {
-        !requested.is_empty() && name.to_lowercase().contains(&requested.to_lowercase())
-    }
-}
-
-/// The device on the adapter `LARP_D3D12_ADAPTER` names (a DXGI index or a
-/// part of its name, case ignored), when it makes one with enhanced
-/// barriers. A value that names no such adapter is said and passed over: a
-/// typo must not leave the run without a device.
-unsafe fn requested_adapter_device(requested: &str) -> Option<ID3D12Device> {
-    // SAFETY: plain adapter queries and device creation.
-    unsafe {
-        let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).ok()?;
-        for index in 0..64 {
-            let Ok(adapter) = factory.EnumAdapters1(index) else {
-                break;
-            };
-            let Ok(desc) = adapter.GetDesc1() else {
-                continue;
-            };
-            let name = String::from_utf16_lossy(&desc.Description);
-            // `Description` is padded with NULs (written as an escape: a raw
-            // NUL in the source makes tools take the file for binary).
-            let name = name.trim_end_matches('\0');
-            if software_adapter(&desc) || !adapter_matches(requested, index, name) {
-                continue;
-            }
-            let mut device: Option<ID3D12Device> = None;
-            let made = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
-                .and_then(|()| device.ok_or_else(windows::core::Error::empty))
-                .and_then(|device| enhanced_barriers(&device).map(|()| device));
-            match made {
-                Ok(device) => {
-                    tracing::info!(adapter = name, index, "host device: adapter chosen (LARP_D3D12_ADAPTER)");
-                    return Some(device);
-                }
-                Err(e) => {
-                    tracing::warn!(adapter = name, index, error = %e, "host device: LARP_D3D12_ADAPTER's adapter made no usable device");
-                    break;
-                }
-            }
-        }
-        tracing::warn!(requested, "host device: no device on the adapter LARP_D3D12_ADAPTER names, chosen as without it");
-        None
-    }
-}
-
 fn create() -> windows::core::Result<Host> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
@@ -2298,88 +2240,59 @@ fn create() -> windows::core::Result<Host> {
     }
 }
 
-/// Selects the first high-performance hardware D3D12 adapter that supports
-/// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
-/// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
-/// default adapter if `IDXGIFactory6` enumeration yields none.
-/// `LARP_D3D12_ADAPTER` (a DXGI index or part of the adapter's name) is tried
-/// first; `default` goes straight to DXGI's default adapter, which follows
+/// The host device on the adapter `LARP_D3D12_ADAPTER` and #852 choose
+/// (`larp_shader::adapter::choose`, through `larp_shader::emit::host::choose_device`,
+/// the choice the translator's checks make too, so both land on the same
+/// adapter): the adapter it names (a DXGI index or part of the name; a typo
+/// is said and passed over), else the first high-performance hardware adapter
+/// with enhanced barriers, so hybrid-GPU laptops do not stall on an iGPU that
+/// lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`, else DXGI's default
+/// adapter. `default` goes straight to DXGI's default, which follows
 /// Windows' per-program graphics preference.
 unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
-    let requested = std::env::var("LARP_D3D12_ADAPTER").unwrap_or_default();
-    let requested = requested.trim();
-    let default = requested.eq_ignore_ascii_case("default");
-    if !requested.is_empty()
-        && !default
-        && let Some(device) = unsafe { requested_adapter_device(requested) }
-    {
-        return Ok(device);
-    }
+    use larp_shader::adapter::{Asked, Pick};
     let mut last_err: Option<windows::core::Error> = None;
-    if !default && let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
-        let mut idx = 0u32;
-        while let Ok(adapter) = unsafe {
-            factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
-        } {
-            idx += 1;
-            let desc = unsafe { adapter.GetDesc1() }.ok();
-            if let Some(ref d) = desc
-                && (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0
-            {
-                continue;
-            }
-            let name = desc
-                .as_ref()
-                .map(|d| {
-                    let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
-                    String::from_utf16_lossy(&d.Description[..end])
-                })
-                .unwrap_or_else(|| format!("adapter #{idx}"));
-            let vendor = desc.as_ref().map_or(0, |d| d.VendorId);
-            let vram_mb = desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory >> 20);
-            let mut candidate: Option<ID3D12Device> = None;
-            let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
-                .and_then(|()| candidate.ok_or_else(windows::core::Error::empty));
-            match created {
-                Ok(dev) => match enhanced_barriers(&dev) {
-                    Ok(()) => {
-                        if let Some(ref d) = desc {
-                            crate::mfg::set_device_adapter(d.AdapterLuid);
-                        } else {
-                            // SAFETY: live D3D12 device.
-                            crate::mfg::set_device_adapter(unsafe { dev.GetAdapterLuid() });
-                        }
-                        tracing::info!(
-                            adapter = %name,
-                            vendor = format_args!("{vendor:#06x}"),
-                            vram_mb,
-                            "host device: selected high-performance adapter"
-                        );
-                        return Ok(dev);
-                    }
-                    Err(e) => {
-                        tracing::info!(
-                            adapter = %name,
-                            vendor = format_args!("{vendor:#06x}"),
-                            vram_mb,
-                            error = %e,
-                            "host device: skipping adapter without enhanced barriers"
-                        );
-                        last_err = Some(e);
-                    }
-                },
-                Err(e) => {
-                    tracing::info!(
-                        adapter = %name,
-                        vendor = format_args!("{vendor:#06x}"),
-                        vram_mb,
-                        error = %e,
-                        "host device: skipping adapter (D3D12CreateDevice failed)"
-                    );
-                    last_err = Some(e);
-                }
-            }
+    let choice = larp_shader::emit::host::choose_device(|a, made| match made {
+        Ok(_) => tracing::info!(
+            adapter = %a.name,
+            index = a.index,
+            vendor = format_args!("{:#06x}", a.vendor),
+            vram_mb = a.vram_mb,
+            "host device: selected adapter"
+        ),
+        Err(e) => {
+            tracing::info!(
+                adapter = %a.name,
+                index = a.index,
+                vendor = format_args!("{:#06x}", a.vendor),
+                vram_mb = a.vram_mb,
+                error = %e,
+                "host device: skipping adapter (no D3D12 device with enhanced barriers)"
+            );
+            last_err = Some(e.clone());
         }
+    });
+    let requested = std::env::var(larp_shader::adapter::VAR).unwrap_or_default();
+    let requested = requested.trim();
+    match choice.asked {
+        Asked::Unmatched => {
+            tracing::warn!(requested, "host device: LARP_D3D12_ADAPTER names no hardware adapter, chosen as without it")
+        }
+        Asked::Refused { index } => tracing::warn!(
+            requested,
+            index,
+            "host device: LARP_D3D12_ADAPTER's adapter made no usable device, chosen as without it"
+        ),
+        Asked::Auto | Asked::Default | Asked::Taken => {}
+    }
+    if let Pick::Adapter { device, .. } = choice.pick {
+        // SAFETY: live D3D12 device.
+        let luid = unsafe { device.GetAdapterLuid() };
+        crate::mfg::set_device_adapter(luid);
+        if choice.asked == Asked::Taken {
+            tracing::info!(requested, "host device: the adapter LARP_D3D12_ADAPTER names");
+        }
+        return Ok(device);
     }
     let mut device: Option<ID3D12Device> = None;
     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(|e| last_err.clone().unwrap_or(e))?;

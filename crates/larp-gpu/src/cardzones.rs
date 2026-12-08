@@ -569,11 +569,30 @@ pub(crate) const WAIT_FETCH: u8 = 4;
 /// lists were last sent to it.
 static WAITS: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
 
+/// Of those waits, the ones for the copy queue's fence: what the copies
+/// the queue was put behind and the copy queue had not run yet carried
+/// (`crate::host::copy_wait_classes` bits), since a submission's first
+/// lists were last sent to it.
+static COPY_WAIT_CLASSES: [AtomicU8; 2] = [const { AtomicU8::new(0) }; 2];
+
+/// How many sets of [`COPY_WAIT_CLASSES`] bits the report tells apart.
+const COPY_WAIT_SETS: usize = 32;
+
 /// Host queue `queue` was told to make the wait `what` (a `WAIT_`): the
 /// next submission sent to it stands behind it. With the sums on only.
 pub(crate) fn behind(queue: usize, what: u8) {
     if times() {
         WAITS[queue].fetch_or(what, Ordering::Relaxed);
+    }
+}
+
+/// Host queue `queue` was told to wait for the copy queue's fence, at a
+/// value whose copies not yet run carried `classes`
+/// (`crate::host::copy_wait_classes` bits). With the sums on only.
+pub(crate) fn behind_copies(queue: usize, classes: u8) {
+    if times() {
+        WAITS[queue].fetch_or(WAIT_COPY, Ordering::Relaxed);
+        COPY_WAIT_CLASSES[queue].fetch_or(classes, Ordering::Relaxed);
     }
 }
 
@@ -598,6 +617,9 @@ pub(crate) struct Sending {
     submission: u64,
     clock: u64,
     behind: u8,
+    /// Of a wait for the copy queue among `behind`: what its copies not
+    /// yet run carried ([`COPY_WAIT_CLASSES`]).
+    copies: u8,
 }
 
 impl Sending {
@@ -608,6 +630,7 @@ impl Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
             clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
+            copies: COPY_WAIT_CLASSES[queue].swap(0, Ordering::Relaxed),
         }
     }
 }
@@ -615,7 +638,7 @@ impl Sending {
 thread_local! {
     /// How the submission this thread prepares was sent, from its first
     /// lists' send on.
-    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0 }) };
+    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0, copies: 0 }) };
 }
 
 /// Before lists of the submission this thread prepares go to host queue
@@ -867,6 +890,12 @@ struct Gaps {
     /// By the same waits: how long a submission had been sent when the
     /// list ahead of it ended, of those sent before that.
     sent_lead: [Sum; 8],
+    /// Of `sent_behind` with a wait for the copy queue among the waits:
+    /// by what the copies the queue waited for and the copy queue had not
+    /// run yet carried ([`COPY_WAIT_CLASSES`]), and of them the stretches
+    /// as in `sent_late`.
+    copy_by: [Sum; COPY_WAIT_SETS],
+    copy_late: [Sum; COPY_WAIT_SETS],
     /// Before a submission's first list, when it was sent not read.
     unknown: Sum,
     /// `inside` and `sent`, by the last kind of work before the stretch.
@@ -920,6 +949,13 @@ fn between(queue: usize, late: u64) -> Gaps {
                 gaps.sent_lead[behind].add(lead);
                 if lead < late {
                     gaps.sent_late[behind].add(s.start - cut);
+                }
+                if s.sent.behind & WAIT_COPY != 0 {
+                    let set = usize::from(s.sent.copies) % COPY_WAIT_SETS;
+                    gaps.copy_by[set].add(s.start - cut);
+                    if lead < late {
+                        gaps.copy_late[set].add(s.start - cut);
+                    }
                 }
                 s.start - cut
             };
@@ -1012,6 +1048,28 @@ pub(crate) fn report() {
                 ));
             }
             gap(s, format!("{BETWEEN}: a submission sent and not begun, {}{tag}", behind_name(behind as u8)));
+        }
+        for (set, s) in gaps.copy_by.into_iter().enumerate() {
+            if s.stretches > 0 {
+                let late = gaps.copy_late[set];
+                let what = crate::host::copy_wait_classes_name(set as u8);
+                stood.push(format!(
+                    "of the waits for the copy queue, for copies {what}{tag} {:.3} ms in {:.1} stretches, of them \
+                     {:.3} ms in {:.1} before a submission sent under {SENT_LATE_MS} ms before the list ahead of it \
+                     ended or after",
+                    ms(s.ticks) / frames,
+                    s.stretches as f64 / frames,
+                    ms(late.ticks) / frames,
+                    late.stretches as f64 / frames,
+                ));
+                gap(
+                    s,
+                    format!(
+                        "{BETWEEN}: a submission sent and not begun, behind a wait for the copy queue, for copies \
+                         {what}{tag}"
+                    ),
+                );
+            }
         }
         gap(gaps.unknown, format!("{BETWEEN}: when a submission was sent not read{tag}"));
         // What the read-backs of all the lists took, by those measured.

@@ -526,4 +526,37 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn rejects_external_relative_unc_and_system_pipeline_cache_dirs() {
+        let root = temp_workspace("sec-guard");
+        let cache = root.join("cache");
+        let data = root.join("data");
+        let outside = root.join("outside_docs");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("important.txt"), b"keep").unwrap();
+
+        assert!(rebuild_all_shaders(&root, &cache, &data, Some(Path::new(r"C:\Windows"))).is_err());
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            assert!(rebuild_all_shaders(&root, &cache, &data, Some(Path::new(&profile))).is_err());
+        }
+        assert!(rebuild_all_shaders(&root, &cache, &data, Some(Path::new(r"..\outside_docs"))).is_err());
+        let traversal = cache.join("..").join("outside_docs");
+        assert!(rebuild_all_shaders(&root, &cache, &data, Some(&traversal)).is_err());
+        assert!(outside.join("important.txt").is_file());
+        assert!(rebuild_all_shaders(&root, &cache, &data, Some(Path::new(r"\\server\share\cache"))).is_err());
+        let ads = cache.join("pipelines:stream");
+        assert!(rebuild_all_shaders(&root, &cache, &data, Some(&ads)).is_err());
+
+        let valid_custom = cache.join("custom_pipelines");
+        std::fs::create_dir_all(&valid_custom).unwrap();
+        std::fs::write(valid_custom.join("pso.blob"), b"1234").unwrap();
+        let report = rebuild_all_shaders(&root, &cache, &data, Some(&valid_custom)).unwrap();
+        assert_eq!(report.files_removed, 1);
+        assert!(!valid_custom.join("pso.blob").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

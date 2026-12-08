@@ -657,6 +657,33 @@ impl Module {
         self.blocks[block].term
     }
 
+    /// Every block that returns branches to one block that returns, as DXC
+    /// writes a function. The structurizer of dxil-spirv before November 2026
+    /// (in vkd3d-proton before 3.2, so in Proton 11.0) found no merge point
+    /// for a loop with one exit that returns and another that goes on to code
+    /// also reached from outside the loop, and wrote SPIR-V that leaves the
+    /// loop by neither its merge nor its continue; RADV crashed reading it.
+    /// Exact: a return takes no value here. Nothing when fewer than two
+    /// blocks return. A module has one function with a body (`main`), whose
+    /// blocks are all of `blocks`; every other function is a declaration.
+    pub fn single_return(&mut self) {
+        debug_assert!(
+            self.funcs.iter().filter(|f| f.body).count() <= 1,
+            "single_return: the blocks of a module belong to its one defined function"
+        );
+        let returning: Vec<usize> = (0..self.blocks.len())
+            .filter(|&b| matches!(self.blocks[b].term, Some(Term::Ret)))
+            .collect();
+        if returning.len() < 2 {
+            return;
+        }
+        let ret = self.new_block();
+        self.blocks[ret].term = Some(Term::Ret);
+        for b in returning {
+            self.blocks[b].term = Some(Term::Br(ret));
+        }
+    }
+
     pub fn md_str(&mut self, s: &str) -> Md {
         self.mds.push(MdDef::Str(s.into()));
         Md(self.mds.len() as u32 - 1)
@@ -1476,6 +1503,86 @@ mod tests {
             let expected: Vec<u8> = w_ref.words.iter().flat_map(|w| w.to_le_bytes()).collect();
             assert_eq!(got, expected);
         }
+    }
+
+    #[test]
+    fn single_return_sends_every_return_to_one_block() {
+        let mut m = Module::default();
+        let entry = m.new_block();
+        let left = m.new_block();
+        let right = m.new_block();
+        let c = m.bool(true);
+        m.terminate(entry, Term::CondBr(c, left, right));
+        m.terminate(left, Term::Ret);
+        m.terminate(right, Term::Ret);
+        m.single_return();
+        assert_eq!(m.blocks.len(), 4);
+        assert!(matches!(m.term(3), Some(Term::Ret)));
+        assert!(matches!(m.term(left), Some(Term::Br(3))));
+        assert!(matches!(m.term(right), Some(Term::Br(3))));
+        assert!(matches!(m.term(entry), Some(Term::CondBr(_, l, r)) if l == left && r == right));
+        // One return: nothing changes.
+        m.single_return();
+        assert_eq!(m.blocks.len(), 4);
+    }
+
+    #[test]
+    fn single_return_preserves_loop_and_externally_reached_merge() {
+        use crate::emit::shader::Shader;
+
+        let mut shader = Shader::new(false);
+        shader.threads = Some([8, 1, 1]);
+        let entry = shader.entry;
+        let header = shader.m.new_block();
+        let latch = shader.m.new_block();
+        let early = shader.m.new_block();
+        let merge = shader.m.new_block();
+        // Lane zero bypasses the loop. Lanes 1..=3 return early; the others
+        // take the latch backedge, then join lane zero at the memory fence.
+        let zero = shader.m.i32(0);
+        let one = shader.m.i32(1);
+        let three = shader.m.i32(3);
+        let lane = shader.op(entry, "threadId.i32", Attr::ReadNone, shader.t.i32, 93, &[zero]);
+        let bypass = shader.m.cmp(entry, pred::EQ, lane, zero);
+        let iteration = shader.m.phi(header, shader.t.i32);
+        let done = shader.m.cmp(header, pred::EQ, iteration, lane);
+        let next = shader.m.bin(latch, Bin::Add, iteration, one);
+        let again = shader.m.cmp(latch, pred::IULT, iteration, three);
+        shader.m.set_phi(iteration, vec![(one, entry), (next, latch)]);
+        let memory_only = shader.m.i32(2); // UAV memory fence, no group sync.
+        let fence = shader.op(merge, "barrier", Attr::NoDuplicate, shader.t.void, 80, &[memory_only]);
+        let m = &mut shader.m;
+        m.terminate(entry, Term::CondBr(bypass, merge, header));
+        m.terminate(header, Term::CondBr(done, early, latch));
+        m.terminate(latch, Term::CondBr(again, header, merge));
+        m.terminate(early, Term::Ret);
+        m.terminate(merge, Term::Ret);
+        let exit = m.blocks.len();
+        m.single_return();
+        assert_eq!(m.blocks.len(), exit + 1);
+        assert!(matches!(m.term(entry), Some(Term::CondBr(c, a, b)) if (c, a, b) == (bypass, merge, header)));
+        assert!(matches!(m.term(header), Some(Term::CondBr(c, a, b)) if (c, a, b) == (done, early, latch)));
+        assert!(matches!(m.term(latch), Some(Term::CondBr(c, a, b)) if (c, a, b) == (again, header, merge)));
+        for b in [early, merge] {
+            assert!(matches!(m.term(b), Some(Term::Br(to)) if to == exit));
+        }
+        assert!(matches!(m.term(exit), Some(Term::Ret)));
+        assert!(m.blocks[early].body.is_empty() && m.blocks[exit].body.is_empty());
+        assert!(matches!(fence, V::Inst(i) if m.blocks[merge].body == [i]));
+        assert!(matches!(iteration, V::Inst(i) if matches!(&m.insts[i as usize].op,
+            Op::Phi(edges) if edges == &[(one, entry), (next, latch)])));
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "the blocks of a module belong to its one defined function")]
+    fn single_return_rejects_a_second_defined_body() {
+        let mut m = Module::default();
+        let void = m.void();
+        let ty = m.func_ty(void, vec![]);
+        m.function("main", ty, None, true);
+        m.function("helper", ty, None, true);
+        m.single_return();
     }
 
     #[test]

@@ -152,13 +152,27 @@ pub(super) fn on() -> bool {
 
 /// Starts the translation of a program: nothing found yet. Gives what an outer translation on
 /// this thread had found, for [`end`].
-pub(super) fn begin() -> Option<Found> {
-    FOUND.replace(None)
+pub(super) fn begin() -> Scope {
+    Scope(FOUND.replace(None))
 }
 
-/// Ends what [`begin`] started.
-pub(super) fn end(outer: Option<Found>) {
-    FOUND.set(outer);
+/// What [`begin`] started: the outer translation's finding, put back when dropped, on unwind too
+/// (a compile worker catches a translation's panic and goes on with the next program).
+pub(super) struct Scope(Option<Found>);
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        FOUND.set(self.0);
+    }
+}
+
+/// Puts a thread-local flag back when dropped, on unwind too.
+struct Restore(&'static std::thread::LocalKey<Cell<bool>>, bool);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        self.0.set(self.1);
+    }
 }
 
 /// What the checks found since [`begin`].
@@ -168,19 +182,15 @@ pub(super) fn found() -> Option<Found> {
 
 /// Runs `f` with the check off (a program the exact form does not take keeps its old form).
 pub(super) fn unchecked<R>(f: impl FnOnce() -> R) -> R {
-    let was = SKIP.replace(true);
-    let r = f();
-    SKIP.set(was);
-    r
+    let _restore = Restore(&SKIP, SKIP.replace(true));
+    f()
 }
 
 /// Runs `f` as the exact form's try for a program the check found: the lane-pairs form then
 /// takes programs with group memory ([`exact_now`]).
 pub(super) fn exact<R>(f: impl FnOnce() -> R) -> R {
-    let was = EXACT.replace(true);
-    let r = f();
-    EXACT.set(was);
-    r
+    let _restore = Restore(&EXACT, EXACT.replace(true));
+    f()
 }
 
 /// Whether [`exact`] runs on this thread.
@@ -206,5 +216,34 @@ pub(super) fn check(p: &ir::Program, st: &Structured, met: &[usize], local: bool
             Err(found)
         }
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod unwind_tests {
+    use super::{EXACT, FOUND, Found, SKIP, Why, begin, exact, exact_now, unchecked};
+
+    const SOME: Found = Found { why: Why::LaneExit, barrier: 1, header: 0, at: 2 };
+
+    /// A translation that panics inside [`unchecked`] or [`exact`] leaves the flags as they were
+    /// for the next program the worker translates; so does one that panics inside [`begin`]'s scope.
+    #[test]
+    fn flags_and_scope_are_restored_on_unwind() {
+        assert!(std::panic::catch_unwind(|| unchecked(|| panic!("translation"))).is_err());
+        assert!(!SKIP.get());
+        assert!(std::panic::catch_unwind(|| exact(|| panic!("translation"))).is_err());
+        assert!(!EXACT.get());
+        assert!(!exact_now());
+        FOUND.set(Some(SOME));
+        assert!(
+            std::panic::catch_unwind(|| {
+                let _scope = begin();
+                FOUND.set(None);
+                panic!("translation")
+            })
+            .is_err()
+        );
+        assert_eq!(FOUND.get(), Some(SOME));
+        FOUND.set(None);
     }
 }

@@ -527,14 +527,20 @@ pub fn emit(
             }
             r => r,
         };
-        let outer = barrier_loops::begin();
+        let _scope = barrier_loops::begin();
+        LAST_WAVE.set(None);
         let r = forms();
         // (`LARP_SHADER_BARRIER_LOOPS=1`) a split form had a group barrier in a loop the halves
         // may leave apart: every split form was refused from then on. A form that took the
         // program is exact (lane pairs, 64-lane host waves); else the lane-pairs form, group
         // memory allowed; else the forms as before.
+        // A result that still asks a 32-lane host for 64-lane waves is refused there at pipeline
+        // creation, so it counts as no form, as an error does.
+        let wave64_left = |r: &Result<HostShader, ShaderError>| {
+            r.is_err() || native.stage == HwStage::Cs && host_uses_wave32() && LAST_WAVE.get() == Some(64)
+        };
         let r = match (barrier_loops::found(), r) {
-            (Some(_), Err(_)) => {
+            (Some(_), r) if wave64_left(&r) => {
                 let paired = barrier_loops::exact(|| {
                     let _rules = by_hash::enter(by_hash::rules(c));
                     let _hash = by_hash::enter_hash(by_hash::hash(c));
@@ -550,9 +556,19 @@ pub fn emit(
             }
             (_, r) => r,
         };
-        barrier_loops::end(outer);
         r
     })
+}
+
+thread_local! {
+    /// The wave size the last form taken asks of the host (`None`: no form, or no size asked).
+    static LAST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// A form's shader, its wave size noted for the barrier-loops check ([`LAST_WAVE`]).
+fn note_wave((shader, wave): (HostShader, Option<u32>)) -> HostShader {
+    LAST_WAVE.set(wave);
+    shader
 }
 
 /// [`emit`]: the forms tried.
@@ -583,7 +599,7 @@ fn emit_forms(
     {
         let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
         if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
-            return local.map(|(shader, _)| shader);
+            return local.map(note_wave);
         }
     }
     let original = emit_program(c, native, p, st, io, res);
@@ -607,7 +623,7 @@ fn emit_forms(
         if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
             let paired = lane_pairs(c, native, p);
             if done(&paired) {
-                return paired.map(|(shader, _)| shader);
+                return paired.map(note_wave);
             }
         }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
@@ -637,7 +653,7 @@ fn emit_forms(
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
             let again = widen(c, native, p, false, Some((st, io, res)));
             if done(&again) {
-                return again.map(|(shader, _)| shader);
+                return again.map(note_wave);
             }
         }
         // A program named in [`by_hash`]: as the console runs it. No skip is left out (a
@@ -648,7 +664,7 @@ fn emit_forms(
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
             let again = lower::with_made(|| widen(c, native, p, false, Some((st, io, res))));
             if done(&again) {
-                return again.map(|(shader, _)| shader);
+                return again.map(note_wave);
             }
         }
         let forms = [form(ir::without_early_outs(p)), form(ir::without_skips(p, false))];
@@ -656,7 +672,7 @@ fn emit_forms(
             if let Some((p, st, io, res)) = f {
                 let again = emit_program(c, native, p, st, io, res);
                 if done(&again) {
-                    return again.map(|(shader, _)| shader);
+                    return again.map(note_wave);
                 }
             }
         }
@@ -675,7 +691,7 @@ fn emit_forms(
                 if let Some((p, st, io, res)) = &*deep {
                     let again = emit_program(c, native, p, st, io, res);
                     if done(&again) {
-                        return again.map(|(shader, _)| shader);
+                        return again.map(note_wave);
                     }
                 }
                 // A program named in [`by_hash`]: as the console runs it. The branches around
@@ -686,7 +702,7 @@ fn emit_forms(
                 if by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
                     let again = lower::with_console_branches(|| widen(c, native, p, true, None));
                     if done(&again) {
-                        return again.map(|(shader, _)| shader);
+                        return again.map(note_wave);
                     }
                 }
             }
@@ -703,7 +719,7 @@ fn emit_forms(
             if idiom(p, st) == exact {
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    return local.map(note_wave);
                 }
             }
             for f in &forms {
@@ -712,7 +728,7 @@ fn emit_forms(
                 {
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     if done(&local) {
-                        return local.map(|(shader, _)| shader);
+                        return local.map(note_wave);
                     }
                 }
             }
@@ -723,13 +739,13 @@ fn emit_forms(
                 if let Some((p, st, io, res)) = f {
                     let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                     if done(&local) {
-                        return local.map(|(shader, _)| shader);
+                        return local.map(note_wave);
                     }
                 }
             }
             let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
             if done(&local) {
-                return local.map(|(shader, _)| shader);
+                return local.map(note_wave);
             }
         }
         // Last of all: the per-lane branches around the places still stopped taken as the
@@ -753,7 +769,7 @@ fn emit_forms(
             let first = std::ptr::eq(base, p).then_some((st, io, res));
             let again = widen(c, native, base, false, first);
             if done(&again) {
-                return again.map(|(shader, _)| shader);
+                return again.map(note_wave);
             }
         }
         // Still at 64 lanes: the host refuses the pipeline (E_INVALIDARG) and the program
@@ -800,7 +816,7 @@ fn emit_forms(
         }
         other => other,
     };
-    let original = original.map(|(shader, _)| shader);
+    let original = original.map(note_wave);
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
     if !matches!(original, Err(ShaderError::Unsupported { .. })) {
@@ -822,7 +838,7 @@ fn emit_forms(
         }
         r => r,
     }
-    .map(|(shader, _)| shader)
+    .map(note_wave)
 }
 
 #[cfg(test)]

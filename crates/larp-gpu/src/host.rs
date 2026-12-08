@@ -4627,17 +4627,33 @@ const SCATTER_MAX_BYTES: u64 = 4096;
 /// copies with `len <= SCATTER_MAX_BYTES` whose destination range does not
 /// overlap any large (`> SCATTER_MAX_BYTES`) copy in the same submission.
 fn partition_scatter_copies(ranges: &[(u64, u64)]) -> Vec<bool> {
-    let mut large: Vec<(u64, u64)> = ranges
+    let mut overlapping: Vec<(u64, u64)> = ranges
         .iter()
-        .filter(|&&(_, len)| len > SCATTER_MAX_BYTES)
-        .map(|&(at, len)| (at, at.saturating_add(len)))
+        .enumerate()
+        .filter(|&(i, &(_, len))| {
+            len > SCATTER_MAX_BYTES
+                || ranges.iter().enumerate().any(|(j, &(_, other))| {
+                    i != j && other > 0 && len > 0 && {
+                        // Any other copy touching these bytes must run on the
+                        // same engine: `copy_runs` only resolves last-write-wins
+                        // within a single list, never across copy_queue and
+                        // scatter_queue.
+                        let a = ranges[i].0;
+                        let b = a.saturating_add(len);
+                        let c = ranges[j].0;
+                        let d = c.saturating_add(other);
+                        c < b && a < d
+                    }
+                })
+        })
+        .map(|&(_, &(at, len))| (at, at.saturating_add(len)))
         .collect();
-    if large.is_empty() {
+    if overlapping.is_empty() {
         return vec![true; ranges.len()];
     }
-    large.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(large.len());
-    for (a, b) in large {
+    overlapping.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(overlapping.len());
+    for (a, b) in overlapping {
         if let Some(last) = merged.last_mut()
             && a <= last.1
         {
@@ -4695,6 +4711,31 @@ mod scatter_range_tests {
             (0x5000, SCATTER_MAX_BYTES),      // exactly 4 KiB, disjoint -> scatter
         ];
         assert_eq!(partition_scatter_copies(&ranges), vec![true, false, false, true]);
+    }
+
+    #[test]
+    fn any_pair_of_overlapping_copies_stays_on_one_engine_regardless_of_size() {
+        // Kronik19's cross-engine ordering case:
+        // L = [0x0000..0x2000) large -> copy_queue
+        // B = [0x2000..0x2010) small, only touches L's end
+        // A = [0x1FFC..0x200C) small, overlaps L (and touches B's start).
+        // Without the guard, B would scatter behind the DMA batch containing A,
+        // overwriting A's last-write-wins bytes. All three must stay on copy_queue.
+        let ranges = [
+            (0x0000, 8192), // L
+            (0x2000, 16),   // B
+            (0x1FFC, 16),   // A
+            (0x9000, 128),  // disjoint small copy -> scatter
+        ];
+        assert_eq!(partition_scatter_copies(&ranges), vec![false, false, false, true]);
+
+        // Two small overlapping copies (no large copy present) must also stay together.
+        let small = [
+            (0x1000, 128),
+            (0x1080, 64),
+            (0x5000, 32),
+        ];
+        assert_eq!(partition_scatter_copies(&small), vec![false, false, true]);
     }
 
     #[test]

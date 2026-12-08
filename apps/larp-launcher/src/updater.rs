@@ -624,6 +624,7 @@ fn rollback_committed_files(journal: Vec<RollbackRecord>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn commit_staged_files_with<F>(
     staged_root: &Path, backup_root: &Path, root: &Path, staged_dirs: &[PathBuf], staged_files: &[PathBuf],
     files_skipped_protected: usize, total_files: usize, mut copy_fn: F, on_progress: &mut impl FnMut(UpdateProgress),

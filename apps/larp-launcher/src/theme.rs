@@ -584,7 +584,7 @@ pub fn status_pill(ui: &mut Ui, label: &str, color: Color32) {
                 let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
                 ui.painter().circle_filled(dot_rect.center(), 4.5, with_alpha(color, 55));
                 ui.painter().circle_filled(dot_rect.center(), 3.0, color);
-                ui.label(egui::RichText::new(label).size(12.0).strong().color(color));
+                ui.add(egui::Label::new(egui::RichText::new(label).size(12.0).strong().color(color)).wrap_mode(egui::TextWrapMode::Extend));
             });
         });
 }

@@ -3,7 +3,7 @@
 //! Safety invariant: `data/` (user saves, storage, and `settings.ini`) and the
 //! Larp root folder itself are strictly protected from any deletion operation.
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 use anyhow::{Context, Result, bail};
 use walkdir::WalkDir;
@@ -92,45 +92,120 @@ fn is_same_or_inside(candidate: &Path, base: &Path) -> bool {
     cand == base || cand.starts_with(&base)
 }
 
+fn reject_unsafe_path_syntax(target: &Path) -> Result<()> {
+    let raw = target.to_string_lossy();
+    if raw.trim().is_empty() {
+        bail!("refusing to clear an empty directory path");
+    }
+    if !target.is_absolute() {
+        bail!("refusing relative path '{}': must be absolute inside Larp\\cache", target.display());
+    }
+    let after_drive = if raw.len() >= 2 && raw.as_bytes()[1] == b':' { &raw[2..] } else { raw.as_ref() };
+    if after_drive.contains(':') {
+        bail!("refusing path '{}' with alternate data stream colon", target.display());
+    }
+    for comp in target.components() {
+        match comp {
+            Component::ParentDir => bail!("refusing path '{}' containing '..' traversal", target.display()),
+            Component::Prefix(p) if matches!(p.kind(), Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) | Prefix::DeviceNS(_)) => {
+                bail!("refusing UNC/device path '{}'", target.display());
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn canonicalize_with_existing_ancestor(path: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(path) {
+        return PathBuf::from(strip_verbatim(&c.to_string_lossy()));
+    }
+    let mut tail = Vec::new();
+    let mut cur = path.to_path_buf();
+    while let Some(name) = cur.file_name() {
+        tail.push(name.to_os_string());
+        if !cur.pop() { break; }
+        if let Ok(c) = std::fs::canonicalize(&cur) {
+            let mut res = PathBuf::from(strip_verbatim(&c.to_string_lossy()));
+            for part in tail.iter().rev() { res.push(part); }
+            return res;
+        }
+    }
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    PathBuf::from(strip_verbatim(&abs.to_string_lossy()))
+}
+
+fn ensure_not_system_or_profile_root(resolved: &Path) -> Result<()> {
+    let norm = normalize_path(resolved);
+    if norm.parent().is_none() {
+        bail!("refusing to clear filesystem root {}", resolved.display());
+    }
+    let mut blocked = Vec::new();
+    #[cfg(windows)]
+    for d in [r"C:\Windows", r"C:\Program Files", r"C:\Program Files (x86)", r"C:\ProgramData", r"C:\Users"] {
+        blocked.push(normalize_path(Path::new(d)));
+    }
+    for v in ["WINDIR", "SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "HOME"] {
+        if let Ok(val) = std::env::var(v) && !val.trim().is_empty() {
+            blocked.push(normalize_path(Path::new(&val)));
+        }
+    }
+    for f in blocked {
+        if norm == f || f.starts_with(&norm) {
+            bail!("refusing protected system or user-profile directory {}", resolved.display());
+        }
+    }
+    Ok(())
+}
+
 fn ensure_safe_delete_target(target: &Path, root: &Path, data_dir: &Path) -> Result<()> {
     if target.as_os_str().is_empty() {
         bail!("refusing to clear an empty directory path");
     }
-    if let Ok(meta) = std::fs::symlink_metadata(target)
-        && meta.file_type().is_symlink()
-    {
-        bail!(
-            "refusing to clear symlink target {} for safety",
-            target.display()
-        );
+    if let Ok(meta) = std::fs::symlink_metadata(target) && meta.file_type().is_symlink() {
+        bail!("refusing to clear symlink target {}", target.display());
     }
-
-    let norm_target = normalize_path(target);
+    let resolved = canonicalize_with_existing_ancestor(target);
+    ensure_not_system_or_profile_root(&resolved)?;
+    let norm_target = normalize_path(&resolved);
     let norm_root = normalize_path(root);
     let norm_data = normalize_path(data_dir);
-
-    if norm_target.parent().is_none() {
-        bail!(
-            "refusing to clear filesystem root {}",
-            target.display()
-        );
-    }
     if norm_target == norm_root || norm_root.starts_with(&norm_target) {
-        bail!(
-            "refusing to clear {} because it is or contains the Larp root folder",
-            target.display()
-        );
+        bail!("refusing to clear {} because it is or contains the Larp root folder", resolved.display());
     }
-    if norm_target == norm_data
-        || norm_target.starts_with(&norm_data)
-        || norm_data.starts_with(&norm_target)
-    {
-        bail!(
-            "refusing to clear {} because it overlaps the protected data/ saves directory",
-            target.display()
-        );
+    if norm_target == norm_data || norm_target.starts_with(&norm_data) || norm_data.starts_with(&norm_target) {
+        bail!("refusing to clear {} because it overlaps protected data/", resolved.display());
     }
     Ok(())
+}
+
+pub fn resolve_safe_custom_pipeline_dir(custom: &Path, root: &Path, cache_dir: &Path, data_dir: &Path) -> Result<PathBuf> {
+    reject_unsafe_path_syntax(custom)?;
+    if let Ok(meta) = std::fs::symlink_metadata(custom) && meta.file_type().is_symlink() {
+        bail!("refusing symlink custom pipeline_cache_dir '{}'", custom.display());
+    }
+    let resolved_custom = canonicalize_with_existing_ancestor(custom);
+    ensure_safe_delete_target(&resolved_custom, root, data_dir)?;
+    let resolved_cache = canonicalize_with_existing_ancestor(cache_dir);
+    let norm_custom = normalize_path(&resolved_custom);
+    let norm_cache = normalize_path(&resolved_cache);
+    if norm_custom == norm_cache || !norm_custom.starts_with(&norm_cache) {
+        bail!("refusing custom pipeline_cache_dir '{}' outside {}", resolved_custom.display(), resolved_cache.display());
+    }
+    Ok(resolved_custom)
+}
+
+pub fn preview_rebuild_targets(root: &Path, cache_dir: &Path, data_dir: &Path, custom_pipeline_dir: Option<&Path>) -> (Vec<PathBuf>, Option<String>) {
+    let mut paths = vec![canonicalize_with_existing_ancestor(cache_dir)];
+    let mut warning = None;
+    if let Some(custom) = custom_pipeline_dir {
+        match resolve_safe_custom_pipeline_dir(custom, root, cache_dir, data_dir) {
+            Ok(rc) if normalize_path(&rc) != normalize_path(&paths[0]) => paths.push(rc),
+            Ok(_) => {}
+            Err(err) => warning = Some(format!("Configured pipeline_cache_dir rejected (will NOT be touched): {err}")),
+        }
+    }
+    (paths, warning)
 }
 
 fn count_drawn_pipelines(path: &Path) -> Option<usize> {

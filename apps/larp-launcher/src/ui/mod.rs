@@ -1326,13 +1326,42 @@ impl LauncherApp {
                             })
                             .unwrap_or_else(|| ("unknown size".to_string(), "all cache files".to_string()));
 
+                        let custom_dir = self.settings_doc.pipeline_cache_dir();
+                        let (resolved_targets, custom_warning) = cache_ops::preview_rebuild_targets(
+                            &self.paths.root,
+                            &self.paths.cache_dir,
+                            &self.paths.data_dir,
+                            custom_dir.as_deref(),
+                        );
+
                         ui.label(
                             RichText::new(format!(
-                                "This will delete {size_str} ({files_str}) inside cache/ (and any custom pipeline_cache_dir). The next launch will re-translate shaders and recompile GPU pipelines."
+                                "This will delete {size_str} ({files_str}) from the resolved target directory below. The next launch will re-translate shaders and recompile GPU pipelines."
                             ))
                             .size(13.5)
                             .color(theme::TEXT_MUTED),
                         );
+
+                        theme::callout_frame(theme::ACCENT_AMBER).show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new("Resolved target path(s) to clear:")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(theme::ACCENT_AMBER),
+                            );
+                            for target in &resolved_targets {
+                                ui.label(
+                                    RichText::new(target.display().to_string())
+                                        .size(12.0)
+                                        .monospace()
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                            }
+                            if let Some(warn) = &custom_warning {
+                                ui.label(RichText::new(warn).size(11.8).color(theme::STATUS_ERR));
+                            }
+                        });
 
                         // Explicit data/ protection guarantee
                         theme::callout_frame(theme::STATUS_OK).show(ui, |ui| {

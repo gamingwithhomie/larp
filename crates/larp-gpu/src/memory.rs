@@ -208,6 +208,10 @@ fn orphans_let_go() -> bool {
 /// now may still read them (`crate::host::retire`).
 struct LetGo(Vec<Arc<Shadow>>);
 
+fn take_retired<T>(retired: &mut Vec<T>, let_go: &mut Vec<T>) {
+    let_go.append(retired);
+}
+
 impl Drop for LetGo {
     fn drop(&mut self) {
         for shadow in self.0.drain(..) {
@@ -792,8 +796,7 @@ impl Look {
     }
 }
 
-/// A copy a list has to look at, collected under the table's lock and
-/// worked outside it.
+/// A copy a list has to look at, collected under the table's lock.
 struct Work {
     shadow: Arc<Shadow>,
     start: u64,
@@ -821,6 +824,7 @@ pub(crate) fn ready(
         *guard = Memory::new();
     }
     let m = guard.as_mut()?;
+    take_retired(&mut m.retired, &mut let_go.0);
     let frame = crate::frame::current();
     m.now = frame;
     if m.frame != frame {
@@ -953,13 +957,11 @@ pub(crate) fn ready(
         list.keep(&m.directory.resource);
         list.keep(&m.faults.resource);
     }
-    let_go.0.append(&mut m.retired);
     let ready = Ready {
         directory: m.directory.gpu,
         faults: m.faults.gpu,
         base,
     };
-    drop(guard);
     for w in work {
         match w.look {
             Look::Refresh => w
@@ -974,12 +976,37 @@ pub(crate) fn ready(
             }
         }
     }
+    drop(guard);
     Some(ready)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+
+    struct DropAfterUnlock(Arc<Mutex<()>>);
+
+    impl Drop for DropAfterUnlock {
+        fn drop(&mut self) {
+            assert!(self.0.try_lock().is_ok());
+        }
+    }
+
+    #[test]
+    fn retired_resources_are_deferred_until_after_unlock() {
+        let memory_lock = Arc::new(Mutex::new(()));
+        let mut retired = vec![DropAfterUnlock(memory_lock.clone())];
+        let mut let_go = Vec::new();
+        let guard = memory_lock.lock().unwrap();
+
+        take_retired(&mut retired, &mut let_go);
+        assert!(retired.is_empty());
+        assert_eq!(let_go.len(), 1);
+
+        drop(guard);
+        drop(let_go);
+    }
 
     /// A numbered copy another holder still has (the table that hands it
     /// out, a list that reads it) keeps its number however long ago it was

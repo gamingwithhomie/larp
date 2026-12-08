@@ -157,7 +157,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File::new(file, id),
+    );
     put(out, file)
 }
 
@@ -286,6 +289,225 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// How the workers read it ([`Io`]).
+    io: Io,
+    /// Handles opened again from `file`, each when first read through
+    /// (`None` in a slot: the host refused; the read goes through `file`).
+    /// None for `Io::One`, one shared for `Io::Overlapped`, and one for each
+    /// worker index for `Io::Handles`.
+    others: Box<[OnceLock<Option<std::fs::File>>]>,
+}
+
+/// How files are read (`LARP_DSTORAGE_IO`), chosen once per process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Io {
+    /// Unset or `one`: every worker reads through the title's handle, as
+    /// before. The host serves the synchronous reads of one handle one
+    /// after another.
+    One,
+    /// `handles`: each worker reads through its own handle to the file, so
+    /// their reads are in flight side by side.
+    Handles,
+    /// `overlapped`: one handle opened for overlapped reads, which the host
+    /// serves side by side; each worker waits for its own.
+    Overlapped,
+}
+
+/// The `LARP_DSTORAGE_IO` value's mode: `one`, `handles` or `overlapped`
+/// (trimmed, any case); unset or anything else is `one`.
+fn io_from(value: Option<&str>) -> Io {
+    match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("handles") => Io::Handles,
+        Some(v) if v.eq_ignore_ascii_case("overlapped") => Io::Overlapped,
+        _ => Io::One,
+    }
+}
+
+impl Io {
+    fn chosen() -> Io {
+        static CHOSEN: OnceLock<Io> = OnceLock::new();
+        *CHOSEN.get_or_init(|| {
+            let asked = std::env::var("LARP_DSTORAGE_IO").ok();
+            let io = io_from(asked.as_deref());
+            tracing::info!(?io, asked = asked.as_deref(), "dstorage: LARP_DSTORAGE_IO");
+            io
+        })
+    }
+}
+
+/// The most workers there can be (`LARP_DSTORAGE_WORKERS` is clamped to
+/// it): the number of handle slots of an `Io::Handles` file.
+const MAX_WORKERS: usize = 64;
+
+impl File {
+    fn new(file: std::fs::File, id: Option<store::FileId>) -> File {
+        File::with_io(file, id, Io::chosen())
+    }
+
+    fn with_io(file: std::fs::File, id: Option<store::FileId>, io: Io) -> File {
+        let others = match io {
+            Io::One => 0,
+            Io::Overlapped => 1,
+            Io::Handles => MAX_WORKERS,
+        };
+        File {
+            file,
+            id,
+            io,
+            others: (0..others).map(|_| OnceLock::new()).collect(),
+        }
+    }
+
+    /// Reads at `offset`, as [`FileExt::seek_read`], through the handle
+    /// this thread reads this file through.
+    fn read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        match (self.io, self.other_handle()) {
+            (Io::Overlapped, Some(file)) => match done_event() {
+                Some(done) => read_overlapped(file, done, out, offset),
+                // No event for this thread: the title's handle reads it.
+                None => self.file.seek_read(out, offset),
+            },
+            (_, file) => file.unwrap_or(&self.file).seek_read(out, offset),
+        }
+    }
+
+    /// The handle opened again for this thread (`Io::Handles`: a worker's
+    /// own; other threads have none) or for all (`Io::Overlapped`).
+    fn other_handle(&self) -> Option<&std::fs::File> {
+        let slot = match self.io {
+            Io::One => return None,
+            Io::Overlapped => self.others.first(),
+            Io::Handles => this_worker().and_then(|i| self.others.get(i)),
+        }?;
+        slot.get_or_init(|| reopen(&self.file, read_flags(self.io)))
+            .as_ref()
+    }
+}
+
+thread_local! {
+    /// This thread's worker index, given when it starts ([`scheduler`]);
+    /// `usize::MAX` on any other thread.
+    static WORKER: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// This thread's worker index, if it is a worker.
+fn this_worker() -> Option<usize> {
+    Some(WORKER.with(std::cell::Cell::get)).filter(|&i| i != usize::MAX)
+}
+
+/// The flags a handle is opened again with for `io`: random access
+/// (`FILE_FLAG_RANDOM_ACCESS`), so the host does not read ahead of the
+/// scattered offsets the archives are read at, and overlapped reads for
+/// `Io::Overlapped`.
+fn read_flags(io: Io) -> u32 {
+    const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    match io {
+        Io::One | Io::Handles => FILE_FLAG_RANDOM_ACCESS,
+        Io::Overlapped => FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
+    }
+}
+
+/// Another handle to `file`, for reading; `None` if the host gives none
+/// (the read then goes through `file`).
+///
+/// Opened from the title's own handle (`ReOpenFile`, never a new open by
+/// path), so paths on our virtual drives keep working. It shares writing
+/// and deleting as well as reading: a new handle must share every access
+/// another open handle to the file already has.
+fn reopen(file: &std::fs::File, flags: u32) -> Option<std::fs::File> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, ReOpenFile,
+    };
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    // SAFETY: a file we hold open.
+    let handle = unsafe { ReOpenFile(file.as_raw_handle(), GENERIC_READ, share, flags) };
+    if handle == INVALID_HANDLE_VALUE {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(
+            %error,
+            flags,
+            "dstorage: a file could not be opened again"
+        );
+        return None;
+    }
+    // SAFETY: a handle just opened, ours alone.
+    Some(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+/// This thread's event for its overlapped reads (manual reset; `ReadFile`
+/// clears it when a read starts), made on its first one and closed when
+/// the thread ends; `None` if the host gave none.
+fn done_event() -> Option<windows_sys::Win32::Foundation::HANDLE> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::CreateEventW;
+    struct Event(HANDLE);
+    impl Drop for Event {
+        fn drop(&mut self) {
+            // SAFETY: our own event, never null.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+    thread_local! {
+        static DONE: Option<Event> = {
+            // SAFETY: a plain unnamed manual-reset event.
+            let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if event.is_null() {
+                let error = std::io::Error::last_os_error();
+                tracing::warn!(%error, "dstorage: no event for overlapped reads");
+                None
+            } else {
+                Some(Event(event))
+            }
+        };
+    }
+    DONE.with(|done| done.as_ref().map(|e| e.0))
+}
+
+/// A read through a handle opened for overlapped reads, waited for on
+/// `done` ([`done_event`]).
+fn read_overlapped(
+    file: &std::fs::File,
+    done: windows_sys::Win32::Foundation::HANDLE,
+    out: &mut [u8],
+    offset: u64,
+) -> std::io::Result<usize> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_IO_PENDING};
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+    let mut overlapped = OVERLAPPED {
+        hEvent: done,
+        ..Default::default()
+    };
+    overlapped.Anonymous.Anonymous.Offset = offset as u32;
+    overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+    let len = out.len().min(1 << 30) as u32;
+    let mut n = 0;
+    // SAFETY: `out` and `overlapped` stay until the read is done, which
+    // is waited for.
+    let mut read = unsafe {
+        ReadFile(
+            file.as_raw_handle(),
+            out.as_mut_ptr(),
+            len,
+            std::ptr::null_mut(),
+            &mut overlapped,
+        )
+    } != 0;
+    let mut error = std::io::Error::last_os_error();
+    if read || error.raw_os_error() == Some(ERROR_IO_PENDING as i32) {
+        // SAFETY: as above.
+        read = unsafe { GetOverlappedResult(file.as_raw_handle(), &overlapped, &mut n, 1) } != 0;
+        error = std::io::Error::last_os_error();
+    }
+    match error.raw_os_error() {
+        _ if read => Ok(n as usize),
+        Some(code) if code == ERROR_HANDLE_EOF as i32 => Ok(0),
+        _ => Err(error),
+    }
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -508,13 +730,17 @@ fn scheduler() -> Option<&'static Scheduler> {
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(1, 64))
+            .map(|n| n.clamp(1, MAX_WORKERS))
             .unwrap_or(default_workers);
         let started = (0..workers)
-            .filter(|i| {
+            .filter(|&i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || {
+                        // Its own handle's slot (`File::other_handle`).
+                        WORKER.with(|w| w.set(i));
+                        work(scheduler)
+                    })
                     .is_ok()
             })
             .count();
@@ -1477,15 +1703,13 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
+    let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let mut done = 0;
     loop {
         if done == out.len() {
             break Ok(());
         }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
+        match file.read_at(&mut out[done..], request.offset + done as u64) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),
@@ -1570,6 +1794,139 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn the_io_switch_names_one_handles_or_overlapped() {
+        assert_eq!(io_from(None), Io::One, "unset: one handle, as before");
+        assert_eq!(io_from(Some("one")), Io::One);
+        assert_eq!(io_from(Some("handles")), Io::Handles);
+        assert_eq!(io_from(Some(" Handles ")), Io::Handles, "trimmed, any case");
+        assert_eq!(io_from(Some("overlapped")), Io::Overlapped);
+        assert_eq!(io_from(Some("OVERLAPPED")), Io::Overlapped);
+        assert_eq!(io_from(Some("")), Io::One);
+        assert_eq!(io_from(Some("direct")), Io::One, "not a mode: one");
+        assert_eq!(io_from(Some("handle")), Io::One);
+    }
+
+    #[test]
+    fn each_mode_opens_its_own_handles_with_its_flags() {
+        const RANDOM: u32 = 0x1000_0000;
+        const OVERLAPPED: u32 = 0x4000_0000;
+        assert_eq!(read_flags(Io::One), RANDOM);
+        assert_eq!(read_flags(Io::Handles), RANDOM);
+        assert_eq!(read_flags(Io::Overlapped), RANDOM | OVERLAPPED);
+        let path = std::env::temp_dir().join(format!("larp-io-slots-{}.bin", std::process::id()));
+        std::fs::write(&path, [7u8; 64]).unwrap();
+        let open = |io| File::with_io(std::fs::File::open(&path).unwrap(), None, io);
+        assert_eq!(open(Io::One).others.len(), 0);
+        assert_eq!(open(Io::Overlapped).others.len(), 1);
+        assert_eq!(open(Io::Handles).others.len(), MAX_WORKERS);
+        // A thread that is no worker reads `handles` through the title's
+        // handle, and `one` never opens another.
+        let file = open(Io::Handles);
+        let mut out = [0u8; 8];
+        assert_eq!(file.read_at(&mut out, 4).unwrap(), 8);
+        assert!(file.others.iter().all(|slot| slot.get().is_none()));
+        let file = open(Io::One);
+        assert_eq!(file.read_at(&mut out, 0).unwrap(), 8);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Every mode gives a file's bytes from several workers and a thread
+    /// that is not one, at once, at offsets that are not sectors, and
+    /// `handles` gives each worker its own handle.
+    #[test]
+    fn every_way_of_reading_a_file_gives_its_bytes() {
+        let path = std::env::temp_dir().join(format!("larp-io-{}.bin", std::process::id()));
+        let data: Vec<u8> = (0..300_000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        std::fs::write(&path, &data).unwrap();
+        for io in [Io::One, Io::Handles, Io::Overlapped] {
+            let file =
+                std::sync::Arc::new(File::with_io(std::fs::File::open(&path).unwrap(), None, io));
+            let threads: Vec<_> = (0..5usize)
+                .map(|t| {
+                    let (file, data) = (file.clone(), data.clone());
+                    std::thread::spawn(move || {
+                        if t < 4 {
+                            WORKER.with(|w| w.set(t));
+                        }
+                        for k in 0..50usize {
+                            let (at, len) =
+                                ((t * 7919 + k * 4001) % 200_000, 1 + (k * 977) % 50_000);
+                            let mut out = vec![0u8; len];
+                            let mut done = 0;
+                            while done < len {
+                                let n = file.read_at(&mut out[done..], (at + done) as u64).unwrap();
+                                assert!(n > 0, "{io:?}");
+                                done += n;
+                            }
+                            assert_eq!(out, data[at..at + len], "{io:?}");
+                        }
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            let opened = file
+                .others
+                .iter()
+                .filter(|s| s.get().is_some_and(Option::is_some));
+            let expected = match io {
+                Io::One => 0,
+                Io::Overlapped => 1,
+                Io::Handles => 4,
+            };
+            assert_eq!(opened.count(), expected, "{io:?}");
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Every mode reads up to the end of the file, then 0 at and past it,
+    /// and a file the host will not open again (held without sharing) is
+    /// read through the title's handle.
+    #[test]
+    fn every_mode_reads_to_the_end_and_falls_back_when_not_reopened() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(format!("larp-io-eof-{}.bin", std::process::id()));
+        let data: Vec<u8> = (0..10_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        for io in [Io::One, Io::Handles, Io::Overlapped] {
+            for exclusive in [false, true] {
+                let mut options = std::fs::OpenOptions::new();
+                options.read(true);
+                if exclusive {
+                    options.share_mode(0);
+                }
+                let file =
+                    std::sync::Arc::new(File::with_io(options.open(&path).unwrap(), None, io));
+                let (reader, data) = (file.clone(), data.clone());
+                std::thread::spawn(move || {
+                    WORKER.with(|w| w.set(0));
+                    let mut out = vec![0u8; 4096];
+                    assert_eq!(reader.read_at(&mut out, 8_000).unwrap(), 2_000, "{io:?}");
+                    assert_eq!(out[..2_000], data[8_000..], "{io:?}");
+                    assert_eq!(reader.read_at(&mut out, 10_000).unwrap(), 0, "{io:?}");
+                    assert_eq!(reader.read_at(&mut out, 20_000).unwrap(), 0, "{io:?}");
+                })
+                .join()
+                .unwrap();
+                let opened = file
+                    .others
+                    .iter()
+                    .filter(|s| s.get().is_some_and(Option::is_some))
+                    .count();
+                let expected = usize::from(io != Io::One && !exclusive);
+                assert_eq!(
+                    opened, expected,
+                    "{io:?}, held without sharing: {exclusive}"
+                );
+            }
+        }
+        std::fs::remove_file(&path).ok();
+    }
 
     /// The queue's table has spare slots past the 2020 ones, each its own
     /// logging stub, so a newer method never jumps past the table.

@@ -19,7 +19,8 @@ usage() {
 Usage: linux/setup.sh [options]
 
 Prepare runtime directories, Proton prefix, native d3dcompiler_47.dll (for ray tracing),
-and optional NVIDIA DLSS symlinks outside the larp repository.
+and optional NVIDIA DLSS symlinks outside the larp repository. With LARP_WINE set to a
+Wine of linux/wine/build-wine.sh, the prefix is that Wine's, made without umu.
 
 Options:
   --check              Check current Linux setup status without modifying anything
@@ -66,7 +67,11 @@ while [[ $# -gt 0 ]]; do
 done
 
 GPU_VENDOR="$(larp_detect_gpu)"
-PROTON_DIR="$(larp_find_proton || true)"
+if larp_wine_mode; then
+  PROTON_DIR=""
+else
+  PROTON_DIR="$(larp_find_proton || true)"
+fi
 
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
   printf 'larp Linux setup check\n'
@@ -75,8 +80,12 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
   printf '  cache dir:   %s\n' "$LARP_LINUX_CACHE"
   printf '  wineprefix:  %s\n' "$WINEPREFIX"
   printf '  gpu:         %s\n' "$GPU_VENDOR"
-  printf '  proton:      %s\n' "${PROTON_DIR:-MISSING}"
-  printf '  umu-run:     %s\n' "$(command -v umu-run || echo MISSING)"
+  if larp_wine_mode; then
+    printf '  wine:        %s (LARP_WINE)%s\n' "$LARP_WINE" "$(larp_wine_check 2>/dev/null || echo ' INCOMPLETE')"
+  else
+    printf '  proton:      %s\n' "${PROTON_DIR:-MISSING}"
+    printf '  umu-run:     %s\n' "$(command -v umu-run || echo MISSING)"
+  fi
   printf '  winetricks:  %s\n' "$(command -v winetricks || echo MISSING)"
   if [[ -f "$WINEPREFIX/pfx/system.reg" ]]; then
     printf '  prefix init: yes\n'
@@ -103,7 +112,7 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
 fi
 
 missing_tools=()
-if ! command -v umu-run >/dev/null 2>&1; then
+if ! larp_wine_mode && ! command -v umu-run >/dev/null 2>&1; then
   missing_tools+=(umu-run)
 fi
 if [[ "$SKIP_D3DCOMPILER" -eq 0 ]] && ! command -v winetricks >/dev/null 2>&1; then
@@ -121,7 +130,9 @@ if [[ "${#missing_tools[@]}" -gt 0 ]]; then
   exit 1
 fi
 
-if [[ -z "$PROTON_DIR" ]]; then
+if larp_wine_mode; then
+  larp_wine_check
+elif [[ -z "$PROTON_DIR" ]]; then
   printf 'error: no Steam Proton installation found.\n' >&2
   printf 'Install Proton Experimental via Steam, or set PROTONPATH=/path/to/proton.\n' >&2
   exit 1
@@ -142,18 +153,34 @@ if [[ -n "$PV_RW" ]]; then
   export PRESSURE_VESSEL_FILESYSTEMS_RW="$PV_RW"
 fi
 
-export GAMEID="${GAMEID:-umu-default}"
-export PROTONPATH="$PROTON_DIR"
+if larp_wine_mode; then
+  larp_wine_prepare_prefix "$GPU_VENDOR"
+  # winetricks runs this Wine, not the system's.
+  export WINE="$LARP_WINE/files/bin/wine" WINESERVER="$LARP_WINE/files/bin/wineserver"
+else
+  export GAMEID="${GAMEID:-umu-default}"
+  export PROTONPATH="$PROTON_DIR"
 
-if [[ ! -f "$WINEPREFIX/pfx/system.reg" ]]; then
-  printf 'Initializing Proton prefix at %s...\n' "$WINEPREFIX"
-  umu-run cmd /c exit 0
+  if [[ ! -f "$WINEPREFIX/pfx/system.reg" ]]; then
+    printf 'Initializing Proton prefix at %s...\n' "$WINEPREFIX"
+    umu-run cmd /c exit 0
+  fi
 fi
 
 if [[ "$SKIP_D3DCOMPILER" -eq 0 ]]; then
   if [[ "$FORCE_D3DCOMPILER" -eq 1 ]] || ! larp_has_native_d3dcompiler; then
     printf 'Installing native Microsoft d3dcompiler_47.dll into %s/pfx (for host ray tracing)...\n' "$WINEPREFIX"
-    WINEPREFIX="$WINEPREFIX/pfx" winetricks -q d3dcompiler_47
+    if larp_wine_mode; then
+      # A Wine of build-wine.sh is 64-bit only: winetricks copies the DLL, then fails to write its override with
+      # syswow64's regedit. run.sh sets the override itself (d3dcompiler_47=n), so only the DLL matters.
+      WINEPREFIX="$WINEPREFIX/pfx" WINEDEBUG=-all winetricks -q d3dcompiler_47 >/dev/null 2>&1 || true
+      if ! larp_has_native_d3dcompiler; then
+        printf 'error: winetricks did not install d3dcompiler_47.dll into %s/pfx\n' "$WINEPREFIX" >&2
+        exit 1
+      fi
+    else
+      WINEPREFIX="$WINEPREFIX/pfx" winetricks -q d3dcompiler_47
+    fi
   else
     printf 'Native d3dcompiler_47.dll already present in %s/pfx.\n' "$WINEPREFIX"
   fi

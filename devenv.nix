@@ -35,6 +35,8 @@
         bash -n "$DEVENV_ROOT"/linux/*.sh
         shellcheck -s bash "$DEVENV_ROOT"/linux/*.sh "$DEVENV_ROOT"/linux/tests/*.sh
         "$DEVENV_ROOT/linux/tests/reexec-in-nix.sh"
+        "$DEVENV_ROOT/linux/tests/wine-mode.sh"
+        "$DEVENV_ROOT/linux/tests/wine-patches.sh"
         "$DEVENV_ROOT/linux/setup.sh" --check
       '';
     };

@@ -1,0 +1,49 @@
+ntdll: Sleep(0), a non-alertable NtDelayExecution with a zero timeout, yields without asking whether another thread
+ran.
+
+For WineHQ's wine-11.23, applied by linux/wine/build-wine.sh (variant larp). Written and measured for a sibling
+Xbox-Series-to-D3D12 runtime that guards title memory the way larp does. License: LGPL-2.1-or-later,
+as the Wine source it changes.
+
+Why. NtDelayExecution(FALSE, 0) returns NtYieldExecution(), which brackets its sched_yield() with two
+getrusage(RUSAGE_THREAD) calls (WineHQ 146c2631276b, 2024, no reason given in the commit or its merge request) to
+return STATUS_NO_YIELD_PERFORMED when nothing else ran, which SwitchToThread reports as FALSE. Through Sleep(0) the
+answer is thrown away: SleepEx() keeps no status but STATUS_USER_APC, which a non-alertable delay never returns. The
+title the runtime runs spins on Sleep(0) (its import with ecx 0, discarded result; kernelbase Sleep -> NtDelayExecution),
+which is where 4.6% of the title threads' samples were spent in a 60 s perf of a dense walk (2026-12-05), the two
+getrusage calls and their syscall entries well over half of it.
+
+What changes. On Linux, the zero-timeout, non-alertable branch of NtDelayExecution calls sched_yield() and returns
+STATUS_SUCCESS: one syscall instead of three. STATUS_SUCCESS is what Wine returned there before 146c2631276b and one of
+the two answers Wine's own ntdll test (sync.c, test_delayexecution) accepts. NtYieldExecution, so SwitchToThread, is
+unchanged and still tells whether a switch happened.
+
+Measured (i7-10700KF, kernel 7.3.6, 2026-12-05).
+- Native C, ns per call, 1 thread / 16 threads at once: sched_yield 158 / 299; getrusage(RUSAGE_THREAD) 140 / 606
+  (it grows under contention; the kernel likely takes a reference on the shared mm in it, a hypothesis); getrusage
+  + sched_yield + getrusage, what NtYieldExecution does, 443 / 1,180-1,415.
+- Under Wine (a test program in a prefix of its own, three runs each), ns per call, 1 / 16 threads at once:
+  Sleep(0) 500 / 1,150 without this patch, 210 / 373 with it; SwitchToThread 500 / 1,180-1,360 either way.
+  NtDelayExecution(FALSE, 0) on a CPU nothing else runs on answered STATUS_NO_YIELD_PERFORMED 20,000 times out of
+  20,000 without, STATUS_SUCCESS with; SwitchToThread there still answers FALSE, and TRUE with two threads on the CPU.
+
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 269990c..29fd1b8 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -2442,7 +2442,15 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
+     }
+     else if (!timeout->QuadPart)
+     {
++#if defined(__linux__) && defined(HAVE_SCHED_YIELD)
++        /* Sleep(0): a bare yield. NtYieldExecution brackets its sched_yield() with two getrusage(RUSAGE_THREAD)
++           calls only to tell whether another thread ran, and SleepEx() keeps no status but STATUS_USER_APC, which
++           a non-alertable delay never returns: nobody would read the answer. */
++        sched_yield();
++        return STATUS_SUCCESS;
++#else
+         return NtYieldExecution();
++#endif
+     }
+     else if (timeout->QuadPart < 0)
+     {

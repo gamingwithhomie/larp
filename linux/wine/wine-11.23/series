@@ -1,0 +1,5 @@
+# Applied in this order to wine-11.23 by linux/wine/build-wine.sh larp.
+# Each patch's header says what it changes, why, and what was measured.
+# No patch of the server: 11.23's keeps the views of a process in a tree already.
+wineboot-winedbg-quiet.patch
+ntdll-cheaper-yield.patch

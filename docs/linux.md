@@ -107,6 +107,56 @@ Once configured, you can start the game simply with:
 
 ---
 
+## A patched Wine instead of Proton (`LARP_WINE`)
+
+`linux/wine/` builds a Wine of larp's own: WineHQ's `wine-11.23` release, 64-bit only, with the patches in `linux/wine/wine-11.23/series` (plus, on request, the optional ones in `series.optional`), VKD3D-Proton built from source, and DXVK's `dxgi` with dxvk-nvapi for DLSS. Set `LARP_WINE` to that folder (in the environment or in `linux.env`), and `linux/setup.sh` and `linux/run.sh` then run larp with that Wine directly, without umu or Proton:
+
+```bash
+linux/wine/build-wine.sh                 # wine-11.23 + the patches -> ~/.local/share/larp/wine-builds/wine-11.23-larp
+linux/wine/build-vkd3d-proton.sh ~/.local/share/larp/wine-builds/wine-11.23-larp
+linux/wine/fetch-dxgi-nvapi.sh ~/.local/share/larp/wine-builds/wine-11.23-larp
+export LARP_WINE=~/.local/share/larp/wine-builds/wine-11.23-larp
+linux/setup.sh && linux/run.sh /path/to/game_scarlett_master.exe
+```
+
+Why a Wine of its own rather than Proton: larp needs only Wine, VKD3D-Proton and, for DLSS, DXVK's `dxgi.dll` plus dxvk-nvapi. Proton also brings DXVK's Direct3D 8/9/10/11, wined3d, Steam and VR shims, media stacks, and under umu the Steam Runtime container, whose filesystem access `run.sh` has to open folder by folder. This build carries only what larp uses, each piece pinned and recorded. It also follows WineHQ's development releases, which receive upstream improvements before Proton's stable branch does. One example: 11.23's wineserver keeps a process's memory views in a tree. Older Wines searched a list of them on every map and unmap, which cost 37-43% of a core with this title's 90,000 to 136,000 live views.
+
+`linux/wine/build-wine.sh vanilla` builds the same release without the patches, from the same source and build trees. That build is the control for any measurement: the two installations differ only in the patches.
+
+### What the patches change and why
+
+Each patch's header gives the details and the measurements. All are LGPL-2.1-or-later, like the Wine source they change.
+
+**Optional patches** (`series.optional`) are not applied by default. `LARP_WINE_OPTIONAL_PATCHES` names the ones to apply (file names, separated by spaces or commas, or `all`), in the environment or in `linux.env`. They are applied after the series, and `BUILD.txt` lists every patch a build carries. `linux/wine/build-wine.sh --print-patches` shows the list without building anything. `ntdll-virtual-locks.patch` is optional because it changes ntdll's address-space locking and fault paths: it is measured and passes Wine's tests, but it is waiting for review by someone who knows ntdll. Turn it on with `LARP_WINE_OPTIONAL_PATCHES=ntdll-virtual-locks.patch`.
+
+- **`ntdll-virtual-locks.patch`** (optional): In 11.23, every address-space call (`VirtualProtect`, `VirtualQuery`, `GetWriteWatch`/`ResetWriteWatch`, `QueryWorkingSetEx`) and every page fault Wine handles takes one recursive mutex. A runtime that guards title memory from several threads, as larp does, therefore spends most of those calls waiting for the others. The patch turns that mutex into a reader-writer lock and adds 64 striped locks for protection changes within a 64 KiB block. Queries and the kernel-backed write-watch calls take it shared. An access violation on a committed page that is neither guarded nor watched is answered without the lock. Measured with 7 other threads changing protections (i7-10700KF):
+  - `VirtualQuery`: 3.5 / 598 / 27.6 µs without the patch, 1.1 / 7.8 / 1.8 µs with it (median / p99 / mean);
+  - a 64 KiB `VirtualProtect`: the p99 drops from 1,400 to 96 µs.
+
+  Wine's own `virtual` tests (33,533) pass unchanged. The patch follows victory-linux-perf's `03-ntdll-virtual-fast.patch`, rewritten for WineHQ's `virtual.c`.
+- **`ntdll-cheaper-yield.patch`**: `Sleep(0)`, a non-alertable `NtDelayExecution` with a zero timeout, calls `sched_yield()` directly instead of going through `NtYieldExecution`. `NtYieldExecution` surrounds the yield with two `getrusage(RUSAGE_THREAD)` calls whose result `Sleep` discards. The title spins on `Sleep(0)`: this took 4.6% of its threads' samples. One call now costs 210 ns instead of 500, and 373 ns instead of 1,150 with 16 threads yielding at once. `SwitchToThread` is unchanged. A caller of `NtDelayExecution(FALSE, 0)` that reads the status sees one change: always `STATUS_SUCCESS`, where WineHQ's Wine answers `STATUS_NO_YIELD_PERFORMED` when no other thread ran (what Wine answered before 2024, and one of the two answers Wine's own test accepts). `linux/tests/wine-delay-execution.sh <wine folder>...` checks that answer, alone on a CPU and with a runnable peer thread, and that alertable zero-timeout delays, non-zero timeouts and queued APCs answer the same with and without the patch.
+- **`wineboot-winedbg-quiet.patch`**: No window while a prefix is created, and no "Program Error" dialog when a program crashes: the crash backtrace is printed and the process exits. Neither window shows anything the log does not have, and both block unattended runs. `HKCU\Software\Wine\WineDbg\ShowCrashDialog=1` restores the dialog for one prefix.
+
+### What `LARP_WINE` changes in the scripts
+
+- The prefix is `$LARP_LINUX_DATA/prefix-<Wine folder name>`, so a Proton prefix is never run by another Wine. Set `WINEPREFIX` to use another one.
+- At every start, `run.sh` does what Proton does for itself: it copies `d3d12`/`d3d12core` (VKD3D-Proton), `dxgi` (DXVK) and, on NVIDIA, `nvapi64`/`nvofapi64` and the driver's `nvngx` into the prefix when they differ, and sets the matching `WINEDLLOVERRIDES`. It also sets `DXVK_ENABLE_NVAPI=1` (what `PROTON_FORCE_NVAPI` does), and writes the `NGXCore` key DLSS looks up.
+- Pads: Wine's winebus reads pads only through hidraw by default, and udev often makes those nodes root-only (a Bluetooth Xbox controller through uhid shows up as `0000:0000`). The prefix turns on winebus's evdev path (`DisableInput=0`), which reads `/dev/input/event*`, so XInput sees the pad. Proton reads pads through SDL and Steam instead.
+
+### What the build needs
+
+Everything Fedora's wine package is built with, plus Meson, Ninja, glslang and MinGW's C++. To keep these off the system, build in a toolbox and run the result on the system:
+
+```bash
+toolbox create --container larp-wine-build --release 45
+podman start larp-wine-build
+podman exec -u root larp-wine-build sh -c 'dnf -y builddep wine &&
+    dnf -y install meson ninja-build glslang mingw64-gcc-c++ mingw64-winpthreads-static'
+toolbox run --container larp-wine-build linux/wine/build-wine.sh
+```
+
+Plan for about 8 GB under `$LARP_LINUX_CACHE/wine-build` (source and build trees) and the installation. The build trees can be removed once Wine is installed.
+
 ## First-Run Shader Pre-Warming & Controls
 
 - **Two-stage pipeline pre-warming**: on a cold first launch, `larp` pre-warms roughly `~60,000` startup pipelines while holding title input on the landing screen (`Compiling pipelines` bar at the top). Press **Cross (`X`) / `A` / `Enter`** after input unlocks to start loading, which triggers a second render-phase batch (`~23,500` pipelines). Both batches cache to disk for fast subsequent launches.

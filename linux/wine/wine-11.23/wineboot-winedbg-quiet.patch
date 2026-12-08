@@ -1,0 +1,185 @@
+wineboot and winedbg: no window while a prefix is made, and none when a program crashes.
+
+For WineHQ's wine-11.23, applied by linux/wine/build-wine.sh (variant larp). Written and measured for a sibling
+Xbox-Series-to-D3D12 runtime that guards title memory the way larp does. License: LGPL-2.1-or-later,
+as the Wine source it changes.
+
+Why. Two windows interrupt every flow the runtime has on Linux, and neither carries anything a log does not.
+
+- The prefix window. On a fresh prefix, after every Wine build (wine.inf's timestamp moves, update_timestamp()
+  wineboot.c:120), and whenever `wineboot -u` runs, which forces the update, update_wineprefix() raises IDD_WAITDLG:
+  "The Wine configuration in %s is being updated, please wait...". scripts/play-linux.sh:352 makes its prefix with
+  `wineboot -u`, so the window is on the first start of any new prefix: it takes the focus from the launcher, and on a
+  machine driven by a script it waits for nobody.
+- The crash window. An unhandled exception starts winedbg in its automatic mode, which raises IDD_CRASH_DLG and holds
+  the process until somebody clicks it (display_crash_dialog(), crashdlg.c:366, gated by DBG_IVAR(ShowCrashDialog),
+  TRUE by default in intvar.h:41). A fault becomes a window, and in a test harness a timeout.
+
+What changes.
+- wineboot: update_wineprefix() still starts each rundll32 pass of wine.inf and still waits for the file it installs,
+  but with WaitForSingleObject() on the process instead of a message loop for a dialog. show_wait_window(),
+  wait_dlgproc() and set_wait_dialog_text() go, as do the IDD_WAITDLG block of wineboot.rc and its IDC_WAITICON/
+  IDC_WAITTEXT/IDD_WAITDLG ids. The prefix an install leaves is the one it left before: the same 925 files, the same
+  installed keys.
+- winedbg: ShowCrashDialog's default becomes FALSE. A value present in HKCU\Software\Wine\WineDbg still wins
+  (dbg_load_internal_vars(), winedbg.c:135), so one prefix gets its dialog back with
+  `reg add 'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 1 /f`. The diagnostic stays, but it is
+  on the standard output, not on the error one: winedbg sets dbg_houtput to ST_OUTPUT_HANDLE (winedbg.c:713) and only
+  ntdll's "Unhandled page fault ... starting debugger..." line reaches stderr. Measured: 108 lines of Modules,
+  Threads and Backtrace on stdout against 17 lines on stderr (Mesa's warnings and that line), exit status 5.
+
+Measured (2026-12-01, this machine, prefixes under /tmp; the windows listed on the X root by
+scripts/linux-wine/x_windows.py under a bare Xvfb, no window manager).
+- A fresh prefix, the window list taken every second for six seconds during `wineboot -u`: without this patch
+  `wineboot.exe<TAB>Wine` in four of them, among the prefix's explorer.exe windows, and no sample without it shows
+  one; the build measured against is `vanilla`, whose wineboot.exe differs from the patched build's by this patch alone (its
+  two string literals), the patched build with this patch removed giving the same four samples.
+- A crasher (`*(volatile int *)0 = 1`, MinGW), window list five seconds in: without this patch
+  `winedbg.exe<TAB>Program Error`, and the process stays until killed; with it, no winedbg.exe window, the dump on
+  stdout, and the process gone with exit status 5.
+- The wait itself: the prefix the patched build leaves holds what the unpatched one's holds -- 925 files, the same
+  9,384 registry keys, `.update-timestamp` (which update_wineprefix() writes last) and
+  drive_c/windows/system32/ntdll.dll. The entry counts are not evidence either way: 49,383 to 49,677 lines between
+  runs of one build, because a prefix's services write keys for as long as they run before the server writes the
+  files.
+
+diff --git a/programs/wineboot/resource.h b/programs/wineboot/resource.h
+index 4ff3c69..000fa8f 100644
+--- a/programs/wineboot/resource.h
++++ b/programs/wineboot/resource.h
+@@ -20,8 +20,5 @@
+ #include "winuser.h"
+ 
+ #define IDC_STATIC          -1
+-#define IDC_WAITICON         1
+-#define IDC_WAITTEXT         2
+ 
+ #define IDD_ENDTASK         100
+-#define IDD_WAITDLG         101
+diff --git a/programs/wineboot/wineboot.c b/programs/wineboot/wineboot.c
+index 65b402e..7c9cf5b 100644
+--- a/programs/wineboot/wineboot.c
++++ b/programs/wineboot/wineboot.c
+@@ -1517,64 +1517,6 @@ static BOOL start_services_process(void)
+     return TRUE;
+ }
+ 
+-static void set_wait_dialog_text( HWND hwnd, HWND text, const WCHAR *string )
+-{
+-    RECT win_rect, old_rect, new_rect;
+-    HDC hdc = GetDC( text );
+-
+-    GetClientRect( text, &old_rect );
+-    new_rect = old_rect;
+-    SelectObject( hdc, (HFONT)SendMessageW( text, WM_GETFONT, 0, 0 ));
+-    DrawTextW( hdc, string, -1, &new_rect, DT_CALCRECT | DT_EDITCONTROL | DT_WORDBREAK | DT_NOPREFIX );
+-    ReleaseDC( text, hdc );
+-    if (new_rect.bottom > old_rect.bottom)
+-    {
+-        GetWindowRect( hwnd, &win_rect );
+-        win_rect.bottom += new_rect.bottom - old_rect.bottom;
+-        SetWindowPos( hwnd, 0, 0, 0, win_rect.right - win_rect.left, win_rect.bottom - win_rect.top,
+-                      SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER );
+-        SetWindowPos( text, 0, 0, 0, new_rect.right, new_rect.bottom,
+-                      SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER );
+-    }
+-    SendMessageW( text, WM_SETTEXT, 0, (LPARAM)string );
+-}
+-
+-static INT_PTR CALLBACK wait_dlgproc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
+-{
+-    switch (msg)
+-    {
+-    case WM_INITDIALOG:
+-        {
+-            DWORD len, icon_size;
+-            RECT rect;
+-            WCHAR *buffer, text[1024];
+-            const WCHAR *name = (WCHAR *)lp;
+-            HICON icon;
+-
+-            GetClientRect( GetDlgItem( hwnd, IDC_WAITICON ), &rect );
+-            icon_size = min( rect.right, rect.bottom );
+-            icon = LoadImageW( 0, (LPCWSTR)IDI_WINLOGO, IMAGE_ICON, icon_size, icon_size, LR_SHARED );
+-            SendDlgItemMessageW( hwnd, IDC_WAITICON, STM_SETICON, (WPARAM)icon, 0 );
+-            SendDlgItemMessageW( hwnd, IDC_WAITTEXT, WM_GETTEXT, 1024, (LPARAM)text );
+-            len = lstrlenW(text) + lstrlenW(name) + 1;
+-            buffer = malloc( len * sizeof(WCHAR) );
+-            swprintf( buffer, len, text, name );
+-            set_wait_dialog_text( hwnd, GetDlgItem( hwnd, IDC_WAITTEXT ), buffer );
+-            free( buffer );
+-        }
+-        break;
+-    }
+-    return 0;
+-}
+-
+-static HWND show_wait_window(void)
+-{
+-    HWND hwnd = CreateDialogParamW( GetModuleHandleW(0), MAKEINTRESOURCEW(IDD_WAITDLG), 0,
+-                                    wait_dlgproc, (LPARAM)prettyprint_configdir() );
+-    ShowWindow( hwnd, SW_SHOWNORMAL );
+-    return hwnd;
+-}
+-
+ static HANDLE start_rundll32( const WCHAR *inf_path, const WCHAR *install, WORD machine )
+ {
+     WCHAR app[MAX_PATH + ARRAY_SIZE(L"\\rundll32.exe" )];
+@@ -1723,18 +1665,11 @@ static void update_wineprefix( BOOL force )
+ 
+         if ((process = start_rundll32( inf_path, L"PreInstall", IMAGE_FILE_MACHINE_TARGET_HOST )))
+         {
+-            HWND hwnd = show_wait_window();
+             for (;;)
+             {
+                 if (process)
+                 {
+-                    MSG msg;
+-                    DWORD res = MsgWaitForMultipleObjects( 1, &process, FALSE, INFINITE, QS_ALLINPUT );
+-                    if (res != WAIT_OBJECT_0)
+-                    {
+-                        while (PeekMessageW( &msg, 0, 0, 0, PM_REMOVE )) DispatchMessageW( &msg );
+-                        continue;
+-                    }
++                    WaitForSingleObject( process, INFINITE );
+                     CloseHandle( process );
+                 }
+                 if (!machines[count].Machine) break;
+@@ -1744,7 +1679,6 @@ static void update_wineprefix( BOOL force )
+                     process = start_rundll32( inf_path, L"Wow64Install", machines[count].Machine );
+                 count++;
+             }
+-            DestroyWindow( hwnd );
+         }
+         install_root_pnp_devices();
+         update_user_profile();
+diff --git a/programs/wineboot/wineboot.rc b/programs/wineboot/wineboot.rc
+index 1b70c1f..6705f1f 100644
+--- a/programs/wineboot/wineboot.rc
++++ b/programs/wineboot/wineboot.rc
+@@ -36,15 +36,5 @@ BEGIN
+                     IDC_STATIC,7,7,262,48
+ END
+ 
+-IDD_WAITDLG DIALOG 0, 0, 200, 50
+-STYLE DS_MODALFRAME | DS_NOIDLEMSG | DS_CENTER | WS_POPUP | WS_DISABLED
+-CAPTION "Wine"
+-FONT 8, "MS Shell Dlg"
+-BEGIN
+-    ICON "", IDC_WAITICON, 3, 3, 32, 32
+-    LTEXT "The Wine configuration in %s is being updated, please wait...",
+-          IDC_WAITTEXT, 40, 5, 150, 40, SS_NOPREFIX | SS_EDITCONTROL
+-END
+-
+ /* @makedep: wineboot.manifest */
+ 1 RT_MANIFEST wineboot.manifest
+diff --git a/programs/winedbg/intvar.h b/programs/winedbg/intvar.h
+index db117c9..d135a7e 100644
+--- a/programs/winedbg/intvar.h
++++ b/programs/winedbg/intvar.h
+@@ -38,4 +38,4 @@ INTERNAL_VAR(AlwaysShowThunks,          FALSE,  NULL,           dbg_itype_unsign
+ INTERNAL_VAR(AlsoDebugProcChild,        FALSE,  NULL,           dbg_itype_unsigned_int32)
+ 
+    /* automatic invocation on failure */
+-INTERNAL_VAR(ShowCrashDialog,           TRUE,   NULL,           dbg_itype_unsigned_int32)
++INTERNAL_VAR(ShowCrashDialog,           FALSE,  NULL,           dbg_itype_unsigned_int32)

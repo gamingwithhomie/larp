@@ -1,0 +1,6 @@
+# Applied after the patches of series, only when LARP_WINE_OPTIONAL_PATCHES names them (or is "all"); see
+# docs/linux.md, "Optional patches".
+# ntdll-virtual-locks.patch: the address-space lock becomes a reader-writer lock with 64 KiB stripes, and the
+# fault handler answers plain access violations without it. Measured and tested (its header), but it changes
+# ntdll's locking and fault paths and awaits a review by someone who knows ntdll, so it is not applied by default.
+ntdll-virtual-locks.patch

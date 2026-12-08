@@ -21,7 +21,8 @@ usage() {
   cat <<'EOF'
 Usage: linux/run.sh [options] [game_exe_or_dir] [-- extra larp args...]
 
-Launch an Xbox Series title via larp.exe inside Proton (umu-run).
+Launch an Xbox Series title via larp.exe inside Proton (umu-run), or inside a
+Wine built by linux/wine/build-wine.sh when LARP_WINE names it.
 
 Options:
   --dry-run                Prepare without passing --execute to larp.exe
@@ -105,7 +106,7 @@ if [[ "$RUN_SETUP" -eq 1 && "$PRINT_ENV" -eq 0 ]]; then
   "$SCRIPT_DIR/setup.sh"
 fi
 
-if [[ "$PRINT_ENV" -eq 0 ]] && ! command -v umu-run >/dev/null 2>&1; then
+if [[ "$PRINT_ENV" -eq 0 ]] && ! larp_wine_mode && ! command -v umu-run >/dev/null 2>&1; then
   larp_reexec_in_nix "$REPO_ROOT" "$SCRIPT_PATH" "${ORIG_ARGS[@]}" || true
   printf 'error: umu-run is required to launch larp under Proton.\n' >&2
   if [[ -f "$REPO_ROOT/flake.nix" ]]; then
@@ -154,14 +155,20 @@ if [[ ! -f "$LARP_EXE" ]]; then
   exit 1
 fi
 
-PROTON_DIR="$(larp_find_proton || true)"
-if [[ -z "$PROTON_DIR" ]]; then
-  printf 'error: no Steam Proton installation found. Set PROTONPATH=/path/to/proton.\n' >&2
-  exit 1
+if larp_wine_mode; then
+  larp_wine_check
+  LARP_WINE="$(larp_abspath "$LARP_WINE")"
+  PROTON_DIR=""
+else
+  PROTON_DIR="$(larp_find_proton || true)"
+  if [[ -z "$PROTON_DIR" ]]; then
+    printf 'error: no Steam Proton installation found. Set PROTONPATH=/path/to/proton, or LARP_WINE to a Wine of linux/wine/build-wine.sh.\n' >&2
+    exit 1
+  fi
 fi
 
 if [[ ! -f "$WINEPREFIX/pfx/system.reg" ]]; then
-  printf 'warning: Proton prefix %s is not initialized yet; run %s/setup.sh first for best results.\n' "$WINEPREFIX" "$SCRIPT_DIR" >&2
+  printf 'warning: prefix %s is not initialized yet; run %s/setup.sh first for best results.\n' "$WINEPREFIX" "$SCRIPT_DIR" >&2
 elif larp_has_old_d3dcompiler; then
   printf 'warning: d3dcompiler_47.dll is an outdated 2013 version; run %s/setup.sh to update it for host ray tracing.\n' "$SCRIPT_DIR" >&2
 elif ! larp_has_native_d3dcompiler; then
@@ -182,8 +189,10 @@ DSTORAGE_DEFAULT="$(( (CPUS * 2) / 3 ))"
 [[ "$DSTORAGE_DEFAULT" -lt 4 ]] && DSTORAGE_DEFAULT=4
 [[ "$DSTORAGE_DEFAULT" -gt 16 ]] && DSTORAGE_DEFAULT=16
 
-export GAMEID="${GAMEID:-umu-default}"
-export PROTONPATH="$PROTON_DIR"
+if ! larp_wine_mode; then
+  export GAMEID="${GAMEID:-umu-default}"
+  export PROTONPATH="$PROTON_DIR"
+fi
 # When LARP_PIPELINE_BLOBS=0 (#732 RADV/RDNA2 workaround), avoid forcing
 # vkd3d-proton's pipeline_library_app_cache unless the user set VKD3D_CONFIG.
 _blobs_lower="${LARP_PIPELINE_BLOBS:-1}"
@@ -216,6 +225,8 @@ dlss_symlinks=()
 case "$GPU_VENDOR" in
   nvidia)
     export PROTON_FORCE_NVAPI="${PROTON_FORCE_NVAPI:-1}"
+    # What PROTON_FORCE_NVAPI does for Proton: DXVK's dxgi then reports the NVIDIA card, so dxvk-nvapi (DLSS) starts.
+    export DXVK_ENABLE_NVAPI="${DXVK_ENABLE_NVAPI:-1}"
     export VKD3D_FILTER_DEVICE_NAME="${VKD3D_FILTER_DEVICE_NAME:-NVIDIA}"
     export DXVK_FILTER_DEVICE_NAME="${DXVK_FILTER_DEVICE_NAME:-NVIDIA}"
     export __GL_SHADER_DISK_CACHE="${__GL_SHADER_DISK_CACHE:-1}"
@@ -279,7 +290,8 @@ RUN_ARGS+=("${PASS_ARGS[@]}")
 if [[ "$PRINT_ENV" -eq 1 ]]; then
   cat <<EOF
 GPU vendor:                   $GPU_VENDOR
-PROTONPATH:                   $PROTONPATH
+PROTONPATH:                   ${PROTONPATH:-}
+LARP_WINE:                    ${LARP_WINE:-}
 WINEPREFIX:                   $WINEPREFIX
 LARP_LINUX_DATA:              $LARP_LINUX_DATA
 LARP_LINUX_CACHE:             $LARP_LINUX_CACHE
@@ -305,6 +317,28 @@ fi
 
 mkdir -p "$(dirname "$LARP_LINUX_LOG")" "$LARP_LINUX_DATA/data" "$LARP_LINUX_CACHE/gl-shader-cache"
 : > "$LARP_LINUX_LOG"
+
+if larp_wine_mode; then
+  # The Wine of build-wine.sh, run as Proton would run it: the prefix and its DLLs brought up to date, then larp.exe
+  # with its output in play.log.
+  larp_wine_prepare_prefix "$GPU_VENDOR"
+  WINEDLLOVERRIDES="$(larp_wine_dll_overrides "$GPU_VENDOR")${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}"
+  export WINEDLLOVERRIDES
+  TAIL_PID=""
+  if [[ "$NO_TAIL" -eq 0 ]]; then
+    tail -n +1 -f "$LARP_LINUX_LOG" &
+    TAIL_PID=$!
+    trap 'kill "$TAIL_PID" 2>/dev/null || true' EXIT
+  fi
+  printf 'larp: %s, prefix %s\n' "$("$LARP_WINE/files/bin/wine" --version)" "$WINEPREFIX/pfx" >> "$LARP_LINUX_LOG"
+  set +e
+  WINEDEBUG="${WINEDEBUG:-fixme-all}" larp_wine_run "$LARP_EXE" "${RUN_ARGS[@]}" >> "$LARP_LINUX_LOG" 2>&1
+  LARP_RC=$?
+  set -e
+  printf '[larp exited with code %s]\n' "$LARP_RC" >> "$LARP_LINUX_LOG"
+  sleep 0.2
+  exit "$LARP_RC"
+fi
 
 BATCH_ARGS=()
 for arg in "${RUN_ARGS[@]}"; do

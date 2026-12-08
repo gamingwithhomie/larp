@@ -96,6 +96,11 @@ larp_load_config() {
     return 1
   fi
 
+  if [[ -n "${LARP_WINE:-}" ]]; then
+    # A Wine of linux/wine/build-wine.sh gets a prefix of its own: one prefix is never run by two Wines. The layout
+    # is Proton's (the Wine prefix in pfx/), so the helpers below serve both.
+    export WINEPREFIX="${WINEPREFIX:-$LARP_LINUX_DATA/prefix-$(basename "$(larp_abspath "$LARP_WINE")")}"
+  fi
   export WINEPREFIX="${WINEPREFIX:-$LARP_LINUX_DATA/pfx}"
   if larp_is_inside_repo "$WINEPREFIX" "$repo_root"; then
     printf 'error: WINEPREFIX (%s) must be outside the larp repo (%s) because of .larp-root.\n' "$WINEPREFIX" "$repo_root" >&2
@@ -230,6 +235,100 @@ larp_has_old_d3dcompiler() {
   [[ -f "$dll" ]] && [[ "$(sha256sum "$dll" | cut -d ' ' -f 1)" == "e994847e01a6f1e4cbdc5a864616ac262f67ee4f14db194984661a8d927ab7f4" ]]
 }
 
+
+# --- A Wine of linux/wine/build-wine.sh (LARP_WINE=<its folder>), run without Proton or umu.
+
+larp_wine_mode() {
+  [[ -n "${LARP_WINE:-}" ]]
+}
+
+# Fails with a message when LARP_WINE is not a Wine that build-wine.sh installed.
+larp_wine_check() {
+  if [[ ! -x "$LARP_WINE/files/bin/wine" ]]; then
+    printf 'error: LARP_WINE=%s has no files/bin/wine: give the folder linux/wine/build-wine.sh installed into.\n' "$LARP_WINE" >&2
+    return 1
+  fi
+  local dll
+  for dll in d3d12.dll d3d12core.dll; do
+    if [[ ! -f "$LARP_WINE/files/lib/wine/vkd3d-proton/x86_64-windows/$dll" ]]; then
+      printf 'error: %s has no VKD3D-Proton %s: run linux/wine/build-vkd3d-proton.sh %s\n' "$LARP_WINE" "$dll" "$LARP_WINE" >&2
+      return 1
+    fi
+  done
+}
+
+# Runs that Wine (or another of its programs, as wineserver) in larp's prefix: larp_wine_run [--server] <args...>
+larp_wine_run() {
+  local program=wine
+  if [[ "${1:-}" == --server ]]; then
+    program=wineserver
+    shift
+  fi
+  WINEPREFIX="$WINEPREFIX/pfx" WINEARCH=win64 WINEDEBUG="${WINEDEBUG:--all}" "$LARP_WINE/files/bin/$program" "$@"
+}
+
+# The DLL overrides for that Wine: VKD3D-Proton's Direct3D 12 and Microsoft's d3dcompiler_47 always, DXVK's dxgi
+# when fetch-dxgi-nvapi.sh put it there, and dxvk-nvapi on NVIDIA.
+larp_wine_dll_overrides() {
+  local gpu="$1" lib="$LARP_WINE/files/lib/wine" overrides="d3d12,d3d12core=n;d3dcompiler_47=n"
+  if [[ -f "$lib/dxvk/x86_64-windows/dxgi.dll" ]]; then
+    overrides+=";dxgi=n"
+  fi
+  if [[ "$gpu" == nvidia && -f "$lib/nvapi/x86_64-windows/nvapi64.dll" ]]; then
+    overrides+=";nvapi64,nvofapi64=n"
+  fi
+  printf '%s\n' "$overrides"
+}
+
+# Copies <folder>/<dll> into <system32> when it is there and differs: larp_copy_dll <system32> <folder> <dll>
+larp_copy_dll() {
+  if [[ -f "$2/$3" ]] && ! cmp -s "$2/$3" "$1/$3"; then
+    cp "$2/$3" "$1/$3"
+  fi
+}
+
+# Makes the prefix when there is none and copies in the DLLs that differ from that Wine's: what Proton does for
+# itself at every start. larp_wine_prepare_prefix <gpu vendor>
+larp_wine_prepare_prefix() {
+  local gpu="$1" lib="$LARP_WINE/files/lib/wine" pfx="$WINEPREFIX/pfx" sys32 dll nv_wine_dir
+  sys32="$(larp_wine_system32_dir)"
+  if [[ ! -f "$pfx/system.reg" ]]; then
+    printf 'Initializing Wine prefix at %s...\n' "$pfx"
+    mkdir -p "$pfx"
+    WINEDLLOVERRIDES="mscoree,mshtml=" larp_wine_run wineboot -u >/dev/null 2>&1
+    larp_wine_run --server -w
+  fi
+  # Pads: winebus reads them only through hidraw by default, and udev often leaves those nodes to root (a Bluetooth
+  # Xbox Wireless Controller through uhid shows as 0000:0000 with a root-only /dev/hidraw*). Its evdev path reads
+  # /dev/input/event*, which the logged-in user can open: turned on (DisableInput=0), XInput then sees the pad.
+  # Proton does not need this: it reads pads through SDL and Steam.
+  if ! grep -q '"DisableInput"=dword:00000000' "$pfx/system.reg" 2>/dev/null; then
+    larp_wine_run reg add 'HKLM\System\CurrentControlSet\Services\winebus' /v DisableInput /t REG_DWORD /d 0 /f >/dev/null
+    larp_wine_run --server -w
+  fi
+
+  for dll in d3d12.dll d3d12core.dll; do
+    larp_copy_dll "$sys32" "$lib/vkd3d-proton/x86_64-windows" "$dll"
+  done
+  larp_copy_dll "$sys32" "$lib/dxvk/x86_64-windows" dxgi.dll
+  if [[ "$gpu" == nvidia ]]; then
+    for dll in nvapi64.dll nvofapi64.dll; do
+      larp_copy_dll "$sys32" "$lib/nvapi/x86_64-windows" "$dll"
+    done
+    # NGX itself comes with the driver: its Wine DLLs in system32, and NGXCore's key naming that folder.
+    nv_wine_dir="$(larp_find_nvidia_wine_dir || true)"
+    if [[ -n "$nv_wine_dir" ]]; then
+      for dll in nvngx.dll _nvngx.dll; do
+        larp_copy_dll "$sys32" "$nv_wine_dir" "$dll"
+      done
+    fi
+    if ! grep -q 'NGXCore' "$pfx/system.reg" 2>/dev/null; then
+      larp_wine_run reg add 'HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore' /v FullPath /t REG_SZ \
+        /d 'C:\Windows\System32' /f >/dev/null
+      larp_wine_run --server -w
+    fi
+  fi
+}
 
 larp_find_nvidia_wine_dir() {
   local dirs=(

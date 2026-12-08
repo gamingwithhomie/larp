@@ -541,55 +541,54 @@ fn show_live_status_card(app: &mut LauncherApp, ui: &mut Ui) {
 
     theme::card_frame().show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.horizontal(|ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 3.0;
-                ui.horizontal(|ui| {
-                    if app.launch_snapshot.running {
-                        let (dot_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                        ui.painter().circle_filled(
-                            dot_rect.center(),
-                            4.5 + pulse * 1.5,
-                            theme::with_alpha(theme::ACCENT_CYAN, (75.0 + 70.0 * pulse) as u8),
-                        );
-                        ui.painter()
-                            .circle_filled(dot_rect.center(), 3.2, theme::ACCENT_CYAN);
-                    }
-                    ui.label(
-                        RichText::new("Live Launch & Shader Compilation Monitor")
-                            .size(15.5)
-                            .strong()
-                            .color(theme::TEXT_PRIMARY),
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.horizontal(|ui| {
+                if app.launch_snapshot.running {
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                    ui.painter().circle_filled(
+                        dot_rect.center(),
+                        4.5 + pulse * 1.5,
+                        theme::with_alpha(theme::ACCENT_CYAN, (75.0 + 70.0 * pulse) as u8),
                     );
-                });
+                    ui.painter()
+                        .circle_filled(dot_rect.center(), 3.2, theme::ACCENT_CYAN);
+                }
                 ui.label(
-                    RichText::new(&app.launch_snapshot.status_line)
-                        .size(12.5)
-                        .color(theme::TEXT_MUTED),
+                    RichText::new("Live Launch & Shader Compilation Monitor")
+                        .size(15.5)
+                        .strong()
+                        .color(theme::TEXT_PRIMARY),
                 );
+
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::secondary_button(ui, "Full Logs").clicked() {
+                        app.active_tab = NavTab::Logs;
+                        app.refresh_logs();
+                    }
+                    if app.launch_snapshot.last_error.is_some()
+                        && theme::danger_button(ui, "View Error Diagnostics").clicked()
+                    {
+                        app.show_error_modal = true;
+                    }
+                    if app.launch_snapshot.running {
+                        ui.label(
+                            RichText::new(format!("{:.1}s", app.launch_snapshot.elapsed_secs))
+                                .size(12.0)
+                                .monospace()
+                                .strong()
+                                .color(theme::ACCENT_CYAN),
+                        );
+                    }
+                });
             });
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::secondary_button(ui, "Full Logs").clicked() {
-                    app.active_tab = NavTab::Logs;
-                    app.refresh_logs();
-                }
-                if app.launch_snapshot.last_error.is_some()
-                    && theme::danger_button(ui, "View Error Diagnostics").clicked()
-                {
-                    app.show_error_modal = true;
-                }
-                if app.launch_snapshot.running {
-                    ui.label(
-                        RichText::new(format!("{:.1}s", app.launch_snapshot.elapsed_secs))
-                            .size(12.0)
-                            .monospace()
-                            .strong()
-                            .color(theme::ACCENT_CYAN),
-                    );
-                }
-            });
+            ui.label(
+                RichText::new(&app.launch_snapshot.status_line)
+                    .size(12.5)
+                    .color(theme::TEXT_MUTED),
+            );
         });
 
         // Cinematic loading-screen progress bar & status strip during active launch/compilation

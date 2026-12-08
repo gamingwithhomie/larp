@@ -1141,6 +1141,114 @@ mod gpu {
         }
     }
 
+    /// SOPP `s_branch` `skip` dwords ahead of the next instruction.
+    const fn s_branch(skip: u32) -> u32 {
+        0xBF80_0000 | 2 << 16 | skip
+    }
+    /// SOPP `s_cbranch_vccz` `back` dwords behind the next instruction.
+    const fn s_cbranch_vccz_back(back: u32) -> u32 {
+        0xBF80_0000 | 6 << 16 | (back.wrapping_neg() & 0xFFFF)
+    }
+    /// SOP1 `s_bcnt1_i32_b64 s30, vcc`: the lane mask in VCC as a number.
+    const S_BCNT1_S30_VCC: u32 = 0xBE80_0000 | 30 << 16 | 0x10 << 8 | VCC_LO;
+    /// Lanes other than lane 2 skip a plain move: a skip `ir::without_skips` leaves out.
+    const PLAIN_SKIP: [u32; 5] = [
+        v_cmp_eq_v0(2),
+        s_and_saveexec_vcc64(22),
+        s_cbranch_execz(1),
+        vop1(0x001, 1, 128),
+        s_or_exec64(22),
+    ];
+    /// Every lane but lane 0 leaves the program (`if (!inBounds) return;`): an early-out
+    /// `ir::without_early_outs` leaves out.
+    const EARLY_OUT: [u32; 5] =
+        [v_cmp_eq_v0(0), s_and_saveexec_vcc64(20), s_cbranch_execz(1), s_branch(1), S_ENDPGM];
+    /// A lane mask read as a number (`v_cmp_eq_u32 vcc, 1, v0`, `s_bcnt1_i32_b64 s30, vcc`,
+    /// `v_mov_b32 v0, s30`): where not every lane runs, the two host waves of a console wave64
+    /// program cannot exchange their halves of it.
+    const MASK_READ: [u32; 3] = [v_cmp_eq_v0(1), S_BCNT1_S30_VCC, vop1(0x001, 0, sgpr(30))];
+
+    /// The census of `body` (a console wave64 program in a group of `threads`) translated for a
+    /// host of 32-lane waves, how many other forms of it `emit_forms` made, and how many times it
+    /// asked `lower::wave_local`.
+    fn forms_of(body: &[u32], threads: u32) -> (super::super::Census, usize, usize) {
+        use super::super::{FORMS_MADE, IDIOMS_ASKED, take_census};
+        take_census();
+        FORMS_MADE.set(0);
+        IDIOMS_ASKED.set(0);
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        build_cs_with(body, false, [threads, 1, 1], true, true);
+        lower::TEST_HOST_WAVE32.set(was);
+        (take_census(), FORMS_MADE.get(), IDIOMS_ASKED.get())
+    }
+
+    /// The forms of a stuck console wave64 program on a host of 32-lane waves are made where
+    /// `emit_forms` first tries them, in order: the form without the program's skips only once
+    /// the form without its early-outs has not translated. With the mask read behind the
+    /// early-out, the form without the early-out translates and the form without the skip is
+    /// never made, though the program has a skip it would leave out. With the mask read inside
+    /// the skip, both are made, and the second translates. The census pins the form taken and
+    /// the lowerings spent.
+    #[test]
+    fn the_form_without_skips_is_made_only_once_the_form_without_early_outs_has_not_translated() {
+        use super::super::Form;
+        let behind_early_out: Vec<u32> = [&PLAIN_SKIP[..], &EARLY_OUT, &MASK_READ].concat();
+        let inside_skip: Vec<u32> = [
+            &EARLY_OUT[..],
+            &[v_cmp_eq_v0(2), s_and_saveexec_vcc64(22), s_cbranch_execz(3)],
+            &MASK_READ,
+            &[s_or_exec64(22)],
+        ]
+        .concat();
+        for (body, form, lowerings, made) in [
+            (&behind_early_out, Form::WithoutEarlyOuts, 2, 1),
+            (&inside_skip, Form::WithoutSkips, 3, 2),
+        ] {
+            for threads in [64, 128] {
+                let (census, m, _) = forms_of(body, threads);
+                assert_eq!(census.form, Some(form), "{threads} threads: {census:?}");
+                assert_eq!(census.lowerings, lowerings, "{threads} threads: {census:?}");
+                assert_eq!(census.wave, Some(32), "{threads} threads: {census:?}");
+                assert_eq!(m, made, "{form:?}, {threads} threads: forms made");
+            }
+        }
+    }
+
+    /// Whether each host wave may run as a wave of its own (`lower::wave_local`) is asked of each
+    /// form of a stuck program at most once, though both the exact and the approximate pass of
+    /// `emit_forms` need it. The mask read sits behind a skip that is always kept (it is in front
+    /// of a loop that never ends for a wave with no lane: `s_cbranch_vccz` back to a compare), so
+    /// no form gets it to code every lane runs, and the program is taken with each host wave
+    /// giving its own half of the count (approximate). Alone, nothing else is made and the
+    /// program is asked once; behind an early-out and a skip that are left out, the two forms
+    /// and the deep one are made, and the program and its two forms are asked once each.
+    #[test]
+    fn whether_host_waves_may_run_alone_is_asked_once_per_form() {
+        use super::super::Form;
+        let kept_skip = [
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc64(20),
+            s_cbranch_execz(4),
+            v_cmp_eq_v0(1),
+            s_cbranch_vccz_back(2),
+            S_BCNT1_S30_VCC,
+            vop1(0x001, 0, sgpr(30)),
+            s_or_exec64(20),
+        ];
+        let with_forms: Vec<u32> = [&PLAIN_SKIP[..], &EARLY_OUT, &kept_skip].concat();
+        let cases = [(&kept_skip[..], 2, 0, 1), (&with_forms[..], 5, 3, 3)];
+        for (body, lowerings, made, asked) in cases {
+            for threads in [64, 128] {
+                let (census, m, a) = forms_of(body, threads);
+                let form = Some(Form::LocalWavesApprox);
+                assert_eq!(census.form, form, "{threads} threads: {census:?}");
+                assert_eq!(census.lowerings, lowerings, "{threads} threads: {census:?}");
+                assert_eq!(census.wave, Some(32), "{threads} threads: {census:?}");
+                assert_eq!((m, a), (made, asked), "{threads} threads: forms made, asked");
+            }
+        }
+    }
+
     /// [`per_lane_skip`] where the skip is not taken wave-wide (the form after the retry
     /// failed): each lane's own descriptor, a non-uniform handle, and still a translation.
     #[test]

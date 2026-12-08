@@ -677,6 +677,19 @@ fn emit_forms(
     let _hash = by_hash::enter_hash(by_hash::hash(c));
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+    // Whether each host wave may run as a wave of its own: where the program's wave-wide
+    // values are the allocation idiom's ([`lower::wave_local`]), that is exact. Asked of each
+    // form of the program at most once (`known`): the answer depends on that form and on the
+    // rules entered above, which hold for this whole call, and the passes below ask it of the
+    // same form again.
+    let idiom = |known: &std::cell::OnceCell<bool>, p: &ir::Program, st: &structure::Structured| {
+        *known.get_or_init(|| {
+            #[cfg(test)]
+            IDIOMS_ASKED.set(IDIOMS_ASKED.get() + 1);
+            lower::wave_local(p, st).is_ok()
+        })
+    };
+    let idiom_as_is = std::cell::OnceCell::new();
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
@@ -684,7 +697,7 @@ fn emit_forms(
         && native.stage == HwStage::Cs
         && native.wave64
         && host_uses_wave32()
-        && lower::wave_local(p, st).is_ok()
+        && idiom(&idiom_as_is, p, st)
     {
         let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
         if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
@@ -717,23 +730,34 @@ fn emit_forms(
         }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs. Where the
-        // wave operations are the allocation idiom ([`lower::wave_local`])
-        // that is exact. Other programs are taken the same way last of all,
+        // wave operations are the allocation idiom (`idiom`, above) that is
+        // exact. Other programs are taken the same way last of all,
         // each half-wave giving its own results (approximate: a tile-wide
         // result becomes two half-tile ones).
-        let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st) {
-            Ok(()) => true,
-            Err(_) => false,
-        };
-        // The program in two other forms: without its early-outs, and
-        // without any branch that only skips code no lane is left for.
-        let form = |p: Option<ir::Program>| {
+        // Another form of the program: structured, its I/O raised and its resources tracked,
+        // with its `idiom` not asked yet.
+        type Made = (
+            ir::Program,
+            structure::Structured,
+            io::Io,
+            resource::Resources,
+            std::cell::OnceCell<bool>,
+        );
+        let form = |p: Option<ir::Program>| -> Option<Made> {
             p.and_then(|p| {
+                #[cfg(test)]
+                FORMS_MADE.set(FORMS_MADE.get() + 1);
                 let st = structure::structure(&p).ok()?;
                 let io = io::raise(&p, native).ok()?;
                 let res = resource::track(&p, &native.layout, native.stage, Some(&st)).ok()?;
-                Some((p, st, io, res))
+                Some((p, st, io, res, std::cell::OnceCell::new()))
             })
+        };
+        // A form's translation, where it is one for 32-lane waves.
+        let tried = |f: &Option<Made>| {
+            f.as_ref()
+                .map(|(p, st, io, res, _)| emit_program(c, native, p, st, io, res))
+                .filter(done)
         };
         // A program named in [`by_hash`]: as the console runs it. No skip is left out (a
         // lane the console keeps out of a region stays out of it), the per-lane branches
@@ -756,15 +780,21 @@ fn emit_forms(
                 return took(Form::RuleWaveWideMade, again);
             }
         }
-        let forms = [form(ir::without_early_outs(p)), form(ir::without_skips(p, false))];
-        for (f, made_as) in forms.iter().zip([Form::WithoutEarlyOuts, Form::WithoutSkips]) {
-            if let Some((p, st, io, res)) = f {
-                let again = emit_program(c, native, p, st, io, res);
-                if done(&again) {
-                    return took(made_as, again);
-                }
-            }
+        // The program in two other forms: without its early-outs, and without any branch that
+        // only skips code no lane is left for. Each is made where it is first tried, in this
+        // order: a form is a structurisation, I/O raising and resource tracking of its own (on
+        // a large program the structurisation alone can take longer than its lowering), and
+        // the second is not needed once the first translates. Both are kept for the passes
+        // below.
+        let without_early_outs = form(ir::without_early_outs(p));
+        if let Some(again) = tried(&without_early_outs) {
+            return took(Form::WithoutEarlyOuts, again);
         }
+        let without_skips = form(ir::without_skips(p, false));
+        if let Some(again) = tried(&without_skips) {
+            return took(Form::WithoutSkips, again);
+        }
+        let forms = [without_early_outs, without_skips];
         // The form with every skip left out that the code after it cannot see
         // ([`ir::without_skips`]): made where it is first tried (below), taken again last.
         let mut deep = None;
@@ -777,7 +807,7 @@ fn emit_forms(
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
                 let deep = deep.get_or_insert_with(|| form(ir::without_skips(p, true)));
-                if let Some((p, st, io, res)) = &*deep {
+                if let Some((p, st, io, res, _)) = &*deep {
                     let again = emit_program(c, native, p, st, io, res);
                     if done(&again) {
                         return took(Form::WithoutSkipsDeep, again);
@@ -806,15 +836,15 @@ fn emit_forms(
             // few loads walk every loop on whatever their records hold
             // (CS_Prop_BatchCull and CS_Tree_BatchCull: counts and offsets
             // read from the heap, in loops nested three deep).
-            if idiom(p, st) == exact {
+            if idiom(&idiom_as_is, p, st) == exact {
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 if done(&local) {
                     return took(local_form, local);
                 }
             }
             for f in &forms {
-                if let Some((p, st, io, res)) = f
-                    && idiom(p, st) == exact
+                if let Some((p, st, io, res, known)) = f
+                    && idiom(known, p, st) == exact
                 {
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     if done(&local) {
@@ -826,7 +856,7 @@ fn emit_forms(
         if !exact_only {
             // Last: every mask and lane read per host wave.
             for f in &forms {
-                if let Some((p, st, io, res)) = f {
+                if let Some((p, st, io, res, _)) = f {
                     let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                     if done(&local) {
                         return took(Form::LocalWavesAny, local);
@@ -940,6 +970,12 @@ fn emit_forms(
 thread_local! {
     /// How many branches the last [`widen`] on this thread took wave-wide, for tests.
     pub(super) static WIDENED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many other forms of a program `emit_forms` has made on this thread (each one
+    /// structured, raised and tracked anew), for tests.
+    pub(super) static FORMS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many times `emit_forms` on this thread has asked `lower::wave_local` of a form,
+    /// for tests.
+    pub(super) static IDIOMS_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `p` (a console wave64 compute program on a host of 32-lane waves) with the per-lane

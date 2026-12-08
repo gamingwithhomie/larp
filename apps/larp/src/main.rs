@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod cpu_floor;
 mod header;
 mod heap_events;
 mod hooks;
@@ -213,6 +214,7 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    cpu_floor::check();
     agility::choose();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");

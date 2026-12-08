@@ -116,6 +116,31 @@ rm -f "$LOG/$name.alive"
 EOF
 done
 
+# python3: stands in for the launcher's PyGObject check (`python3 -c ...`,
+# which fails with $NO_PYGOBJECT set) and for linux/screensaver-inhibit.py,
+# which it models like the inhibitors above: record the reason and the
+# command, run the command as a child, mark itself alive until it is killed,
+# and fail at once with $INHIBIT_EXIT set.
+cat > "$BIN/python3" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "-c" ]]; then
+  [[ -z "${NO_PYGOBJECT:-}" ]]
+  exit
+fi
+name="screensaver-inhibit.py"
+[[ "$(basename "${1:-}")" == "$name" ]] || { echo "python3 stand-in: unexpected arguments: $*" >&2; exit 2; }
+shift
+printf '%s\n' "$*" > "$LOG/$name.args"
+[[ -z "${INHIBIT_EXIT:-}" ]] || exit 1
+touch "$LOG/$name.alive"
+trap 'rm -f "$LOG/$name.alive"; exit 143' TERM INT HUP
+shift
+"$@" &
+printf '%s\n' "$!" > "$LOG/$name.child"
+wait
+rm -f "$LOG/$name.alive"
+EOF
+
 # umu-run: snapshots what the game would see, then returns $UMU_RC, or waits
 # for a signal when $UMU_HOLD is set. $LOG/umu.started is written last, once
 # the snapshots are complete.
@@ -128,7 +153,7 @@ if [[ -n "${EXPECT_TOOL:-}" ]]; then
   done
 fi
 XSET_NOLOG=1 DISPLAY=:fake "$(dirname "$0")/xset" q > "$LOG/during.xset" 2>/dev/null || true
-for tool in gnome-session-inhibit kde-inhibit; do
+for tool in gnome-session-inhibit kde-inhibit screensaver-inhibit.py; do
   [[ -e "$LOG/$tool.alive" ]] && echo "$tool" >> "$LOG/during.tools"
 done
 printf 'started\n' > "$LOG/umu.started"
@@ -144,7 +169,7 @@ chmod +x "$BIN"/*
 
 REL="$WORK/rel"
 mkdir -p "$REL/linux" "$REL/bin" "$WORK/proton" "$WORK/game"
-cp "$LINUX_SRC/run.sh" "$LINUX_SRC/common.sh" "$REL/linux/"
+cp "$LINUX_SRC/run.sh" "$LINUX_SRC/common.sh" "$LINUX_SRC/screensaver-inhibit.py" "$REL/linux/"
 printf 'binary\n' > "$REL/bin/larp.exe"
 printf 'proton\n' > "$WORK/proton/proton"
 printf 'exe\n' > "$WORK/game/game_scarlett_master.exe"
@@ -300,6 +325,41 @@ assert_eq "KDE Wayland: it inhibits power management and the screensaver" "--pow
   "$(cut -d' ' -f1,2 "$LOG/kde-inhibit.args")"
 assert_eq "KDE Wayland: the inhibitor is gone afterwards" "no" "$([[ -e "$LOG/kde-inhibit.alive" ]] && echo yes || echo no)"
 assert_eq "KDE Wayland: the X server is left alone" "" "$(calls)"
+
+# --- COSMIC: org.freedesktop.ScreenSaver through screensaver-inhibit.py ---------------
+
+run_case cosmic-wl DISPLAY=:fake WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland \
+  XDG_CURRENT_DESKTOP=COSMIC EXPECT_TOOL=screensaver-inhibit.py UMU_RC=5 --
+assert_eq "COSMIC Wayland: the game's exit code is returned" "5" "$RC"
+assert_eq "COSMIC Wayland: screensaver-inhibit.py is up while the game runs" "screensaver-inhibit.py " "$(tools_during)"
+assert_eq "COSMIC Wayland: it holds the screensaver for larp, around a watchdog" \
+  "larp is running bash -c while kill -0 \"\$1\" 2>/dev/null; do sleep 1; done _ $(sed -n 's/.* _ \([0-9]*\)$/\1/p' "$LOG/screensaver-inhibit.py.args")" \
+  "$(cat "$LOG/screensaver-inhibit.py.args")"
+assert_eq "COSMIC Wayland: the inhibitor is gone afterwards" "no" "$([[ -e "$LOG/screensaver-inhibit.py.alive" ]] && echo yes || echo no)"
+assert_eq "COSMIC Wayland: the X server (Xwayland) is left alone" "" "$(calls)"
+assert_eq "COSMIC Wayland: the watchdog does not outlive the launcher" "gone" "$(watchdog_state screensaver-inhibit.py)"
+assert_eq "COSMIC Wayland: the launcher says what keeps the screen awake" \
+  "info: keeping the screen awake while the game runs (screensaver-inhibit.py).|" "$(infos)"
+
+run_case cosmic-no-gi DISPLAY=:fake WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland \
+  XDG_CURRENT_DESKTOP=COSMIC NO_PYGOBJECT=1 EXPECT_TOOL=never UMU_RC=5 --
+assert_eq "COSMIC without PyGObject: nothing is held or changed, the game runs, the launcher names what is missing" \
+  "||yes|5|info: python3 with PyGObject (gi) is not installed, so the desktop may blank the screen mid-game (gamepad input is not idle input).|" \
+  "$(tools_during)|$(calls)|$(started)|$RC|$(infos)"
+
+hide python3
+run_case cosmic-no-python DISPLAY=:fake WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland \
+  XDG_CURRENT_DESKTOP=COSMIC EXPECT_TOOL=never UMU_RC=5 --
+unhide python3
+assert_eq "COSMIC without python3: the game runs, the launcher names what is missing" \
+  "yes|5|info: python3 with PyGObject (gi) is not installed, so the desktop may blank the screen mid-game (gamepad input is not idle input).|" \
+  "$(started)|$RC|$(infos)"
+
+run_case cosmic-dies DISPLAY=:fake WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland \
+  XDG_CURRENT_DESKTOP=COSMIC INHIBIT_EXIT=1 EXPECT_TOOL=never UMU_RC=7 --
+assert_eq "COSMIC, helper exits at once (no session bus or ScreenSaver service): the game runs, the launcher says so" \
+  "yes|7|info: screensaver-inhibit.py exited at once, so it is not keeping the screen awake.|" \
+  "$(started)|$RC|$(infos)"
 
 run_case sway-wl DISPLAY=:fake WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland \
   XDG_CURRENT_DESKTOP=sway EXPECT_TOOL=never --

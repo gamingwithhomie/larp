@@ -332,13 +332,16 @@ pub fn rebuild_all_shaders(
     custom_pipeline_dir: Option<&Path>,
 ) -> Result<ClearReport> {
     ensure_safe_delete_target(cache_dir, root, data_dir)?;
-    if let Some(custom) = custom_pipeline_dir {
-        ensure_safe_delete_target(custom, root, data_dir)?;
-    }
+    let validated_custom = match custom_pipeline_dir {
+        Some(custom) => Some(resolve_safe_custom_pipeline_dir(
+            custom, root, cache_dir, data_dir,
+        )?),
+        None => None,
+    };
 
     let (mut files_removed, mut bytes_freed) = wipe_directory_contents(cache_dir)?;
 
-    if let Some(custom) = custom_pipeline_dir
+    if let Some(ref custom) = validated_custom
         && !is_same_or_inside(custom, cache_dir)
     {
         let (cf, cb) = wipe_directory_contents(custom)?;

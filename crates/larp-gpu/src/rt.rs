@@ -66,12 +66,12 @@
 //! The title's compacted-size asks are answered from the host structure's own post-build
 //! information (emitted into a layer buffer at the build, copied into the title's destination
 //! on the same list, which the layer puts back into title memory after the submission), and a
-//! compaction copy compacts the host structure to the size in that layer buffer. Under Wine a
-//! structure built with `ALLOW_UPDATE` is kept whole instead ([`kept_whole`]): its compacted
-//! size is its full size, written by the CPU, and its compaction copy is a clone. Without host
-//! ray tracing ([`ready`]: no hooks, or a device below tier 1.1) the calls make nothing, the
-//! prebuild is the console library's own and the title's memory functions run as they were
-//! ([`crate::bvh`]).
+//! compaction copy compacts the host structure to the size in that layer buffer. On NVIDIA under
+//! Wine a structure built with `ALLOW_UPDATE` is kept whole instead ([`kept_whole`]): its
+//! compacted size is its full size, written by the CPU, and its compaction copy is a clone.
+//! Without host ray tracing ([`ready`]: no hooks, or a device below tier 1.1) the calls make
+//! nothing, the prebuild is the console library's own and the title's memory functions run as
+//! they were ([`crate::bvh`]).
 //!
 //! Each host bottom level also has a copy of its triangles' positions in one pool buffer
 //! ([`Range`]), written by a pass of ours ([`TRIANGLES`]) from the inputs its build reads, and
@@ -3600,22 +3600,27 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
 
-/// Whether a structure is kept whole: under Wine, one built with `ALLOW_UPDATE`. Its compacted
-/// size is answered as its full size (written by the CPU, no post-build query, for its full
-/// build and its updates alike) and a compaction copy of it is a clone, so no compacted
-/// structure is ever updated in place. D3D12 allows such updates, but on NVIDIA under
-/// vkd3d-proton they fault (Xid 13 / 109 with reads of never-bound addresses, #2426) once the
-/// title updates its compacted skinned structures every frame.
-fn kept_whole(updatable: bool, wine: bool) -> bool {
-    updatable && wine
+/// Whether a structure is kept whole: on an NVIDIA card under Wine, one built with
+/// `ALLOW_UPDATE`. Its compacted size is answered as its full size (written by the CPU, no
+/// post-build query, for its full build and its updates alike) and a compaction copy of it is
+/// a clone, so no compacted structure is ever updated in place. D3D12 allows such updates, but
+/// on NVIDIA under vkd3d-proton they fault (Xid 13 / 109 with reads of never-bound addresses,
+/// #2426) once the title updates its compacted skinned structures every frame; other vendors
+/// keep the memory compaction saves until the fault is shown there.
+fn kept_whole(updatable: bool, wine: bool, nvidia: bool) -> bool {
+    updatable && wine && nvidia
 }
 
 /// [`kept_whole`] on this host; said once.
 fn keeps_whole(updatable: bool) -> bool {
+    static HOST: OnceLock<(bool, bool)> = OnceLock::new();
     static SAID: AtomicBool = AtomicBool::new(false);
-    let whole = kept_whole(updatable, crate::host::on_wine());
+    let &(wine, nvidia) = HOST.get_or_init(|| {
+        (crate::host::on_wine(), host().is_some_and(|h| h.is_discrete_nvidia()))
+    });
+    let whole = kept_whole(updatable, wine, nvidia);
     if whole && !SAID.swap(true, Ordering::Relaxed) {
-        tracing::info!("host ray tracing: under Wine, structures that take updates are not compacted (#2426)");
+        tracing::info!("host ray tracing: NVIDIA under Wine, structures that take updates are not compacted (#2426)");
     }
     whole
 }
@@ -5197,7 +5202,7 @@ pub(crate) fn report(frames: f64) {
             "  host ray tracing, the title's calls per frame: builds {:.2}, rehydrates {:.2}, copies {:.2}; \
              compaction copies {:.2} \
              ({:.2} MB compacted to {:.2} MB over these frames), compaction copies made as clones: source without \
-             ALLOW_COMPACTION {:.2}, its compacted size not read back yet {:.2}, source kept whole under Wine \
+             ALLOW_COMPACTION {:.2}, its compacted size not read back yet {:.2}, source kept whole (NVIDIA, Wine) \
              {:.2}; updates of a structure whose update before left another compacted size than its build's {:.2} \
              (taken to be 0); copies of another mode {:.2}; the \
              title's asks for a compacted size {:.2}, given (copied into its readback) {:.2}, not given: structure \
@@ -5989,14 +5994,15 @@ mod kept_whole_tests {
     use super::kept_whole;
 
     #[test]
-    fn under_wine_a_structure_that_takes_updates_is_kept_whole() {
-        assert!(kept_whole(true, true));
+    fn on_nvidia_under_wine_a_structure_that_takes_updates_is_kept_whole() {
+        assert!(kept_whole(true, true, true));
     }
 
     #[test]
-    fn static_structures_and_native_windows_keep_compaction() {
-        assert!(!kept_whole(false, true));
-        assert!(!kept_whole(true, false));
-        assert!(!kept_whole(false, false));
+    fn static_structures_native_windows_and_other_vendors_keep_compaction() {
+        assert!(!kept_whole(false, true, true));
+        assert!(!kept_whole(true, false, true));
+        assert!(!kept_whole(true, true, false));
+        assert!(!kept_whole(false, false, false));
     }
 }

@@ -321,6 +321,7 @@ pub fn parse_releases_json(json: &str) -> Result<Vec<ReleaseInfo>> {
     Ok(releases)
 }
 
+#[derive(Debug)]
 struct HttpResponseHead { status: u16, location: Option<String>, content_length: Option<u64> }
 
 fn parse_http_head(raw_headers: &[u8]) -> Result<HttpResponseHead> {
@@ -346,7 +347,7 @@ fn read_bounded_http_stream(
     fallback_total: Option<u64>, mut sink: DownloadSink<'_>, on_progress: &mut impl FnMut(UpdateProgress),
 ) -> Result<(HttpResponseHead, u64)> {
     let (mut raw, mut buf, mut head, mut written) = (Vec::new(), [0u8; 64 * 1024], None::<HttpResponseHead>, 0u64);
-    let mut push_chunk = |chunk: &[u8], h: &HttpResponseHead| -> Result<()> {
+    let mut push_chunk = |chunk: &[u8], h: &HttpResponseHead, written: &mut u64| -> Result<()> {
         if chunk.is_empty() { return Ok(()); }
         let next = written.checked_add(chunk.len() as u64).filter(|&n| n <= max_bytes)
             .ok_or_else(|| anyhow!("HTTP response body exceeds maximum allowed size of {max_bytes} bytes"))?;
@@ -356,7 +357,7 @@ fn read_bounded_http_stream(
                 DownloadSink::File(f) => f.write_all(chunk).context("failed writing downloaded update chunk")?,
             }
         }
-        written = next;
+        *written = next;
         Ok(())
     };
     loop {
@@ -368,10 +369,10 @@ fn read_bounded_http_stream(
             let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
             let parsed = parse_http_head(&raw[..split])?;
             if let Some(cl) = parsed.content_length && cl > max_bytes { bail!("HTTP Content-Length {cl} bytes exceeds limit of {max_bytes} bytes"); }
-            push_chunk(&raw[split + 4..], &parsed)?;
+            push_chunk(&raw[split + 4..], &parsed, &mut written)?;
             raw.clear();
             head = Some(parsed);
-        } else if let Some(h) = &head { push_chunk(&buf[..n], h)?; }
+        } else if let Some(h) = &head { push_chunk(&buf[..n], h, &mut written)?; }
         if let (Some(name), Some(h)) = (progress_name, &head) && (200..300).contains(&h.status) {
             on_progress(UpdateProgress {
                 stage: UpdateStage::Downloading, downloaded_bytes: written,

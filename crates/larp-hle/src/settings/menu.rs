@@ -652,7 +652,8 @@ fn drain_mouse(s: &mut State) -> bool {
         std::mem::take(&mut *q)
     };
     for ev in events {
-        if !s.menu.open {
+        if !s.menu.open || s.menu.review.is_some() {
+            s.menu.wheel_rem = 0;
             break;
         }
         match ev {
@@ -678,7 +679,6 @@ fn drain_mouse(s: &mut State) -> bool {
                 }
             }
             MouseEvent::Wheel(delta) => {
-                s.menu.look.pad = false;
                 s.menu.wheel_rem = s.menu.wheel_rem.saturating_add(i32::from(delta));
                 let mut steps = 0i32;
                 while s.menu.wheel_rem >= 120 {
@@ -689,19 +689,17 @@ fn drain_mouse(s: &mut State) -> bool {
                     s.menu.wheel_rem += 120;
                     steps -= 1;
                 }
-                if steps == 0 && delta != 0 {
-                    // Single small precision-touchpad/smooth-wheel notch: step once on sign.
-                    steps = i32::from(delta.signum());
-                    s.menu.wheel_rem = 0;
-                }
-                let dir = if steps > 0 { UP } else { DOWN };
-                for _ in 0..steps.unsigned_abs().min(5) {
-                    if !s.menu.open {
-                        break;
+                if steps != 0 {
+                    s.menu.look.pad = false;
+                    let dir = if steps > 0 { UP } else { DOWN };
+                    for _ in 0..steps.unsigned_abs().min(5) {
+                        if !s.menu.open {
+                            break;
+                        }
+                        act_on(s, dir);
+                        invalidate_mouse_layout();
+                        changed = true;
                     }
-                    act_on(s, dir);
-                    invalidate_mouse_layout();
-                    changed = true;
                 }
             }
         }
@@ -1947,5 +1945,26 @@ mod dialog_cap_tests {
         assert!(s.menu.open);
         assert_eq!(s.menu.look.tab, 1, "tab switched by keyboard");
         assert!(overlay::middle_layout().is_none(), "layout remains cleared until present redraws");
+    }
+
+    #[test]
+    fn wheel_accumulates_partial_detents_before_stepping() {
+        let _held = super::super::test_globals();
+        let mut menu = Menu::default();
+        menu.open = true;
+        let mut s = test_state(menu);
+        clear_mouse_queue();
+        // Three partial negative deltas (-30 each = -90) must accumulate without stepping.
+        for _ in 0..3 {
+            on_mouse_wheel(-30);
+            assert!(!drain_mouse(&mut s), "partial detent must not step prematurely");
+            assert_eq!(s.menu.cursor[0], 0);
+        }
+        assert_eq!(s.menu.wheel_rem, -90);
+        // Fourth partial delta reaches -120 and steps down once, clearing remainder.
+        on_mouse_wheel(-30);
+        assert!(drain_mouse(&mut s), "accumulated -120 should step once");
+        assert_eq!(s.menu.cursor[0], 1);
+        assert_eq!(s.menu.wheel_rem, 0);
     }
 }

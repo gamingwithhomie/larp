@@ -278,6 +278,7 @@ fn compute_panel_grid(panel: &Panel, look: &Look) -> PanelGrid {
 
 fn record_middle_layout(output: (u32, u32), pic: (u32, u32), grid: Option<PanelGrid>) {
     if output.0 == 0 || output.1 == 0 || pic.0 > output.0 || pic.1 > output.1 {
+        clear_middle_layout();
         return;
     }
     let x = (output.0 - pic.0) / 2;
@@ -701,12 +702,23 @@ fn picture(
 ) -> Option<(u64, Picture, u32)> {
     let (number, panel) = {
         let panel = SLOTS[place as usize].panel.lock().unwrap_or_else(|e| e.into_inner());
-        let (number, panel) = panel.as_ref()?;
+        let Some((number, panel)) = panel.as_ref() else {
+            if place == Place::Middle {
+                clear_middle_layout();
+            }
+            return None;
+        };
         if *number == drawn {
             return None;
         }
         (*number, panel.clone())
     };
+    if place == Place::Middle {
+        // Drop any prior hit-map before attempting a redraw so a failed draw
+        // (for example, an output size where the panel no longer fits) never
+        // leaves stale hit geometry behind.
+        clear_middle_layout();
+    }
     match panel {
         Content::Panel(panel) => {
             let (picture, inset) = draw(&panel)?;
@@ -1222,6 +1234,9 @@ mod copy {
         let sq = squeeze_of(width, height);
         let output = (width, height, format.0, sq);
         if drawn.as_ref().is_some_and(|d| d.output != output) {
+            if place == Place::Middle {
+                super::clear_middle_layout();
+            }
             *drawn = None;
         }
         let d = drawn.get_or_insert_with(|| Drawn {
@@ -1254,7 +1269,12 @@ mod copy {
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| can_blend) {
                 let pitch = u64::from(picture.width) * 4;
                 let need = pitch * u64::from(picture.height);
-                let slot = d.take_slot(host, need)?;
+                let Some(slot) = d.take_slot(host, need) else {
+                    if place == Place::Middle {
+                        super::clear_middle_layout();
+                    }
+                    return None;
+                };
                 // SAFETY: `slot` is exclusively owned (`strong_count == 1`) with `capacity >= need`.
                 unsafe { std::ptr::copy_nonoverlapping(rgba.as_ptr().cast::<u8>(), slot.data, rgba.len() * 4) };
                 let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
@@ -1277,7 +1297,12 @@ mod copy {
             let pitch = (picture.width as u64 * texel.bytes() as u64)
                 .next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT));
             let need = pitch * u64::from(picture.height);
-            let slot = d.take_slot(host, need)?;
+            let Some(slot) = d.take_slot(host, need) else {
+                if place == Place::Middle {
+                    super::clear_middle_layout();
+                }
+                return None;
+            };
             let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: 0,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
@@ -1302,6 +1327,9 @@ mod copy {
         let f = footprint.Footprint;
         let inset = d.inset;
         if f.Width + inset > width || f.Height + inset > height {
+            if place == Place::Middle {
+                super::clear_middle_layout();
+            }
             return None;
         }
         let (x, y) = match place {
@@ -1342,14 +1370,20 @@ mod copy {
         let (slot, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
         if f.Width > width || f.Height > height {
+            if place == Place::Middle {
+                super::clear_middle_layout();
+            }
             return None;
         }
         let at = match place {
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
-        super::blend::draw(host, list, back, format, (width, height), &slot.resource, f.RowPitch, at, (f.Width, f.Height))
-            .then(|| Held(Arc::clone(slot)))
+        let ok = super::blend::draw(host, list, back, format, (width, height), &slot.resource, f.RowPitch, at, (f.Width, f.Height));
+        if !ok && place == Place::Middle {
+            super::clear_middle_layout();
+        }
+        ok.then(|| Held(Arc::clone(slot)))
     }
 
 }
@@ -1698,5 +1732,50 @@ mod tests {
         assert!((lb.rect[2] - 1.0).abs() < 1e-5);
         assert!((lb.rect[3] - 0.95).abs() < 1e-5);
         super::clear_middle_layout();
+    }
+
+    #[test]
+    fn failed_middle_redraw_clears_stale_middle_layout() {
+        let _guard = MIDDLE_LAYOUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let panel = Panel {
+            columns: 40,
+            rows: vec![row(&[(0, "Settings"), (30, "Value")]), row(&[(0, "Row 1"), (30, "On")])],
+        };
+        super::show(panel);
+        let draw_for = |w: u32, h: u32| {
+            move |p: &Panel| {
+                let s = super::scale(p, w, h);
+                (s > 0).then_some(())?;
+                Some((super::raster(p, super::Look::menu(s)), 0))
+            }
+        };
+        // Valid panel at 1920x1080 populates MIDDLE_LAYOUT.
+        let drawn = super::picture(super::Place::Middle, 0, (1920, 1080), (1.0, 1.0), false, draw_for(1920, 1080));
+        assert!(drawn.is_some(), "panel fits at 1920x1080");
+        assert!(super::middle_layout().is_some(), "valid redraw must record MIDDLE_LAYOUT");
+
+        // Same panel at an output size where it no longer fits (scale == 0):
+        // redraw fails and MUST clear the stale MIDDLE_LAYOUT instead of leaving it behind.
+        let failed = super::picture(super::Place::Middle, 0, (100, 60), (1.0, 1.0), false, draw_for(100, 60));
+        assert!(failed.is_none(), "panel must not fit at 100x60");
+        assert!(
+            super::middle_layout().is_none(),
+            "failed middle redraw must clear stale MIDDLE_LAYOUT"
+        );
+
+        // Same invariant for painted overlays: valid draw followed by a failing size clears MIDDLE_LAYOUT.
+        super::show_painted(std::sync::Arc::new(|w, h| {
+            (w >= 64 && h >= 36).then(|| (w, h, vec![[0u8, 0, 0, 255]; (w * h) as usize]))
+        }));
+        let painted_ok = super::picture(super::Place::Middle, 0, (128, 72), (1.0, 1.0), false, |_| None);
+        assert!(painted_ok.is_some());
+        assert!(super::middle_layout().is_some());
+        let painted_fail = super::picture(super::Place::Middle, 0, (32, 18), (1.0, 1.0), false, |_| None);
+        assert!(painted_fail.is_none());
+        assert!(
+            super::middle_layout().is_none(),
+            "failed painted middle redraw must clear stale MIDDLE_LAYOUT"
+        );
+        super::hide();
     }
 }

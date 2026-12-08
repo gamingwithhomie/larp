@@ -1219,7 +1219,10 @@ pub(super) fn show(s: &mut State) -> bool {
     clear_hits();
     larp_gpu::overlay::show_painted(Arc::new(move |w, h| {
         let mut hits = LookHitMap::default();
-        let pic = paint_with_hits(&v, w, h, Some(&mut hits))?;
+        let Some(pic) = paint_with_hits(&v, w, h, Some(&mut hits)) else {
+            clear_hits();
+            return None;
+        };
         *HIT_MAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(hits);
         Some(pic)
     }));

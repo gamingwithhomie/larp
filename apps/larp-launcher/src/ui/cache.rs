@@ -431,7 +431,7 @@ fn show_explorer_shortcuts(app: &mut LauncherApp, ui: &mut Ui) {
         ui.columns(3, |cols| {
             folder_shortcut_card(
                 &mut cols[0],
-                "Open cache/",
+                "Open Cache",
                 "Translated shaders & compiled pipelines",
                 &cache_dir.to_string_lossy(),
                 theme::ACCENT_AMBER,
@@ -447,7 +447,7 @@ fn show_explorer_shortcuts(app: &mut LauncherApp, ui: &mut Ui) {
             );
             folder_shortcut_card(
                 &mut cols[2],
-                "Open data/",
+                "Open Data",
                 "Protected saves & F10 settings.ini",
                 &data_dir.to_string_lossy(),
                 theme::STATUS_OK,

@@ -198,7 +198,7 @@ const EVEN_LONG: f64 = 1.75;
 const EVEN_BEHIND: f64 = 0.75;
 
 /// The mouse motion not yet given to the camera, and its even hand-out
-/// (`LARP_MOUSE_CAMERA_EVEN`, on unless `0`).
+/// (`LARP_MOUSE_CAMERA_EVEN=1`; off unless asked for).
 ///
 /// Mouse reports reach us when the thread that owns the window pumps its messages: the
 /// title's, once a frame, and not the thread that asks for the camera. Handing an ask all the
@@ -356,10 +356,15 @@ impl Even {
     }
 }
 
-/// `LARP_MOUSE_CAMERA_EVEN=0`: no pump dates the motion, so an ask is handed all of it since the last one.
+/// The even hand-out is asked for with `LARP_MOUSE_CAMERA_EVEN=1`. Unset or anything else: no pump
+/// dates the motion, so an ask is handed all of it since the last one, as before the hand-out.
+fn even_asked(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
 fn even_on() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| {
-        let on = std::env::var("LARP_MOUSE_CAMERA_EVEN").map_or(true, |v| v.trim() != "0");
+        let on = even_asked(std::env::var("LARP_MOUSE_CAMERA_EVEN").ok().as_deref());
         tracing::info!(on, "mouse camera: motion is handed out on an even clock (LARP_MOUSE_CAMERA_EVEN)");
         on
     });
@@ -572,7 +577,7 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Even, LIVE_US, parse_direct_camera};
+    use super::{Even, LIVE_US, even_asked, parse_direct_camera};
 
     /// A steady hand (`RATE` counts a millisecond) through pumps and asks at the given times
     /// (microseconds): what each ask is handed by the even hand-out, and by handing out all
@@ -895,9 +900,19 @@ mod tests {
     }
 
     #[test]
+    fn the_even_hand_out_is_off_unless_asked_for() {
+        assert!(!even_asked(None), "unset: off");
+        assert!(!even_asked(Some("")));
+        assert!(!even_asked(Some("0")));
+        assert!(!even_asked(Some("on")), "only 1 turns it on");
+        assert!(even_asked(Some("1")));
+        assert!(even_asked(Some(" 1 ")));
+    }
+
+    #[test]
     fn without_a_pump_to_date_it_motion_is_handed_out_whole() {
-        // The title's pump was never seen (or `LARP_MOUSE_CAMERA_EVEN=0`): as before the even
-        // hand-out, an ask is handed all the motion since the last one.
+        // The title's pump was never seen (or the even hand-out was not asked for): as before
+        // it, an ask is handed all the motion since the last one.
         let mut even = Even::default();
         even.add(7, 7);
         assert_eq!(even.take(1_000_000), (0.0, 0.0), "the first ask starts the clock");

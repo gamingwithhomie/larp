@@ -9,6 +9,10 @@
 //! `settings.ini`. Nothing else is read or kept: no names, no network, and
 //! the token request still fails exactly as before.
 //!
+//! The data folder is per title (`<data>/<TITLE ID>/`, `apps/larp/src/run.rs`)
+//! and a title reports its achievements under its one service config id, so
+//! the achievement id alone is the key.
+//!
 //! The file is a line per achievement, `<id> <percent>` (tab-separated when
 //! written), after a `#` comment. It is read once, kept in memory, and
 //! rewritten whole (written beside, then renamed over) only when a
@@ -466,7 +470,7 @@ pub(crate) fn noted_update(body: &[u8]) {
     }
     let path = title.achievements_file();
     let mut problem = None;
-    let raised = {
+    let (raised, frozen) = {
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let state = &mut *state;
         if state.kept.is_none() {
@@ -487,13 +491,13 @@ pub(crate) fn noted_update(body: &[u8]) {
                 problem = Some(format!("could not write, will try again: {e}"));
             }
         }
-        raised
+        (raised, state.frozen)
     };
     if let Some(problem) = problem {
         tracing::warn!(path = %path.display(), "achievements: {problem}");
     }
     for (id, percent) in raised {
-        if percent == 100 {
+        if percent == 100 && !frozen {
             tracing::info!(id, "achievement unlocked");
         } else {
             tracing::debug!(id, percent, "achievement progress");

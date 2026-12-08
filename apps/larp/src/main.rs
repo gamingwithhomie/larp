@@ -147,10 +147,12 @@ enum Command {
         /// it, the one chosen in the settings menu, else Series X.
         #[arg(long, value_enum)]
         console: Option<Console>,
-        /// The title's budget for streamed memory (texture levels and
-        /// geometry) in MB, in place of the one it sets for the console it
-        /// sees: for a card with less memory than that console. Lower
-        /// only; the title drops levels to fit.
+        /// Target in MB for lowering the title's streamed texture/geometry
+        /// category budgets (for a card with less memory than the console).
+        /// The total streaming pool keeps bounded headroom above this target
+        /// (up to +1024 MiB, clamped to 55% of the DXGI card budget and the
+        /// native pool) for required loads. Lower only; the title drops levels
+        /// to fit.
         #[arg(long, value_name = "MB", value_parser = parse_budget_mb)]
         stream_budget: Option<u64>,
         /// The budget of the card's memory the layer goes by, in MB, in

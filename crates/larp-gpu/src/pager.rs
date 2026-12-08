@@ -225,9 +225,21 @@ const BUDGET_AUTO: u8 = 2;
 /// [`BUDGET_FROM`] in words, for the refusal line.
 fn budget_from(from: u8) -> &'static str {
     match from {
-        BUDGET_ASKED => "asked for at launch",
+        BUDGET_ASKED => "asked for at launch + bounded headroom",
         BUDGET_AUTO => "automatic for this card's memory",
         _ => "the title's own",
+    }
+}
+
+/// Computes the total pool budget for `lower_budget`: only an explicit
+/// `--stream-budget` (`BUDGET_ASKED`) receives bounded headroom above the
+/// lowered category target (`bounded_pool_budget`); the automatic low-VRAM
+/// path (`BUDGET_AUTO`) keeps `asked` unchanged until measured separately.
+fn effective_pool_budget(from: u8, asked: u64, own: u64, process_budget: u64) -> u64 {
+    if from == BUDGET_ASKED {
+        bounded_pool_budget(asked, own, process_budget)
+    } else {
+        asked & !0xFFFF
     }
 }
 
@@ -288,22 +300,33 @@ fn lower_budget() {
             at.write_volatile(c[1]);
         }
     }
-    let pool = bounded_pool_budget(asked, own, process);
+    let pool = effective_pool_budget(from, asked, own, process);
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(pool) };
     BUDGET_FROM.store(from, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
-    tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({} MB category target + {} MB bounded \
-         headroom, {}), its category budgets from {} MB to {} MB",
-        own >> 20,
-        pool >> 20,
-        asked >> 20,
-        pool.saturating_sub(asked) >> 20,
-        source,
-        mb(0),
-        mb(1)
-    );
+    if pool > asked {
+        tracing::info!(
+            "streamed memory: the title's pool budget lowered from {} MB to {} MB ({} MB category target + {} MB bounded \
+             headroom, {}), its category budgets from {} MB to {} MB",
+            own >> 20,
+            pool >> 20,
+            asked >> 20,
+            pool.saturating_sub(asked) >> 20,
+            source,
+            mb(0),
+            mb(1)
+        );
+    } else {
+        tracing::info!(
+            "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
+            own >> 20,
+            pool >> 20,
+            source,
+            mb(0),
+            mb(1)
+        );
+    }
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -1337,6 +1360,11 @@ mod tests {
         // Never exceeds the native console pool.
         assert_eq!(bounded_pool_budget(5800 * MIB, native, 16384 * MIB), native);
         assert_eq!(bounded_pool_budget(native, native, 16384 * MIB), native);
+
+        // `BUDGET_AUTO` stays unchanged (no headroom expansion on automatic low-VRAM cards),
+        // while explicit `BUDGET_ASKED` receives the bounded headroom.
+        assert_eq!(effective_pool_budget(BUDGET_AUTO, 2377 * MIB, native, budget_8gb), 2377 * MIB);
+        assert_eq!(effective_pool_budget(BUDGET_ASKED, 2800 * MIB, native, budget_8gb), 3824 * MIB);
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
@@ -1444,7 +1472,7 @@ mod tests {
             "1 refusal of 0.1 MB in all for the title's budget and 0 of 0.0 MB for room in the \
              arena since the start (in use 0.0 MB of a 0.0 MB budget, the title's own)"
         ));
-        assert_eq!(budget_from(BUDGET_ASKED), "asked for at launch");
+        assert_eq!(budget_from(BUDGET_ASKED), "asked for at launch + bounded headroom");
     }
 
     #[test]

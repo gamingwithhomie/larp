@@ -1,7 +1,7 @@
 //! Self-contained GitHub Releases updater and folder-merging ZIP extractor for `LarpLauncher`.
 
 use std::{
-    collections::HashMap, ffi::OsStr, fs::{self, File}, io::Read,
+    collections::HashMap, ffi::OsStr, fs::{self, File}, io::{Read, Write},
     path::{Path, PathBuf}, process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering}, time::{SystemTime, UNIX_EPOCH},
 };
@@ -17,6 +17,8 @@ pub const RELEASES_API_URL: &str = "https://api.github.com/repos/larpcity/larp/r
 pub const RELEASE_MARKER_FILE: &str = "larp_release.txt";
 pub const MAX_ZIP_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_ZIP_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+pub const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_API_JSON_BYTES: u64 = 8 * 1024 * 1024;
 
 const USER_AGENT: &str = "LarpLauncher/0.1.0 (+https://github.com/larpcity/larp)";
 const MAX_REDIRECTS: usize = 5;
@@ -336,64 +338,99 @@ fn parse_http_head(raw_headers: &[u8]) -> Result<HttpResponseHead> {
     Ok(HttpResponseHead { status, location, content_length })
 }
 
-fn curl_get_once(
-    url: &str, extra_headers: &[&str], progress_name: Option<&str>,
-    fallback_total: Option<u64>, on_progress: &mut impl FnMut(UpdateProgress),
-) -> Result<(HttpResponseHead, Vec<u8>)> {
-    validate_release_url(url)?;
-    let mut cmd = hidden_cmd(CURL_BIN);
-    cmd.args(["-sS", "-i", "--proto", "=https", "--max-redirs", "0", "--connect-timeout", "15", "--max-time", "180", "-A", USER_AGENT]);
-    for h in extra_headers { cmd.args(["-H", h]); }
-    let mut child = cmd.arg(url).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
-        .spawn().with_context(|| format!("failed to spawn {CURL_BIN} for HTTPS request"))?;
-    let mut stdout = child.stdout.take().ok_or_else(|| anyhow!("curl stdout pipe unavailable"))?;
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+enum DownloadSink<'a> { Memory(&'a mut Vec<u8>), File(&'a mut File) }
 
-    let (mut raw, mut body, mut buf, mut head) = (Vec::new(), Vec::new(), [0u8; 64 * 1024], None::<HttpResponseHead>);
+fn read_bounded_http_stream(
+    reader: &mut impl Read, max_bytes: u64, progress_name: Option<&str>,
+    fallback_total: Option<u64>, mut sink: DownloadSink<'_>, on_progress: &mut impl FnMut(UpdateProgress),
+) -> Result<(HttpResponseHead, u64)> {
+    let (mut raw, mut buf, mut head, mut written) = (Vec::new(), [0u8; 64 * 1024], None::<HttpResponseHead>, 0u64);
+    let mut push_chunk = |chunk: &[u8], h: &HttpResponseHead| -> Result<()> {
+        if chunk.is_empty() { return Ok(()); }
+        let next = written.checked_add(chunk.len() as u64).filter(|&n| n <= max_bytes)
+            .ok_or_else(|| anyhow!("HTTP response body exceeds maximum allowed size of {max_bytes} bytes"))?;
+        if (200..300).contains(&h.status) {
+            match &mut sink {
+                DownloadSink::Memory(v) => v.extend_from_slice(chunk),
+                DownloadSink::File(f) => f.write_all(chunk).context("failed writing downloaded update chunk")?,
+            }
+        }
+        written = next;
+        Ok(())
+    };
     loop {
-        let n = stdout.read(&mut buf).context("failed reading curl stdout")?;
+        let n = reader.read(&mut buf).context("failed reading HTTP response stream")?;
         if n == 0 { break; }
         if head.is_none() {
+            if raw.len().saturating_add(n) > MAX_HTTP_HEADER_BYTES { bail!("HTTP response headers exceed {MAX_HTTP_HEADER_BYTES} bytes"); }
             raw.extend_from_slice(&buf[..n]);
             let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else { continue };
-            head = Some(parse_http_head(&raw[..split])?);
-            body.extend_from_slice(&raw[split + 4..]);
+            let parsed = parse_http_head(&raw[..split])?;
+            if let Some(cl) = parsed.content_length && cl > max_bytes { bail!("HTTP Content-Length {cl} bytes exceeds limit of {max_bytes} bytes"); }
+            push_chunk(&raw[split + 4..], &parsed)?;
             raw.clear();
-        } else { body.extend_from_slice(&buf[..n]); }
+            head = Some(parsed);
+        } else if let Some(h) = &head { push_chunk(&buf[..n], h)?; }
         if let (Some(name), Some(h)) = (progress_name, &head) && (200..300).contains(&h.status) {
             on_progress(UpdateProgress {
-                stage: UpdateStage::Downloading, downloaded_bytes: body.len() as u64,
+                stage: UpdateStage::Downloading, downloaded_bytes: written,
                 total_bytes: h.content_length.or(fallback_total), files_extracted: 0, total_files: 0, current_file: name.to_owned(),
             });
         }
     }
-    let output = child.wait_with_output().context("failed waiting for curl")?;
-    if !output.status.success() { bail!("HTTPS request failed: {}", String::from_utf8_lossy(&output.stderr).trim()); }
-    Ok((head.ok_or_else(|| anyhow!("Incomplete HTTP response (missing header terminator)"))?, body))
+    Ok((head.ok_or_else(|| anyhow!("Incomplete HTTP response"))?, written))
 }
-
+fn curl_get_once(
+    url: &str, extra_headers: &[&str], max_bytes: u64, progress_name: Option<&str>,
+    fallback_total: Option<u64>, sink: DownloadSink<'_>, on_progress: &mut impl FnMut(UpdateProgress),
+) -> Result<(HttpResponseHead, u64)> {
+    validate_release_url(url)?;
+    let mut cmd = hidden_cmd(CURL_BIN);
+    cmd.args(["-sS", "-i", "--proto", "=https", "--max-redirs", "0", "--connect-timeout", "15", "--max-time", "180", "-A", USER_AGENT]);
+    for h in extra_headers { cmd.args(["-H", h]); }
+    let mut child = cmd.arg(url).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().with_context(|| format!("failed to spawn {CURL_BIN}"))?;
+    let mut stdout = child.stdout.take().ok_or_else(|| anyhow!("curl stdout pipe unavailable"))?;
+    let res = read_bounded_http_stream(&mut stdout, max_bytes, progress_name, fallback_total, sink, on_progress);
+    if res.is_err() { let _ = child.kill(); let _ = child.wait(); return res; }
+    let out = child.wait_with_output().context("failed waiting for curl")?;
+    if !out.status.success() { bail!("HTTPS request failed: {}", String::from_utf8_lossy(&out.stderr).trim()); }
+    res
+}
 pub fn fetch_releases() -> Result<Vec<ReleaseInfo>> {
-    let (head, body) = curl_get_once(RELEASES_API_URL, &["Accept: application/vnd.github+json"], None, None, &mut |_| {})?;
+    let mut body = Vec::new();
+    let (head, _) = curl_get_once(RELEASES_API_URL, &["Accept: application/vnd.github+json"], MAX_API_JSON_BYTES, None, None, DownloadSink::Memory(&mut body), &mut |_| {})?;
     if !(200..300).contains(&head.status) { bail!("GitHub Releases API returned HTTP {}", head.status); }
     parse_releases_json(&String::from_utf8(body).context("GitHub Releases API response is not valid UTF-8")?)
 }
-pub fn download_asset(asset: &ReleaseAsset, mut on_progress: impl FnMut(UpdateProgress)) -> Result<Vec<u8>> {
+pub fn download_asset_to_file(asset: &ReleaseAsset, dest_path: &Path, max_bytes: u64, mut on_progress: impl FnMut(UpdateProgress)) -> Result<u64> {
     validate_release_url(&asset.download_url)?;
+    if asset.size > max_bytes { bail!("Release asset {} declares size {} bytes, exceeding limit of {max_bytes} bytes", asset.name, asset.size); }
+    ensure_parent(dest_path, "download staging directory")?;
     let (mut current_url, fallback_total) = (asset.download_url.clone(), (asset.size > 0).then_some(asset.size));
     for hop in 0..=MAX_REDIRECTS {
-        let (head, body) = curl_get_once(&current_url, &[], Some(&asset.name), fallback_total, &mut on_progress)?;
+        let mut file = File::create(dest_path).with_context(|| format!("failed to create staged archive {}", dest_path.display()))?;
+        let (head, written) = curl_get_once(&current_url, &[], max_bytes, Some(&asset.name), fallback_total, DownloadSink::File(&mut file), &mut on_progress)?;
+        drop(file);
         if matches!(head.status, 301 | 302 | 303 | 307 | 308) {
+            let _ = fs::remove_file(dest_path);
             if hop == MAX_REDIRECTS { bail!("Too many redirects while downloading {}", asset.name); }
-            let loc = head.location.ok_or_else(|| anyhow!("Redirect HTTP {} missing Location header", head.status))?;
+            let loc = head.location.ok_or_else(|| anyhow!("Redirect HTTP {} missing Location", head.status))?;
             validate_release_url(&loc)?;
             current_url = loc;
             continue;
         }
-        if !(200..300).contains(&head.status) { bail!("Download of {} failed with HTTP {}", asset.name, head.status); }
-        return Ok(body);
+        if !(200..300).contains(&head.status) { let _ = fs::remove_file(dest_path); bail!("Download of {} failed with HTTP {}", asset.name, head.status); }
+        return Ok(written);
     }
     bail!("Too many redirects while downloading {}", asset.name);
 }
-
+pub fn download_asset(asset: &ReleaseAsset, on_progress: impl FnMut(UpdateProgress)) -> Result<Vec<u8>> {
+    let staging = StagingDirGuard::create_in(&std::env::temp_dir())?;
+    let p = staging.0.join("asset.zip");
+    download_asset_to_file(asset, &p, MAX_DOWNLOAD_BYTES, on_progress)?;
+    fs::read(&p).with_context(|| format!("failed reading staged archive {}", p.display()))
+}
 pub fn parse_tasklist_has_larp(output: &str) -> bool {
     output.lines().map(str::trim).filter(|l| !l.is_empty()).any(|line| {
         line.split(',').next().unwrap_or("").trim().trim_matches('"').eq_ignore_ascii_case("larp.exe")
@@ -424,8 +461,12 @@ pub fn ensure_larp_not_running(root: &Path, game_running: bool) -> Result<()> {
 }
 pub fn install_update(paths: &LarpPaths, asset: &ReleaseAsset, game_running: bool, mut on_progress: impl FnMut(UpdateProgress)) -> Result<InstallSummary> {
     ensure_larp_not_running(&paths.root, game_running)?;
-    let zip_bytes = download_asset(asset, &mut on_progress)?;
-    extract_update_zip(&zip_bytes, &paths.root, game_running, on_progress)
+    let staging = StagingDirGuard::create_in(&std::env::temp_dir())?;
+    let archive_path = staging.0.join("download.zip");
+    download_asset_to_file(asset, &archive_path, MAX_DOWNLOAD_BYTES, &mut on_progress)?;
+    let zip_bytes = fs::read(&archive_path).with_context(|| format!("failed reading staged archive {}", archive_path.display()))?;
+    let _ = fs::remove_file(&archive_path);
+    extract_update_zip_into_staging(&zip_bytes, &paths.root, &staging.0, game_running, on_progress)
 }
 pub fn install_release(paths: &LarpPaths, release_tag: &str, asset: &ReleaseAsset, game_running: bool, on_progress: impl FnMut(UpdateProgress)) -> Result<InstallSummary> {
     let summary = install_update(paths, asset, game_running, on_progress)?;
@@ -570,25 +611,84 @@ fn is_launcher_exe_path(rel_path: &Path) -> bool {
 pub fn extract_update_zip(zip_bytes: &[u8], root: &Path, game_running: bool, on_progress: impl FnMut(UpdateProgress)) -> Result<InstallSummary> {
     extract_update_zip_with_staging_parent(zip_bytes, root, &std::env::temp_dir(), game_running, on_progress)
 }
-fn extract_update_zip_with_staging_parent(
-    zip_bytes: &[u8], root: &Path, staging_parent: &Path, game_running: bool, mut on_progress: impl FnMut(UpdateProgress),
+struct RollbackRecord { dest: PathBuf, backup: Option<PathBuf> }
+
+fn rollback_committed_files(journal: Vec<RollbackRecord>) {
+    for rec in journal.into_iter().rev() {
+        let _ = fs::remove_file(&rec.dest);
+        if let Some(backup) = rec.backup {
+            if let Some(parent) = rec.dest.parent() { let _ = fs::create_dir_all(parent); }
+            if fs::rename(&backup, &rec.dest).is_err() { let _ = fs::copy(&backup, &rec.dest); }
+        }
+    }
+}
+
+fn commit_staged_files_with<F>(
+    staged_root: &Path, backup_root: &Path, root: &Path, staged_dirs: &[PathBuf], staged_files: &[PathBuf],
+    files_skipped_protected: usize, total_files: usize, mut copy_fn: F, on_progress: &mut impl FnMut(UpdateProgress),
+) -> Result<InstallSummary>
+where F: FnMut(&Path, &Path, &Path) -> Result<()> {
+    ensure_dir(root, "root directory")?;
+    ensure_dir(backup_root, "rollback backup directory")?;
+    for rel_dir in staged_dirs { ensure_dir(&root.join(rel_dir), "directory")?; }
+
+    let (launcher_files, regular_files): (Vec<&PathBuf>, Vec<&PathBuf>) = staged_files.iter().partition(|p| is_launcher_exe_path(p));
+    let (mut files_written, mut self_updated, mut processed) = (0usize, false, files_skipped_protected);
+    let mut journal: Vec<RollbackRecord> = Vec::with_capacity(staged_files.len());
+
+    let commit_res: Result<()> = (|| {
+        for rel_path in regular_files.into_iter().chain(launcher_files) {
+            let (src, dest) = (staged_root.join(rel_path), root.join(rel_path));
+            ensure_parent(&dest, "directory")?;
+            let backup = if dest.exists() {
+                let bkp = backup_root.join(rel_path);
+                ensure_parent(&bkp, "rollback backup directory")?;
+                if is_launcher_exe_path(rel_path) {
+                    let old_path = dest.with_extension("exe.old");
+                    let _ = fs::remove_file(&old_path);
+                    fs::rename(&dest, &old_path).with_context(|| format!("failed to rename running launcher {} to {}", dest.display(), old_path.display()))?;
+                    self_updated = true;
+                    Some(old_path)
+                } else {
+                    fs::copy(&dest, &bkp).with_context(|| format!("failed to back up {} before overwrite", dest.display()))?;
+                    Some(bkp)
+                }
+            } else { None };
+            journal.push(RollbackRecord { dest: dest.clone(), backup });
+            copy_fn(rel_path, &src, &dest)?;
+            let _ = File::open(&dest);
+            files_written += 1;
+            processed += 1;
+            on_progress(UpdateProgress::extracting(UpdateStage::Extracting, processed, total_files, rel_path.to_string_lossy().into_owned()));
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = commit_res { rollback_committed_files(journal); return Err(err); }
+    on_progress(UpdateProgress::extracting(UpdateStage::Complete, processed, total_files, String::new()));
+    Ok(InstallSummary { files_written, files_skipped_protected, self_updated })
+}
+
+fn extract_update_zip_into_staging(
+    zip_bytes: &[u8], root: &Path, staging_dir: &Path, game_running: bool, mut on_progress: impl FnMut(UpdateProgress),
 ) -> Result<InstallSummary> {
     ensure_larp_not_running(root, game_running)?;
     let entries = parse_zip_entries(zip_bytes)?;
+    if entries.is_empty() { bail!("Update archive is empty"); }
     let wrapper = detect_single_top_level_wrapper(&entries);
+    let (files_root, backup_root) = (staging_dir.join("files"), staging_dir.join("rollback"));
+    ensure_dir(&files_root, "staging files directory")?;
     let total_files = entries.iter().filter(|e| !e.is_dir).count();
-    let staging = StagingDirGuard::create_in(staging_parent)?;
+    on_progress(UpdateProgress::extracting(UpdateStage::Extracting, 0, total_files, String::new()));
+
     let (mut staged_dirs, mut staged_files, mut files_skipped_protected) = (Vec::new(), Vec::new(), 0usize);
     for entry in &entries {
         let rel_path = match &wrapper {
-            Some(prefix) => match entry.path.strip_prefix(prefix) {
-                Ok(s) if !s.as_os_str().is_empty() => s.to_path_buf(),
-                _ => continue,
-            },
+            Some(prefix) => match entry.path.strip_prefix(prefix) { Ok(s) if !s.as_os_str().is_empty() => s.to_path_buf(), _ => continue },
             None => entry.path.clone(),
         };
         if is_protected_user_path(&rel_path) { files_skipped_protected += usize::from(!entry.is_dir); continue; }
-        let staged_dest = staging.0.join(&rel_path);
+        let staged_dest = files_root.join(&rel_path);
         if entry.is_dir { ensure_dir(&staged_dest, "staging directory")?; staged_dirs.push(rel_path); continue; }
         ensure_parent(&staged_dest, "staging directory")?;
         let data = read_zip_entry_data(zip_bytes, entry)?;
@@ -596,30 +696,18 @@ fn extract_update_zip_with_staging_parent(
         staged_files.push(rel_path);
     }
     ensure_larp_not_running(root, game_running)?;
-    ensure_dir(root, "root directory")?;
-    for rel_dir in &staged_dirs { ensure_dir(&root.join(rel_dir), "directory")?; }
-    let (launcher_files, regular_files): (Vec<&PathBuf>, Vec<&PathBuf>) = staged_files.iter().partition(|p| is_launcher_exe_path(p));
-    let (mut files_written, mut self_updated, mut processed) = (0usize, false, files_skipped_protected);
-    for rel_path in regular_files.into_iter().chain(launcher_files) {
-        let (src, dest) = (staging.0.join(rel_path), root.join(rel_path));
-        ensure_parent(&dest, "directory")?;
-        if is_launcher_exe_path(rel_path) && dest.exists() {
-            let old_path = dest.with_extension("exe.old");
-            let _ = fs::remove_file(&old_path);
-            fs::rename(&dest, &old_path).with_context(|| format!("failed to rename running launcher {} to {}", dest.display(), old_path.display()))?;
-            self_updated = true;
-        }
-        fs::copy(&src, &dest).with_context(|| format!("failed to write updated file {}", dest.display()))?;
-        let _ = File::open(&dest);
-        files_written += 1;
-        processed += 1;
-        on_progress(UpdateProgress::extracting(UpdateStage::Extracting, processed, total_files, rel_path.to_string_lossy().into_owned()));
-    }
-    drop(staging);
-    on_progress(UpdateProgress::extracting(UpdateStage::Complete, processed, total_files, String::new()));
-    Ok(InstallSummary { files_written, files_skipped_protected, self_updated })
+    commit_staged_files_with(&files_root, &backup_root, root, &staged_dirs, &staged_files, files_skipped_protected, total_files,
+
+        |_, src, dest| { fs::copy(src, dest).with_context(|| format!("failed to write updated file {}", dest.display()))?; Ok(()) },
+        &mut on_progress)
 }
 
+fn extract_update_zip_with_staging_parent(
+    zip_bytes: &[u8], root: &Path, staging_parent: &Path, game_running: bool, on_progress: impl FnMut(UpdateProgress),
+) -> Result<InstallSummary> {
+    let staging = StagingDirGuard::create_in(staging_parent)?;
+    extract_update_zip_into_staging(zip_bytes, root, &staging.0, game_running, on_progress)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -837,5 +925,67 @@ mod tests {
         let err = extract_update_zip(&z.finish(), root.path(), false, |_| {}).unwrap_err();
         assert!(err.to_string().contains("total uncompressed size exceeds"), "unexpected error: {err}");
         assert!(!root.path().join("bin/part0.bin").exists());
+    }
+
+    #[test]
+    fn download_rejects_oversized_asset_and_oversized_response_stream() {
+        let big_asset = ReleaseAsset {
+            name: "larp-v9.9.9-windows-nvidia-UPDATE.zip".to_owned(),
+            download_url: "https://github.com".to_owned(),
+            size: MAX_DOWNLOAD_BYTES + 1,
+        };
+        let tmp = TempDir::new("dl-cap");
+        assert!(download_asset_to_file(&big_asset, &tmp.path().join("out.zip"), MAX_DOWNLOAD_BYTES, |_| {}).is_err());
+
+        let hdr_only = b"HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\n\r\nPK\x03\x04";
+        let mut out1 = File::create(tmp.path().join("hdr.zip")).unwrap();
+        let e1 = read_bounded_http_stream(&mut std::io::Cursor::new(&hdr_only[..]), 1024, Some("t.zip"), None, DownloadSink::File(&mut out1), &mut |_| {}).unwrap_err();
+        assert!(e1.to_string().contains("Content-Length"));
+
+        let mut stream = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+        stream.extend(std::iter::repeat_n(b'A', 4096));
+        let mut out2 = File::create(tmp.path().join("st.zip")).unwrap();
+        let e2 = read_bounded_http_stream(&mut std::io::Cursor::new(&stream), 1024, Some("t.zip"), None, DownloadSink::File(&mut out2), &mut |_| {}).unwrap_err();
+        assert!(e2.to_string().contains("maximum allowed size"));
+    }
+
+    #[test]
+    fn transactional_commit_rolls_back_all_changes_on_mid_install_failure() {
+        let (root, stage) = (TempDir::new("tx-rb"), TempDir::new("tx-st"));
+        root.write("bin/larp.exe", b"orig-larp");
+        root.write("bin/extra.dll", b"orig-dll");
+        let (files_root, backup_root) = (stage.path().join("files"), stage.path().join("rollback"));
+        fs::create_dir_all(files_root.join("bin/shader-replace")).unwrap();
+        fs::write(files_root.join("bin/larp.exe"), b"new-larp").unwrap();
+        fs::write(files_root.join("bin/shader-replace/new.dxil"), b"new-dxil").unwrap();
+        fs::write(files_root.join("bin/extra.dll"), b"new-dll").unwrap();
+        let staged = vec![PathBuf::from("bin/larp.exe"), PathBuf::from("bin/shader-replace/new.dxil"), PathBuf::from("bin/extra.dll")];
+        let mut n = 0usize;
+        let res = commit_staged_files_with(&files_root, &backup_root, root.path(), &[PathBuf::from("bin/shader-replace")], &staged, 0, staged.len(), |_, s, d| {
+            n += 1; if n == 3 { bail!("injected error"); } fs::copy(s, d)?; Ok(())
+        }, &mut |_| {});
+        assert!(res.is_err());
+        assert_eq!(root.read("bin/larp.exe"), b"orig-larp");
+        assert_eq!(root.read("bin/extra.dll"), b"orig-dll");
+        assert!(!root.path().join("bin/shader-replace/new.dxil").exists());
+    }
+
+    #[test]
+    fn transactional_commit_restores_launcher_exe_when_self_update_copy_fails() {
+        let (root, stage) = (TempDir::new("tx-su"), TempDir::new("tx-su-st"));
+        root.write("bin/larp.exe", b"orig-larp");
+        root.write("LarpLauncher.exe", b"orig-launcher");
+        let (files_root, backup_root) = (stage.path().join("files"), stage.path().join("rollback"));
+        fs::create_dir_all(files_root.join("bin")).unwrap();
+        fs::write(files_root.join("bin/larp.exe"), b"new-larp").unwrap();
+        fs::write(files_root.join("LarpLauncher.exe"), b"new-launcher").unwrap();
+        let staged = vec![PathBuf::from("bin/larp.exe"), PathBuf::from("LarpLauncher.exe")];
+        let res = commit_staged_files_with(&files_root, &backup_root, root.path(), &[], &staged, 0, staged.len(), |rel, s, d| {
+            if is_launcher_exe_path(rel) { bail!("injected self-update error"); } fs::copy(s, d)?; Ok(())
+        }, &mut |_| {});
+        assert!(res.is_err());
+        assert_eq!(root.read("bin/larp.exe"), b"orig-larp");
+        assert_eq!(root.read("LarpLauncher.exe"), b"orig-launcher");
+        assert!(!root.path().join("LarpLauncher.exe.old").exists());
     }
 }

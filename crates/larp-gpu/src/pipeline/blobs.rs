@@ -488,7 +488,7 @@ pub(crate) fn on_disk(name: &str) -> bool {
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
-/// graphics or mesh pipeline [`pipeline`] is asked for on this thread
+/// pipeline [`pipeline`] is asked for on this thread
 /// meanwhile is not created if its entry is on disk or queued for the
 /// writer ([`Store::on_disk`]); `make` then sees the creation fail, and says
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
@@ -683,7 +683,15 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    pipeline_in(store(), name, kind, create, cached_blob)
+    // Gate actual D3D12 creation calls, not translation, cache reads or
+    // writes. Title threads can compile alongside background workers, so
+    // limiting the worker count alone would not serialize these calls.
+    static DRIVER_CREATE: Mutex<()> = Mutex::new(());
+    let serial = super::make::low_shader_heap_enabled();
+    pipeline_in(store(), name, kind, |cached| {
+        let _guard = serial.then(|| DRIVER_CREATE.lock().unwrap_or_else(|e| e.into_inner()));
+        create(cached)
+    }, cached_blob)
 }
 
 fn pipeline_in<T>(
@@ -694,7 +702,9 @@ fn pipeline_in<T>(
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
+    // The caller decides whether a pipeline is speculative. Compute pipelines
+    // only reach this warm-only path under the opt-in low heap policy.
+    if WARMING.get().0 && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }

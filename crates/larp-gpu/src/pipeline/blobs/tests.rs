@@ -86,11 +86,15 @@ struct Driver(RefCell<Vec<Call<Vec<u8>>>>);
 
 impl Driver {
     fn request(&self, store: &Store, own: &[u8], warmup: bool) -> bool {
+        self.request_kind(store, own, warmup, "graphics")
+    }
+
+    fn request_kind(&self, store: &Store, own: &[u8], warmup: bool, kind: &str) -> bool {
         let (result, skipped) = unless_on_disk(warmup, || {
             pipeline_in(
                 Some(store),
                 PSO,
-                "graphics",
+                kind,
                 |cached| {
                     let mut calls = self.0.borrow_mut();
                     match cached {
@@ -191,6 +195,23 @@ fn resident_warmup_materializes_a_graphics_blob_that_default_warmup_skips() {
     assert!(!driver.request(&store, BLOB_A, resident.needs_blob_only(true)));
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert!(!resident.release_if_unasked(true));
+}
+
+#[test]
+fn speculative_compute_warmup_skips_cached_blob_but_first_use_loads_it() {
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    let first = disk(&scratch.0, A);
+    assert!(!driver.request_kind(&first, BLOB_A, true, "compute"));
+    driver.assert_calls(&[Call::Compiled]);
+    await_persistence(&first, BLOB_A);
+    drop(first);
+
+    let store = disk(&scratch.0, A);
+    assert!(driver.request_kind(&store, BLOB_A, true, "compute"));
+    driver.assert_calls(&[]);
+    assert!(!driver.request_kind(&store, BLOB_A, false, "compute"));
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
 }
 
 fn a_b_a(identity_b: WindowsIdentity) {

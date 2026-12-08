@@ -246,6 +246,9 @@ impl Pending {
         let (passed_over, skipped) = passed_over_counted(skip, warmed.is_none());
         if passed_over {
             super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+            if compute {
+                COMPUTE_PASSED_OVER.fetch_add(1, Ordering::Relaxed);
+            }
         }
         if skipped {
             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
@@ -268,6 +271,9 @@ impl Pending {
             let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
+            if compute {
+                COMPUTE_RELEASED.fetch_add(1, Ordering::Relaxed);
+            }
             drop(made);
         }
         {
@@ -547,12 +553,12 @@ fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
 }
 
 /// Experimental opt-in for systems with a restricted driver shader heap.
-fn low_shader_heap_enabled() -> bool {
+pub(super) fn low_shader_heap_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         let enabled = parse_low_shader_heap(std::env::var("LARP_LOW_SHADER_HEAP").ok().as_deref());
         if enabled {
-            tracing::info!("pipelines: experimental low shader heap mode; unused compute pipelines are not retained");
+            tracing::info!("pipelines: experimental low shader heap mode; unused compute pipelines released and title PSO driver creation serialized");
         }
         enabled
     })
@@ -642,6 +648,8 @@ impl SystemCommit {
 /// made because nothing had asked ([`Pending::make`]).
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
+static COMPUTE_RELEASED: AtomicU64 = AtomicU64::new(0);
+static COMPUTE_PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
 
 /// Signalled whenever a worker has made a pipeline.
@@ -1992,12 +2000,24 @@ fn worker_count() -> (usize, usize) {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
-    let (workers, while_held) = match asked {
-        Some(n) => (n, n),
-        None => (default, hold_workers_for(logical, ram_gib)),
-    };
+    let (workers, while_held) = low_heap_worker_counts(
+        low_shader_heap_enabled(),
+        asked,
+        (default, hold_workers_for(logical, ram_gib)),
+    );
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
+}
+
+/// Explicit worker settings still control translation parallelism. In low
+/// heap mode, default to one background worker; the driver-call gate also
+/// covers title-thread creations that bypass the worker queue.
+fn low_heap_worker_counts(low_heap: bool, asked: Option<usize>, defaults: (usize, usize)) -> (usize, usize) {
+    match asked {
+        Some(n) => (n, n),
+        None if low_heap => (1, 1),
+        None => defaults,
+    }
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
@@ -2429,6 +2449,8 @@ fn say_drained() {
             blocked_ms_total = format_args!("{:.3}", blocked_ms()),
             kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
             kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
+            released_compute_unasked = COMPUTE_RELEASED.load(Ordering::Relaxed),
+            compute_blob_already_on_disk = COMPUTE_PASSED_OVER.load(Ordering::Relaxed),
             released_unasked = RELEASED.load(Ordering::Relaxed),
             not_made_blob_on_disk = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
             lasting_waits_kept = KEPT[0].load(Ordering::Relaxed),
@@ -2569,6 +2591,14 @@ mod tests {
         }
         assert!(parse_low_shader_heap(Some("1")));
         assert!(parse_low_shader_heap(Some(" 1 ")));
+    }
+
+    #[test]
+    fn low_shader_heap_defaults_to_one_worker_but_honors_explicit_counts() {
+        assert_eq!(low_heap_worker_counts(false, None, (6, 12)), (6, 12));
+        assert_eq!(low_heap_worker_counts(true, None, (6, 12)), (1, 1));
+        assert_eq!(low_heap_worker_counts(true, Some(3), (6, 12)), (3, 3));
+        assert_eq!(low_heap_worker_counts(false, Some(3), (6, 12)), (3, 3));
     }
 
     #[test]

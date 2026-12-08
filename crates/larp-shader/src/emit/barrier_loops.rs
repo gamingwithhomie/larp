@@ -120,10 +120,12 @@ pub fn find(p: &ir::Program, st: &Structured, met: &[usize], local: bool) -> Opt
         }
         let Some(&barrier) = barriers.iter().find(|&&b| inside[b]) else { continue };
         let found = |why, at| Some(Found { why, barrier, header, at });
+        // The walk takes every predecessor, so it reaches the entry only along a path that goes
+        // round the head: a second way in (the head does not dominate the latch).
+        if inside[order[0]] && header != order[0] {
+            return found(Why::SecondWayIn, latch);
+        }
         for u in (0..n).filter(|&u| inside[u] && rpo[u] != usize::MAX) {
-            if u != header && pred[u].iter().any(|&v| !inside[v]) {
-                return found(Why::SecondWayIn, u);
-            }
             let leaves_or_turns = succ(u).into_iter().any(|t| !inside[t] || rpo[t] <= rpo[u]);
             if leaves_or_turns && !the_waves(u) {
                 return found(Why::LaneExit, u);
@@ -245,5 +247,69 @@ mod unwind_tests {
         );
         assert_eq!(FOUND.get(), Some(SOME));
         FOUND.set(None);
+    }
+}
+
+#[cfg(test)]
+mod find_tests {
+    use super::{Why, find};
+    use crate::{ir, structure};
+
+    const S_BARRIER: u32 = 0xbf8a_0000;
+    const S_ENDPGM: u32 = 0xbf81_0000;
+    const S_BRANCH: u32 = 0xbf82_0000;
+    const S_CBRANCH_SCC1: u32 = 0xbf85_0000;
+    const S_CBRANCH_VCCNZ: u32 = 0xbf87_0000;
+    const V_CMP_LT_U32_V0_V1: u32 = 0x7d82_0300;
+    const S_ADD_S0_1: u32 = 0x8000_8100; // s_add_u32 s0, s0, 1
+    const S_CMP_LT_S0_8: u32 = 0xbf0a_8800; // s_cmp_lt_u32 s0, 8
+    const S_CMP_EQ_S1_0: u32 = 0xbf06_8001; // s_cmp_eq_u32 s1, 0
+
+    fn build(words: &[u32]) -> (ir::Program, structure::Structured) {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let program = ir::build(&code, true, 4).expect("decodes");
+        let st = structure::structure(&program).expect("structures");
+        (program, st)
+    }
+
+    /// The jump offset in words from the instruction after the branch.
+    fn to(op: u32, offset: i16) -> u32 {
+        op | u32::from(offset as u16)
+    }
+
+    #[test]
+    fn a_barrier_in_a_loop_the_lanes_decide_is_found() {
+        // (the first instruction only keeps the loop's head off the program's entry)
+        let (p, st) = build(&[S_ADD_S0_1, S_BARRIER, V_CMP_LT_U32_V0_V1, to(S_CBRANCH_VCCNZ, -3), S_ENDPGM]);
+        let found = find(&p, &st, &[1], false).expect("found");
+        assert_eq!((found.why, found.header, found.barrier), (Why::LaneExit, 1, 1));
+        // no meeting inside the loop: nothing to find
+        assert_eq!(find(&p, &st, &[], false), None);
+    }
+
+    #[test]
+    fn a_loop_on_scalar_values_is_the_waves() {
+        let (p, st) = build(&[S_ADD_S0_1, S_BARRIER, S_ADD_S0_1, S_CMP_LT_S0_8, to(S_CBRANCH_SCC1, -4), S_ENDPGM]);
+        assert_eq!(find(&p, &st, &[1], false), None);
+    }
+
+    #[test]
+    fn a_second_way_into_the_loop_is_found() {
+        let (mut p, st) = build(&[
+            S_CMP_EQ_S1_0,
+            to(S_CBRANCH_SCC1, 5), // 0: before the loop, or past it
+            S_BARRIER,
+            to(S_BRANCH, 0), // 1: the head
+            S_ADD_S0_1,
+            S_CMP_LT_S0_8,
+            to(S_CBRANCH_SCC1, -5), // 2: the latch, back to the head
+            S_ENDPGM,               // 3
+        ]);
+        assert_eq!(p.blocks.len(), 4);
+        assert_eq!(find(&p, &st, &[1], false), None);
+        // `ir::build` splits such loops, so the second entry is added by hand
+        p.blocks[0].exit = ir::Exit::Branch { taken: 1, not_taken: 2 };
+        let found = find(&p, &st, &[1], false).expect("found");
+        assert_eq!((found.why, found.header), (Why::SecondWayIn, 1));
     }
 }

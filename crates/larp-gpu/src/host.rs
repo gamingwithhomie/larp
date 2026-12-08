@@ -4646,7 +4646,7 @@ fn partition_scatter_copies(ranges: &[(u64, u64)]) -> Vec<bool> {
                     }
                 })
         })
-        .map(|&(_, &(at, len))| (at, at.saturating_add(len)))
+        .map(|(_, &(at, len))| (at, at.saturating_add(len)))
         .collect();
     if overlapping.is_empty() {
         return vec![true; ranges.len()];
@@ -4732,7 +4732,7 @@ mod scatter_range_tests {
         // Two small overlapping copies (no large copy present) must also stay together.
         let small = [
             (0x1000, 128),
-            (0x1080, 64),
+            (0x1040, 64),
             (0x5000, 32),
         ];
         assert_eq!(partition_scatter_copies(&small), vec![false, false, true]);

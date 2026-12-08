@@ -252,9 +252,10 @@ static HDR: AtomicBool = AtomicBool::new(false);
 
 /// HDR settings: the game's white (paper white), the interface's and the
 /// peak in nits, and the gamma the title's picture is decoded with. The
-/// first three follow the F10 menu while the title runs
-/// ([`ask_game_brightness`] and the others); left at default they are the
-/// launcher's (`LARP_HDR_PAPER_WHITE`, `LARP_HDR_PEAK`).
+/// first three are the settings file's and the F10 menu's
+/// (`hdr_game_brightness`, `hdr_ui_brightness`, `hdr_peak`: [`ask_game_brightness`]
+/// and the others), [`DEFAULT_WHITE`] and [`DEFAULT_PEAK`] where unset; no
+/// variable sets them (`LARP_HDR_PAPER_WHITE` is `LARP_HDR=1`'s alone).
 struct HdrLook {
     paper: f32,
     ui: f32,
@@ -266,13 +267,12 @@ static ASKED_GAME: AtomicU32 = AtomicU32::new(0);
 static ASKED_UI: AtomicU32 = AtomicU32::new(0);
 static ASKED_PEAK: AtomicU32 = AtomicU32::new(0);
 
-fn env_num(key: &str, default: f32, range: std::ops::RangeInclusive<f32>) -> f32 {
-    std::env::var(key)
-        .ok()
-        .and_then(|v| v.trim().parse::<f32>().ok())
-        .filter(|v| range.contains(v))
-        .unwrap_or(default)
-}
+/// The game's and the interface's white in nits where no setting says.
+const DEFAULT_WHITE: f32 = 200.0;
+/// The peak in nits where no setting says.
+const DEFAULT_PEAK: f32 = 1000.0;
+/// The gamma the title's SDR picture is decoded with.
+const SDR_GAMMA: f32 = 2.2;
 
 fn asked(at: &AtomicU32, range: std::ops::RangeInclusive<f32>) -> Option<f32> {
     let v = f32::from_bits(at.load(Ordering::Relaxed));
@@ -280,18 +280,10 @@ fn asked(at: &AtomicU32, range: std::ops::RangeInclusive<f32>) -> Option<f32> {
 }
 
 fn hdr_look() -> HdrLook {
-    static LAUNCHER: OnceLock<(f32, f32, f32)> = OnceLock::new();
-    let &(paper, peak, gamma) = LAUNCHER.get_or_init(|| {
-        (
-            env_num("LARP_HDR_PAPER_WHITE", 200.0, 80.0..=500.0),
-            env_num("LARP_HDR_PEAK", 1000.0, 200.0..=10000.0),
-            env_num("LARP_HDR_GAMMA", 2.2, 1.8..=2.6),
-        )
-    });
-    let game = asked(&ASKED_GAME, 80.0..=500.0).unwrap_or(paper);
-    let ui = asked(&ASKED_UI, 80.0..=500.0).unwrap_or(paper);
-    let peak = asked(&ASKED_PEAK, 200.0..=10000.0).unwrap_or(peak).max(game);
-    HdrLook { paper: game, ui, peak, gamma }
+    let game = asked(&ASKED_GAME, 80.0..=500.0).unwrap_or(DEFAULT_WHITE);
+    let ui = asked(&ASKED_UI, 80.0..=500.0).unwrap_or(DEFAULT_WHITE);
+    let peak = asked(&ASKED_PEAK, 200.0..=10000.0).unwrap_or(DEFAULT_PEAK).max(game);
+    HdrLook { paper: game, ui, peak, gamma: SDR_GAMMA }
 }
 
 fn ask(at: &AtomicU32, nits: Option<f64>) {
@@ -299,17 +291,17 @@ fn ask(at: &AtomicU32, nits: Option<f64>) {
     at.store(v.to_bits(), Ordering::Relaxed);
 }
 
-/// The game's white in nits under HDR (F10 "HDR game brightness"); `None`: the launcher's.
+/// The game's white in nits under HDR (F10 "HDR game brightness"); `None`: [`DEFAULT_WHITE`].
 pub fn ask_game_brightness(nits: Option<f64>) {
     ask(&ASKED_GAME, nits);
 }
 
-/// The interface's white in nits under HDR (F10 "HDR UI brightness"); `None`: the launcher's paper white.
+/// The interface's white in nits under HDR (F10 "HDR UI brightness"); `None`: [`DEFAULT_WHITE`].
 pub fn ask_ui_brightness(nits: Option<f64>) {
     ask(&ASKED_UI, nits);
 }
 
-/// The peak the highlights roll off to, in nits (F10 "HDR peak brightness"); `None`: the launcher's.
+/// The peak the highlights roll off to, in nits (F10 "HDR peak brightness"); `None`: [`DEFAULT_PEAK`].
 pub fn ask_peak(nits: Option<f64>) {
     ask(&ASKED_PEAK, nits);
 }
@@ -352,11 +344,19 @@ pub(crate) fn hdr_wanted() -> bool {
     std::env::var("LARP_HDR").is_ok_and(|v| sdr_asked(&v))
 }
 
-/// Marks the window's back buffer as HDR10 of ours or not.
+/// Marks the window's back buffer as HDR10 of ours or not, and has the
+/// title's final picture pass encode the HDR gain only while it is
+/// (`crate::descriptor::host::LAYER_WORD`): otherwise that pass writes what the
+/// translation writes.
 pub(crate) fn set_hdr(on: bool) {
+    use crate::descriptor::host::{LAYER_WORD_HDR_GAIN, set_layer_word};
+    let held = set_layer_word(if on { LAYER_WORD_HDR_GAIN } else { 0 });
     if on {
         let l = hdr_look();
         tracing::info!(game = l.paper, ui = l.ui, peak = l.peak, gamma = l.gamma, "HDR: on, HDR10 output from the SDR picture and the scene's gain");
+        if !held {
+            tracing::warn!("HDR: no view heap holds the layer's word (its slots reach it), so the final picture pass writes no gain; HDR10 output without the highlight lift");
+        }
     }
     HDR.store(on, Ordering::Release);
 }
@@ -779,11 +779,11 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether a gain copy is wanted: HDR asked for (the swap chain is made
-/// later than the title's first frames, so not [`hdr`]).
-pub(crate) fn gain_wanted() -> bool {
-    static WANTED: OnceLock<bool> = OnceLock::new();
-    *WANTED.get_or_init(hdr_wanted)
+/// Whether `stages` are those of the title's final picture pass
+/// ([`FINAL_PICTURE`]): `HostPipeline::final_picture`, worked out once when the
+/// pipeline is made.
+pub(crate) fn is_final_picture(stages: &[crate::pipeline::host::Stage]) -> bool {
+    stages.iter().any(|s| s.shader.hash.as_str() == FINAL_PICTURE)
 }
 
 /// Records on `list`, right after the final picture pass drew into

@@ -90,9 +90,9 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
-            Target::HdrGame => Some("the launcher's game brightness"),
-            Target::HdrUi => Some("the launcher's game brightness"),
-            Target::HdrPeak => Some("the launcher's peak brightness"),
+            Target::HdrGame => Some("200"),
+            Target::HdrUi => Some("200"),
+            Target::HdrPeak => Some("1000"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
@@ -501,8 +501,8 @@ pub const SETTINGS: &[Setting] = &[
         when: When::Now,
         env: Some("LARP_TEXTURE_DETAIL"),
     },
-    // HDR brightness, while it runs (no variable: the launcher's
-    // brightness and peak are only where these start).
+    // HDR brightness under `LARP_HDR=sdr`, while it runs; set here and in
+    // the settings file only, no variable.
     Setting {
         key: "hdr_game_brightness",
         page: Page::Picture,

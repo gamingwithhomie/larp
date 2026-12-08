@@ -168,6 +168,11 @@ struct SPIRV_Cross_Output
 // (gain 1 to 64) in the bits nothing keeps: bits 0-1 in red's low 2 bits, 2-3 in green's, 4-5 in blue's,
 // 6-7 in alpha. larp copies the target right after this draw (planes.rs keep_gain), before later passes
 // write it, and reads the code from the copy.
+// Only under LARP_HDR=sdr with an HDR10 window: the layer then sets the last dword of t253 (larp-gpu
+// descriptor/host.rs LAYER_WORD, past every slot's shift) to LAYER_WORD_HDR_GAIN. Otherwise none of the
+// above runs and the pass writes exactly what the translation writes.
+static const uint HDR_LAYER_WORD = 2097151u;        // larp_shader::emit::SLOT_STRIDES_COUNT - 1
+static const uint HDR_GAIN_ON = 0x48445231u;        // LAYER_WORD_HDR_GAIN; never a shift (0 to 15)
 static const float3 HDR_LUM = float3(0.2126f, 0.7152f, 0.0722f);
 float hdr_gain_of(float y_sdr, float y_scene)
 {
@@ -184,6 +189,7 @@ uint hdr_gain_code(float gain, float noise)
 void frag_main()
 {
     float hdr_gain = 1.0f;
+    bool hdr_gain_on = _10.Load(HDR_LAYER_WORD << 2u) == HDR_GAIN_ON;
     uint4 _498 = ud[2];
     uint _499 = _498.y;
     uint _502 = ((_499 >> 5u) << 2u);
@@ -1080,6 +1086,7 @@ void frag_main()
         _3414 = asuint(_3404.z);
         // HDR gain: the LUT's input is the graded scene-linear colour 0.18 * 2^_232..234;
         // its output is gamma-encoded SDR. Mid grey through the same LUT matches the two in scale.
+        [branch] if (hdr_gain_on)
         {
             // The gain is the curve's own compression of brightness: the scene's luminance against what
             // the LUT makes of a neutral grey of that luminance (not of the graded colour, whose grade and
@@ -1135,6 +1142,7 @@ void frag_main()
         _3414 = asuint(saturate(((_2401 == 0.0f) || _2404) ? 0.0f : _156));
         // HDR gain: this path's curve is analytic, f(x) on the scene-linear x (R: _2383,
         // G: _2387, B: _2379), its output linear SDR; f(0.18) / 0.18 matches the scales at mid grey.
+        [branch] if (hdr_gain_on)
         {
             float lum = dot(float3(_2383, _2387, _2379), HDR_LUM);
             float grey = (mad(mad(0.18f, _2350, _2372), 0.18f, _2373) / mad(mad(0.18f, _2350, _2351), 0.18f, _2374) - _2371.w) * _2352;
@@ -1407,8 +1415,17 @@ void frag_main()
         _4133 = _4101;
         _4134 = _4103;
     }
-    // the picture in each colour's top 8 bits, the HDR gain's code in the low bits and the
-    // alpha (see hdr_gain_code), dithered by the pass's own noise. Exact 10-bit codes over 1023.
+    if (!hdr_gain_on)
+    {
+        // The translation's output, unchanged.
+        SV_Target.x = asfloat(_4131);
+        SV_Target.y = asfloat(_4133);
+        SV_Target.z = asfloat(_4134);
+        SV_Target.w = asfloat(_4132);
+        return;
+    }
+    // HDR: the picture in each colour's top 8 bits, the HDR gain's code in the low bits and
+    // the alpha (see hdr_gain_code), dithered by the pass's own noise. Exact 10-bit codes over 1023.
     uint q = hdr_gain_code(hdr_gain, _4097);
     float3 hi = floor(saturate(float3(asfloat(_4131), asfloat(_4133), asfloat(_4134))) * 255.0f + 0.5f) * 4.0f;
     SV_Target.x = (hi.x + float(q & 3u)) / 1023.0f;

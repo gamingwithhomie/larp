@@ -536,8 +536,18 @@ mod sampler {
             // budget, that memory by the layer's pools ([`memory`]), and the
             // PC's memory shared with the card once it is used.
             rows.push(line("Private commit", format!("{:.1} GB", gb(crate::host::private_bytes())), Tone::Value));
-            if let Some(commit) = SystemCommit::sample() {
-                rows.push(line("System commit", commit.text(), Tone::Value));
+            if let Some((used, limit)) = crate::host::system_commit_bytes() {
+                let headroom = limit.saturating_sub(used);
+                rows.push(line(
+                    "System commit",
+                    format!(
+                        "{:.1} / {:.1} GB ({:.1} GB headroom)",
+                        gb(used),
+                        gb(limit),
+                        gb(headroom),
+                    ),
+                    Tone::Value,
+                ));
             }
             if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
@@ -569,102 +579,4 @@ mod sampler {
         }
     }
 
-    /// System-wide committed memory and the system commit limit, in bytes.
-    /// This is distinct from the process-private `Private commit` row above: the
-    /// limit includes physical memory and the configured paging files.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct SystemCommit {
-        used: u64,
-        limit: u64,
-    }
-
-    impl SystemCommit {
-        fn from_pages(used: u64, limit: u64, page_size: u64) -> Option<Self> {
-            if limit == 0 || page_size == 0 {
-                return None;
-            }
-            Some(Self {
-                used: used.saturating_mul(page_size),
-                limit: limit.saturating_mul(page_size),
-            })
-        }
-
-        fn sample() -> Option<Self> {
-            use windows_sys::Win32::System::ProcessStatus::{
-                K32GetPerformanceInfo, PERFORMANCE_INFORMATION,
-            };
-            let size = std::mem::size_of::<PERFORMANCE_INFORMATION>() as u32;
-            // SAFETY: PERFORMANCE_INFORMATION is a plain C output struct; zero is a valid initial state.
-            let mut info: PERFORMANCE_INFORMATION = unsafe { std::mem::zeroed() };
-            info.cb = size;
-            // SAFETY: `info` is writable and `size` is its exact structure size.
-            if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0
-                || info.PageSize == 0
-                || info.CommitLimit == 0
-            {
-                return None;
-            }
-            Self::from_pages(
-                info.CommitTotal as u64,
-                info.CommitLimit as u64,
-                info.PageSize as u64,
-            )
-        }
-
-        fn headroom(self) -> u64 {
-            self.limit.saturating_sub(self.used)
-        }
-
-        fn text(self) -> String {
-            format!(
-                "{:.1} / {:.1} GB ({:.1} GB headroom)",
-                gb(self.used),
-                gb(self.limit),
-                gb(self.headroom())
-            )
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::SystemCommit;
-
-        #[test]
-        fn system_commit_converts_pages_and_reports_headroom() {
-            let commit = SystemCommit::from_pages(40, 64, 4096).unwrap();
-            assert_eq!(commit.used, 40 * 4096);
-            assert_eq!(commit.limit, 64 * 4096);
-            assert_eq!(commit.headroom(), 24 * 4096);
-        }
-
-        #[test]
-        fn system_commit_rejects_missing_page_size_or_limit() {
-            assert!(SystemCommit::from_pages(1, 64, 0).is_none());
-            assert!(SystemCommit::from_pages(1, 0, 4096).is_none());
-        }
-
-        #[test]
-        fn system_commit_headroom_saturates_when_used_exceeds_limit() {
-            let commit = SystemCommit { used: 65, limit: 64 };
-            assert_eq!(commit.headroom(), 0);
-        }
-
-        #[test]
-        fn system_commit_sample_returns_a_valid_limit() {
-            let commit = SystemCommit::sample()
-                .expect("K32GetPerformanceInfo should be available on Windows");
-            assert!(commit.limit > 0);
-            assert!(commit.used > 0);
-            assert!(commit.used <= commit.limit);
-        }
-
-        #[test]
-        fn system_commit_text_reports_headroom_not_free_ram() {
-            let commit = SystemCommit {
-                used: 40 * (1 << 30),
-                limit: 64 * (1 << 30),
-            };
-            assert_eq!(commit.text(), "40.0 / 64.0 GB (24.0 GB headroom)");
-        }
-    }
 }

@@ -1071,6 +1071,76 @@ mod gpu {
         }
     }
 
+    /// The census of an emission (`emit::take_census`) names the form that gave the
+    /// translation and counts every lowering tried, for the last emission alone, and is taken
+    /// once. A descriptor joined after a per-lane skip in a group of one console wave is
+    /// lowered as it is, then with the skip taken wave-wide
+    /// ([`a_wave32_join_on_a_wave32_host_takes_the_skip_wave_wide`]); in a group of several
+    /// the first lowering keeps each lane's descriptor itself, and a program with no skip is
+    /// translated as it is: one lowering each.
+    #[test]
+    fn the_census_names_the_form_and_counts_the_lowerings() {
+        use super::super::{Census, Form, take_census};
+        take_census();
+        let _ = translated(&per_lane_skip(), 32, false, true);
+        let widened = take_census();
+        assert_eq!(widened.form, Some(Form::SplitJoinWidened), "{widened:?}");
+        assert!(widened.lowerings >= 2, "{widened:?}");
+        assert!(!widened.without_stall_guard, "{widened:?}");
+        assert_eq!(take_census(), Census::default(), "taken once");
+
+        // (in a group of several waves the lowering keeps each lane's descriptor itself:
+        // [`a_join_in_a_group_of_several_waves_falls_back_to_non_uniform`])
+        let _ = translated(&per_lane_skip(), 128, false, true);
+        let several = take_census();
+        assert_eq!(several.form, Some(Form::AsIs), "{several:?}");
+        assert_eq!(several.lowerings, 1, "{several:?}");
+
+        // (not counted on from the emission before)
+        let _ = translated(&per_lane_skip(), 32, false, true);
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        build_cs_with(&[], false, [32, 1, 1], false, true);
+        lower::TEST_HOST_WAVE32.set(was);
+        let as_is = take_census();
+        assert_eq!(as_is.form, Some(Form::AsIs), "{as_is:?}");
+        assert_eq!(as_is.lowerings, 1, "{as_is:?}");
+    }
+
+    /// A console wave64 program on a host of 32-lane waves that reads a lane mask as a number
+    /// (`s_bcnt1_i32_b64` of VCC) inside a region lanes skip on their own: the two host waves
+    /// cannot exchange their halves of the mask there, so the program as it is does not
+    /// translate for them and the wave32 forms of `emit_forms` take it: with the skip left
+    /// out (`ir::without_skips`; the program has no early-out, so that form is the first one
+    /// made), every lane reaches the exchange. Its census names that form (not the one before
+    /// it in the list: the census takes each form's own name), two lowerings, and a
+    /// translation for 32-lane waves.
+    #[test]
+    fn the_census_of_a_stuck_wave64_program_on_a_wave32_host_names_a_wave32_form() {
+        use super::super::{Form, take_census};
+        let body = [
+            v_cmp_eq_v0(0),
+            s_and_saveexec_vcc64(20),
+            s_cbranch_execz(3),
+            // v_cmp_eq_u32 vcc, 1, v0; s_bcnt1_i32_b64 s30, vcc (the mask as a number);
+            // v_mov_b32 v0, s30
+            v_cmp_eq_v0(1),
+            0xBE80_0000 | 30 << 16 | 0x10 << 8 | VCC_LO,
+            vop1(0x001, 0, sgpr(30)),
+            s_or_exec64(20),
+        ];
+        for threads in [64, 128] {
+            take_census();
+            let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+            build_cs_with(&body, false, [threads, 1, 1], true, true);
+            lower::TEST_HOST_WAVE32.set(was);
+            let census = take_census();
+            assert_eq!(census.form, Some(Form::WithoutSkips), "{threads} threads: {census:?}");
+            assert_eq!(census.lowerings, 2, "{threads} threads: {census:?}");
+            assert_eq!(census.wave, Some(32), "{threads} threads: {census:?}");
+            assert!(!census.without_stall_guard, "{threads} threads: {census:?}");
+        }
+    }
+
     /// [`per_lane_skip`] where the skip is not taken wave-wide (the form after the retry
     /// failed): each lane's own descriptor, a non-uniform handle, and still a translation.
     #[test]

@@ -460,6 +460,124 @@ pub fn live_quads_lowered() -> [u32; 2] {
     lower::take_live_quads()
 }
 
+/// The form of a program that gave [`emit`] its translation, in the order `emit_forms` tries
+/// them: for the offline census of `larp translate`, which says how the console wave64
+/// compute programs of a host of 32-lane waves are made and how many lowerings each took.
+/// Every other program takes [`Form::AsIs`] (or one of the forms after the wave32 ones).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Form {
+    /// The program as it is, on the caller's structurisation.
+    AsIs,
+    /// `by_hash::Rule::LocalWaves`: each host wave a wave of its own, tried first.
+    RuleLocalWaves,
+    /// `by_hash::Rule::LanePairs`: two console lanes to a host thread.
+    RuleLanePairs,
+    /// `by_hash::Rule::WaveWide`.
+    RuleWaveWide,
+    /// `by_hash::Rule::WaveWideMade`.
+    RuleWaveWideMade,
+    /// Without its early-outs (`ir::without_early_outs`).
+    WithoutEarlyOuts,
+    /// Without the branches that only skip code no lane is left for (`ir::without_skips`).
+    WithoutSkips,
+    /// Without every skip the code after it cannot see (`ir::without_skips`, deep).
+    WithoutSkipsDeep,
+    /// `by_hash::Rule::ConsoleBranches`.
+    RuleConsoleBranches,
+    /// Each host wave a wave of its own where its wave-wide values are the allocation
+    /// idiom's (`lower::wave_local`): exact.
+    LocalWavesExact,
+    /// Each host wave a wave of its own where that is not proven exact: half-wave results.
+    LocalWavesApprox,
+    /// Every lane mask and lane read per host wave (`lower::with_local_waves_any`): the last
+    /// approximate form.
+    LocalWavesAny,
+    /// The per-lane branches around the places still stopped taken by the whole console wave
+    /// (`widen`), last of the wave32 forms.
+    Widened,
+    /// A lane mask joined behind a per-lane skip, with that skip taken wave-wide.
+    SplitJoinWidened,
+    /// The same, each lane with its own descriptor (`lower::with_split_joins`).
+    SplitJoins,
+    /// After jump threading of uniform diamonds (`threading`).
+    Threaded,
+}
+
+impl Form {
+    /// The form's name in the census.
+    pub fn name(self) -> &'static str {
+        match self {
+            Form::AsIs => "as-is",
+            Form::RuleLocalWaves => "rule-local-waves",
+            Form::RuleLanePairs => "rule-lane-pairs",
+            Form::RuleWaveWide => "rule-wave-wide",
+            Form::RuleWaveWideMade => "rule-wave-wide-made",
+            Form::WithoutEarlyOuts => "without-early-outs",
+            Form::WithoutSkips => "without-skips",
+            Form::WithoutSkipsDeep => "without-skips-deep",
+            Form::RuleConsoleBranches => "rule-console-branches",
+            Form::LocalWavesExact => "local-waves-exact",
+            Form::LocalWavesApprox => "local-waves-approx",
+            Form::LocalWavesAny => "local-waves-any",
+            Form::Widened => "widened",
+            Form::SplitJoinWidened => "split-join-widened",
+            Form::SplitJoins => "split-joins",
+            Form::Threaded => "threaded",
+        }
+    }
+}
+
+/// What the last [`emit`] on this thread did ([`take_census`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Census {
+    /// The form that gave the translation; `None` when there is none.
+    pub form: Option<Form>,
+    /// The wave size the translation requires of the host (64 on a host of 32-lane waves:
+    /// the host refuses its pipeline).
+    pub wave: Option<u32>,
+    /// The lowerings run, every form tried included.
+    pub lowerings: u32,
+    /// The translation is the one made without the cautious half of the stall guard
+    /// (`ir::without_stall_guard`).
+    pub without_stall_guard: bool,
+}
+
+impl Census {
+    const NONE: Census =
+        Census { form: None, wave: None, lowerings: 0, without_stall_guard: false };
+}
+
+thread_local! {
+    /// See [`take_census`].
+    static CENSUS: std::cell::Cell<Census> = const { std::cell::Cell::new(Census::NONE) };
+}
+
+/// What the last [`emit`] on this thread did: the form that gave its translation and how
+/// many lowerings it ran. Taken once. Nothing of it is part of the translation.
+pub fn take_census() -> Census {
+    CENSUS.replace(Census::NONE)
+}
+
+fn census_update(f: impl FnOnce(&mut Census)) {
+    let mut c = CENSUS.get();
+    f(&mut c);
+    CENSUS.set(c);
+}
+
+/// `r` as `emit_forms` returns it, taken down as made in `form` when it is a translation.
+fn took(
+    form: Form,
+    r: Result<(HostShader, Option<u32>), ShaderError>,
+) -> Result<HostShader, ShaderError> {
+    if let Ok((_, wave)) = &r {
+        census_update(|c| {
+            c.form = Some(form);
+            c.wave = *wave;
+        });
+    }
+    r.map(|(shader, _)| shader)
+}
+
 /// The kills of `container`'s pixel program whose killed lanes go on with their quad
 /// ([`structure::live_quad_sources`]): mask operations whose result an `s_wqm` reads and whose
 /// SCC a branch reads. Zero for any other program, and for one that does not build.
@@ -517,7 +635,8 @@ pub fn emit(
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
-    ir::with_gone(by_hash::stripped_gone(c), || {
+    CENSUS.set(Census::NONE);
+    let r = ir::with_gone(by_hash::stripped_gone(c), || {
         match emit_forms(c, native, p, st, io, res) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D
             // images ([`lower::with_measured_descriptors`]).
@@ -526,7 +645,14 @@ pub fn emit(
             }
             r => r,
         }
-    })
+    });
+    if r.is_err() {
+        census_update(|c| {
+            c.form = None;
+            c.wave = None;
+        });
+    }
+    r
 }
 
 /// [`emit`]: the forms tried.
@@ -541,6 +667,11 @@ fn emit_forms(
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     lower::take_live_quads();
+    // (no form taken down until one gives the translation: [`took`])
+    census_update(|c| {
+        c.form = None;
+        c.wave = None;
+    });
     // the rules of this one program, for every form of it tried below
     let _rules = by_hash::enter(by_hash::rules(c));
     let _hash = by_hash::enter_hash(by_hash::hash(c));
@@ -557,7 +688,7 @@ fn emit_forms(
     {
         let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
         if matches!(&local, Ok((_, wave)) if *wave != Some(64)) {
-            return local.map(|(shader, _)| shader);
+            return took(Form::RuleLocalWaves, local);
         }
     }
     let original = emit_program(c, native, p, st, io, res);
@@ -581,7 +712,7 @@ fn emit_forms(
         if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
             let paired = lane_pairs(c, native, p);
             if done(&paired) {
-                return paired.map(|(shader, _)| shader);
+                return took(Form::RuleLanePairs, paired);
             }
         }
         // Each host wave as a wave of its own (`lower::with_local_waves`),
@@ -611,7 +742,7 @@ fn emit_forms(
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
             let again = widen(c, native, p, false, Some((st, io, res)));
             if done(&again) {
-                return again.map(|(shader, _)| shader);
+                return took(Form::RuleWaveWide, again);
             }
         }
         // A program named in [`by_hash`]: as the console runs it. No skip is left out (a
@@ -622,15 +753,15 @@ fn emit_forms(
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
             let again = lower::with_made(|| widen(c, native, p, false, Some((st, io, res))));
             if done(&again) {
-                return again.map(|(shader, _)| shader);
+                return took(Form::RuleWaveWideMade, again);
             }
         }
         let forms = [form(ir::without_early_outs(p)), form(ir::without_skips(p, false))];
-        for f in &forms {
+        for (f, made_as) in forms.iter().zip([Form::WithoutEarlyOuts, Form::WithoutSkips]) {
             if let Some((p, st, io, res)) = f {
                 let again = emit_program(c, native, p, st, io, res);
                 if done(&again) {
-                    return again.map(|(shader, _)| shader);
+                    return took(made_as, again);
                 }
             }
         }
@@ -649,7 +780,7 @@ fn emit_forms(
                 if let Some((p, st, io, res)) = &*deep {
                     let again = emit_program(c, native, p, st, io, res);
                     if done(&again) {
-                        return again.map(|(shader, _)| shader);
+                        return took(Form::WithoutSkipsDeep, again);
                     }
                 }
                 // A program named in [`by_hash`]: as the console runs it. The branches around
@@ -660,13 +791,14 @@ fn emit_forms(
                 if by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
                     let again = lower::with_console_branches(|| widen(c, native, p, true, None));
                     if done(&again) {
-                        return again.map(|(shader, _)| shader);
+                        return took(Form::RuleConsoleBranches, again);
                     }
                 }
             }
             if exact_only {
                 continue;
             }
+            let local_form = if exact { Form::LocalWavesExact } else { Form::LocalWavesApprox };
             // The program as it is before its other forms: a host wave on
             // its own may leave at an early-out as the console's wave does,
             // so nothing is gained by leaving the early-outs out, and
@@ -677,7 +809,7 @@ fn emit_forms(
             if idiom(p, st) == exact {
                 let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                 if done(&local) {
-                    return local.map(|(shader, _)| shader);
+                    return took(local_form, local);
                 }
             }
             for f in &forms {
@@ -686,7 +818,7 @@ fn emit_forms(
                 {
                     let local = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
                     if done(&local) {
-                        return local.map(|(shader, _)| shader);
+                        return took(local_form, local);
                     }
                 }
             }
@@ -697,13 +829,13 @@ fn emit_forms(
                 if let Some((p, st, io, res)) = f {
                     let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
                     if done(&local) {
-                        return local.map(|(shader, _)| shader);
+                        return took(Form::LocalWavesAny, local);
                     }
                 }
             }
             let local = lower::with_local_waves_any(|| emit_program(c, native, p, st, io, res));
             if done(&local) {
-                return local.map(|(shader, _)| shader);
+                return took(Form::LocalWavesAny, local);
             }
         }
         // Last of all: the per-lane branches around the places still stopped taken as the
@@ -727,7 +859,7 @@ fn emit_forms(
             let first = std::ptr::eq(base, p).then_some((st, io, res));
             let again = widen(c, native, base, false, first);
             if done(&again) {
-                return again.map(|(shader, _)| shader);
+                return took(Form::Widened, again);
             }
         }
         // Still at 64 lanes: the host refuses the pipeline (E_INVALIDARG) and the program
@@ -745,6 +877,8 @@ fn emit_forms(
                 let (again, wide) =
                     ir::without_stall_guard(|| emit_forms(c, native, p, st, io, res));
                 if again.is_ok() && !wide {
+                    // (its form is taken down by that call)
+                    census_update(|c| c.without_stall_guard = true);
                     return again;
                 }
             }
@@ -754,7 +888,7 @@ fn emit_forms(
     // trace programs), or a scalar descriptor joined there (`lower::Lower::split_join`): right
     // once the wave takes that skip together ([`widen`]; the lowering has named the skipped
     // blocks).
-    let original = match original {
+    let (original, made_as) = match original {
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs && what == lower::LANE_MASK =>
         {
@@ -766,15 +900,18 @@ fn emit_forms(
             };
             let again = widen_with(c, native, p, false, initial_wide, Some((st, io, res)));
             match again {
-                Ok(_) => again,
+                Ok(_) => (again, Form::SplitJoinWidened),
                 // (a descriptor joined after a per-lane skip: each lane's own, non-uniform,
                 // rather than no translation)
-                Err(_) => lower::with_split_joins(|| emit_program(c, native, p, st, io, res)),
+                Err(_) => (
+                    lower::with_split_joins(|| emit_program(c, native, p, st, io, res)),
+                    Form::SplitJoins,
+                ),
             }
         }
-        other => other,
+        other => (other, Form::AsIs),
     };
-    let original = original.map(|(shader, _)| shader);
+    let original = took(made_as, original);
     // Retry unsupported programs only. Threading can separate an unknown
     // register value from its apparent use on a mutually exclusive path.
     if !matches!(original, Err(ShaderError::Unsupported { .. })) {
@@ -788,15 +925,15 @@ fn emit_forms(
     let st = structure::structure(&p)?;
     let io = io::raise(&p, native)?;
     let res = resource::track(&p, &native.layout, native.stage, Some(&st))?;
-    match emit_program(c, native, &p, &st, &io, &res) {
+    let threaded = match emit_program(c, native, &p, &st, &io, &res) {
         // (a descriptor joined after a per-lane skip, as above: each lane's own rather than
         // no translation)
         Err(ShaderError::Unsupported { what, .. }) if what == lower::LANE_MASK => {
             lower::with_split_joins(|| emit_program(c, native, &p, &st, &io, &res))
         }
         r => r,
-    }
-    .map(|(shader, _)| shader)
+    };
+    took(Form::Threaded, threaded)
 }
 
 #[cfg(test)]
@@ -969,6 +1106,7 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    census_update(|c| c.lowerings = c.lowerings.saturating_add(1));
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),

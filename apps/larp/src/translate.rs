@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use larp_shader::emit::host::{self, Host};
@@ -82,6 +83,16 @@ struct Tally {
     /// accesses (`emit::HostShader::lds_meetings`), and their meetings made and left out.
     lds_split: usize,
     lds_meetings: [usize; 2],
+    /// The census of each emission (`emit::take_census`): programs by the form that gave
+    /// their translation (`none`: no translation), the lowerings run, the time spent
+    /// emitting (summed over the threads), and translations still at 64 lanes on a host
+    /// of 32-lane waves (refused there).
+    forms: BTreeMap<&'static str, usize>,
+    lowerings: usize,
+    emit_time: Duration,
+    still_wave64: usize,
+    /// The [`SLOWEST`] emissions: time, then the program and its census, slowest first.
+    slowest: Vec<(Duration, String)>,
     /// Reason → programs stopped by it, and the first one.
     failed: BTreeMap<String, (usize, String)>,
     /// With `--list`: one line per program and outcome.
@@ -89,7 +100,50 @@ struct Tally {
     lines: Vec<String>,
 }
 
+/// How many of the slowest emissions are printed.
+const SLOWEST: usize = 10;
+
 impl Tally {
+    /// Takes down one emission's census (`spent`: its time; `wave32`: the host's widest
+    /// wave is 32 lanes). With `--list`, a line for each program that took another form than
+    /// the program as it is, more than one lowering, or stayed at 64 lanes.
+    fn census(
+        &mut self,
+        census: emit::Census,
+        spent: Duration,
+        wave32: bool,
+        label: impl FnOnce() -> String,
+    ) {
+        let form = census.form.map_or("none", emit::Form::name);
+        *self.forms.entry(form).or_default() += 1;
+        self.lowerings += census.lowerings as usize;
+        self.emit_time += spent;
+        let wide = wave32 && census.form.is_some() && census.wave == Some(64);
+        self.still_wave64 += usize::from(wide);
+        let listed =
+            self.list && (census.form != Some(emit::Form::AsIs) || census.lowerings > 1 || wide);
+        let slow = self.slowest.len() < SLOWEST
+            || self.slowest.last().is_some_and(|&(least, _)| spent > least);
+        if !listed && !slow {
+            return;
+        }
+        let what = format!(
+            "form {form}, {} lowering{}{}{}",
+            census.lowerings,
+            if census.lowerings == 1 { "" } else { "s" },
+            if census.without_stall_guard { ", without the stall guard" } else { "" },
+            if wide { ", still 64 lanes" } else { "" },
+        );
+        let label = label();
+        if listed {
+            self.lines.push(format!("{label}  {what}, {:.1} ms", spent.as_secs_f64() * 1e3));
+        }
+        if slow {
+            self.slowest.push((spent, format!("{label}  {what}")));
+            keep_slowest(&mut self.slowest);
+        }
+    }
+
     fn fail(&mut self, reason: String, example: impl FnOnce() -> String) {
         if self.list {
             let e = example();
@@ -151,6 +205,14 @@ impl Tally {
         self.lds_split += other.lds_split;
         self.lds_meetings[0] += other.lds_meetings[0];
         self.lds_meetings[1] += other.lds_meetings[1];
+        for (k, n) in other.forms {
+            *self.forms.entry(k).or_default() += n;
+        }
+        self.lowerings += other.lowerings;
+        self.emit_time += other.emit_time;
+        self.still_wave64 += other.still_wave64;
+        self.slowest.extend(other.slowest);
+        keep_slowest(&mut self.slowest);
         for (k, n) in other.exports {
             *self.exports.entry(k).or_default() += n;
         }
@@ -159,6 +221,39 @@ impl Tally {
             self.failed.entry(reason).or_insert((0, example)).0 += n;
         }
     }
+}
+
+/// `slowest` sorted slowest first and cut to [`SLOWEST`].
+fn keep_slowest(slowest: &mut Vec<(Duration, String)>) {
+    slowest.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    slowest.truncate(SLOWEST);
+}
+
+/// The census lines of a run's end: the forms by count, the lowerings and the time.
+fn census_lines(t: &Tally, wall: Duration, wave32: bool) -> Vec<String> {
+    let mut forms: Vec<_> = t.forms.iter().map(|(&form, &n)| (form, n)).collect();
+    forms.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let emissions: usize = forms.iter().map(|&(_, n)| n).sum();
+    let by_form: Vec<String> = forms.iter().map(|(form, n)| format!("{form} {n}")).collect();
+    let by_form = by_form.join(", ");
+    let mut lines = vec![format!(
+        "forms        {emissions} emissions, {} lowerings, {:.1} s emitting over the threads, \
+         {:.1} s wall; by form: {by_form}",
+        t.lowerings,
+        t.emit_time.as_secs_f64(),
+        wall.as_secs_f64()
+    )];
+    if wave32 {
+        lines.push(format!(
+            "             {} translations still at 64 lanes on this host of 32-lane waves \
+             (refused there; listed with --list)",
+            t.still_wave64
+        ));
+    }
+    for (spent, what) in &t.slowest {
+        lines.push(format!("slowest      {:>9.1} ms  {what}", spent.as_secs_f64() * 1e3));
+    }
+    lines
 }
 
 /// The optional checks after emission, one set per thread.
@@ -175,6 +270,7 @@ pub fn run(
     jobs: Option<usize>,
 ) -> Result<()> {
     let paths = crate::default_paths(paths)?;
+    let started = Instant::now();
     // As the layer does, with our replacements (`shader_replace`).
     shader_replace::open().map_err(anyhow::Error::msg)?;
     // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
@@ -300,6 +396,9 @@ pub fn run(
          LDS accesses: {} meetings made, {} left out where no LDS write lies since they met (listed with --list)",
         t.lds_split, t.lds_meetings[0], t.lds_meetings[1]
     );
+    for line in census_lines(&t, started.elapsed(), larp_shader::emit::host_uses_wave32()) {
+        println!("{line}");
+    }
     let [_, refused, untranslated] = shader_replace::counts();
     println!(
         "replaced     {} programs by our own code; {refused} replacements refused, {untranslated} for programs that do not translate",
@@ -475,7 +574,11 @@ fn translate_program(
             if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                 let label = || format!("{} {:?}", example(), p.stage);
                 *counter(t, p.stage, 0) += 1;
-                match emit::emit(container, p, &program, &s, &i, &r) {
+                let emitting = Instant::now();
+                let emitted_shader = emit::emit(container, p, &program, &s, &i, &r);
+                let spent = emitting.elapsed();
+                t.census(emit::take_census(), spent, emit::host_uses_wave32(), label);
+                match emitted_shader {
                     Ok(mut shader) => {
                         *counter(t, p.stage, 1) += 1;
                         emitted = true;
@@ -843,5 +946,77 @@ mod host_max_wave_tests {
         for value in [None, Some(""), Some("   "), Some("abc"), Some("4294967296")] {
             assert_eq!(host_max_wave_from_env(value), None, "{value:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use larp_shader::emit::{Census, Form};
+
+    fn census(form: Option<Form>, wave: Option<u32>, lowerings: u32) -> Census {
+        Census { form, wave, lowerings, without_stall_guard: false }
+    }
+
+    /// The census tally: programs by form (`none` for no translation), lowerings and time
+    /// summed over the threads' tallies, 64-lane translations counted only on a host of
+    /// 32-lane waves, the [`SLOWEST`] emissions kept slowest first across a merge, and with
+    /// `--list` a line only for a program that took another form than the program as it is,
+    /// more than one lowering, or stayed at 64 lanes.
+    #[test]
+    fn the_census_tally_sums_forms_and_keeps_the_slowest_across_threads() {
+        let ms = Duration::from_millis;
+        let mut a = Tally { list: true, ..Tally::default() };
+        a.census(census(Some(Form::AsIs), None, 1), ms(3), true, || "as-is".into());
+        a.census(census(Some(Form::WithoutSkips), Some(32), 2), ms(40), true, || "skips".into());
+        a.census(census(Some(Form::AsIs), Some(64), 9), ms(7), true, || "wide".into());
+        let mut b = Tally { list: true, ..Tally::default() };
+        b.census(census(None, None, 3), ms(25), true, || "refused".into());
+        for k in 0..SLOWEST as u64 {
+            b.census(census(Some(Form::AsIs), None, 1), ms(k), false, || format!("quick {k}"));
+        }
+        a.merge(b);
+
+        assert_eq!(a.forms.get("as-is"), Some(&(2 + SLOWEST)));
+        assert_eq!(a.forms.get("without-skips"), Some(&1));
+        assert_eq!(a.forms.get("none"), Some(&1));
+        assert_eq!(a.lowerings, 1 + 2 + 9 + 3 + SLOWEST);
+        assert_eq!(a.emit_time, ms(3 + 40 + 7 + 25 + (0..SLOWEST as u64).sum::<u64>()));
+        assert_eq!(a.still_wave64, 1);
+
+        assert_eq!(a.slowest.len(), SLOWEST);
+        assert!(a.slowest.windows(2).all(|w| w[0].0 >= w[1].0), "{:?}", a.slowest);
+        assert_eq!(a.slowest[0], (ms(40), "skips  form without-skips, 2 lowerings".into()));
+        assert_eq!(a.slowest[1], (ms(25), "refused  form none, 3 lowerings".into()));
+        assert_eq!(a.slowest[2], (ms(9), "quick 9  form as-is, 1 lowering".into()));
+
+        let mut listed = a.lines.clone();
+        listed.sort();
+        assert_eq!(
+            listed,
+            [
+                "refused  form none, 3 lowerings, 25.0 ms",
+                "skips  form without-skips, 2 lowerings, 40.0 ms",
+                "wide  form as-is, 9 lowerings, still 64 lanes, 7.0 ms",
+            ]
+        );
+
+        let lines = census_lines(&a, Duration::from_secs(2), true);
+        assert!(
+            lines[0].starts_with(&format!(
+                "forms        {} emissions, {} lowerings,",
+                3 + SLOWEST + 1,
+                a.lowerings
+            )),
+            "{}",
+            lines[0]
+        );
+        let by_form = format!("s wall; by form: as-is {}, none 1, without-skips 1", 2 + SLOWEST);
+        assert!(lines[0].ends_with(&by_form), "{}", lines[0]);
+        assert!(lines[1].contains("1 translations still at 64 lanes"), "{}", lines[1]);
+        assert_eq!(lines.len(), 2 + SLOWEST);
+        assert!(lines[2].starts_with("slowest           40.0 ms  skips"), "{}", lines[2]);
+        // (no line for 64-lane translations on a host that runs them)
+        assert_eq!(census_lines(&a, Duration::ZERO, false).len(), 1 + SLOWEST);
     }
 }

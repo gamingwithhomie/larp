@@ -32,6 +32,7 @@ pub mod firstperson;
 mod host;
 pub mod mousehook;
 pub mod modules;
+pub mod inputnames;
 mod registry;
 pub mod rainrange;
 pub mod namehash;
@@ -39,6 +40,7 @@ pub mod runtime;
 pub mod mapmouse;
 pub mod settings;
 pub mod inputrules;
+pub mod spatial_fallback;
 pub mod vehicle;
 
 pub use host::HostPolicy;

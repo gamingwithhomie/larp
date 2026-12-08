@@ -193,25 +193,25 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
 /// the DXGI adapter process budget (`55%`) so 8 GB cards never overflow WDDM
 /// VRAM into a permanent ~5 fps eviction lockup.
 const TARGET_POOL_HEADROOM: u64 = 1024 << 20;
-const FALLBACK_POOL_HEADROOM: u64 = 512 << 20;
 
 /// Computes the capped total streaming pool budget for a lowered category
 /// target `asked` against the title's native pool `own` and the process's
 /// DXGI card memory budget `process_budget`:
-/// - Adds up to `1024 MiB` of headroom above `asked` for required loads.
-/// - Clamps the total pool to `55%` of `process_budget` (never below `asked`)
-///   when `process_budget` is known, or `asked + 512 MiB` when unknown.
+/// - When `process_budget` is known (`> 0`), adds up to `1024 MiB` of headroom
+///   above `asked` for required loads, clamped to `55%` of `process_budget`
+///   (never below `asked`).
+/// - When `process_budget` is unknown (`0`), fails closed and returns `asked`
+///   with no extra headroom.
 /// - Never exceeds the title's native pool `own`, aligned down to 64 KiB.
 fn bounded_pool_budget(asked: u64, own: u64, process_budget: u64) -> u64 {
     if asked == 0 || own == 0 || asked >= own {
         return own & !0xFFFF;
     }
-    let cap = if process_budget > 0 {
-        let adapter_cap = ((u128::from(process_budget) * 55) / 100) as u64;
-        asked.saturating_add(TARGET_POOL_HEADROOM).min(adapter_cap.max(asked))
-    } else {
-        asked.saturating_add(FALLBACK_POOL_HEADROOM)
-    };
+    if process_budget == 0 {
+        return asked & !0xFFFF;
+    }
+    let adapter_cap = ((u128::from(process_budget) * 55) / 100) as u64;
+    let cap = asked.saturating_add(TARGET_POOL_HEADROOM).min(adapter_cap.max(asked));
     cap.min(own) & !0xFFFF
 }
 
@@ -1355,8 +1355,8 @@ mod tests {
         );
         // - Target already above 55% cap still stays at least at the asked target.
         assert_eq!(bounded_pool_budget(4200 * MIB, native, budget_8gb), 4200 * MIB);
-        // Unknown process budget falls back to +512 MiB headroom.
-        assert_eq!(bounded_pool_budget(2800 * MIB, native, 0), (2800 + 512) * MIB);
+        // Unknown process budget fails closed at `asked` (no extra headroom without adapter telemetry).
+        assert_eq!(bounded_pool_budget(2800 * MIB, native, 0), 2800 * MIB);
         // Never exceeds the native console pool.
         assert_eq!(bounded_pool_budget(5800 * MIB, native, 16384 * MIB), native);
         assert_eq!(bounded_pool_budget(native, native, 16384 * MIB), native);

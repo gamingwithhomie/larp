@@ -1771,6 +1771,30 @@ mod host {
         }
     }
 
+    /// Resolves the PlayStation HID pad `(id, state)` to assign to an empty
+    /// XInput `slot`, enforcing [`playstation::Mode`]:
+    /// - `Mode::Off`: never assigns HID pads.
+    /// - `Mode::Auto`: assigns HID pads only while no XInput slot is connected
+    ///   (so an XInput remapper such as Steam Input or DS4Windows keeps input
+    ///   and motor ownership while the HID handle stays open for output-only
+    ///   adaptive triggers and light bar).
+    /// - `Mode::Both`: assigns HID pads into empty slots beside XInput pads.
+    fn hid_fallback(
+        mode: super::playstation::Mode,
+        xinput_connected: &[bool; PADS],
+        slot: usize,
+        ps_cache: &[(u64, PadState)],
+    ) -> Option<(u64, PadState)> {
+        match mode {
+            super::playstation::Mode::Off => None,
+            super::playstation::Mode::Auto if xinput_connected.iter().any(|&c| c) => None,
+            super::playstation::Mode::Auto | super::playstation::Mode::Both => {
+                let empty_before = xinput_connected[..slot].iter().filter(|&&c| !c).count();
+                ps_cache.get(empty_before).copied()
+            }
+        }
+    }
+
     #[derive(Default)]
     pub(super) struct Host {
         packets: Packets,
@@ -1792,8 +1816,9 @@ mod host {
                     }
                 });
             });
+            let ps_mode = super::playstation::mode();
             if slot == 0 {
-                if super::playstation::mode() == super::playstation::Mode::Off {
+                if ps_mode == super::playstation::Mode::Off {
                     self.ps_cache.clear();
                 } else {
                     super::playstation::pads_into(&mut self.ps_cache);
@@ -1817,11 +1842,14 @@ mod host {
                 CONNECTED[slot].store(false, Ordering::Relaxed);
                 self.packets.gone(slot);
             }
-            // Fall back to native PlayStation HID pads (DualSense / DualShock 4) in empty slots.
-            let empty_before = (0..slot)
-                .filter(|&i| !CONNECTED[i].load(Ordering::Relaxed))
-                .count();
-            if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
+            // Fall back to native PlayStation HID pads (DualSense / DualShock 4)
+            // according to `LARP_DUALSENSE` (`Auto` yields to XInput while keeping
+            // the HID handle open for output-only triggers and light bar).
+            let xinput_connected: [bool; PADS] =
+                std::array::from_fn(|i| CONNECTED[i].load(Ordering::Relaxed));
+            if let Some((ps_id, ps_pad)) =
+                hid_fallback(ps_mode, &xinput_connected, slot, &self.ps_cache)
+            {
                 ps_slot(slot, ps_id);
                 ACTIVITY.observe(slot, &ps_pad, now());
                 return Some(ps_pad);
@@ -1865,6 +1893,113 @@ mod host {
                 // SAFETY: plain struct; an empty slot just fails.
                 unsafe { XInputSetState(slot as u32, &zero) };
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod hid_fallback_tests {
+        use super::*;
+        use crate::modules::gameinput::playstation::{
+            Mode, OutputOptions, Sony, Triggers, effect_off, output_report,
+        };
+
+        #[test]
+        fn auto_mode_with_xinput_remapper_leaves_hid_pad_unowned_for_output_only() {
+            let hid_id = 42u64;
+            let hid_state = PadState {
+                buttons: A,
+                ..Default::default()
+            };
+            let ps_cache = [(hid_id, hid_state)];
+            let xinput_connected = [true, false, false, false];
+
+            // With an XInput remapper occupying slot 0, Auto must not assign the
+            // matching HID pad to slot 1 (or any other slot).
+            let mut slot_ids = [u64::MAX; PADS];
+            for slot in 0..PADS {
+                if !xinput_connected[slot]
+                    && let Some((id, _)) =
+                        hid_fallback(Mode::Auto, &xinput_connected, slot, &ps_cache)
+                {
+                    slot_ids[slot] = id;
+                }
+            }
+            assert_eq!(slot_ids, [u64::MAX; PADS]);
+            let owned = slot_ids.contains(&hid_id);
+            assert!(!owned);
+
+            // Output-only HID report omits rumble motor flags (0x01 | 0x02) while
+            // still forwarding adaptive triggers and light bar.
+            let triggers = Triggers {
+                left: effect_off(),
+                right: effect_off(),
+            };
+            let report = output_report(
+                Sony::DualSense,
+                false,
+                48,
+                0xC800,
+                0x6400,
+                triggers,
+                Some([0x10, 0x20, 0x30]),
+                OutputOptions {
+                    motors: owned,
+                    haptics: false,
+                    seq: 0,
+                },
+            );
+            assert_eq!(&report[..5], &[0x02, 0x04 | 0x08, 0x04, 0, 0]);
+            assert_eq!(&report[45..48], &[0x10, 0x20, 0x30]);
+
+            // Once no XInput slot is connected, Auto assigns the HID pad to slot 0.
+            let no_xinput = [false; PADS];
+            assert_eq!(
+                hid_fallback(Mode::Auto, &no_xinput, 0, &ps_cache),
+                Some((hid_id, hid_state))
+            );
+            assert_eq!(hid_fallback(Mode::Auto, &no_xinput, 1, &ps_cache), None);
+        }
+
+        #[test]
+        fn both_mode_assigns_hid_pad_beside_xinput_and_marks_it_owned() {
+            let hid_id = 42u64;
+            let hid_state = PadState {
+                buttons: B,
+                ..Default::default()
+            };
+            let ps_cache = [(hid_id, hid_state)];
+            let xinput_connected = [true, false, false, false];
+
+            // Explicit Both mode (`LARP_DUALSENSE=1`) keeps dual-source assignment:
+            // XInput owns slot 0, HID pad takes slot 1 and owns its motors.
+            let mut slot_ids = [u64::MAX; PADS];
+            for slot in 0..PADS {
+                if !xinput_connected[slot]
+                    && let Some((id, _)) =
+                        hid_fallback(Mode::Both, &xinput_connected, slot, &ps_cache)
+                {
+                    slot_ids[slot] = id;
+                }
+            }
+            assert_eq!(slot_ids, [u64::MAX, hid_id, u64::MAX, u64::MAX]);
+            let owned = slot_ids.contains(&hid_id);
+            assert!(owned);
+
+            let report = output_report(
+                Sony::DualSense,
+                false,
+                48,
+                0xC800,
+                0x6400,
+                Triggers::default(),
+                None,
+                OutputOptions {
+                    motors: owned,
+                    haptics: false,
+                    seq: 0,
+                },
+            );
+            assert_eq!(&report[..5], &[0x02, 0x03, 0, 0x64, 0xC8]);
         }
     }
 

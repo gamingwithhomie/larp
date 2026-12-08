@@ -1,379 +1,190 @@
-//! Path detection, UTF-16/UTF-8 text decoding, `game-dir.txt` persistence,
-//! and per-title `data/*/settings.ini` discovery for `LarpLauncher`.
+//! Path detection, text decoding, `game-dir.txt` persistence, and per-title `settings.ini` discovery.
 
 use std::path::{Path, PathBuf};
-
 use anyhow::{Context, Result};
 
-/// Default title ID directory under `data/`.
 pub const DEFAULT_TITLE_ID: &str = "7952987A";
 
-/// Decodes raw bytes from Windows text files: UTF-16 LE BOM, UTF-16 BE BOM,
-/// UTF-8 BOM, or lossy UTF-8.
 pub fn decode_text(bytes: &[u8]) -> String {
-    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-            .collect();
-        return String::from_utf16_lossy(&units);
-    }
-    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        let units: Vec<u16> = rest
-            .chunks_exact(2)
-            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
-            .collect();
-        return String::from_utf16_lossy(&units);
-    }
-    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return String::from_utf8_lossy(rest).into_owned();
-    }
-    String::from_utf8_lossy(bytes)
-        .trim_start_matches('\u{FEFF}')
-        .to_owned()
+    let utf16 = |r: &[u8], f: fn([u8; 2]) -> u16| String::from_utf16_lossy(&r.chunks_exact(2).map(|p| f([p[0], p[1]])).collect::<Vec<_>>());
+    if let Some(r) = bytes.strip_prefix(&[0xFF, 0xFE]) { return utf16(r, u16::from_le_bytes); }
+    if let Some(r) = bytes.strip_prefix(&[0xFE, 0xFF]) { return utf16(r, u16::from_be_bytes); }
+    if let Some(r) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) { return String::from_utf8_lossy(r).into_owned(); }
+    String::from_utf8_lossy(bytes).trim_start_matches('\u{FEFF}').to_owned()
 }
 
-/// Resolved filesystem layout for a LarpCity runtime folder.
+pub(crate) fn atomic_write(path: &Path, tmp_ext: &str, bytes: &[u8]) -> Result<()> {
+    if let Some(p) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(p).with_context(|| format!("failed to create directory {}", p.display()))?;
+    }
+    let tmp = path.with_extension(tmp_ext);
+    std::fs::write(&tmp, bytes).with_context(|| format!("failed to write {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| { let _ = std::fs::remove_file(&tmp); format!("failed to replace {} from {}", path.display(), tmp.display()) })
+}
+
+pub(crate) fn parse_ini_entry(line: &str) -> Option<(&str, &str)> {
+    let t = line.trim();
+    if t.is_empty() || t.starts_with([';', '#', '[']) { return None; }
+    let (k, rest) = t.split_once('=')?;
+    Some((k.trim(), rest.split([';', '#']).next().unwrap_or("").trim()))
+}
+
+pub(crate) fn format_ini_line(original: &str, key: &str, value: &str) -> String {
+    match original.split_once('=').and_then(|(_, r)| Some(r[r.find([';', '#'])?..].trim_end())) {
+        Some(c) => format!("{key} = {value} {c}"),
+        None => format!("{key} = {value}"),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LarpPaths {
-    pub root: PathBuf,
-    pub bin_dir: PathBuf,
-    pub launch_ps1: PathBuf,
-    pub larp_exe: PathBuf,
-    pub options_ini: PathBuf,
-    pub game_dir_txt: PathBuf,
-    pub cache_dir: PathBuf,
-    pub data_dir: PathBuf,
-    pub logs_dir: PathBuf,
+    pub root: PathBuf, pub bin_dir: PathBuf, pub launch_ps1: PathBuf, pub larp_exe: PathBuf,
+    pub options_ini: PathBuf, pub game_dir_txt: PathBuf, pub cache_dir: PathBuf, pub data_dir: PathBuf, pub logs_dir: PathBuf,
 }
 
-/// Validation result for the configured game dump directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum GameDirStatus {
-    Valid { has_ttdb_graphics: bool },
-    MissingGameExe,
-    NotFound,
-    Unset,
-}
+pub enum GameDirStatus { Valid { has_ttdb_graphics: bool }, MissingGameExe, NotFound, Unset }
 
-/// A discovered per-title `data/<title_id>/settings.ini` profile.
 #[derive(Clone, Debug)]
-pub struct TitleSettingsFile {
-    pub title_id: String,
-    pub path: PathBuf,
-    pub exists: bool,
-}
+pub struct TitleSettingsFile { pub title_id: String, pub path: PathBuf, pub exists: bool }
 
 fn looks_like_larp_root(dir: &Path) -> bool {
-    dir.join("bin").join("launch.ps1").is_file()
-        || dir.join("bin").join("larp.exe").is_file()
-        || dir.join("options.ini").is_file()
-        || dir.join("game-dir.txt").is_file()
-        || dir.join("series-s.cmd").is_file()
-        || dir.join("series-x.cmd").is_file()
+    ["bin/launch.ps1", "bin/larp.exe", "options.ini", "game-dir.txt", "series-s.cmd", "series-x.cmd"].iter().any(|m| dir.join(m).is_file())
 }
 
 fn is_bin_subdir(dir: &Path) -> bool {
-    let is_named_bin = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("bin"));
-    is_named_bin && (dir.join("larp.exe").is_file() || dir.join("launch.ps1").is_file())
+    dir.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+        && (dir.join("larp.exe").is_file() || dir.join("launch.ps1").is_file())
 }
 
 impl LarpPaths {
-    /// Constructs a `LarpPaths` anchored at `root`.
     pub fn from_root(root: PathBuf) -> Self {
         let bin_dir = root.join("bin");
-        let launch_ps1 = bin_dir.join("launch.ps1");
-        let larp_exe = if bin_dir.join("larp.exe").is_file() {
-            bin_dir.join("larp.exe")
-        } else if root.join("larp.exe").is_file() {
-            root.join("larp.exe")
-        } else {
-            bin_dir.join("larp.exe")
-        };
+        let larp_exe = if bin_dir.join("larp.exe").is_file() || !root.join("larp.exe").is_file() { bin_dir.join("larp.exe") } else { root.join("larp.exe") };
         Self {
-            options_ini: root.join("options.ini"),
-            game_dir_txt: root.join("game-dir.txt"),
-            cache_dir: root.join("cache"),
-            data_dir: root.join("data"),
-            logs_dir: root.join("logs"),
-            root,
-            bin_dir,
-            launch_ps1,
-            larp_exe,
+            launch_ps1: bin_dir.join("launch.ps1"), options_ini: root.join("options.ini"),
+            game_dir_txt: root.join("game-dir.txt"), cache_dir: root.join("cache"),
+            data_dir: root.join("data"), logs_dir: root.join("logs"), root, bin_dir, larp_exe,
         }
     }
 
-    /// Detects the active LarpCity root directory from the executable location
-    /// (supporting `Larp\LarpLauncher.exe`, `Larp\bin\LarpLauncher.exe`,
-    /// working-directory launches, and `target\release\` source builds).
     pub fn detect() -> Self {
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
         let cwd = std::env::current_dir().ok();
-
-        let root = if let Some(ref ed) = exe_dir {
-            if looks_like_larp_root(ed) {
-                ed.clone()
-            } else if is_bin_subdir(ed) {
-                ed.parent().map(Path::to_path_buf).unwrap_or_else(|| ed.clone())
-            } else if let Some(ref c) = cwd {
-                if looks_like_larp_root(c) {
-                    c.clone()
-                } else {
-                    ed.clone()
-                }
-            } else {
-                ed.clone()
-            }
-        } else {
-            cwd.unwrap_or_else(|| PathBuf::from("."))
+        let root = match (exe_dir, cwd) {
+            (Some(ed), _) if looks_like_larp_root(&ed) => ed,
+            (Some(ed), _) if is_bin_subdir(&ed) => ed.parent().map(Path::to_path_buf).unwrap_or(ed),
+            (Some(_), Some(c)) if looks_like_larp_root(&c) => c,
+            (Some(ed), _) => ed,
+            (None, Some(c)) => c,
+            (None, None) => PathBuf::from("."),
         };
-
         Self::from_root(root)
     }
 
-    /// Reads the configured game folder path from `game-dir.txt`, decoding
-    /// UTF-16/UTF-8 BOMs and stripping surrounding quotes.
     pub fn read_game_dir(&self) -> Option<PathBuf> {
-        let bytes = std::fs::read(&self.game_dir_txt).ok()?;
-        let text = decode_text(&bytes);
-        let first_line = text
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())?;
-        let unquoted = first_line
-            .trim_matches('"')
-            .trim_matches('\'')
-            .trim();
-        if unquoted.is_empty() {
-            return None;
-        }
-        let cleaned = trim_trailing_sep(unquoted);
-        Some(PathBuf::from(cleaned))
+        let text = decode_text(&std::fs::read(&self.game_dir_txt).ok()?);
+        let unquoted = text.lines().map(str::trim).find(|l| !l.is_empty())?.trim_matches('"').trim_matches('\'').trim();
+        (!unquoted.is_empty()).then(|| PathBuf::from(trim_trailing_sep(unquoted)))
     }
 
-    /// Saves `dir` to `game-dir.txt` as UTF-8 without BOM using an atomic write.
     pub fn write_game_dir(&self, dir: &Path) -> Result<()> {
-        if let Some(parent) = self.game_dir_txt.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create directory {}", parent.display()))?;
-        }
         let raw = dir.to_string_lossy();
         let cleaned = trim_trailing_sep(raw.trim().trim_matches('"'));
-        let content = format!("{cleaned}\r\n");
-        let tmp = self.game_dir_txt.with_extension("txt.new");
-        std::fs::write(&tmp, content.as_bytes())
-            .with_context(|| format!("failed to write {}", tmp.display()))?;
-        std::fs::rename(&tmp, &self.game_dir_txt).with_context(|| {
-            let _ = std::fs::remove_file(&tmp);
-            format!(
-                "failed to replace {} from {}",
-                self.game_dir_txt.display(),
-                tmp.display()
-            )
-        })
+        atomic_write(&self.game_dir_txt, "txt.new", format!("{cleaned}\r\n").as_bytes())
     }
 
-    /// Discovers all per-title `data/<title_id>/settings.ini` files.
-    /// If none exist yet, returns the default `7952987A` target path with `exists: false`.
     pub fn discover_settings_files(&self) -> Vec<TitleSettingsFile> {
         let mut found = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&self.data_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_dir() {
-                    continue;
-                }
-                let Some(title_id) = entry.file_name().to_str().map(str::to_owned) else {
-                    continue;
-                };
-                let settings_path = path.join("settings.ini");
+            for entry in entries.flatten().filter(|e| e.path().is_dir()) {
+                let Some(title_id) = entry.file_name().to_str().map(str::to_owned) else { continue; };
+                let (path, settings_path) = (entry.path(), entry.path().join("settings.ini"));
                 let exists = settings_path.is_file();
-                let looks_like_title_dir = exists
-                    || path.join("saves").is_dir()
-                    || path.join("storage").is_dir()
-                    || title_id.eq_ignore_ascii_case(DEFAULT_TITLE_ID);
-                if looks_like_title_dir {
-                    found.push(TitleSettingsFile {
-                        title_id,
-                        path: settings_path,
-                        exists,
-                    });
+                if exists || path.join("saves").is_dir() || path.join("storage").is_dir() || title_id.eq_ignore_ascii_case(DEFAULT_TITLE_ID) {
+                    found.push(TitleSettingsFile { title_id, path: settings_path, exists });
                 }
             }
         }
-
-        found.sort_by(|a, b| {
-            let a_default = a.title_id.eq_ignore_ascii_case(DEFAULT_TITLE_ID);
-            let b_default = b.title_id.eq_ignore_ascii_case(DEFAULT_TITLE_ID);
-            b_default.cmp(&a_default).then_with(|| a.title_id.cmp(&b.title_id))
-        });
-
+        found.sort_by(|a, b| b.title_id.eq_ignore_ascii_case(DEFAULT_TITLE_ID).cmp(&a.title_id.eq_ignore_ascii_case(DEFAULT_TITLE_ID)).then_with(|| a.title_id.cmp(&b.title_id)));
         if found.is_empty() {
-            let default_path = self.default_settings_path();
-            found.push(TitleSettingsFile {
-                title_id: DEFAULT_TITLE_ID.to_owned(),
-                exists: default_path.is_file(),
-                path: default_path,
-            });
+            let path = self.default_settings_path();
+            found.push(TitleSettingsFile { title_id: DEFAULT_TITLE_ID.to_owned(), exists: path.is_file(), path });
         }
-
         found
     }
 
-    /// Default path for the title settings file: `data/7952987A/settings.ini`.
-    pub fn default_settings_path(&self) -> PathBuf {
-        self.data_dir.join(DEFAULT_TITLE_ID).join("settings.ini")
-    }
+    pub fn default_settings_path(&self) -> PathBuf { self.data_dir.join(DEFAULT_TITLE_ID).join("settings.ini") }
 }
 
 fn trim_trailing_sep(s: &str) -> &str {
-    // Keep bare drive roots like `C:\` or `/` intact.
-    if s.len() <= 3 && s.as_bytes().get(1) == Some(&b':') {
-        return s;
-    }
-    if s == "/" || s == "\\" {
-        return s;
-    }
-    s.trim_end_matches(['\\', '/'])
+    if (s.len() <= 3 && s.as_bytes().get(1) == Some(&b':')) || s == "/" || s == "\\" { s } else { s.trim_end_matches(['\\', '/']) }
 }
 
-/// Validates that `dir` exists, contains `game_scarlett_master.exe`, and checks
-/// whether `data/ttdb/graphics/ttdb_graphics.ttpf` is present.
 pub fn validate_game_dir(dir: Option<&Path>) -> GameDirStatus {
-    let Some(path) = dir else {
-        return GameDirStatus::Unset;
-    };
-    if path.as_os_str().is_empty() {
-        return GameDirStatus::Unset;
-    }
-    if !path.is_dir() {
-        return GameDirStatus::NotFound;
-    }
-    if !path.join("game_scarlett_master.exe").is_file() {
-        return GameDirStatus::MissingGameExe;
-    }
-    let has_ttdb_graphics = path
-        .join("data")
-        .join("ttdb")
-        .join("graphics")
-        .join("ttdb_graphics.ttpf")
-        .is_file();
-    GameDirStatus::Valid { has_ttdb_graphics }
+    let Some(path) = dir.filter(|p| !p.as_os_str().is_empty()) else { return GameDirStatus::Unset; };
+    if !path.is_dir() { return GameDirStatus::NotFound; }
+    if !path.join("game_scarlett_master.exe").is_file() { return GameDirStatus::MissingGameExe; }
+    GameDirStatus::Valid { has_ttdb_graphics: path.join("data/ttdb/graphics/ttdb_graphics.ttpf").is_file() }
+}
+
+#[cfg(test)]
+pub(crate) fn test_temp_dir(tag: &str) -> PathBuf {
+    use std::{sync::atomic::{AtomicU64, Ordering}, time::{SystemTime, UNIX_EPOCH}};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let dir = std::env::temp_dir().join(format!("larp-launcher-{tag}-{nanos}-{}", SEQ.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
-
-    fn temp_dir(tag: &str) -> PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("larp-launcher-paths-{tag}-{nanos}"));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     #[test]
     fn decode_text_handles_utf16_le_be_and_utf8_boms() {
-        // UTF-8 with BOM
-        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
-        utf8_bom.extend_from_slice("C:\\Games\\Larp\r\n".as_bytes());
-        assert_eq!(decode_text(&utf8_bom), "C:\\Games\\Larp\r\n");
-
-        // UTF-16 LE with BOM
-        let mut utf16_le = vec![0xFF, 0xFE];
-        for unit in "D:\\Игра\\Dump".encode_utf16() {
-            utf16_le.extend_from_slice(&unit.to_le_bytes());
-        }
-        assert_eq!(decode_text(&utf16_le), "D:\\Игра\\Dump");
-
-        // UTF-16 BE with BOM
-        let mut utf16_be = vec![0xFE, 0xFF];
-        for unit in "E:\\Dump".encode_utf16() {
-            utf16_be.extend_from_slice(&unit.to_be_bytes());
-        }
-        assert_eq!(decode_text(&utf16_be), "E:\\Dump");
-
-        // Plain UTF-8
-        assert_eq!(decode_text(b"hello = world"), "hello = world");
+        let utf8_bom: Vec<u8> = [0xEF, 0xBB, 0xBF].into_iter().chain("C:\\Games\\Larp\r\n".bytes()).collect();
+        let utf16_le: Vec<u8> = [0xFF, 0xFE].into_iter().chain("D:\\Игра\\Dump".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        let utf16_be: Vec<u8> = [0xFE, 0xFF].into_iter().chain("E:\\Dump".encode_utf16().flat_map(u16::to_be_bytes)).collect();
+        assert_eq!((decode_text(&utf8_bom), decode_text(&utf16_le), decode_text(&utf16_be), decode_text(b"hello = world")),
+            ("C:\\Games\\Larp\r\n".into(), "D:\\Игра\\Dump".into(), "E:\\Dump".into(), "hello = world".into()));
     }
 
     #[test]
     fn read_write_game_dir_and_validation() {
-        let root = temp_dir("gamedir");
+        let root = test_temp_dir("paths-gamedir");
         let paths = LarpPaths::from_root(root.clone());
-
-        assert_eq!(paths.read_game_dir(), None);
-        assert_eq!(validate_game_dir(None), GameDirStatus::Unset);
-
+        assert_eq!((paths.read_game_dir(), validate_game_dir(None)), (None, GameDirStatus::Unset));
         let game = root.join("MyGame");
         std::fs::create_dir_all(&game).unwrap();
         paths.write_game_dir(&game).unwrap();
         assert_eq!(paths.read_game_dir().as_deref(), Some(game.as_path()));
         assert_eq!(validate_game_dir(Some(&game)), GameDirStatus::MissingGameExe);
-
-        // Verify game-dir.txt has no UTF-8 BOM
-        let raw = std::fs::read(&paths.game_dir_txt).unwrap();
-        assert!(!raw.starts_with(&[0xEF, 0xBB, 0xBF]));
-
+        assert!(!std::fs::read(&paths.game_dir_txt).unwrap().starts_with(&[0xEF, 0xBB, 0xBF]));
         std::fs::write(game.join("game_scarlett_master.exe"), b"").unwrap();
-        assert_eq!(
-            validate_game_dir(Some(&game)),
-            GameDirStatus::Valid {
-                has_ttdb_graphics: false
-            }
-        );
-
-        let ttdb_dir = game.join("data").join("ttdb").join("graphics");
+        assert_eq!(validate_game_dir(Some(&game)), GameDirStatus::Valid { has_ttdb_graphics: false });
+        let ttdb_dir = game.join("data/ttdb/graphics");
         std::fs::create_dir_all(&ttdb_dir).unwrap();
         std::fs::write(ttdb_dir.join("ttdb_graphics.ttpf"), b"ok").unwrap();
-        assert_eq!(
-            validate_game_dir(Some(&game)),
-            GameDirStatus::Valid {
-                has_ttdb_graphics: true
-            }
-        );
-
-        let missing = root.join("DoesNotExist");
-        assert_eq!(validate_game_dir(Some(&missing)), GameDirStatus::NotFound);
-
+        assert_eq!(validate_game_dir(Some(&game)), GameDirStatus::Valid { has_ttdb_graphics: true });
+        assert_eq!(validate_game_dir(Some(&root.join("DoesNotExist"))), GameDirStatus::NotFound);
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn discover_settings_files_fallback_and_multi_title() {
-        let root = temp_dir("discover");
+        let root = test_temp_dir("paths-discover");
         let paths = LarpPaths::from_root(root.clone());
-
         let initial = paths.discover_settings_files();
-        assert_eq!(initial.len(), 1);
-        assert_eq!(initial[0].title_id, DEFAULT_TITLE_ID);
-        assert!(!initial[0].exists);
-
-        let d1 = paths.data_dir.join("7952987A");
-        let d2 = paths.data_dir.join("11223344");
-        std::fs::create_dir_all(&d1).unwrap();
-        std::fs::create_dir_all(&d2).unwrap();
-        std::fs::write(d1.join("settings.ini"), "[picture]\n").unwrap();
-        std::fs::write(d2.join("settings.ini"), "[picture]\n").unwrap();
-
-        let discovered = paths.discover_settings_files();
-        assert_eq!(discovered.len(), 2);
-        assert_eq!(discovered[0].title_id, "7952987A");
-        assert!(discovered[0].exists);
-        assert_eq!(discovered[1].title_id, "11223344");
-        assert!(discovered[1].exists);
-
+        assert_eq!((initial.len(), initial[0].title_id.as_str(), initial[0].exists), (1, DEFAULT_TITLE_ID, false));
+        for id in ["7952987A", "11223344"] {
+            let d = paths.data_dir.join(id);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("settings.ini"), "[picture]\n").unwrap();
+        }
+        let d = paths.discover_settings_files();
+        assert_eq!((d.len(), d[0].title_id.as_str(), d[0].exists, d[1].title_id.as_str(), d[1].exists), (2, "7952987A", true, "11223344", true));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

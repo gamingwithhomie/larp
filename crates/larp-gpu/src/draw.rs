@@ -7472,10 +7472,20 @@ thread_local! {
 /// Ensures the host command signature for `(kind, stride)` exists in this
 /// thread's cache without cloning its COM interface.
 fn has_host_signature(kind: u32, stride: u32) -> bool {
+    has_host_signature_with(kind, stride, host_signature_made)
+}
+
+/// [`has_host_signature`] with an injectable signature maker so tests can cover
+/// failure and cache-hit paths deterministically regardless of host D3D12 support.
+fn has_host_signature_with(
+    kind: u32,
+    stride: u32,
+    make: impl FnOnce(u32, u32) -> Option<ID3D12CommandSignature>,
+) -> bool {
     if HOST_SIGNATURES.with_borrow(|m| m.iter().any(|(k, _)| *k == (kind, stride))) {
         return true;
     }
-    let Some(signature) = host_signature_made(kind, stride) else {
+    let Some(signature) = make(kind, stride) else {
         return false;
     };
     HOST_SIGNATURES.with_borrow_mut(|m| m.push(((kind, stride), signature)));
@@ -7485,7 +7495,16 @@ fn has_host_signature(kind: u32, stride: u32) -> bool {
 /// Runs `f` with a borrowed reference to the cached host command signature
 /// for `(kind, stride)` (zero COM `AddRef`/`Release` per indirect call).
 fn with_host_signature<R>(kind: u32, stride: u32, f: impl FnOnce(&ID3D12CommandSignature) -> R) -> Option<R> {
-    if !has_host_signature(kind, stride) {
+    with_host_signature_with(kind, stride, host_signature_made, f)
+}
+
+fn with_host_signature_with<R>(
+    kind: u32,
+    stride: u32,
+    make: impl FnOnce(u32, u32) -> Option<ID3D12CommandSignature>,
+    f: impl FnOnce(&ID3D12CommandSignature) -> R,
+) -> Option<R> {
+    if !has_host_signature_with(kind, stride, make) {
         return None;
     }
     HOST_SIGNATURES.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| f(s)))
@@ -8472,9 +8491,26 @@ mod tests {
     }
 
     #[test]
-    fn with_host_signature_returns_none_without_host_device() {
-        assert!(!has_host_signature(0, 16));
-        assert!(with_host_signature(0, 16, |_| ()).is_none());
+    fn a_signature_the_maker_cannot_make_is_not_cached() {
+        let calls = std::cell::Cell::new(0);
+        let fail = |_, _| {
+            calls.set(calls.get() + 1);
+            None
+        };
+        assert!(!has_host_signature_with(7, 0xfff0, fail));
+        assert!(!has_host_signature_with(7, 0xfff0, fail));
+        assert!(with_host_signature_with(7, 0xfff0, fail, |_| ()).is_none());
+        assert_eq!(calls.get(), 3, "a failed make is asked again, not cached");
+        assert!(!HOST_SIGNATURES.with_borrow(|m| m.iter().any(|(k, _)| *k == (7, 0xfff0))));
+    }
+
+    #[test]
+    fn a_made_signature_is_cached_per_thread() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        assert!(with_host_signature(0, 16, |_| ()).is_some());
+        assert!(has_host_signature_with(0, 16, |_, _| panic!("cached signature made again")));
     }
 
     #[test]

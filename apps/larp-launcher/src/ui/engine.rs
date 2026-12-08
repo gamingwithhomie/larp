@@ -85,9 +85,11 @@ fn show_options_ini_card(app: &mut LauncherApp, ui: &mut Ui) {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
+                    let text_max_w = (ui.available_width() - 295.0).max(180.0);
                     ui.vertical(|ui| {
+                        ui.set_max_width(text_max_w);
                         ui.spacing_mut().item_spacing.y = 3.0;
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new("Frame Rate Cap")
                                     .size(14.5)
@@ -193,9 +195,11 @@ fn show_options_ini_card(app: &mut LauncherApp, ui: &mut Ui) {
                 ui.spacing_mut().item_spacing.y = 10.0;
 
                 ui.horizontal(|ui| {
+                    let budget_text_w = (ui.available_width() - 205.0).max(180.0);
                     ui.vertical(|ui| {
+                        ui.set_max_width(budget_text_w);
                         ui.spacing_mut().item_spacing.y = 3.0;
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 RichText::new("Streaming Memory Budget")
                                     .size(14.5)

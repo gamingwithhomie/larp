@@ -66,6 +66,7 @@ Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editab
 ### Analog trigger pressure (F11)
 
 Press F11 during play to turn on pressure control for the safe drill and similar minigames.
+Holding both normal triggers together while unarmed and on foot shows a reminder. The Controls tab also lists the shortcut. While pressure control is on, the on-screen hint shows the current bindings.
 
 | Trigger | Increase | Decrease |
 |---|---|---|

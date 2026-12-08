@@ -1110,7 +1110,7 @@ fn show_controls(s: &State) {
         vec![
             span(
                 1,
-                "Live Mouse & Keyboard settings (saved to controls.ini).",
+                larp_core::i18n::text("controls.pressure.reminder"),
                 Tone::Dim,
             ),
             span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),

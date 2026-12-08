@@ -28,6 +28,8 @@ use std::sync::atomic::{
 };
 use std::time::Instant;
 
+mod pressure_hint;
+
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK,
     UP, VIEW, X, Y, KeyState,
@@ -206,7 +208,7 @@ fn analog_trigger_dirs(cfg: &Bindings, keys: &[KeyState], mb: u32) -> (i32, i32)
     let pair = |up: bool, down: bool| i32::from(up) - i32::from(down);
     let increase = |bound, fallback| {
         bound_vk_held(keys, mb, bound)
-            || (!configured_pressure_key(cfg, fallback) && bound_vk_held(keys, mb, fallback))
+            || fallback_pressure_button(cfg, fallback).is_some_and(|vk| bound_vk_held(keys, mb, vk))
     };
     let left = pair(
         any_bound_vk_held(keys, mb, &cfg.move_right) || increase(cfg.left_trigger_vk, 0x02),
@@ -214,6 +216,10 @@ fn analog_trigger_dirs(cfg: &Bindings, keys: &[KeyState], mb: u32) -> (i32, i32)
     );
     let right = pair(dpad(UP) || increase(cfg.right_trigger_vk, 0x01), dpad(DOWN));
     (left, right)
+}
+
+fn fallback_pressure_button(cfg: &Bindings, vk: u8) -> Option<u8> {
+    (!configured_pressure_key(cfg, vk)).then_some(vk)
 }
 
 /// Whether a physical key is assigned to pressure control by the profile.
@@ -3378,9 +3384,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         0
     };
-    let analog = analog_trigger_levels(
-        &cfg, keys, mb, !map_open && !wheel_open && !frontend_open && !crate::settings::is_open(),
-    );
+    let in_game = !map_open && !wheel_open && !frontend_open && !crate::settings::is_open();
+    let analog = analog_trigger_levels(&cfg, keys, mb, in_game);
     let (keys, mb) = if analog.is_some() {
         without_pressure_inputs(&cfg, keys, mb)
     } else {
@@ -3509,6 +3514,12 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         Ordering::Relaxed,
     );
 
+    if captured && in_game {
+        pressure_hint::update(&cfg, analog.is_some(), left_trigger > 0.5 && right_trigger > 0.5);
+    } else {
+        hide_pressure_hint();
+    }
+
     // Apply pressure after computing camera ADS and ordinary mouse-button actions.
     if let Some(levels) = analog {
         (left_trigger, right_trigger) = levels;
@@ -3573,6 +3584,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         right_x: rx,
         right_y: ry,
     }
+}
+
+pub(super) fn hide_pressure_hint() {
+    pressure_hint::hide();
 }
 
 #[cfg(test)]

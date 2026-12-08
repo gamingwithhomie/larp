@@ -4627,52 +4627,36 @@ const SCATTER_MAX_BYTES: u64 = 4096;
 /// copies with `len <= SCATTER_MAX_BYTES` whose destination range does not
 /// overlap any large (`> SCATTER_MAX_BYTES`) copy in the same submission.
 fn partition_scatter_copies(ranges: &[(u64, u64)]) -> Vec<bool> {
-    let mut overlapping: Vec<(u64, u64)> = ranges
-        .iter()
-        .enumerate()
-        .filter(|&(i, &(_, len))| {
-            len > SCATTER_MAX_BYTES
-                || ranges.iter().enumerate().any(|(j, &(_, other))| {
-                    i != j && other > 0 && len > 0 && {
-                        // Any other copy touching these bytes must run on the
-                        // same engine: `copy_runs` only resolves last-write-wins
-                        // within a single list, never across copy_queue and
-                        // scatter_queue.
-                        let a = ranges[i].0;
-                        let b = a.saturating_add(len);
-                        let c = ranges[j].0;
-                        let d = c.saturating_add(other);
-                        c < b && a < d
-                    }
-                })
-        })
-        .map(|(_, &(at, len))| (at, at.saturating_add(len)))
-        .collect();
-    if overlapping.is_empty() {
-        return vec![true; ranges.len()];
-    }
-    overlapping.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(overlapping.len());
-    for (a, b) in overlapping {
-        if let Some(last) = merged.last_mut()
-            && a <= last.1
-        {
-            last.1 = last.1.max(b);
-        } else {
-            merged.push((a, b));
+    // Route every copy larger than `SCATTER_MAX_BYTES` and every copy that
+    // overlaps *any* other copy in the batch to `copy_queue` in O(N log N):
+    // `copy_runs` only resolves last-write-wins within a single list, never
+    // across `copy_queue` and `scatter_queue`.
+    let mut mask = vec![true; ranges.len()];
+    let mut order: Vec<(u64, u64, usize)> = Vec::with_capacity(ranges.len());
+    for (idx, &(at, len)) in ranges.iter().enumerate() {
+        if len > SCATTER_MAX_BYTES {
+            mask[idx] = false;
+        }
+        if len > 0 {
+            order.push((at, at.saturating_add(len), idx));
         }
     }
-    ranges
-        .iter()
-        .map(|&(at, len)| {
-            if len > SCATTER_MAX_BYTES {
-                return false;
-            }
-            let end = at.saturating_add(len);
-            let idx = merged.partition_point(|&(_, b)| b <= at);
-            !merged.get(idx).is_some_and(|&(a, _)| a < end)
-        })
-        .collect()
+    order.sort_unstable_by_key(|&(at, end, _)| (at, end));
+    let mut max_end = 0u64;
+    let mut max_idx = 0usize;
+    let mut have_prev = false;
+    for &(at, end, idx) in &order {
+        if have_prev && at < max_end {
+            mask[idx] = false;
+            mask[max_idx] = false;
+        }
+        if !have_prev || end > max_end {
+            max_end = end;
+            max_idx = idx;
+            have_prev = true;
+        }
+    }
+    mask
 }
 
 /// Determines whether another queue needs a `Wait(&scatter_fence, sent)` for

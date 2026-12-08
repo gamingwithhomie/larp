@@ -534,14 +534,24 @@ pub(crate) enum Op {
 unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
+static HAS_OPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    let mut q = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    q.extend(ops);
+    if !q.is_empty() {
+        HAS_OPS.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    if !HAS_OPS.load(std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
+    let mut q = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    HAS_OPS.store(false, std::sync::atomic::Ordering::Relaxed);
+    std::mem::take(&mut *q)
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -1533,6 +1543,9 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(ops);
+    if !queued.is_empty() {
+        HAS_OPS.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -1628,6 +1641,7 @@ impl Store {
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            KEPT_BYTES.store(self.kept_bytes, std::sync::atomic::Ordering::Relaxed);
             add(FROM_KEPT, 1);
         } else {
             add(FROM_SHOWN, 1);
@@ -1649,6 +1663,7 @@ impl Store {
             }
             self.kept.remove(&s.since);
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+            KEPT_BYTES.store(self.kept_bytes, std::sync::atomic::Ordering::Relaxed);
             add(SUPERSEDED, 1);
         }
         self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
@@ -1672,6 +1687,7 @@ impl Store {
         (s.since, s.bytes) = (self.tick, bytes);
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
+        KEPT_BYTES.store(self.kept_bytes, std::sync::atomic::Ordering::Relaxed);
         add(KEPT_ENTERED, 1);
         self.trim();
     }
@@ -1683,12 +1699,20 @@ impl Store {
     /// is kept. The card is queried once a frame. The ceiling is enforced
     /// at every keep because a frame can release tens of textures.
     fn trim(&mut self) {
+        self.trim_with(None);
+    }
+
+    fn trim_collecting(&mut self, evicted: &mut Vec<Stored>) {
+        self.trim_with(Some(evicted));
+    }
+
+    fn trim_with(&mut self, mut evicted: Option<&mut Vec<Stored>>) {
         if self.kept.is_empty() {
             return;
         }
         let frame = crate::frame::current();
         if self.looked == Some(frame) {
-            self.trim_to_limit(frame);
+            self.trim_to_limit(frame, evicted.as_deref_mut());
             return;
         }
         self.looked = Some(frame);
@@ -1700,11 +1724,11 @@ impl Store {
                     .into()
             });
             self.limit = kept_limit(None, kept_cap());
-            self.trim_to_limit(frame);
+            self.trim_to_limit(frame, evicted.as_deref_mut());
             return;
         };
         self.limit = kept_limit(Some(f.target()), kept_cap());
-        self.trim_to_limit(frame);
+        self.trim_to_limit(frame, evicted.as_deref_mut());
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
@@ -1713,14 +1737,14 @@ impl Store {
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+            let Some(bytes) = self.drop_oldest(frame, evicted.as_deref_mut()) else { break };
             free += bytes;
         }
     }
 
-    fn trim_to_limit(&mut self, frame: u64) {
+    fn trim_to_limit(&mut self, frame: u64, mut evicted: Option<&mut Vec<Stored>>) {
         while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame).is_none() {
+            if self.drop_oldest(frame, evicted.as_deref_mut()).is_none() {
                 break;
             }
         }
@@ -1728,7 +1752,7 @@ impl Store {
 
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+    fn drop_oldest(&mut self, frame: u64, evicted: Option<&mut Vec<Stored>>) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
@@ -1737,7 +1761,11 @@ impl Store {
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
-        Some(s.bytes)
+        let bytes = s.bytes;
+        if let Some(out) = evicted {
+            out.push(s);
+        }
+        Some(bytes)
     }
 }
 
@@ -1752,11 +1780,14 @@ fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
     }
 }
 
-/// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
+/// `LARP_KEPT_MIPS_MB=<n>` (or `LARP_MIPS_CAP_MB=<n>`): an optional override of [`kept_limit`], in MiB.
 fn kept_cap() -> Option<u64> {
     static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
-        let cap = parse_kept_cap(std::env::var("LARP_KEPT_MIPS_MB").ok().as_deref());
+        let val = std::env::var("LARP_KEPT_MIPS_MB")
+            .or_else(|_| std::env::var("LARP_MIPS_CAP_MB"))
+            .ok();
+        let cap = parse_kept_cap(val.as_deref());
         if let Some(bytes) = cap {
             tracing::info!(mb = bytes >> 20, "kept mip levels: no more than this kept (LARP_KEPT_MIPS_MB)");
         }
@@ -1810,8 +1841,18 @@ pub(crate) fn kept_bytes() -> u64 {
 
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`).
+static KEPT_BYTES: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn submission() {
-    with_mips(|m| m.store.trim());
+    let cap = kept_cap().unwrap_or(1024 << 20);
+    if !HAS_OPS.load(std::sync::atomic::Ordering::Acquire)
+        && (cap == 0 || KEPT_BYTES.load(std::sync::atomic::Ordering::Relaxed) <= cap)
+    {
+        return;
+    }
+    let mut evicted = Vec::new();
+    with_mips(|m| m.store.trim_collecting(&mut evicted));
+    drop(evicted);
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change

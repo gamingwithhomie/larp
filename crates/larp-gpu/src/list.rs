@@ -116,7 +116,7 @@ struct List {
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
     host: Option<crate::host::HostList>,
-    state: std::sync::Mutex<crate::draw::State>,
+    state: ListState,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     earlier: Vec<Part>,
@@ -168,13 +168,64 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
+/// Single-threaded command-list draw state: D3D12 command lists are recorded by
+/// one thread at a time and never recorded while submitted or reset.
+struct ListState {
+    cell: std::cell::UnsafeCell<crate::draw::State>,
+    #[cfg(debug_assertions)]
+    busy: std::sync::atomic::AtomicBool,
+}
+
+// SAFETY: a D3D12 command list's recording state is accessed exclusively by the
+// thread recording it, or by submission/reset after recording ends.
+unsafe impl Send for ListState {}
+unsafe impl Sync for ListState {}
+
+impl ListState {
+    fn new(state: crate::draw::State) -> Self {
+        Self {
+            cell: std::cell::UnsafeCell::new(state),
+            #[cfg(debug_assertions)]
+            busy: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    #[inline(always)]
+    fn with_mut<R>(&self, f: impl FnOnce(&mut crate::draw::State) -> R) -> R {
+        #[cfg(debug_assertions)]
+        struct Guard<'a>(&'a std::sync::atomic::AtomicBool);
+        #[cfg(debug_assertions)]
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        #[cfg(debug_assertions)]
+        let _guard = {
+            assert!(
+                !self.busy.swap(true, std::sync::atomic::Ordering::Acquire),
+                "list::ListState: concurrent or re-entrant access to command list state"
+            );
+            Guard(&self.busy)
+        };
+        // SAFETY: exclusive access guaranteed by D3D12 command-list lifecycle
+        // (verified by `busy` in debug builds). Disjoint from `List.host`.
+        f(unsafe { &mut *self.cell.get() })
+    }
+}
+
+#[inline]
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    let Some(list) = host_list(this) else { return };
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists.
+    let list = unsafe { &*this.cast::<List>() };
+    let Some(host) = list.host.as_ref() else { return };
+    let _profile = crate::frame_profile::Scope::enter(crate::frame_profile::Bucket::Record);
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    // SAFETY: the title passes one of our lists.
-    let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    list.state.with_mut(|state| f(host, state));
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -190,7 +241,7 @@ pub(crate) fn tables_done(lists: &[This]) {
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
         if !waits_in(list) {
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+            list.state.with_mut(|state| state.tables_done());
         }
     }
 }
@@ -253,8 +304,7 @@ pub(crate) fn with_recording<R>(
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
-    let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
-    Some(f(host, &mut state))
+    Some(list.state.with_mut(|state| f(host, state)))
 }
 
 /// The host side of a submitted list, taken from it: a queue that waits
@@ -513,10 +563,7 @@ fn cut_with(
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        list.state.with_mut(|state| state.replay(host));
         crate::query::take_over(host, open);
         replay_open_pix_if(list, host, forward_pix);
     }
@@ -635,10 +682,7 @@ fn end_at_write_with(
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        list.state.with_mut(|state| state.replay(host));
         crate::query::take_over(host, open);
         replay_open_pix_if(list, host, forward_pix);
     }
@@ -715,7 +759,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = list.state.with_mut(|s| std::mem::replace(s, spare));
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -809,7 +853,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = list.state.with_mut(|s| std::mem::replace(s, spare));
         let mut places = Vec::with_capacity(earlier.len() + 1);
         for part in earlier {
             places.push(taken.len());
@@ -924,7 +968,7 @@ fn new_list(
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
-            std::sync::Mutex::new(state)
+            ListState::new(state)
         },
         earlier: Vec::new(),
         gate: Vec::new(),
@@ -960,6 +1004,7 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
+    let _profile = crate::frame_profile::Scope::enter(crate::frame_profile::Bucket::Record);
     if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
@@ -2376,7 +2421,20 @@ mod state {
 fn count_draw() {
     // Only the debug report of attempted commands reads these counters.
     // Leave the native-frame and optional card timing measurements alone.
-    if cfg!(feature = "diagnostics") { DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+    if cfg!(feature = "diagnostics") {
+        thread_local! {
+            static LOCAL_DRAWS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        LOCAL_DRAWS.with(|c| {
+            let n = c.get() + 1;
+            if n >= 64 {
+                c.set(0);
+                DRAWS.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                c.set(n);
+            }
+        });
+    }
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
 
@@ -2451,7 +2509,20 @@ pub(crate) fn take_indirect() -> u64 {
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 fn count_dispatch() {
-    if cfg!(feature = "diagnostics") { DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+    if cfg!(feature = "diagnostics") {
+        thread_local! {
+            static LOCAL_DISPATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+        }
+        LOCAL_DISPATCHES.with(|c| {
+            let n = c.get() + 1;
+            if n >= 64 {
+                c.set(0);
+                DISPATCHES.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                c.set(n);
+            }
+        });
+    }
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

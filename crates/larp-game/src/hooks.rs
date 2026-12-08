@@ -1365,6 +1365,9 @@ pub struct Hooks {
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     pub first_person: Option<FirstPerson>,
+    /// `frameheap_view_finish_fill_items` helper (`+0x50E_B750`) that open-addresses
+    /// a per-frame SwissTable without an empty-slot exit check, spinning forever on miss.
+    pub frameheap_fill_item: Option<FrameheapFillItem>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2103,6 +2106,17 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    frameheap_fill_item: Some(FrameheapFillItem {
+        func: Function {
+            rva: 0x50E_B750,
+            // push r15, r14, r13, r12.
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54],
+            rip_relative: &[],
+        },
+        pool_bases: 0x0ABB_E7C0,
+        table_cap: 0x0876_FC48,
+        table_ptr: 0x0876_FC50,
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2125,6 +2139,14 @@ const HOOKS: &[Hooks] = &[Hooks {
 /// field (`larp_hle::vehicle` `seat` tells the two apart, while one of its
 /// own options is on). Written there, the record and the dispatch follow
 /// by the title's own path.
+#[derive(Debug, Clone, Copy)]
+pub struct FrameheapFillItem {
+    pub func: Function,
+    pub pool_bases: usize,
+    pub table_cap: usize,
+    pub table_ptr: usize,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct FirstPerson {
     /// The camera selector, on the title's camera thread: it picks the

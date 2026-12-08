@@ -897,6 +897,35 @@ pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
     OWNED.taken_meeting(at, len)
 }
 
+/// Sub-ranges of `[from, to)` that do not overlap any `Owner::Taken` buffer.
+pub(crate) fn non_taken_ranges(from: usize, to: usize) -> Vec<(usize, usize)> {
+    if from >= to {
+        return Vec::new();
+    }
+    if !ANY_TAKEN.load(Relaxed) {
+        return vec![(from, to)];
+    }
+    let owned = owned_map();
+    let mut out = Vec::new();
+    let mut cur = from;
+    for (s, e, owner) in meeting(&owned.map, from, to) {
+        if owner != Owner::Taken {
+            continue;
+        }
+        if s > cur {
+            out.push((cur, s.min(to)));
+        }
+        cur = cur.max(e);
+        if cur >= to {
+            break;
+        }
+    }
+    if cur < to {
+        out.push((cur, to));
+    }
+    out
+}
+
 /// The buffer at `[start, start + len)` of the write-combined heap is the
 /// GPU's from now on (`crate::wcheap`). False, and nothing changes, if any
 /// of it is the GPU's already.

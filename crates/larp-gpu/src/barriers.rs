@@ -584,6 +584,8 @@ pub(crate) struct Read {
     /// (`crate::host::HostList::stated`): its place in `copies`, and
     /// whether the entry goes to a layout the title writes it in.
     says: Vec<(usize, bool)>,
+    /// Kept readback-tracked textures transitioned into a write layout.
+    wrote_kept: Vec<(usize, usize)>,
     /// The entries that take a depth texture with a colour twin into
     /// UNORDERED_ACCESS (true) or out of it: the texture's place in
     /// `copies`, its twin and the entry's subresource range. The twin is
@@ -617,6 +619,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.textures.clear();
     read.copies.clear();
     read.says.clear();
+    read.wrote_kept.clear();
     read.twins.clear();
     read.refused = 0;
     #[cfg(feature = "diagnostics")]
@@ -791,7 +794,11 @@ impl Read {
             sub: r.sub,
             flags: r.flags,
         });
-        self.says.push((at, written_layout(r.layout[1])));
+        let written = written_layout(r.layout[1]);
+        self.says.push((at, written));
+        if written && crate::copyback::buffers::is_kept(r.resource) {
+            self.wrote_kept.push((r.resource, at));
+        }
     }
 
     fn keep(&mut self, g: Global) {
@@ -1054,6 +1061,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         stated(list, read);
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+        }
+        for &(resource, at) in &read.wrote_kept {
+            list.note_wrote(resource as crate::object::This, &read.copies[at]);
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);

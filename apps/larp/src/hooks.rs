@@ -2919,6 +2919,142 @@ pub fn speech(blake3_hex: &str, base: usize) {
     }
 }
 
+static FILL_ITEM_ORIG: AtomicUsize = AtomicUsize::new(0);
+static FILL_ITEM_BASE: AtomicUsize = AtomicUsize::new(0);
+static FILL_ITEM_POOL_BASES: AtomicUsize = AtomicUsize::new(0);
+static FILL_ITEM_TABLE_CAP: AtomicUsize = AtomicUsize::new(0);
+static FILL_ITEM_TABLE_PTR: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn swisstable_contains_key(table: usize, cap: u32, key: u32) -> bool {
+    if table == 0 || cap == 0 {
+        return false;
+    }
+    let mut h = key ^ (key >> 16);
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xc2b2_ae35);
+    h ^= h >> 16;
+    let h2 = ((h >> 7) & 0x7f) as u8;
+    let mask = cap.wrapping_sub(1);
+    let mut bucket = h & mask;
+    for _ in 0..cap {
+        let bptr = (table + (bucket as usize) * 0x90) as *const u8;
+        let mut has_empty = false;
+        for slot in 0..16usize {
+            // SAFETY: `bptr` points to a live 0x90-byte SwissTable bucket in title memory.
+            let ctrl = unsafe { *bptr.add(slot) };
+            if ctrl == h2 {
+                // SAFETY: slot key dword at +0x10 + slot * 8 inside the bucket.
+                let slot_key = unsafe { *(bptr.add(0x10 + slot * 8) as *const u32) };
+                if slot_key == key {
+                    return true;
+                }
+            } else if ctrl == 0x80 {
+                has_empty = true;
+            }
+        }
+        if has_empty {
+            return false;
+        }
+        bucket = bucket.wrapping_add(1) & mask;
+    }
+    false
+}
+
+unsafe extern "system" fn frameheap_fill_item_detour(
+    a1: u64,
+    rdx: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64,
+    a6: u64,
+    a7: u64,
+) {
+    let base = FILL_ITEM_BASE.load(Ordering::Relaxed);
+    let cap_rva = FILL_ITEM_TABLE_CAP.load(Ordering::Relaxed);
+    let ptr_rva = FILL_ITEM_TABLE_PTR.load(Ordering::Relaxed);
+    // SAFETY: mapped title globals for the per-frame SwissTable.
+    let cap = unsafe { *((base + cap_rva) as *const u32) };
+    // SAFETY: mapped title global table pointer.
+    let table = unsafe { *((base + ptr_rva) as *const usize) };
+    if cap == 0 || table == 0 {
+        return;
+    }
+    let key: u32 = if rdx == 0 {
+        0x1_FFFF
+    } else {
+        // SAFETY: `rdx` is a non-null `pool_entry` passed by `frameheap_view_finish_fill_items`.
+        let idx = unsafe { *((rdx as usize + 0x30) as *const u8) } as usize;
+        let bases_rva = FILL_ITEM_POOL_BASES.load(Ordering::Relaxed);
+        // SAFETY: `idx` indexes into the title's pool descriptor table.
+        let r10 = unsafe { *((base + bases_rva) as *const usize).add(idx) };
+        if r10 == 0 {
+            return;
+        }
+        // SAFETY: pool descriptor fields (+0x00 start, +0x08 stride, +0x28 extra array).
+        let pool_start = unsafe { *(r10 as *const u64) };
+        // SAFETY: pool entry stride.
+        let stride = unsafe { *((r10 + 8) as *const u32) } as u64;
+        if stride == 0 {
+            return;
+        }
+        let elem = ((rdx.wrapping_sub(pool_start)) / stride) as u32 & 0x1_FFFF;
+        // SAFETY: extra array pointer at +0x28.
+        let arr = unsafe { *((r10 + 0x28) as *const *const u32) };
+        if arr.is_null() {
+            return;
+        }
+        // SAFETY: `elem` is within the pool's extra array.
+        let extra = unsafe { *arr.add(elem as usize) };
+        ((idx as u32 & 0x1f) << 17) | elem | ((extra << 5) & 0xFFC0_0000)
+    };
+
+    if swisstable_contains_key(table, cap, key) {
+        let orig = FILL_ITEM_ORIG.load(Ordering::Acquire);
+        if orig != 0 {
+            // SAFETY: `orig` is the relocated original `+0x50E_B750` entry point.
+            let f: unsafe extern "system" fn(u64, u64, u64, u64, u64, u64, u64) =
+                unsafe { std::mem::transmute(orig) };
+            unsafe { f(a1, rdx, a3, a4, a5, a6, a7) };
+        }
+    } else {
+        static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if LOGGED.fetch_add(1, Ordering::Relaxed) < 16 {
+            tracing::warn!(
+                key = format_args!("{key:#010x}"),
+                cap,
+                "frameheap_fill_item: skipping absent key to avoid infinite probe spin"
+            );
+        }
+    }
+}
+
+/// Guards `+0x50E_B750` (called by `frameheap_view_finish_fill_items`) against
+/// spinning forever when a streamed item's key is absent from `[+0x876_FC50]`.
+pub(crate) fn frameheap_fill_item(blake3_hex: &str, base: usize) {
+    let Some(h) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.frameheap_fill_item.as_ref()) else {
+        return;
+    };
+    FILL_ITEM_BASE.store(base, Ordering::Relaxed);
+    FILL_ITEM_POOL_BASES.store(h.pool_bases, Ordering::Relaxed);
+    FILL_ITEM_TABLE_CAP.store(h.table_cap, Ordering::Relaxed);
+    FILL_ITEM_TABLE_PTR.store(h.table_ptr, Ordering::Relaxed);
+    // SAFETY: mapped title code before any title thread runs.
+    match unsafe {
+        larp_loader::detour(
+            base + h.func.rva,
+            h.func.entry,
+            h.func.rip_relative,
+            frameheap_fill_item_detour as *const () as usize,
+            &FILL_ITEM_ORIG,
+        )
+    } {
+        Ok(()) => tracing::info!("hook: frameheap_fill_item guard placed at title+{:#x}", h.func.rva),
+        Err(e) => tracing::warn!("hook: frameheap_fill_item at title+{:#x} not placed: {e}", h.func.rva),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::map_upscaler_mode;

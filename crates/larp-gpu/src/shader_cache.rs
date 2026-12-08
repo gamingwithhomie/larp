@@ -71,6 +71,8 @@ fn build() -> &'static [u8; 32] {
         crate::descriptor::host::probe_view_limit();
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
+        hash.update(&larp_shader::emit::view_title_null().to_le_bytes());
+        hash.update(&larp_shader::emit::view_sentinel_split().unwrap_or(0).to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
         // for them then): known once the host is made, as it is now.
         hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
@@ -142,7 +144,8 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
     fn version(&self) -> u32 {
         // Version 1 did not distinguish translations made for 32-lane hosts.
-        2
+        // Version 2 did not encode upper-half (`op_sel[3] == 1`) `v_interp_p2_f16` writes.
+        3
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);

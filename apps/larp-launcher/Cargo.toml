@@ -1,0 +1,21 @@
+[package]
+name = "larp-launcher"
+description = "Minimalist native Windows GUI launcher for larp (CNF)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+egui = "0.31"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+rfd = "0.15"
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+larp-game.workspace = true
+windows = { workspace = true, features = ["Win32_Graphics_Dxgi", "Win32_Foundation"] }
+
+[lints]
+workspace = true

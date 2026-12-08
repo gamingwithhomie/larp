@@ -74,6 +74,14 @@ pub(crate) struct HostHeap {
     /// The first dynamic slot: the slot after the null slot that ends the
     /// title's ([`HostHeap::title_null`]).
     dynamic_base: u32,
+    /// Pinned-sentinel split point (`Some(606_782)` on portable 1M heaps, `None` on wide heaps).
+    sentinel_split: Option<u32>,
+    /// Exclusive upper bound of mapped title slots (`803_390` on portable 1M heaps).
+    title_end: u32,
+    /// High-water telemetry counters.
+    max_title_slot_written: std::sync::atomic::AtomicU32,
+    peak_singles_used: std::sync::atomic::AtomicU32,
+    peak_staged_used: std::sync::atomic::AtomicU32,
     sampler: bool,
     /// View heaps: the title memory the raw view at the first dynamic slot
     /// shows, its first address and its end (both 0: no view), and under
@@ -131,7 +139,7 @@ pub(crate) struct HostHeap {
     is_buffer: Box<[std::sync::atomic::AtomicU64]>,
     /// Of those and of the slots that left the set: the ones written since
     /// [`HostHeap::buffer_changes`] last took them.
-    changed: Mutex<std::collections::HashSet<u32>>,
+    changed: Mutex<std::collections::HashSet<u32, std::hash::BuildHasherDefault<crate::host::AddressHash>>>,
     /// Diagnostics: per slot (the title's, then the dynamic ones), why the
     /// placed texture view it was last made from reads nothing
     /// (`crate::nullviews`; 0: it reads its texture, or is no such view).
@@ -326,14 +334,29 @@ pub(crate) fn probe_view_limit() {
         );
         larp_shader::emit::set_view_heap_limit(views - 1);
         let end = title_end(views);
+        let (singles, staged) = ring_sizes(views);
+        if views == PORTABLE_VIEWS {
+            larp_shader::emit::set_view_sentinel_split(Some(PINNED_SENTINEL_SPLIT));
+            larp_shader::emit::set_view_title_null(PINNED_TITLE_NULL);
+        } else {
+            larp_shader::emit::set_view_sentinel_split(None);
+            larp_shader::emit::set_view_title_null(end);
+        }
         tracing::debug!(
             title_slots = end,
-            "descriptor tables as lists of view slots: the title's slots end at {end}, a null slot; {SINGLES} single \
-             slots and {STAGED} staged views follow"
+            "descriptor tables as lists of view slots: the title's slots end at {end}, a null slot; {singles} single \
+             slots and {staged} staged views follow"
         );
         larp_shader::emit::set_view_title_limit(end);
     });
 }
+
+pub const PINNED_SENTINEL_SPLIT: u32 = 606_782;
+pub const PINNED_TITLE_NULL: u32 = 606_782;
+pub const PINNED_HEAP_VIEW_SLOT: u32 = 606_783;
+
+const PORTABLE_SINGLES: u32 = 1 << 16; // 65,536
+const PORTABLE_STAGED: u32 = 1 << 17; // 131,072
 
 /// The dynamic slots of a view heap: single slots a list takes for a constant view or a view that is not
 /// staged, the views of the scratch chunks that hold lists, the root
@@ -346,13 +369,23 @@ const SINGLES: u32 = 1 << 17;
 /// (`super::stage`), past the single slots.
 const STAGED: u32 = 1 << 18;
 
+#[inline(always)]
+fn ring_sizes(size: u32) -> (u32, u32) {
+    if size == PORTABLE_VIEWS {
+        (PORTABLE_SINGLES, PORTABLE_STAGED)
+    } else {
+        (SINGLES, STAGED)
+    }
+}
+
 /// Where the title's slots end in a host view heap of
 /// `size` slots whose last one is null. The slot there is null too, what
 /// an index a shader computes into the heap past the title's reads
 /// (`larp_shader::emit::set_view_title_limit`); the single slots and
 /// the staged views follow it.
 pub(super) fn title_end(size: u32) -> u32 {
-    size.saturating_sub(2 + SINGLES + STAGED)
+    let (singles, staged) = ring_sizes(size);
+    size.saturating_sub(2 + singles + staged)
 }
 
 /// Diagnostics: the highest title slot a device call wrote (plus one; 0:
@@ -396,10 +429,6 @@ impl HostHeap {
         };
         // A view heap: a null slot, the single slots and the staged views
         // past the title's.
-        let extra = if sampler { 0 } else { 1 + SINGLES + STAGED };
-        // A view heap ends at the null slot shaders clamp view indices to
-        // (`probe_view_limit`), whatever the title's own count: the title's
-        // slots, then the lists' ones, then null up to and with that slot.
         if !sampler {
             probe_view_limit();
         }
@@ -408,6 +437,8 @@ impl HostHeap {
         } else {
             larp_shader::emit::view_heap_limit()
         };
+        let (singles_cap, staged_cap) = ring_sizes(null.saturating_add(1));
+        let extra = if sampler { 0 } else { 1 + singles_cap + staged_cap };
         let (heap, count, size) = if sampler {
             // A sampler heap of the most a host takes, whatever the title's
             // count: shaders that pick a sampler by an index they compute
@@ -513,13 +544,19 @@ impl HostHeap {
             .map(|(buffer, gpu, data)| (buffer, gpu, std::sync::Arc::new(Shifts::new(data as *mut u32))));
         // A view heap: [0, count) the title's, `title_null` null, the single
         // slots, the staged views, null to the end.
-        let (dynamic, dynamic_base) = if sampler {
-            (0, count)
+        let sentinel_split = (!sampler && size == PORTABLE_VIEWS).then_some(PINNED_SENTINEL_SPLIT);
+        let (dynamic, dynamic_base, end) = if sampler {
+            (0, count, count)
+        } else if sentinel_split.is_some() {
+            let end = title_end(size);
+            // Portable 1M heap: 606_782 (TITLE_NULL) and 606_783 (HEAP_VIEW_SLOT) are pinned;
+            // title slots 606_782..803_390 map to +2 (606_784..803_392), so SINGLES starts at 803_392.
+            (singles_cap, end + 2, end)
         } else {
             let end = if null == 0 { count } else { title_end(size) };
-            (SINGLES, end + 1)
+            (singles_cap, end + 1, end)
         };
-        let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
+        let slots_end = if sampler { count } else { dynamic_base + singles_cap + staged_cap };
         // The dynamic slots that are never handed out.
         let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
         let mode = std::env::var("LARP_DESCRIPTOR_STRIPES")
@@ -535,6 +572,11 @@ impl HostHeap {
             count,
             dynamic,
             dynamic_base,
+            sentinel_split,
+            title_end: end,
+            max_title_slot_written: std::sync::atomic::AtomicU32::new(0),
+            peak_singles_used: std::sync::atomic::AtomicU32::new(0),
+            peak_staged_used: std::sync::atomic::AtomicU32::new(0),
             sampler,
             heap_view: Default::default(),
             made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::new(()))).collect(),
@@ -581,9 +623,9 @@ impl HostHeap {
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
             let shifts = h.shifts.as_ref().map(|s| s.2.clone());
-            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
+            super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + singles_cap, staged_cap, shifts);
             #[cfg(feature = "diagnostics")]
-            crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + SINGLES, slots_end]);
+            crate::shows::heap(h.cpu, h.step, [dynamic_base, dynamic_base + singles_cap, slots_end]);
             #[cfg(feature = "diagnostics")]
             crate::loopreport::show(&h, dynamic_base);
         }
@@ -1102,13 +1144,14 @@ impl HostHeap {
         if self.sampler || self.dynamic == 0 {
             return None;
         }
-        if self.dynamic_base != larp_shader::emit::heap_view_slot() {
+        let heap_view_slot = self.heap_view_slot();
+        if heap_view_slot != larp_shader::emit::heap_view_slot() {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| {
                 tracing::warn!(
                     "heap view: none in a view heap whose first dynamic slot {} is not the slot shaders read it at ({}), \
                      its tables' constants are read through views made at each bind",
-                    self.dynamic_base,
+                    heap_view_slot,
                     larp_shader::emit::heap_view_slot()
                 );
             });
@@ -1128,11 +1171,11 @@ impl HostHeap {
         };
         *tried = true;
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
-        self.raw_at(self.dynamic_base, &buffer, 0, len);
+        self.raw_at(self.heap_view_slot(), &buffer, 0, len);
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
              view heap slot {}; tables' constants there are read through it by offset",
-            self.dynamic_base
+            self.heap_view_slot()
         );
         range[0].store(from, Release);
         range[1].store(from + len, Release);
@@ -1142,7 +1185,39 @@ impl HostHeap {
     /// The null slot that ends the title's slots in a view heap, what a
     /// list's entry of no view names.
     pub(crate) fn title_null(&self) -> u32 {
-        self.dynamic_base - 1
+        match self.sentinel_split {
+            Some(_) => PINNED_TITLE_NULL,
+            None => self.dynamic_base - 1,
+        }
+    }
+
+    /// Physical host slot of the raw heap view (`606_783` on portable 1M heaps, `dynamic_base` on wide).
+    #[inline(always)]
+    pub(crate) fn heap_view_slot(&self) -> u32 {
+        match self.sentinel_split {
+            Some(_) => PINNED_HEAP_VIEW_SLOT,
+            None => self.dynamic_base,
+        }
+    }
+
+    /// Maps a title-space descriptor slot to its physical host slot, accounting for
+    /// the 2 pinned sentinels (`606_782` `TITLE_NULL`, `606_783` `HEAP_VIEW_SLOT`).
+    #[inline(always)]
+    pub(crate) fn map_title_slot(&self, title_slot: u32) -> Option<u32> {
+        if title_slot >= self.title_end {
+            return None;
+        }
+        if let Some(split) = self.sentinel_split {
+            if title_slot >= split {
+                return Some(title_slot + 2);
+            }
+        }
+        Some(title_slot)
+    }
+
+    #[inline]
+    fn record_title_slot_written(&self, title_slot: u32) {
+        self.max_title_slot_written.fetch_max(title_slot, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -1219,6 +1294,15 @@ impl HostHeap {
         }
         self.unmake(index);
         true
+    }
+
+    /// Batched version of [`HostHeap::unmake_shown`] across slots on this heap.
+    pub(crate) fn unmake_shown_batch(&self, items: &[(u32, u64, &ID3D12Resource)], out: &mut Vec<u64>) {
+        for &(index, handle, texture) in items {
+            if self.unmake_shown(index, handle, texture) {
+                out.push(handle);
+            }
+        }
     }
 
     /// Whether title slot `index` holds a host resource for what it shows.
@@ -1667,6 +1751,75 @@ impl HostHeap {
     /// another texture now (kept on it by a hold, `crate::texevents::hold`):
     /// any making of the record makes the slot, and a record of no view
     /// makes it null.
+    /// Batched version of [`HostHeap::mirror_by`] for [`By::Drain`], fast-skipping unchanged slots
+    /// lock-free and grouping remaining work by stripe so each stripe mutex is locked once.
+    pub(crate) fn mirror_now_batch(&self, items: &[(u32, u64)]) {
+        let mut todo: Vec<(usize, u32, u64, u32, u32, u32)> = Vec::new();
+        for &(index, handle) in items {
+            if index >= self.count {
+                static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if HIGHEST.fetch_max(index, std::sync::atomic::Ordering::Relaxed) < index {
+                    tracing::warn!(
+                        index,
+                        count = self.count,
+                        for_draw = false,
+                        "host view heap: a title slot past its end, not made"
+                    );
+                }
+                continue;
+            }
+            let [tag, i, generation] = super::read_record::<3>(handle);
+            let key = u64::from(generation) << 32 | u64::from(i);
+            if tag == VIEW_TAG && self.made[index as usize].load(std::sync::atomic::Ordering::Acquire) == key {
+                crate::texevents::record_as_made(handle);
+                continue;
+            }
+            todo.push((self.stripes.at(index), index, handle, tag, i, generation));
+        }
+        if todo.is_empty() {
+            return;
+        }
+        if todo.len() > 1 {
+            todo.sort_unstable_by_key(|t| t.0);
+        }
+        let mut k = 0;
+        while k < todo.len() {
+            let stripe_idx = todo[k].0;
+            let _guard = self.made_locks[stripe_idx].0.lock().unwrap_or_else(|e| e.into_inner());
+            while k < todo.len() && todo[k].0 == stripe_idx {
+                let (_, index, handle, tag, i, generation) = todo[k];
+                let _ = self.make_from_locked(index, handle, tag, i, generation, By::Drain, false);
+                k += 1;
+            }
+        }
+    }
+
+    /// Batched version of [`HostHeap::mirror_by`] with `again = true`, grouping
+    /// slots by stripe so each stripe mutex is locked once.
+    pub(crate) fn remake_batch(&self, items: &[(u32, u64)], by: By) {
+        let mut todo: Vec<(usize, u32, u64)> = Vec::with_capacity(items.len());
+        for &(index, handle) in items {
+            if index >= self.count {
+                continue;
+            }
+            todo.push((self.stripes.at(index), index, handle));
+        }
+        if todo.len() > 1 {
+            todo.sort_unstable_by_key(|t| t.0);
+        }
+        let mut k = 0;
+        while k < todo.len() {
+            let stripe_idx = todo[k].0;
+            let _guard = self.made_locks[stripe_idx].0.lock().unwrap_or_else(|e| e.into_inner());
+            while k < todo.len() && todo[k].0 == stripe_idx {
+                let (_, index, handle) = todo[k];
+                let [tag, i, generation] = super::read_record::<3>(handle);
+                let _ = self.make_from_locked(index, handle, tag, i, generation, by, true);
+                k += 1;
+            }
+        }
+    }
+
     fn make_from(&self, index: u32, handle: u64, by: By, again: bool) -> Option<View> {
         let _zone = larp_tracy::zone_fine!("views: mirror a title slot");
         let for_draw = by == By::Draw;
@@ -1694,6 +1847,16 @@ impl HostHeap {
             }
             return None;
         }
+        if !again && for_draw {
+            let [tag, i, generation] = super::read_record::<3>(handle);
+            let key = u64::from(generation) << 32 | u64::from(i);
+            if tag == VIEW_TAG
+                && self.made[index as usize].load(std::sync::atomic::Ordering::Acquire) == key
+                && let Some(view) = view_at(i, generation)
+            {
+                return Some(view);
+            }
+        }
         let stripe = &self.made_locks[self.stripes.at(index)].0;
         #[cfg(not(feature = "diagnostics"))]
         let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
@@ -1712,8 +1875,23 @@ impl HostHeap {
                 stripe.lock().unwrap_or_else(|e| e.into_inner())
             })
         };
-        let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
         let [tag, i, generation] = super::read_record::<3>(handle);
+        self.make_from_locked(index, handle, tag, i, generation, by, again)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_from_locked(
+        &self,
+        index: u32,
+        handle: u64,
+        tag: u32,
+        i: u32,
+        generation: u32,
+        by: By,
+        again: bool,
+    ) -> Option<View> {
+        let for_draw = by == By::Draw;
+        let prev_made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
         // Generations start at 1, so a made slot's key is never 0.
         let key = u64::from(generation) << 32 | u64::from(i);
         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
@@ -2320,6 +2498,8 @@ pub(crate) fn buffer_copy_watched(
         // (The console is lax: a view may begin past its buffer's end.)
         && address >= base
         && address - base < width.max(1)
+        && !(crate::regions::touches_taken(base as usize, width.max(1) as usize)
+            && !crate::regions::touches_taken(address as usize, len as usize))
         && let Some(shadow) = crate::shadow::found(base, width)
     {
         return Some((Some(((shadow, address, len), (base, width))), watch));
@@ -5209,6 +5389,32 @@ mod tests {
         assert_eq!((count, old), (1, vec![5]));
         let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
         assert!(old.is_empty());
+    }
+
+    #[test]
+    fn pinned_sentinel_map_title_slot_edges() {
+        let end = title_end(PORTABLE_VIEWS);
+        assert_eq!(end, 803_390);
+        let singles_base = end + 2;
+        let staged_base = singles_base + PORTABLE_SINGLES;
+        assert_eq!(singles_base, 803_392);
+        assert_eq!(staged_base, 868_928);
+        assert_eq!(staged_base + PORTABLE_STAGED, PORTABLE_VIEWS);
+
+        let map = |slot: u32| -> Option<u32> {
+            if slot >= end {
+                None
+            } else if slot >= PINNED_SENTINEL_SPLIT {
+                Some(slot + 2)
+            } else {
+                Some(slot)
+            }
+        };
+        assert_eq!(map(0), Some(0));
+        assert_eq!(map(606_781), Some(606_781));
+        assert_eq!(map(606_782), Some(606_784));
+        assert_eq!(map(803_389), Some(803_391));
+        assert_eq!(map(803_390), None);
     }
 
     /// Only a sampler's records are taken for one in a heap of views.

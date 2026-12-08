@@ -65,7 +65,7 @@
 //! code, and a reader of a released texture's address faults where it
 //! reads, which names it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
 
@@ -184,10 +184,16 @@ fn release(block: Block) {
 pub(crate) struct Kept {
     case: Case,
     buffer: ID3D12Resource,
+    /// Persistently mapped pointer of `buffer` (`Block::make`).
+    raw_data: usize,
+    /// Pointer exposed to the title (`raw_data`, or `repack` when console pitch differs).
     data: usize,
     size: u64,
     /// The host texture's subresource 0 in the buffer, at offset 0.
     footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    rows: u32,
+    console_pitch: Option<u32>,
+    repack: Option<(*mut u8, usize)>,
     /// The frames the copies in the air were sent in, oldest first.
     in_air: Mutex<VecDeque<u64>>,
     /// The frame the last copy that has run was sent in, plus one (0:
@@ -196,6 +202,20 @@ pub(crate) struct Kept {
     /// The frame the check last judged a read of it in, plus one.
     #[cfg(feature = "diagnostics")]
     checked: AtomicU64,
+}
+
+// SAFETY: `repack` points to a leaked/owned Box<[u8]> freed in `Drop` for `Kept`.
+unsafe impl Send for Kept {}
+// SAFETY: `repack` is only written on copy completion in `ran()` before `ran_sent` advances.
+unsafe impl Sync for Kept {}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some((ptr, len)) = self.repack.take() {
+            // SAFETY: allocated with `Box::into_raw(vec![0u8; len].into_boxed_slice())`.
+            unsafe { drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len))) };
+        }
+    }
 }
 
 /// An item's block.
@@ -210,20 +230,25 @@ struct ItemBlock {
 
 #[derive(Default)]
 struct Kepts {
-    by_resource: HashMap<usize, Arc<Kept>>,
+    by_resource: crate::host::AddressMap<Arc<Kept>>,
     /// By the buffer's mapped address: what the check finds a reader's
     /// pointer in.
     #[cfg(feature = "diagnostics")]
-    by_data: HashMap<usize, Arc<Kept>>,
+    by_data: crate::host::AddressMap<Arc<Kept>>,
     /// Asked for with a host copy already made (a write sent before the
     /// ask), or owed a copy that no list could take: copied once behind
     /// the next submission.
     first: Vec<(Arc<Kept>, Arc<HostTexture>)>,
     /// The blocks of live items, by address.
-    items: HashMap<usize, ItemBlock>,
+    items: crate::host::AddressMap<ItemBlock>,
 }
 
 static KEPT: LazyLock<RwLock<Kepts>> = LazyLock::new(RwLock::default);
+static HAS_KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn is_kept(resource: usize) -> bool {
+    HAS_KEPT.load(Relaxed) && kept().by_resource.contains_key(&resource)
+}
 
 fn kept() -> std::sync::RwLockReadGuard<'static, Kepts> {
     KEPT.read().unwrap_or_else(|e| e.into_inner())
@@ -362,13 +387,25 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         u64::from(footprint.Footprint.RowPitch) * u64::from(rows) * u64::from(footprint.Footprint.Depth.max(1)),
     );
     // The readers find texels in the console's plain layout, rows at its
-    // pitch of level 0: the buffer's rows must be at the same.
+    // pitch of level 0: if linear with a smaller pitch, repack on completion.
     let console = crate::resource::texture_layout(&desc).and_then(|texture| {
         let plane = texture.planes.first()?;
         let mip = plane.layout.mips.first()?;
         Some((plane.layout.desc.swizzle.0 == 0, u64::from(mip.pitch) * u64::from(plane.layout.desc.element_bytes)))
     });
-    if console != Some((true, u64::from(footprint.Footprint.RowPitch))) {
+    let mut console_pitch = None;
+    let mut repack = None;
+    if let Some((true, c_pitch)) = console
+        && c_pitch > 0
+        && c_pitch != u64::from(footprint.Footprint.RowPitch)
+        && c_pitch <= u64::from(footprint.Footprint.RowPitch)
+    {
+        let repack_len = (c_pitch * u64::from(rows) * u64::from(footprint.Footprint.Depth.max(1))) as usize;
+        let boxed = vec![0u8; repack_len].into_boxed_slice();
+        let ptr = Box::into_raw(boxed).cast::<u8>();
+        console_pitch = Some(c_pitch as u32);
+        repack = Some((ptr, repack_len));
+    } else if console != Some((true, u64::from(footprint.Footprint.RowPitch))) {
         add(PITCH_DIFFERS + case as usize, 1);
         once_by!(
             case,
@@ -381,12 +418,17 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
         );
     }
     let block = Block::make(total).ok_or("no read-back buffer")?;
+    let exposed_data = repack.map_or(block.data, |(ptr, _)| ptr as usize);
     let k = Arc::new(Kept {
         case,
         buffer: block.buffer,
-        data: block.data,
+        raw_data: block.data,
+        data: exposed_data,
         size: block.size,
         footprint,
+        rows,
+        console_pitch,
+        repack,
         in_air: Mutex::default(),
         ran_sent: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
@@ -399,10 +441,11 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
             // Asked for on two threads at once: the first made stands.
             let data = other.data;
             drop(kepts);
-            release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
+            release(Block { buffer: k.buffer.clone(), data: k.raw_data, size: k.size });
             return Ok(data);
         }
         kepts.by_resource.insert(resource, k.clone());
+        HAS_KEPT.store(true, Relaxed);
         #[cfg(feature = "diagnostics")]
         kepts.by_data.insert(data, k.clone());
         if before.is_some() {
@@ -435,9 +478,10 @@ pub(crate) fn forget(resource: usize) {
         #[cfg(feature = "diagnostics")]
         kepts.by_data.remove(&k.data);
         kepts.first.retain(|(f, _)| !Arc::ptr_eq(f, &k));
+        HAS_KEPT.store(!kepts.by_resource.is_empty(), Relaxed);
         k
     };
-    release(Block { buffer: k.buffer.clone(), data: k.data, size: k.size });
+    release(Block { buffer: k.buffer.clone(), data: k.raw_data, size: k.size });
 }
 
 /// The buffers to copy behind a submission of `runs`: of each texture the
@@ -518,6 +562,18 @@ pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
 /// A copy sent in `frame` has run (its submission's lists have): counted,
 /// nothing else to do.
 pub(super) fn ran(k: &Kept, frame: u64) {
+    if let (Some(c_pitch), Some((dst_ptr, _))) = (k.console_pitch, k.repack) {
+        let h_pitch = k.footprint.Footprint.RowPitch as usize;
+        let c_pitch = c_pitch as usize;
+        let row_count = (k.rows as usize) * (k.footprint.Footprint.Depth.max(1) as usize);
+        let src = k.raw_data as *const u8;
+        // SAFETY: `k.raw_data` is persistently mapped for `k.size` bytes and `dst_ptr` has `c_pitch * row_count` bytes.
+        unsafe {
+            for r in 0..row_count {
+                std::ptr::copy_nonoverlapping(src.add(r * h_pitch), dst_ptr.add(r * c_pitch), c_pitch);
+            }
+        }
+    }
     k.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
     k.ran_sent.store(frame + 1, Relaxed);
     let waited = crate::frame::current().saturating_sub(frame);

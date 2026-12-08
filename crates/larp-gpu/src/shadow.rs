@@ -3080,19 +3080,25 @@ impl Shadow {
         bytes
     }
 
-    /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
+    /// Copies title memory `[from, to)`, cut to the buffer, into the copy,
+    /// skipping any sub-ranges owned by `Owner::Taken` buffers.
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        #[cfg(feature = "diagnostics")]
-        if from < to {
-            crate::regions::read(from, to);
+        if from >= to {
+            return 0;
         }
-        // SAFETY: inside the mapping (`from` and `to` are within the buffer).
-        let at = unsafe { self.data.add(from - start) };
-        crate::host::copy_mapped(at, from as *const u8, to - from, false);
-        self.card_changed(from - start, to - start);
-        to - from
+        let mut total = 0usize;
+        for (lo, hi) in crate::regions::non_taken_ranges(from, to) {
+            #[cfg(feature = "diagnostics")]
+            crate::regions::read(lo, hi);
+            // SAFETY: inside the mapping (`lo` and `hi` are within `[start, end)`).
+            let at = unsafe { self.data.add(lo - start) };
+            crate::host::copy_mapped(at, lo as *const u8, hi - lo, false);
+            self.card_changed(lo - start, hi - start);
+            total += hi - lo;
+        }
+        total
     }
 
     /// At submission, the ranges of title memory a submission's lists read
@@ -3927,15 +3933,20 @@ fn no_upload(shadow: &Shadow) {
 /// piece of upload memory cut in that same section (`piece`, of
 /// `shadow.len` bytes at least).
 fn owned_upload_held(
-    mut sends: std::sync::MutexGuard<'static, Sends>,
+    sends: std::sync::MutexGuard<'static, Sends>,
     piece: crate::staging::Piece,
     shadow: &Arc<Shadow>,
     why: Upload,
 ) {
     let len = shadow.len;
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+    // Release `OWNED_SENDS` before reading title memory / staging copies / hashing.
+    drop(sends);
     // SAFETY: the upload memory's mapping, `len` bytes at least.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+    thread_local! {
+        static BESIDE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     match &shadow.uploaded {
         Some(object) => {
             let why = match why {
@@ -3946,12 +3957,19 @@ fn owned_upload_held(
             // not from the upload memory (write-combined).
             #[cfg(feature = "diagnostics")]
             {
-                let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-                    beside.fill(0);
-                }
-                into.copy_from_slice(&beside);
-                crate::bufobj::sent(object, why, &beside);
+                BESIDE_SCRATCH.with(|cell| {
+                    let mut beside = cell.borrow_mut();
+                    beside.resize(len as usize, 0);
+                    if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                        beside.fill(0);
+                    }
+                    into.copy_from_slice(&beside);
+                    crate::bufobj::sent(object, why, &beside);
+                    if beside.capacity() > 65536 {
+                        beside.clear();
+                        beside.shrink_to(65536);
+                    }
+                });
             }
             #[cfg(not(feature = "diagnostics"))]
             {
@@ -3965,12 +3983,19 @@ fn owned_upload_held(
             // A readback object: what goes up is what the layer left on the
             // card, hashed beside (the upload memory is write-combined).
             if let Some(rb) = &shadow.readback {
-                let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-                    beside.fill(0);
-                }
-                into.copy_from_slice(&beside);
-                crate::copyback::readbacks::sent_up(rb, &beside);
+                BESIDE_SCRATCH.with(|cell| {
+                    let mut beside = cell.borrow_mut();
+                    beside.resize(len as usize, 0);
+                    if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                        beside.fill(0);
+                    }
+                    into.copy_from_slice(&beside);
+                    crate::copyback::readbacks::sent_up(rb, &beside);
+                    if beside.capacity() > 65536 {
+                        beside.clear();
+                        beside.shrink_to(65536);
+                    }
+                });
             } else if !crate::host::read_title(shadow.start as *const u8, into) {
                 // A page not readable reads as zeros.
                 into.fill(0);
@@ -3982,6 +4007,7 @@ fn owned_upload_held(
             }
         }
     }
+    let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
     sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }

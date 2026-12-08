@@ -56,7 +56,7 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
-    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
+    let Some([d0, d1]) = read::<[u32; 2]>(ib) else {
         return 0;
     };
     let blocks = u64::from(d0 & 0x1FFFF);
@@ -116,6 +116,7 @@ pub(crate) fn structure_view(view: &crate::descriptor::View) -> Option<u64> {
 /// DLL's own.
 pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u8, info: *mut u8) {
     let _zone = larp_tracy::zone!("ray tracing: the title asks a structure's sizes");
+    let _profile = crate::frame_profile::Scope::enter(crate::frame_profile::Bucket::BvhPrebuild);
     match crate::rt::prebuild(inputs as u64, stream as u64) {
         Some(sizes) if !info.is_null() => {
             // SAFETY: the title's out-parameter, 24 bytes it gave for the answer.
@@ -136,6 +137,7 @@ pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u
 /// list, count, descs)`: the host structures alone.
 pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *const u8) {
     let _zone = larp_tracy::zone!("ray tracing: the title builds structures");
+    let _profile = crate::frame_profile::Scope::enter(crate::frame_profile::Bucket::BvhBuild);
     crate::rt::built(list, count, descs);
 }
 
@@ -145,6 +147,7 @@ pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *cons
 /// build does not read the source, and answers S_OK.
 pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *const u8, cpu: *const u64) -> i32 {
     let _zone = larp_tracy::zone!("ray tracing: the title rehydrates structures");
+    let _profile = crate::frame_profile::Scope::enter(crate::frame_profile::Bucket::BvhRehydrate);
     crate::rt::rehydrated(list, count, descs, cpu);
     0
 }
@@ -154,6 +157,7 @@ pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *
 /// compacts the host's).
 pub extern "system" fn copy(_this: usize, list: usize, dest: u64, source: u64, mode: u32) {
     let _zone = larp_tracy::zone!("ray tracing: the title copies a structure");
+    let _profile = crate::frame_profile::Scope::enter(crate::frame_profile::Bucket::BvhCopy);
     crate::rt::copied(list, dest, source, mode);
 }
 
@@ -200,10 +204,31 @@ pub fn arena_at(global: usize, failures: Option<usize>) {
 
 /// The title's arena object and its vtable entry at `slot`; `None` without one (not known for
 /// this build, none made yet, or after the device's end).
+static ARENA_CACHE: std::sync::RwLock<(u64, u64, u64)> = std::sync::RwLock::new((0, 0, 0));
+
 fn arena_entry(slot: u64) -> Option<(u64, u64)> {
     let global = ARENA.load(Ordering::Acquire) as u64;
     let arena = read::<u64>(global).filter(|&a| a != 0)?;
-    let entry = read::<u64>(read::<u64>(arena)? + slot).filter(|&f| f != 0)?;
+    {
+        let c = ARENA_CACHE.read().unwrap_or_else(|e| e.into_inner());
+        if c.0 == arena {
+            let entry = if slot == 0x48 { c.1 } else { c.2 };
+            if entry != 0 {
+                return Some((arena, entry));
+            }
+        }
+    }
+    let vtable = read::<u64>(arena)?;
+    let entry = read::<u64>(vtable + slot).filter(|&f| f != 0)?;
+    let mut c = ARENA_CACHE.write().unwrap_or_else(|e| e.into_inner());
+    if c.0 != arena {
+        *c = (arena, 0, 0);
+    }
+    if slot == 0x48 {
+        c.1 = entry;
+    } else if slot == 0xC0 {
+        c.2 = entry;
+    }
     Some((arena, entry))
 }
 

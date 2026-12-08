@@ -40,8 +40,13 @@ pub(crate) enum Place {
     /// `ask_once_end`, `take_snapshots`, the settle for card results.
     Snapshots,
     PiecesSend,
-    TextureSend,
+    MipsSend,
+    TexTake,
+    TexDrain,
+    TexMirrors,
     SmallSend,
+    HeapFeed,
+    SparseSend,
     CardBefore,
     /// The host's `ExecuteCommandLists` of the lists, its `Signal`, the
     /// card clock's signal.
@@ -87,6 +92,48 @@ pub(crate) enum Kind {
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    /// Active submission phase timer for `frame_profile` when `LARP_FRAME_PROFILE=1`.
+    static PROFILE_STAGE: RefCell<Option<(std::time::Instant, Place)>> = const { RefCell::new(None) };
+}
+
+#[inline]
+fn profile_bucket(place: Place) -> usize {
+    match place {
+        Place::AskOnce => 0,
+        Place::Steps => 1,
+        Place::Preludes => 2,
+        Place::Flush => 3,
+        Place::Snapshots => 4,
+        Place::PiecesSend => 5,
+        Place::MipsSend => 6,
+        Place::TexTake => 7,
+        Place::TexDrain => 8,
+        Place::TexMirrors => 9,
+        Place::SmallSend => 10,
+        Place::HeapFeed => 11,
+        Place::SparseSend => 12,
+        Place::CardBefore => 13,
+        Place::Execute => 14,
+        _ => 15,
+    }
+}
+
+#[inline]
+fn flush_profile(next: Option<Place>) {
+    if !crate::frame_profile::enabled() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    PROFILE_STAGE.with(|p| {
+        let mut slot = p.borrow_mut();
+        if let Some((started, prev)) = slot.take() {
+            let ns = now.saturating_duration_since(started).as_nanos().min(u128::from(u64::MAX)) as u64;
+            crate::frame_profile::record_submit_phase(profile_bucket(prev), ns);
+        }
+        if let Some(place) = next {
+            *slot = Some((now, place));
+        }
+    });
 }
 
 fn of(place: Place) -> Zone {
@@ -106,8 +153,13 @@ fn of(place: Place) -> Zone {
         Place::Flush => at!("submit: flushes"),
         Place::Snapshots => at!("submit: snapshots"),
         Place::PiecesSend => at!("submit: pieces_send"),
-        Place::TextureSend => at!("submit: texture_send"),
+        Place::MipsSend => at!("submit: mips_send"),
+        Place::TexTake => at!("submit: texevents::take"),
+        Place::TexDrain => at!("submit: texture_drain"),
+        Place::TexMirrors => at!("submit: texture_mirrors"),
         Place::SmallSend => at!("submit: small_send"),
+        Place::HeapFeed => at!("submit: heapfeed::send"),
+        Place::SparseSend => at!("submit: sparse::send"),
         Place::CardBefore => at!("submit: card_before"),
         Place::Execute => at!("submit: execute and signal"),
         Place::After => at!("submit: after the send"),
@@ -129,30 +181,38 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    profiled: bool,
 }
 
 /// In `place` until the guard goes.
 pub(crate) fn enter(place: Place) -> Opened {
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, profiled: false };
     }
     let zone = of(place);
     let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, profiled: false }
 }
 
 /// `Host::submit` until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
+    let profiled = crate::frame_profile::enabled();
+    if profiled {
+        flush_profile(Some(Place::Lock));
+    }
     if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+        return Opened { zone: None, outer: None, profiled };
     }
     let zone = larp_tracy::zone!("submission");
     let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    Opened { zone: Some(zone), outer, profiled }
 }
 
 impl Drop for Opened {
     fn drop(&mut self) {
+        if self.profiled {
+            flush_profile(None);
+        }
         if !larp_tracy::ON {
             return;
         }
@@ -167,6 +227,9 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
+    if crate::frame_profile::enabled() && PROFILE_STAGE.with(|p| p.borrow().is_some()) {
+        flush_profile(Some(place));
+    }
     if !larp_tracy::ON {
         return;
     }

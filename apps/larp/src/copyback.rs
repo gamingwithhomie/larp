@@ -130,10 +130,33 @@ impl At {
 /// `resource`, where the title asked `tex_cpu_address_of_q` for the
 /// texture's memory.
 fn buffer_of(resource: usize, case: Case) -> u64 {
+    if resource == 0 {
+        return fallback_zero_buffer();
+    }
     match buffers::texture_buffer(resource, case) {
         Ok(address) => address as u64,
-        Err(why) => stop(&format!("no readback buffer for a texture the CPU reads by address ({case:?})"), why),
+        Err(why) => {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::error!(
+                    ?case,
+                    resource = format_args!("{resource:#x}"),
+                    why,
+                    "copies back: no readback buffer for texture; falling back to zeroed 16 MiB scratch buffer"
+                );
+            });
+            fallback_zero_buffer()
+        }
     }
+}
+
+fn fallback_zero_buffer() -> u64 {
+    const FALLBACK_BYTES: usize = 16 * 1024 * 1024;
+    static ZERO_BUF: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ZERO_BUF.get_or_init(|| {
+        let boxed = vec![0u8; FALLBACK_BYTES].into_boxed_slice();
+        Box::into_raw(boxed).cast::<u8>() as usize
+    }) as u64
 }
 
 /// In place of `tex_rtgt_cpu_view_init_q(view, rtgt, _)` 0x141FE2E30: the
@@ -259,7 +282,14 @@ extern "system" fn target_create(object: u64, format: u64, width: u64, height: u
         if t.thread_id() == u64::MAX {
             return 0;
         }
-        let texture = get::<usize>(get::<usize>(object) + 8);
+        let tex_ptr = get::<usize>(object);
+        if tex_ptr == 0 {
+            return 0;
+        }
+        let texture = get::<usize>(tex_ptr + 8);
+        if texture == 0 {
+            return 0;
+        }
         put::<u64>(object + 0x10, buffer_of(get::<usize>(texture + 0x20), Case::WaterTarget));
     }
     0

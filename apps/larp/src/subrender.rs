@@ -113,11 +113,29 @@ static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static
 /// (5 to 7).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+    thread_local! {
+        static TRACK_CACHE: std::cell::RefCell<[(usize, usize); 256]> =
+            const { std::cell::RefCell::new([(0, 0); 256]) };
+    }
+    let idx = (entry >> 6) & 255;
+    let cached = TRACK_CACHE.with(|c| {
+        let slot_entry = c.borrow()[idx];
+        (slot_entry.0 == entry && slot_entry.1 != 0).then_some(slot_entry.1)
+    });
+    if let Some(ptr) = cached {
+        // SAFETY: `ptr` points to a leaked `'static [AtomicU64; 6]` created in `TRACK`.
+        let cells = unsafe { &*(ptr as *const [std::sync::atomic::AtomicU64; 6]) };
+        return &cells[at];
+    }
+    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry).copied()) {
+        let ptr = cells.as_ptr() as usize;
+        TRACK_CACHE.with(|c| c.borrow_mut()[idx] = (entry, ptr));
         return &cells[at];
     }
     let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
     let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
+    let ptr = cells.as_ptr() as usize;
+    TRACK_CACHE.with(|c| c.borrow_mut()[idx] = (entry, ptr));
     &cells[at]
 }
 
@@ -147,10 +165,23 @@ static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, 
 /// again at every use so that it follows the title's making the views anew.
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
     let key = (row, scaled >> 4, index);
-    let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
-    let view = known.unwrap_or_else(|| {
-        let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
-        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
+    thread_local! {
+        static SHADOW_CACHE: std::cell::RefCell<[((usize, usize, usize), usize); 256]> =
+            const { std::cell::RefCell::new([((0, 0, 0), 0); 256]) };
+    }
+    let cache_idx = ((row >> 5) ^ (scaled >> 4) ^ (index.wrapping_mul(17))) & 255;
+    let cached = SHADOW_CACHE.with(|c| {
+        let e = c.borrow()[cache_idx];
+        (e.0 == key && e.1 != 0).then_some(e.1)
+    });
+    let view = cached.unwrap_or_else(|| {
+        let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
+        let ptr = known.unwrap_or_else(|| {
+            let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
+            *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
+        });
+        SHADOW_CACHE.with(|c| c.borrow_mut()[cache_idx] = (key, ptr));
+        ptr
     });
     unsafe {
         let first = *((*(row as *const usize) + index * 8) as *const usize);
@@ -620,9 +651,10 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
 }
 
 /// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
+/// `LARP_SUBRENDER_WORKERS` (or `LARP_SUBRENDER_THREADS`) asks for, else `most`.
 fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
+    let env = std::env::var("LARP_SUBRENDER_WORKERS").or_else(|_| std::env::var("LARP_SUBRENDER_THREADS"));
+    let Ok(text) = env else {
         return (most > BUILT).then_some(most);
     };
     match text.trim().parse::<usize>() {

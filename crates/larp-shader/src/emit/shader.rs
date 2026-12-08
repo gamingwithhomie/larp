@@ -121,7 +121,10 @@ pub const CONSTANTS_REACH: u64 = 0x7fff_0000;
 /// in every shader translated under one limit. The host makes the view
 /// there once and never again.
 pub fn heap_view_slot() -> u32 {
-    view_title_limit() + 1
+    match view_sentinel_split() {
+        Some(split) => split + 1,
+        None => view_title_limit() + 1,
+    }
 }
 
 /// Entries of the loop report's buffer ([`loop_report_slot`]), a power of
@@ -283,6 +286,8 @@ pub fn view_heap_limit() -> u32 {
 /// so an index a program computes into the heap (root type `ResourceHeap`)
 /// is clamped to it; indices read from a table's list are not.
 static TITLE_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static TITLE_NULL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static SENTINEL_SPLIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// See [`TITLE_LIMIT`].
 pub fn set_view_title_limit(null_slot: u32) {
@@ -292,6 +297,28 @@ pub fn set_view_title_limit(null_slot: u32) {
 /// See [`TITLE_LIMIT`].
 pub fn view_title_limit() -> u32 {
     TITLE_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Null slot for out-of-bounds title descriptor indices (pinned at 606,782 on portable heaps).
+pub fn set_view_title_null(null_slot: u32) {
+    TITLE_NULL.store(null_slot, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`TITLE_NULL`].
+pub fn view_title_null() -> u32 {
+    let v = TITLE_NULL.load(std::sync::atomic::Ordering::Relaxed);
+    if v != 0 { v } else { view_title_limit() }
+}
+
+/// Pinned-sentinel split point (606,782 on portable heaps, 0 = disabled on wide heaps).
+pub fn set_view_sentinel_split(split: Option<u32>) {
+    SENTINEL_SPLIT.store(split.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`SENTINEL_SPLIT`].
+pub fn view_sentinel_split() -> Option<u32> {
+    let v = SENTINEL_SPLIT.load(std::sync::atomic::Ordering::Relaxed);
+    (v != 0).then_some(v)
 }
 
 pub(crate) struct Shader {

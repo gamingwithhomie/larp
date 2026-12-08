@@ -218,6 +218,62 @@ pub(crate) fn mirror_now(handle: u64) {
     mirror(handle, host::By::Drain);
 }
 
+/// Batched version of [`remake`] grouping handles by `HostHeap` so
+/// `HostHeap::made_locks` stripes are locked once per stripe.
+pub(crate) fn remake_batch(handles: &[u64], by: host::By) {
+    if handles.len() <= 1 {
+        for &h in handles {
+            remake(h, by);
+        }
+        return;
+    }
+    let mut by_heap: Vec<(&host::HostHeap, Vec<(u32, u64)>)> = Vec::new();
+    for &handle in handles {
+        let Some((heap, index)) = shader_slot(handle) else {
+            continue;
+        };
+        let Some(Some(host)) = heap.host.get() else {
+            continue;
+        };
+        if let Some((_, list)) = by_heap.iter_mut().find(|(h, _)| std::ptr::eq(*h, host)) {
+            list.push((index, handle));
+        } else {
+            by_heap.push((host, vec![(index, handle)]));
+        }
+    }
+    for (host, items) in by_heap {
+        host.remake_batch(&items, by);
+    }
+}
+
+/// Batched version of [`mirror_now`] grouping handles by `HostHeap` so
+/// `HostHeap::made` is locked once per heap.
+pub(crate) fn mirror_now_batch(handles: &[u64]) {
+    if handles.len() <= 1 {
+        for &h in handles {
+            mirror_now(h);
+        }
+        return;
+    }
+    let mut by_heap: Vec<(&host::HostHeap, Vec<(u32, u64)>)> = Vec::new();
+    for &handle in handles {
+        let Some((heap, index)) = shader_slot(handle) else {
+            continue;
+        };
+        let Some(Some(host)) = heap.host.get() else {
+            continue;
+        };
+        if let Some((_, list)) = by_heap.iter_mut().find(|(h, _)| std::ptr::eq(*h, host)) {
+            list.push((index, handle));
+        } else {
+            by_heap.push((host, vec![(index, handle)]));
+        }
+    }
+    for (host, items) in by_heap {
+        host.mirror_now_batch(&items);
+    }
+}
+
 /// The title is about to give the view slot at `handle` back to its pool
 /// of single views (`desc_view_pool_free`), which has not run yet: what the
 /// slot showed of the texture registry is over (`crate::texevents`
@@ -307,6 +363,40 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
         Some(Some(host)) => host.unmake_shown(index, handle, texture),
         _ => false,
     }
+}
+
+/// Batched version of [`unmake_shown`]: groups handles by `HostHeap` and acquires
+/// each heap's `made` lock once. Returns the handles that were nulled.
+pub(crate) fn unmake_shown_batch(
+    items: &[(u64, &windows::Win32::Graphics::Direct3D12::ID3D12Resource)],
+) -> Vec<u64> {
+    if items.len() <= 1 {
+        return items
+            .iter()
+            .filter(|&&(h, t)| unmake_shown(h, t))
+            .map(|&(h, _)| h)
+            .collect();
+    }
+    let mut by_heap: Vec<(&host::HostHeap, Vec<(u32, u64, &windows::Win32::Graphics::Direct3D12::ID3D12Resource)>)> =
+        Vec::new();
+    for &(handle, texture) in items {
+        let Some((heap, index)) = shader_slot(handle) else {
+            continue;
+        };
+        let Some(Some(host)) = heap.host.get() else {
+            continue;
+        };
+        if let Some((_, list)) = by_heap.iter_mut().find(|(h, _)| std::ptr::eq(*h, host)) {
+            list.push((index, handle, texture));
+        } else {
+            by_heap.push((host, vec![(index, handle, texture)]));
+        }
+    }
+    let mut nulled = Vec::new();
+    for (host, list) in by_heap {
+        host.unmake_shown_batch(&list, &mut nulled);
+    }
+    nulled
 }
 
 /// Gives back dynamic slots of the host heap behind the title heap at
@@ -1068,6 +1158,9 @@ impl View {
 static WAITING: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<u64>>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
+static HAS_MADE_LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HAS_STATED_LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Textures given their host copy since [`make_waiting`] last ran.
 static MADE_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
@@ -1086,7 +1179,9 @@ static STATED_LATE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::ne
 /// stated written before the slot was waiting: that statement found no slot
 /// (`host::HostHeap::mirror_by`).
 pub(crate) fn stated_late(resource: usize) {
-    STATED_LATE.lock().unwrap_or_else(|e| e.into_inner()).push(resource);
+    let mut g = STATED_LATE.lock().unwrap_or_else(|e| e.into_inner());
+    g.push(resource);
+    HAS_STATED_LATE.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Whether slots wait for the host copy of texture `resource` ([`WAITING`]).
@@ -1131,10 +1226,9 @@ pub(crate) fn makings_line() {
 /// Title texture `resource` was given its host copy (called under that
 /// texture's own lock: nothing else is locked here).
 pub(crate) fn texture_made(resource: usize) {
-    MADE_LATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(resource);
+    let mut g = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
+    g.push(resource);
+    HAS_MADE_LATE.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// The slot at `handle` was written with a view of texture `resource`,
@@ -1167,11 +1261,24 @@ fn wait_for(resource: usize, handle: u64) {
 pub(crate) fn make_waiting() {
     // The copies a drain left to this submission ([`stated_late`]), first:
     // each making notes its texture made, for the slots below.
-    let stated = std::mem::take(&mut *STATED_LATE.lock().unwrap_or_else(|e| e.into_inner()));
-    for resource in stated {
-        crate::resource::host_copy_stated(resource as This);
+    if HAS_STATED_LATE.load(std::sync::atomic::Ordering::Acquire) {
+        let stated = {
+            let mut g = STATED_LATE.lock().unwrap_or_else(|e| e.into_inner());
+            HAS_STATED_LATE.store(false, std::sync::atomic::Ordering::Relaxed);
+            std::mem::take(&mut *g)
+        };
+        for resource in stated {
+            crate::resource::host_copy_stated(resource as This);
+        }
     }
-    let made = std::mem::take(&mut *MADE_LATE.lock().unwrap_or_else(|e| e.into_inner()));
+    if !HAS_MADE_LATE.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let made = {
+        let mut g = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
+        HAS_MADE_LATE.store(false, std::sync::atomic::Ordering::Relaxed);
+        std::mem::take(&mut *g)
+    };
     for resource in made {
         let handles = WAITING
             .lock()

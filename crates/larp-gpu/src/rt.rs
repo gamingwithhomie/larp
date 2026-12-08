@@ -3418,7 +3418,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // One kept whole ([`kept_whole`]), built in full or updated: its compacted size is
             // its full size (the prebuild's), written here and not asked of the card, so the
             // title sizes its compaction copy's destination to that and the copy is a clone.
-            let whole = slot.is_some() && keeps_whole(flags & 0x1 != 0);
+            let whole = slot.is_some() && keeps_whole(flags & ALLOW_UPDATE != 0);
             if let (true, Some((p, s))) = (whole, &slot) {
                 // SAFETY: the mapping of the call's post-build buffer, a qword a compactable
                 // build; no query writes this one, and the structure is not in the map (where
@@ -3448,7 +3448,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     lease,
                     span,
                     top: job.top,
-                    updatable: flags & 0x1 != 0,
+                    updatable: flags & ALLOW_UPDATE != 0,
                     build_flags: flags & !0x20,
                     geom_sig,
                     holds,
@@ -3599,6 +3599,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
 
 /// D3D12's (and the title's build descriptions') `ALLOW_COMPACTION` build flag.
 const ALLOW_COMPACTION: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION.0 as u32;
+
+/// D3D12's (and the title's build descriptions') `ALLOW_UPDATE` build flag.
+const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE.0 as u32;
 
 /// Whether a structure is kept whole: on an NVIDIA card under Wine, one built with
 /// `ALLOW_UPDATE`. Its compacted size is answered as its full size (written by the CPU, no

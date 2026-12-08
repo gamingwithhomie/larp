@@ -1462,6 +1462,23 @@ fn owned_copy_size_bucket(size: u64) -> usize {
     }
 }
 
+/// The route an owned copy is counted under, by where its buffer came from.
+/// `asked` is what asking the alias pool came to, before anything else was
+/// tried ([`OWNED_COPY_WINDOW`] for a window, which never asks it);
+/// `placed` whether the copy got a buffer placed in a heap at all, and
+/// `slab` whether that heap is the shared one of small copies.
+///
+/// A placed buffer counts as the heap it is in: the slab's, else the
+/// pool's. A committed buffer counts as `asked`, the reason the pool did
+/// not give one, whether or not the slab was then tried and refused.
+fn owned_copy_route(asked: usize, placed: bool, slab: bool) -> usize {
+    match (placed, slab) {
+        (true, true) => OWNED_COPY_SLAB,
+        (true, false) => OWNED_COPY_POOL_HIT,
+        (false, _) => asked,
+    }
+}
+
 fn record_owned_copy_stats(route: usize, padded_size: u64) {
     if !owned_copy_stats_enabled() {
         return;
@@ -2139,18 +2156,13 @@ impl Shadow {
             slab = Some(placed);
             Some(buffer)
         });
+        let route = owned_copy_route(fallback_route, pooled.is_some(), slab.is_some());
         let buffer = match pooled {
-            Some(buffer) => {
-                let route = if slab.is_some() { OWNED_COPY_SLAB } else { OWNED_COPY_POOL_HIT };
-                record_owned_copy_stats(route, size);
-                buffer
-            }
-            None => {
-                let buffer = host()?.owned_title_buffer(size, None)?;
-                record_owned_copy_stats(fallback_route, size);
-                buffer
-            }
+            Some(buffer) => buffer,
+            None => host()?.owned_title_buffer(size, None)?,
         };
+        // Counted once the copy has its buffer, never for one not made.
+        record_owned_copy_stats(route, size);
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -5337,7 +5349,43 @@ mod grid_start_tests {
 
 #[cfg(test)]
 mod owned_copy_stats_tests {
-    use super::owned_copy_size_bucket;
+    use super::{
+        OWNED_COPY_POOL_BUFFER_NONE, OWNED_COPY_POOL_FAILED, OWNED_COPY_POOL_HIT, OWNED_COPY_ROUTES,
+        OWNED_COPY_SLAB, OWNED_COPY_WINDOW, owned_copy_route, owned_copy_size_bucket,
+    };
+
+    /// Each way `Shadow::owned_copy` can get its buffer, and the one route
+    /// it is counted under.
+    #[test]
+    fn a_copy_is_counted_by_where_its_buffer_came_from() {
+        // The alias pool gave the buffer.
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_HIT, true, false), OWNED_COPY_POOL_HIT);
+        // The pool had none, or its buffer could not be made or held, and
+        // the shared heap of small copies took the copy: the slab's, not
+        // the pool's (what the rebase of #1671 added).
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_BUFFER_NONE, true, true), OWNED_COPY_SLAB);
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_FAILED, true, true), OWNED_COPY_SLAB);
+        // A window never asks the pool; small ones go to the slab too.
+        assert_eq!(owned_copy_route(OWNED_COPY_WINDOW, true, true), OWNED_COPY_SLAB);
+        // The slab refused as well (too large, or no room): a committed
+        // buffer, counted by why the pool did not give one.
+        assert_eq!(owned_copy_route(OWNED_COPY_WINDOW, false, false), OWNED_COPY_WINDOW);
+        assert_eq!(
+            owned_copy_route(OWNED_COPY_POOL_BUFFER_NONE, false, false),
+            OWNED_COPY_POOL_BUFFER_NONE
+        );
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_FAILED, false, false), OWNED_COPY_POOL_FAILED);
+        // Every route is a row of the table.
+        for route in [
+            OWNED_COPY_WINDOW,
+            OWNED_COPY_POOL_BUFFER_NONE,
+            OWNED_COPY_POOL_FAILED,
+            OWNED_COPY_POOL_HIT,
+            OWNED_COPY_SLAB,
+        ] {
+            assert!(route < OWNED_COPY_ROUTES);
+        }
+    }
 
     #[test]
     fn padded_copy_size_buckets_cover_boundaries() {

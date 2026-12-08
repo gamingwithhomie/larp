@@ -267,21 +267,39 @@ pub fn install(blake3_hex: &str, base: usize) {
     );
 }
 
+/// Resolves a synthetic GXT2 text hash from our catalog, returning `None` for
+/// native hashes (`< SYNTH_HASH_BASE`) or unknown hashes so callers fall back
+/// to the title's original `CTextDatabase::Lookup`.
+fn lookup_synthetic_text(
+    texts: &HashMap<u32, CString>,
+    items: &[ItemSpec],
+    hash: u32,
+    choice_for_key: impl Fn(&str) -> Option<usize>,
+) -> Option<*const c_char> {
+    if hash < SYNTH_HASH_BASE {
+        return None;
+    }
+    if let Some(spec) = items.iter().find(|it| it.label_hash == hash) {
+        if !spec.value_labels.is_empty() {
+            let idx = choice_for_key(spec.key)
+                .unwrap_or(0)
+                .min(spec.value_labels.len() - 1);
+            return Some(spec.value_labels[idx].as_ptr());
+        }
+    }
+    texts.get(&hash).map(|c| c.as_ptr())
+}
+
 unsafe extern "C" fn hook_text_lookup(ctx: *mut c_void, hash: u32, flag: u8) -> *const c_char {
     if hash >= SYNTH_HASH_BASE {
         if let Some(st) = STATE.get() {
-            // For stepper rows, return `"<Label>: <ActiveValue>"` dynamically so
-            // the row shows the active value name (e.g. `Frame-rate cap: 60`).
-            if let Some(spec) = st.items.iter().find(|it| it.label_hash == hash) {
-                if !spec.value_labels.is_empty() {
-                    let idx = larp_hle::settings::get_setting_choice(spec.key)
-                        .unwrap_or(0)
-                        .min(spec.value_labels.len() - 1);
-                    return spec.value_labels[idx].as_ptr();
-                }
-            }
-            if let Some(text) = st.texts.get(&hash) {
-                return text.as_ptr();
+            if let Some(ptr) = lookup_synthetic_text(
+                &st.texts,
+                &st.items,
+                hash,
+                larp_hle::settings::get_setting_choice,
+            ) {
+                return ptr;
             }
         }
     }
@@ -619,5 +637,80 @@ mod tests {
         assert!((5..=19).contains(&dm.text_lookup.entry.len()));
         assert_ne!(dm.display_tab_id, 0);
         assert_ne!(dm.item_pool, 0);
+    }
+
+    #[test]
+    fn build_catalog_assigns_unique_synthetic_hashes_without_collisions() {
+        use std::collections::HashSet;
+        let (texts, items) = build_catalog();
+        let mut seen_text_hashes = HashSet::new();
+        let mut seen_item_ids = HashSet::new();
+
+        assert!(seen_text_hashes.insert(GROUP_HASH));
+        for item in &items {
+            assert!(item.label_hash >= SYNTH_HASH_BASE);
+            assert!(item.desc_hash >= SYNTH_HASH_BASE);
+            assert!(item.item_id >= SYNTH_HASH_BASE);
+            assert!(
+                seen_text_hashes.insert(item.label_hash),
+                "duplicate label_hash for {}",
+                item.key
+            );
+            assert!(
+                seen_text_hashes.insert(item.desc_hash),
+                "duplicate desc_hash for {}",
+                item.key
+            );
+            assert!(
+                seen_item_ids.insert(item.item_id),
+                "duplicate item_id for {}",
+                item.key
+            );
+        }
+        assert_eq!(texts.len(), seen_text_hashes.len());
+    }
+
+    #[test]
+    fn text_lookup_resolves_synthetic_hashes_and_falls_back_for_native_or_unknown() {
+        use std::ffi::CStr;
+        let (texts, items) = build_catalog();
+
+        // Native GXT2 hashes (< SYNTH_HASH_BASE) must fall back (None).
+        assert!(lookup_synthetic_text(&texts, &items, 0x0000_0000, |_| None).is_none());
+        assert!(lookup_synthetic_text(&texts, &items, 0x8CB1_18F1, |_| None).is_none());
+        // Unknown synthetic hashes must also fall back (None).
+        assert!(lookup_synthetic_text(&texts, &items, SYNTH_HASH_BASE + 0xFFFF, |_| None).is_none());
+
+        // Group header resolves to GROUP_TITLE.
+        let grp = lookup_synthetic_text(&texts, &items, GROUP_HASH, |_| None)
+            .expect("group hash resolves");
+        assert_eq!(unsafe { CStr::from_ptr(grp) }.to_str().unwrap(), GROUP_TITLE);
+
+        // Stepper label dynamically reflects active choice index (0 = Default, 3 = 60).
+        let fps = items.iter().find(|it| it.key == "frame_rate").expect("frame_rate item");
+        let fps_def = lookup_synthetic_text(&texts, &items, fps.label_hash, |_| Some(0))
+            .expect("fps default label");
+        assert_eq!(
+            unsafe { CStr::from_ptr(fps_def) }.to_str().unwrap(),
+            "Frame-rate cap: Default"
+        );
+        let fps_60 = lookup_synthetic_text(&texts, &items, fps.label_hash, |_| Some(3))
+            .expect("fps 60 label");
+        assert_eq!(
+            unsafe { CStr::from_ptr(fps_60) }.to_str().unwrap(),
+            "Frame-rate cap: 60"
+        );
+    }
+
+    #[test]
+    fn install_refuses_cleanly_on_unknown_build_without_touching_memory() {
+        // Passing base = 0 would segfault if `install` tried to read or patch memory.
+        install(
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            0,
+        );
+        assert!(STATE.get().is_none());
+        assert_eq!(ORIG_LOAD_CATEGORY.load(Ordering::Acquire), 0);
+        assert_eq!(ORIG_TEXT_LOOKUP.load(Ordering::Acquire), 0);
     }
 }

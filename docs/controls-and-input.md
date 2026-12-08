@@ -63,13 +63,18 @@ When a puzzle shows the **R** stick icon, hold **R** or **Mouse5** and move the 
 
 Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editable in F10 or with `left_stick_drag` and `right_stick_drag`. The camera pauses during a drag. `stick_drag_range` (default 400 mouse counts) sets how far you move the mouse to reach the edge of the stick's range.
 
-### Analog Trigger Keys (`F11`)
-A key presses a trigger all the way, but some minigames want a trigger held part of the way: the safe drill wants both triggers held at different pressures. **`F11`** turns the analog trigger keys on (a system sound plays, and a different one when they are turned off). While they are on:
-- the **move right / move left** keys (`D` / `A` by default) raise and lower the **left trigger**, and the **D-pad up / down** keys (`Up` / `Down`, also `1` / `2`) raise and lower the **right trigger**;
-- a trigger stays where it is when no key is held;
-- those keys no longer move the left stick or press the D-pad, and the mouse buttons press no trigger.
+### Analog trigger pressure (F11)
 
-A held key moves a trigger all the way in 0.8 s. **`F11`** again turns them off and lets both triggers go. They are off at every start.
+Press F11 during play to turn on pressure control for the safe drill and similar minigames.
+
+| Trigger | Increase | Decrease |
+|---|---|---|
+| Left (LT) | Right click or D | A |
+| Right (RT) | Left click or Up | Down |
+
+Tap to make a small adjustment, or hold for up to 0.8 seconds to sweep from zero to full pressure. Release the button when the gauge reaches the target. Each trigger keeps its own pressure. Your configured movement, D-pad and trigger keys also work in this mode.
+
+F11 again returns to normal input. Opening a menu or losing mouse capture releases both triggers. The mode starts off and the F11 shortcut uses the current session only.
 
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
 `controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:

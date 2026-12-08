@@ -16,9 +16,10 @@
 //!   With `LARP_MAP_MOUSE=wheel` it stays captured there (no cursor): the wheel
 //!   zooms and the buttons press what they press in play
 //! - `F11`: analog trigger keys for minigames that want a trigger held part of the
-//!   way (the safe drill): the move right / left keys raise and lower the left
-//!   trigger, the D-pad up / down keys the right one, and each stays where it is left
+//!   way (the safe drill): the mouse or keyboard adjusts each trigger independently
+//!   and holds the chosen pressure until adjusted or capture ends
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -171,17 +172,16 @@ pub fn right_stick_mouse_active() -> bool {
 /// Analog trigger keys, `F11` (off at each start), for minigames that want
 /// a trigger held part of the way, such as the safe drill, which wants both
 /// triggers held at different pressures. While on, each trigger is a level
-/// that stays where it is left: the move right / move left keys (every key or
-/// mouse button bound to them) raise and lower the left trigger, the D-pad
-/// up / down keys the right one. Those keys then move no stick and press no
-/// D-pad, and the mouse buttons press no trigger. `F11` again: off, both
-/// levels back to zero.
+/// that stays where it is left. The usual mouse triggers and the increase
+/// keys raise it, and the decrease keys lower it. The mode owns those inputs
+/// during play and resets pressure on focus loss or when opening a menu.
 static ANALOG_TRIGGERS: AtomicBool = AtomicBool::new(false);
 /// How long a held key takes to move a trigger all the way, from released to
 /// fully pressed or back.
 const ANALOG_TRIGGER_SWING_MS: f32 = 800.0;
 
 /// The two levels of the analog trigger keys, and when they were last moved.
+#[derive(Clone, Copy)]
 struct TriggerLevels {
     left: f32,
     right: f32,
@@ -204,11 +204,43 @@ fn analog_trigger_dirs(cfg: &Bindings, keys: &[KeyState], mb: u32) -> (i32, i32)
         cfg.buttons.iter().any(|&(vk, b)| b == bit && bound_vk_held(keys, mb, vk))
     };
     let pair = |up: bool, down: bool| i32::from(up) - i32::from(down);
+    let increase = |bound, fallback| {
+        bound_vk_held(keys, mb, bound)
+            || (!configured_pressure_key(cfg, fallback) && bound_vk_held(keys, mb, fallback))
+    };
     let left = pair(
-        any_bound_vk_held(keys, mb, &cfg.move_right),
+        any_bound_vk_held(keys, mb, &cfg.move_right) || increase(cfg.left_trigger_vk, 0x02),
         any_bound_vk_held(keys, mb, &cfg.move_left),
     );
-    (left, pair(dpad(UP), dpad(DOWN)))
+    let right = pair(dpad(UP) || increase(cfg.right_trigger_vk, 0x01), dpad(DOWN));
+    (left, right)
+}
+
+/// Whether a physical key is assigned to pressure control by the profile.
+fn configured_pressure_key(cfg: &Bindings, vk: u8) -> bool {
+    let matches = |binding| binding != 0 && key_matches(vk, binding);
+    matches(cfg.left_trigger_vk)
+        || matches(cfg.right_trigger_vk)
+        || cfg.move_left.iter().chain(&cfg.move_right).copied().any(matches)
+        || cfg.buttons.iter().any(|&(binding, bit)| matches!(bit, UP | DOWN) && matches(binding))
+}
+
+/// Pressure keys and buttons do not also move, fire, or interact through
+/// their ordinary bindings. Mouse1/2 are reserved while this mode is active.
+fn without_pressure_inputs<'a>(cfg: &Bindings, keys: &'a [KeyState], mut mb: u32) -> (Cow<'a, [KeyState]>, u32) {
+    let free = |k: &KeyState| !configured_pressure_key(cfg, k.virtual_key);
+    let keys = if keys.iter().all(free) {
+        Cow::Borrowed(keys)
+    } else {
+        Cow::Owned(keys.iter().copied().filter(free).collect())
+    };
+    mb &= !(MB_LEFT | MB_RIGHT);
+    for (vk, bit) in [(0x04, MB_MIDDLE), (0x05, MB_X1), (0x06, MB_X2)] {
+        if mb & bit != 0 && configured_pressure_key(cfg, vk) {
+            mb &= !bit;
+        }
+    }
+    (keys, mb)
 }
 
 /// The (left, right) levels after a poll at `now` whose keys move them
@@ -222,23 +254,38 @@ fn step_trigger_levels(s: &mut TriggerLevels, dirs: (i32, i32), now: Instant, sw
     (s.left, s.right)
 }
 
-/// This poll's (left, right) trigger levels of the analog trigger keys.
-fn analog_trigger_levels(cfg: &Bindings, keys: &[KeyState], mb: u32) -> (f32, f32) {
+/// Sample pressure for active gameplay. Suspend over menus and whenever
+/// capture is lost, so a remembered level cannot continue to press a trigger.
+fn analog_trigger_levels(cfg: &Bindings, keys: &[KeyState], mb: u32, in_game: bool) -> Option<(f32, f32)> {
+    if !ANALOG_TRIGGERS.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+    if !ANALOG_TRIGGERS.load(Ordering::Relaxed) {
+        return None;
+    }
+    if !in_game || !CAPTURED.load(Ordering::Acquire) {
+        *levels = TRIGGERS_RELEASED;
+        return None;
+    }
     let dirs = analog_trigger_dirs(cfg, keys, mb);
-    let mut s = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
-    step_trigger_levels(&mut s, dirs, Instant::now(), ANALOG_TRIGGER_SWING_MS)
+    Some(step_trigger_levels(&mut levels, dirs, Instant::now(), ANALOG_TRIGGER_SWING_MS))
 }
 
 /// `F11`: the analog trigger keys on or off; both levels start again from zero.
+#[cfg(windows)]
 fn toggle_analog_triggers() -> bool {
-    use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONASTERISK, MB_OK};
-    let on = !ANALOG_TRIGGERS.fetch_xor(true, Ordering::SeqCst);
-    *TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner()) = TRIGGERS_RELEASED;
-    // A sound tells on from off: nothing on screen does.
-    // SAFETY: plays a system sound asynchronously; no pointers.
-    unsafe {
-        MessageBeep(if on { MB_ICONASTERISK } else { MB_OK });
+    let on = {
+        let mut levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+        *levels = TRIGGERS_RELEASED;
+        !ANALOG_TRIGGERS.fetch_xor(true, Ordering::Relaxed)
+    };
+    #[cfg(not(test))]
+    {
+        use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONASTERISK, MB_OK};
+        // SAFETY: plays a system sound asynchronously; no pointers.
+        unsafe { MessageBeep(if on { MB_ICONASTERISK } else { MB_OK }) };
     }
     tracing::info!(on, "mouse: analog trigger keys toggled (F11)");
     on
@@ -822,13 +869,16 @@ pub(crate) fn decode_controls(bytes: &[u8]) -> String {
 }
 
 fn key_held(keys: &[KeyState], vk: u8) -> bool {
-    // `gameinput::host::keys()` intentionally omits generic VK_SHIFT/CONTROL/MENU
-    // (0x10..=0x12) and reports left/right virtual keys (0xA0..=0xA5) instead.
-    match vk {
-        0x10 => keys.iter().any(|k| matches!(k.virtual_key, 0x10 | 0xA0 | 0xA1)),
-        0x11 => keys.iter().any(|k| matches!(k.virtual_key, 0x11 | 0xA2 | 0xA3)),
-        0x12 => keys.iter().any(|k| matches!(k.virtual_key, 0x12 | 0xA4 | 0xA5)),
-        _ => keys.iter().any(|k| k.virtual_key == vk),
+    keys.iter().any(|k| key_matches(k.virtual_key, vk))
+}
+
+fn key_matches(actual: u8, binding: u8) -> bool {
+    // The host reports sided modifier keys. A generic modifier matches either side.
+    match binding {
+        0x10 => matches!(actual, 0x10 | 0xA0 | 0xA1),
+        0x11 => matches!(actual, 0x11 | 0xA2 | 0xA3),
+        0x12 => matches!(actual, 0x12 | 0xA4 | 0xA5),
+        _ => actual == binding,
     }
 }
 
@@ -2567,6 +2617,9 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
             }
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
             RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
+            if ANALOG_TRIGGERS.load(Ordering::Relaxed) {
+                *TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner()) = TRIGGERS_RELEASED;
+            }
             discard_motion();
             tracing::debug!("mouse: released");
         } else if hidden_here != 0 {
@@ -3318,13 +3371,22 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let map_open = crate::mapmouse::is_map_active();
     MAP_OPEN_HINT.store(map_open, Ordering::Relaxed);
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
-    let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
+    let (wheel_open, frontend_open) = crate::mousehook::refresh_radial_wheel_cache();
 
     let mb = if captured {
         MOUSE_BUTTONS.load(Ordering::Relaxed)
     } else {
         0
     };
+    let analog = analog_trigger_levels(
+        &cfg, keys, mb, !map_open && !wheel_open && !frontend_open && !crate::settings::is_open(),
+    );
+    let (keys, mb) = if analog.is_some() {
+        without_pressure_inputs(&cfg, keys, mb)
+    } else {
+        (Cow::Borrowed(keys), mb)
+    };
+    let keys = keys.as_ref();
     let on_any = |vks: &[u8]| -> f32 {
         if any_bound_vk_held(keys, mb, vks) {
             1.0
@@ -3414,13 +3476,6 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         );
     }
 
-    // Analog trigger keys (F11): the triggers are the keys' levels, and the
-    // keys that move them press no D-pad and move no stick.
-    if ANALOG_TRIGGERS.load(Ordering::Relaxed) {
-        buttons &= !(UP | DOWN);
-        left_x = 0.0;
-        (left_trigger, right_trigger) = analog_trigger_levels(&cfg, keys, mb);
-    }
 
     // The world map's clicks (`crate::mapmouse`): short presses of A, B, X,
     // LB, RB and the triggers.
@@ -3453,6 +3508,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         on_foot && !wheel_open && unarmed == Some(false) && left_trigger > 0.5,
         Ordering::Relaxed,
     );
+
+    // Apply pressure after computing camera ADS and ordinary mouse-button actions.
+    if let Some(levels) = analog {
+        (left_trigger, right_trigger) = levels;
+    }
 
     let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
@@ -3891,6 +3951,29 @@ mod tests {
         assert_eq!(dirs(&cfg, &[0x64]), (-1, 0)); // NUM4
         assert_eq!(dirs(&cfg, &[b'A']), (-1, 0));
         assert_eq!(dirs(&cfg, &[b'D']), (0, 0));
+    }
+
+    #[test]
+    fn the_mouse_ramps_each_trigger_and_uses_the_configured_key_overrides() {
+        let cfg = build_bindings(&preset_entries(Profile::Classic));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], MB_RIGHT), (1, 0));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], MB_LEFT), (0, 1));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], MB_LEFT | MB_RIGHT), (1, 1));
+        assert_eq!(analog_trigger_dirs(&cfg, &[ks(b'A')], MB_LEFT), (-1, 1));
+        assert_eq!(analog_trigger_dirs(&cfg, &[ks(0x28)], MB_LEFT | MB_RIGHT), (1, 0));
+        assert_eq!(analog_trigger_dirs(&cfg, &[ks(b'Z'), ks(b'X')], 0), (1, 1));
+
+        let cfg = build_bindings(&parse_ini_text(
+            "lt = Mouse1\nrt = Mouse2\nmove_left = CTRL\ndpad_down = Mouse4\n",
+        ));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], MB_LEFT), (1, 0));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], MB_RIGHT), (0, 1));
+        let keys = [ks(0xA2), ks(b'W'), ks(0x26)];
+        let mb = MB_LEFT | MB_X1 | MB_X2;
+        assert_eq!(analog_trigger_dirs(&cfg, &keys, mb), (0, 0));
+        let (normal_keys, normal_mb) = without_pressure_inputs(&cfg, &keys, mb);
+        assert_eq!(normal_keys.iter().map(|k| k.virtual_key).collect::<Vec<_>>(), [b'W']);
+        assert_eq!(normal_mb, MB_X2);
     }
 
     #[test]
@@ -4613,6 +4696,8 @@ mod tests {
         raw_dx: i32,
         raw_dy: i32,
         wheel_accum: i32,
+        analog_triggers: bool,
+        trigger_levels: TriggerLevels,
     }
 
     #[cfg(windows)]
@@ -4641,6 +4726,11 @@ mod tests {
                 raw_dx: RAW_DX.load(Ordering::Relaxed),
                 raw_dy: RAW_DY.load(Ordering::Relaxed),
                 wheel_accum: WHEEL_ACCUM.load(Ordering::Relaxed),
+                analog_triggers: ANALOG_TRIGGERS.swap(false, Ordering::Relaxed),
+                trigger_levels: std::mem::replace(
+                    &mut *TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner()),
+                    TRIGGERS_RELEASED,
+                ),
             };
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
             REBIND_CAPTURING.store(false, Ordering::Relaxed);
@@ -4680,7 +4770,48 @@ mod tests {
             RAW_DX.store(self.raw_dx, Ordering::Relaxed);
             RAW_DY.store(self.raw_dy, Ordering::Relaxed);
             WHEEL_ACCUM.store(self.wheel_accum, Ordering::Relaxed);
+            ANALOG_TRIGGERS.store(self.analog_triggers, Ordering::Relaxed);
+            *TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner()) = self.trigger_levels;
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn f11_pressure_releases_on_focus_loss_and_suspends_over_menus() {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _lock = MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _state = CaptureStateReset::save_and_reset(false);
+        let _mock = MockOsGuard::install();
+        let hwnd = 0x1000_usize as HWND;
+        let cfg = build_bindings(&preset_entries(Profile::Classic));
+        let charged = TriggerLevels { left: 0.5, right: 0.75, last: None };
+        let charge = || *TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner()) = charged;
+        assert!(set_capture(hwnd, true));
+
+        assert!(handle_window_message(hwnd, wm::WM_KEYDOWN, 0x7A, 0));
+        assert!(ANALOG_TRIGGERS.load(Ordering::Relaxed));
+        charge();
+        assert!(!handle_window_message(hwnd, wm::WM_KEYDOWN, 0x7A, 1 << 30));
+        MOUSE_BUTTONS.store(MB_LEFT | MB_RIGHT, Ordering::Relaxed);
+        let pad = mnk_pad(&[]);
+        assert_eq!((pad.left_trigger, pad.right_trigger), (0.5, 0.75));
+        assert_eq!(pad.buttons & (LEFT_SHOULDER | RIGHT_SHOULDER | X), 0);
+        MOUSE_BUTTONS.store(0, Ordering::Relaxed);
+
+        assert_eq!(analog_trigger_levels(&cfg, &[], 0, false), None);
+        assert_eq!(analog_trigger_levels(&cfg, &[], 0, true), Some((0.0, 0.0)));
+        charge();
+        assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
+        assert_eq!(analog_trigger_levels(&cfg, &[], MB_LEFT | MB_RIGHT, true), None);
+        assert!(set_capture(hwnd, true));
+        assert_eq!(analog_trigger_levels(&cfg, &[], 0, true), Some((0.0, 0.0)));
+
+        charge();
+        assert!(handle_window_message(hwnd, wm::WM_KEYDOWN, 0x7A, 0));
+        assert!(!ANALOG_TRIGGERS.load(Ordering::Relaxed));
+        assert_eq!(analog_trigger_levels(&cfg, &[], 0, true), None);
     }
 
     #[test]

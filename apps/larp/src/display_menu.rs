@@ -1,0 +1,623 @@
+//! Narrow native `Settings -> Display` UI hook for larp-owned Display settings.
+//!
+//! Version-gated by executable BLAKE3 (`larp_game::hooks::DisplayMenu`) and
+//! signature-checked via `larp_loader::detour` before any byte is written. On
+//! unknown builds or mismatched prologues, [`install`] refuses cleanly and
+//! leaves the title's UI untouched.
+//!
+//! Every option surfaced here is read from and persisted through the existing
+//! `larp_hle::settings` (`settings.ini`) path so changes stay synchronized
+//! across tab switches, the F10 overlay, and restarts.
+
+use std::collections::HashMap;
+use std::ffi::{CString, c_char, c_void};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+use larp_game::hooks::DisplayMenu;
+use larp_game::settings::{SETTINGS, Setting};
+
+/// Synthetic GXT2 hash prefix for our group/item labels and descriptions.
+/// Kept in a dedicated high range so native text lookups pay only a single
+/// range check before delegating to the title's original lookup.
+const SYNTH_HASH_BASE: u32 = 0xAB10_0000;
+const GROUP_HASH: u32 = SYNTH_HASH_BASE;
+const GROUP_TITLE: &str = "LARP DISPLAY";
+
+/// Larp-owned Display settings surfaced in `Settings -> Display`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WidgetKind {
+    /// Native boolean toggle switch (`off_idx` = Off, `on_idx` = On).
+    Toggle {
+        off_idx: usize,
+        on_idx: usize,
+        default_on: bool,
+    },
+    /// Native integer stepper cycling `0 = default`, `1..=choices.len()`.
+    /// Displays the active value name in the row label (e.g. `Frame-rate cap: 60`)
+    /// and the full numbered legend in the right-pane description.
+    Stepper,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DisplayEntry {
+    key: &'static str,
+    kind: WidgetKind,
+}
+
+const DISPLAY_ENTRIES: &[DisplayEntry] = &[
+    DisplayEntry { key: "upscaler", kind: WidgetKind::Stepper },
+    DisplayEntry { key: "upscaler_mode", kind: WidgetKind::Stepper },
+    DisplayEntry { key: "frame_generation", kind: WidgetKind::Stepper },
+    DisplayEntry { key: "frame_generator", kind: WidgetKind::Stepper },
+    DisplayEntry { key: "reflex", kind: WidgetKind::Stepper },
+    DisplayEntry { key: "frame_rate", kind: WidgetKind::Stepper },
+    DisplayEntry { key: "upscaler_sharpening", kind: WidgetKind::Stepper },
+    DisplayEntry { key: "exposure", kind: WidgetKind::Stepper },
+    DisplayEntry { key: "texture_detail", kind: WidgetKind::Stepper },
+    DisplayEntry {
+        key: "motion_blur",
+        kind: WidgetKind::Toggle {
+            off_idx: 1,
+            on_idx: 2,
+            default_on: true,
+        },
+    },
+];
+
+struct ItemSpec {
+    key: &'static str,
+    kind: WidgetKind,
+    item_id: u32,
+    label_hash: u32,
+    desc_hash: u32,
+    max_choice: i32,
+    /// Pre-formatted `"<Label>: <Value>"` strings indexed by choice (`0` = Default).
+    /// Non-empty for `WidgetKind::Stepper`; looked up dynamically in `hook_text_lookup`.
+    value_labels: Vec<CString>,
+}
+
+struct HookState {
+    base: usize,
+    meta: DisplayMenu,
+    texts: HashMap<u32, CString>,
+    items: Vec<ItemSpec>,
+}
+
+static STATE: OnceLock<HookState> = OnceLock::new();
+static ORIG_LOAD_CATEGORY: AtomicUsize = AtomicUsize::new(0);
+static ORIG_TEXT_LOOKUP: AtomicUsize = AtomicUsize::new(0);
+
+static VTABLES_INIT: AtomicBool = AtomicBool::new(false);
+static mut CUSTOM_TOGGLE_MAIN_VT: [usize; 10] = [0; 10];
+static mut CUSTOM_TOGGLE_INNER_VT: [usize; 2] = [0; 2];
+static mut CUSTOM_INT_MAIN_VT: [usize; 10] = [0; 10];
+static mut CUSTOM_INT_INNER_VT: [usize; 2] = [0; 2];
+
+type LoadCategoryFn = unsafe extern "C" fn(*mut c_void, *const u32);
+type TextLookupFn = unsafe extern "C" fn(*mut c_void, u32, u8) -> *const c_char;
+type FindOrCreateGroupFn = unsafe extern "C" fn(*mut c_void, *const [u32; 2]) -> *mut c_void;
+type CountVisibleRowsFn = unsafe extern "C" fn(*mut c_void, *mut u32) -> u32;
+type SetRowCountFn = unsafe extern "C" fn(*mut c_void, u32);
+type SetObservableCountFn = unsafe extern "C" fn(*mut c_void, u32, u8);
+type GrowItemArrayFn = unsafe extern "C" fn(*mut c_void, u32);
+type PoolRegisterAllocFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
+
+/// Capitalizes the first ASCII letter of a choice name for inline display.
+fn format_choice_name(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_lowercase() => {
+            let mut s = String::with_capacity(text.len());
+            s.push(first.to_ascii_uppercase());
+            s.push_str(chars.as_str());
+            s
+        }
+        _ => text.to_owned(),
+    }
+}
+
+/// Formats a concise right-pane description directly from `larp_game::settings::Setting`.
+fn format_description(def: &Setting, kind: WidgetKind) -> String {
+    match kind {
+        WidgetKind::Toggle { .. } => def.about.to_owned(),
+        WidgetKind::Stepper => {
+            let mut choices = Vec::with_capacity(def.choices.len() + 1);
+            choices.push("1=default".to_owned());
+            for (i, ch) in def.choices.iter().enumerate() {
+                choices.push(format!("{}={}", i + 2, ch.text));
+            }
+            if def.about.is_empty() {
+                choices.join(", ")
+            } else {
+                format!("{} — {}", choices.join(", "), def.about)
+            }
+        }
+    }
+}
+
+/// Builds the immutable text table and item specs from `SETTINGS`.
+fn build_catalog() -> (HashMap<u32, CString>, Vec<ItemSpec>) {
+    let mut texts = HashMap::new();
+    if let Ok(c) = CString::new(GROUP_TITLE) {
+        texts.insert(GROUP_HASH, c);
+    }
+
+    let mut next_hash = SYNTH_HASH_BASE + 1;
+    let mut alloc_text = |s: &str| -> u32 {
+        let h = next_hash;
+        next_hash += 1;
+        if let Ok(c) = CString::new(s) {
+            texts.insert(h, c);
+        }
+        h
+    };
+
+    let mut items = Vec::with_capacity(DISPLAY_ENTRIES.len());
+    for (idx, entry) in DISPLAY_ENTRIES.iter().enumerate() {
+        let Some(def) = SETTINGS.iter().find(|s| s.key == entry.key) else {
+            continue;
+        };
+        let label_hash = alloc_text(def.label);
+        let desc = format_description(def, entry.kind);
+        let desc_hash = alloc_text(&desc);
+        let value_labels = match entry.kind {
+            WidgetKind::Toggle { .. } => Vec::new(),
+            WidgetKind::Stepper => {
+                let mut v = Vec::with_capacity(def.choices.len() + 1);
+                if let Ok(c) = CString::new(format!("{}: Default", def.label)) {
+                    v.push(c);
+                }
+                for ch in def.choices {
+                    let s = format!("{}: {}", def.label, format_choice_name(ch.text));
+                    if let Ok(c) = CString::new(s) {
+                        v.push(c);
+                    }
+                }
+                v
+            }
+        };
+        items.push(ItemSpec {
+            key: entry.key,
+            kind: entry.kind,
+            item_id: SYNTH_HASH_BASE + 0x1000 + idx as u32,
+            label_hash,
+            desc_hash,
+            max_choice: def.choices.len() as i32,
+            value_labels,
+        });
+    }
+
+    (texts, items)
+}
+
+/// Maps a `larp_hle::settings` choice index to a native toggle boolean.
+fn choice_to_toggle(choice: Option<usize>, off_idx: usize, on_idx: usize, default_on: bool) -> bool {
+    match choice {
+        Some(v) if v == on_idx => true,
+        Some(v) if v == off_idx => false,
+        _ => default_on,
+    }
+}
+
+/// Installs the narrow `Settings -> Display` hook on known builds whose
+/// function prologues match the checked signatures. Refuses cleanly otherwise.
+pub fn install(blake3_hex: &str, base: usize) {
+    let Some(meta) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.display_menu) else {
+        tracing::debug!("display_menu: no checked offsets for this build; skipping");
+        return;
+    };
+    if STATE.get().is_some() {
+        return;
+    }
+
+    let (texts, items) = build_catalog();
+    if items.is_empty() {
+        return;
+    }
+
+    // Install text lookup detour first; if its prologue does not match, refuse
+    // cleanly before touching `LoadCategory`.
+    let tl = &meta.text_lookup;
+    // SAFETY: `meta` belongs to this exact build hash, mapped at `base`, and no
+    // title thread runs yet; `larp_loader::detour` verifies the prologue bytes.
+    if let Err(e) = unsafe {
+        larp_loader::detour(
+            base + tl.rva,
+            tl.entry,
+            tl.rip_relative,
+            hook_text_lookup as *const () as usize,
+            &ORIG_TEXT_LOOKUP,
+        )
+    } {
+        tracing::warn!(
+            "display_menu: text lookup at title+{:#x} refused ({e}); native Display group disabled",
+            tl.rva
+        );
+        return;
+    }
+
+    let lc = &meta.load_category;
+    // SAFETY: as above.
+    if let Err(e) = unsafe {
+        larp_loader::detour(
+            base + lc.rva,
+            lc.entry,
+            lc.rip_relative,
+            hook_load_category as *const () as usize,
+            &ORIG_LOAD_CATEGORY,
+        )
+    } {
+        tracing::warn!(
+            "display_menu: load_category at title+{:#x} refused ({e}); native Display group disabled",
+            lc.rva
+        );
+        return;
+    }
+
+    let _ = STATE.set(HookState {
+        base,
+        meta,
+        texts,
+        items,
+    });
+    tracing::info!(
+        "display_menu: hooked Settings -> Display ({} larp options)",
+        DISPLAY_ENTRIES.len()
+    );
+}
+
+unsafe extern "C" fn hook_text_lookup(ctx: *mut c_void, hash: u32, flag: u8) -> *const c_char {
+    if hash >= SYNTH_HASH_BASE {
+        if let Some(st) = STATE.get() {
+            // For stepper rows, return `"<Label>: <ActiveValue>"` dynamically so
+            // the row shows the active value name (e.g. `Frame-rate cap: 60`).
+            if let Some(spec) = st.items.iter().find(|it| it.label_hash == hash) {
+                if !spec.value_labels.is_empty() {
+                    let idx = larp_hle::settings::get_setting_choice(spec.key)
+                        .unwrap_or(0)
+                        .min(spec.value_labels.len() - 1);
+                    return spec.value_labels[idx].as_ptr();
+                }
+            }
+            if let Some(text) = st.texts.get(&hash) {
+                return text.as_ptr();
+            }
+        }
+    }
+    let orig = ORIG_TEXT_LOOKUP.load(Ordering::Acquire);
+    if orig != 0 {
+        // SAFETY: trampoline produced by `larp_loader::detour` for this exact signature.
+        let f: TextLookupFn = unsafe { std::mem::transmute(orig) };
+        unsafe { f(ctx, hash, flag) }
+    } else {
+        std::ptr::null()
+    }
+}
+
+unsafe extern "C" fn custom_noop_init(_this: *mut c_void) {}
+
+unsafe extern "C" fn custom_always_visible(this: *mut c_void) -> u8 {
+    if !this.is_null() {
+        // SAFETY: `this` is a valid `CSettingsItem` slot; `+0x38` is visibility state.
+        unsafe { (this as *mut u8).add(0x38).write(0) };
+    }
+    1
+}
+
+unsafe extern "C" fn custom_noop_sync(_this: *mut c_void, _ctx: *mut c_void) {}
+
+unsafe extern "C" fn on_custom_toggle(inner: *mut c_void) {
+    if inner.is_null() {
+        return;
+    }
+    let Some(st) = STATE.get() else { return };
+    // SAFETY: `inner` is `item + 0x60`; `item + 0x58` holds our `item_id`,
+    // and `inner + 0x08` holds the updated boolean byte.
+    let (item_id, val) = unsafe {
+        let item = (inner as usize).wrapping_sub(0x60);
+        let id = ((item + 0x58) as *const u32).read_unaligned();
+        let v = ((inner as usize + 0x08) as *const u8).read_unaligned();
+        (id, v != 0)
+    };
+    if let Some(spec) = st.items.iter().find(|it| it.item_id == item_id) {
+        if let WidgetKind::Toggle { off_idx, on_idx, .. } = spec.kind {
+            let target = if val { on_idx } else { off_idx };
+            let _ = larp_hle::settings::set_setting_choice(spec.key, target);
+        }
+    }
+}
+
+unsafe extern "C" fn on_custom_stepper(inner: *mut c_void) {
+    if inner.is_null() {
+        return;
+    }
+    let Some(st) = STATE.get() else { return };
+    // SAFETY: `inner` is `item + 0x60`; `item + 0x58` holds our `item_id`,
+    // and `inner + 0x08` holds the updated `i32` choice index.
+    let (item_id, val) = unsafe {
+        let item = (inner as usize).wrapping_sub(0x60);
+        let id = ((item + 0x58) as *const u32).read_unaligned();
+        let v = ((inner as usize + 0x08) as *const i32).read_unaligned();
+        (id, v)
+    };
+    if val >= 0 {
+        if let Some(spec) = st.items.iter().find(|it| it.item_id == item_id) {
+            let _ = larp_hle::settings::set_setting_choice(spec.key, val as usize);
+        }
+    }
+}
+
+unsafe fn init_custom_vtables(base: usize, meta: &DisplayMenu) {
+    if VTABLES_INIT.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // SAFETY: `meta.vt_*` are checked offsets inside the mapped title image;
+    // initialized once before any synthesized item is returned to the UI.
+    unsafe {
+        let src_t_main = (base + meta.vt_toggle_main) as *const usize;
+        let src_t_inner = (base + meta.vt_toggle_inner) as *const usize;
+        for i in 0..10 {
+            CUSTOM_TOGGLE_MAIN_VT[i] = src_t_main.add(i).read();
+        }
+        CUSTOM_TOGGLE_MAIN_VT[7] = custom_noop_init as *const () as usize;
+        CUSTOM_TOGGLE_MAIN_VT[8] = custom_always_visible as *const () as usize;
+        CUSTOM_TOGGLE_MAIN_VT[9] = custom_noop_sync as *const () as usize;
+
+        CUSTOM_TOGGLE_INNER_VT[0] = src_t_inner.add(0).read();
+        CUSTOM_TOGGLE_INNER_VT[1] = on_custom_toggle as *const () as usize;
+
+        let src_i_main = (base + meta.vt_int_main) as *const usize;
+        let src_i_inner = (base + meta.vt_int_inner) as *const usize;
+        for i in 0..10 {
+            CUSTOM_INT_MAIN_VT[i] = src_i_main.add(i).read();
+        }
+        CUSTOM_INT_MAIN_VT[7] = custom_noop_init as *const () as usize;
+        CUSTOM_INT_MAIN_VT[8] = custom_always_visible as *const () as usize;
+        CUSTOM_INT_MAIN_VT[9] = custom_noop_sync as *const () as usize;
+
+        CUSTOM_INT_INNER_VT[0] = src_i_inner.add(0).read();
+        CUSTOM_INT_INNER_VT[1] = on_custom_stepper as *const () as usize;
+    }
+}
+
+unsafe fn pool_alloc_item(base: usize, meta: &DisplayMenu) -> Option<*mut u8> {
+    // SAFETY: reads the title's lock-free `CSettingsItem` pool header and pops
+    // one free slot via CAS, matching the title's own pool allocator.
+    unsafe {
+        let pool = *((base + meta.item_pool) as *const usize);
+        if pool == 0 {
+            return None;
+        }
+        let free_head_ptr = (pool + 0x20) as *const AtomicUsize;
+        let next_arr = *((pool + 0x28) as *const *mut u32);
+        let slot_idx: u32;
+        loop {
+            let cur = (*free_head_ptr).load(Ordering::Acquire);
+            let head = (cur & 0xFFFF_FFFF) as u32;
+            if head == 0x1FFFE {
+                return None;
+            }
+            let next_entry = next_arr.add(head as usize).read() & 0x1FFFF;
+            let new_val = (cur & 0xFFFF_FFFF_0000_0000) | (next_entry as usize);
+            if (*free_head_ptr)
+                .compare_exchange(cur, new_val, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                slot_idx = head;
+                break;
+            }
+        }
+        let count_ptr = (pool + 0x10) as *const AtomicU32;
+        (*count_ptr).fetch_add(1, Ordering::AcqRel);
+        let flag = *((pool + 0x30) as *const u32);
+        let slot_entry = next_arr.add(slot_idx as usize);
+        slot_entry.write(slot_entry.read() | flag);
+
+        let storage = *(pool as *const usize);
+        if storage == 0 {
+            return None;
+        }
+        let elem_size = *((pool + 0x08) as *const u32) as usize;
+        let ptr = (storage + (slot_idx as usize) * elem_size) as *mut u8;
+        let tracker = *((pool + 0x18) as *const usize);
+        if tracker != 0 {
+            let reg_fn: PoolRegisterAllocFn = std::mem::transmute(base + meta.pool_register_alloc);
+            reg_fn(pool as *mut c_void, ptr as *mut c_void);
+        }
+        std::ptr::write_bytes(ptr, 0, elem_size);
+        Some(ptr)
+    }
+}
+
+unsafe fn build_item(base: usize, meta: &DisplayMenu, spec: &ItemSpec) -> Option<*mut c_void> {
+    let ptr = unsafe { pool_alloc_item(base, meta) }?;
+    let addr = ptr as usize;
+
+    // SAFETY: `ptr` is a freshly allocated, zeroed `CSettingsItem` pool slot.
+    unsafe {
+        ((addr + 0x08) as *mut usize).write(base + meta.vt_iface1);
+        ((addr + 0x10) as *mut usize).write(base + meta.vt_iface2);
+        ((addr + 0x1C) as *mut u32).write(spec.label_hash);
+        ((addr + 0x20) as *mut u32).write(spec.desc_hash);
+        ((addr + 0x2C) as *mut u32).write(spec.item_id);
+        ((addr + 0x38) as *mut u8).write(0);
+        ((addr + 0x39) as *mut u8).write(1);
+        ((addr + 0x58) as *mut u32).write(spec.item_id);
+
+        match spec.kind {
+            WidgetKind::Toggle {
+                off_idx,
+                on_idx,
+                default_on,
+            } => {
+                let cur = larp_hle::settings::get_setting_choice(spec.key);
+                let is_on = u8::from(choice_to_toggle(cur, off_idx, on_idx, default_on));
+                ((addr + 0x00) as *mut usize)
+                    .write(std::ptr::addr_of!(CUSTOM_TOGGLE_MAIN_VT) as usize);
+                ((addr + 0x34) as *mut u32).write(meta.toggle_type_hash);
+                ((addr + 0x60) as *mut usize)
+                    .write(std::ptr::addr_of!(CUSTOM_TOGGLE_INNER_VT) as usize);
+                ((addr + 0x68) as *mut u8).write(is_on);
+                ((addr + 0x69) as *mut u8).write(0);
+                ((addr + 0x6A) as *mut u8).write(1);
+                ((addr + 0x6B) as *mut u8).write(1);
+                ((addr + 0x6C) as *mut u8).write(0);
+                ((addr + 0x6D) as *mut u8).write(1);
+            }
+            WidgetKind::Stepper => {
+                let max_v = larp_hle::settings::setting_choice_count(spec.key)
+                    .map(|c| (c.saturating_sub(1)) as i32)
+                    .unwrap_or(spec.max_choice)
+                    .max(1);
+                let cur = larp_hle::settings::get_setting_choice(spec.key)
+                    .unwrap_or(0)
+                    .min(max_v as usize) as i32;
+                ((addr + 0x00) as *mut usize)
+                    .write(std::ptr::addr_of!(CUSTOM_INT_MAIN_VT) as usize);
+                ((addr + 0x34) as *mut u32).write(0);
+                ((addr + 0x60) as *mut usize)
+                    .write(std::ptr::addr_of!(CUSTOM_INT_INNER_VT) as usize);
+                ((addr + 0x68) as *mut i32).write(cur);
+                ((addr + 0x6C) as *mut i32).write(0);
+                ((addr + 0x70) as *mut i32).write(max_v);
+                ((addr + 0x74) as *mut i32).write(1);
+                ((addr + 0x78) as *mut i32).write(cur);
+                ((addr + 0x7C) as *mut i32).write(max_v);
+            }
+        }
+    }
+    Some(ptr as *mut c_void)
+}
+
+unsafe fn append_item_to_group(base: usize, meta: &DisplayMenu, group: *mut c_void, item: *mut c_void) {
+    // SAFETY: `group` is a valid `CSettingsGroup` returned by `FindOrCreateGroup`.
+    unsafe {
+        let g = group as usize;
+        let cap = (g as *const u32).read_unaligned();
+        let count = ((g + 4) as *const u32).read_unaligned();
+        if count >= cap {
+            let grow = if count >= 2 { count / 2 } else { 1 };
+            let grow_fn: GrowItemArrayFn = std::mem::transmute(base + meta.grow_item_array);
+            grow_fn(group, count + grow);
+        }
+        let count = ((g + 4) as *const u32).read_unaligned();
+        let items_arr = ((g + 8) as *const usize).read_unaligned();
+        ((g + 4) as *mut u32).write_unaligned(count + 1);
+        if items_arr != 0 {
+            ((items_arr + (count as usize) * 8) as *mut *mut c_void).write_unaligned(item);
+        }
+    }
+}
+
+unsafe extern "C" fn hook_load_category(list: *mut c_void, tab_id: *const u32) {
+    let orig = ORIG_LOAD_CATEGORY.load(Ordering::Acquire);
+    if orig != 0 {
+        // SAFETY: trampoline produced by `larp_loader::detour` for this exact signature.
+        let f: LoadCategoryFn = unsafe { std::mem::transmute(orig) };
+        unsafe { f(list, tab_id) };
+    }
+    if list.is_null() || tab_id.is_null() {
+        return;
+    }
+    let Some(st) = STATE.get() else { return };
+    // SAFETY: `tab_id` is non-null, passed by the title's `LoadCategory` caller.
+    let tid = unsafe { tab_id.read_unaligned() };
+    if tid != st.meta.display_tab_id {
+        return;
+    }
+
+    // SAFETY: we are on the UI thread immediately after the title finished
+    // populating `list` for the Display tab.
+    unsafe {
+        init_custom_vtables(st.base, &st.meta);
+        let find_or_create: FindOrCreateGroupFn =
+            std::mem::transmute(st.base + st.meta.find_or_create_group);
+        let desc = [GROUP_HASH, 0u32];
+        let grp = find_or_create(list, &desc);
+        if grp.is_null() {
+            return;
+        }
+
+        let mut added = 0u32;
+        for spec in &st.items {
+            if let Some(item) = build_item(st.base, &st.meta, spec) {
+                append_item_to_group(st.base, &st.meta, grp, item);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            let count_fn: CountVisibleRowsFn =
+                std::mem::transmute(st.base + st.meta.count_visible_rows);
+            let set_rows_fn: SetRowCountFn = std::mem::transmute(st.base + st.meta.set_row_count);
+            let set_obs_fn: SetObservableCountFn =
+                std::mem::transmute(st.base + st.meta.set_observable_count);
+            let mut vis_items = 0u32;
+            let total_rows = count_fn(list, &mut vis_items);
+            let adj_rows = if total_rows >= 2 {
+                total_rows - 1
+            } else {
+                total_rows
+            };
+            set_rows_fn(list, adj_rows);
+            set_obs_fn((list as usize + 0x228) as *mut c_void, vis_items, 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_display_entry_exists_in_settings_catalog() {
+        let (texts, items) = build_catalog();
+        assert_eq!(items.len(), DISPLAY_ENTRIES.len());
+        assert!(texts.contains_key(&GROUP_HASH));
+        for item in &items {
+            let label = texts.get(&item.label_hash).expect("label registered");
+            let desc = texts.get(&item.desc_hash).expect("desc registered");
+            assert!(!label.as_bytes().is_empty(), "empty label for {}", item.key);
+            assert!(!desc.as_bytes().is_empty(), "empty desc for {}", item.key);
+            if matches!(item.kind, WidgetKind::Stepper) {
+                let s = desc.to_str().unwrap();
+                assert!(s.starts_with("1=default,"), "missing choice legend for {}: {s}", item.key);
+                assert!(item.value_labels.len() >= 2, "missing value labels for {}", item.key);
+                assert!(
+                    item.value_labels[0].to_str().unwrap().ends_with(": Default"),
+                    "unexpected default value label for {}",
+                    item.key
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn toggle_choice_mapping_respects_default_and_explicit_indices() {
+        assert!(choice_to_toggle(None, 1, 2, true));
+        assert!(!choice_to_toggle(None, 1, 2, false));
+        assert!(choice_to_toggle(Some(0), 1, 2, true));
+        assert!(!choice_to_toggle(Some(1), 1, 2, true));
+        assert!(choice_to_toggle(Some(2), 1, 2, false));
+    }
+
+    #[test]
+    fn unknown_build_has_no_display_menu_hooks() {
+        assert!(
+            larp_game::hooks::hooks("0000000000000000000000000000000000000000000000000000000000000000")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn known_build_display_menu_signatures_are_valid_detour_lengths() {
+        let build = larp_game::KNOWN_BUILDS[0].blake3;
+        let dm = larp_game::hooks::hooks(build)
+            .and_then(|h| h.display_menu)
+            .expect("known build has display_menu");
+        assert!((5..=19).contains(&dm.load_category.entry.len()));
+        assert!((5..=19).contains(&dm.text_lookup.entry.len()));
+        assert_ne!(dm.display_tab_id, 0);
+        assert_ne!(dm.item_pool, 0);
+    }
+}

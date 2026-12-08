@@ -147,10 +147,12 @@ unsafe extern "C" fn observe_rbf_stream(regs: *mut Regs) {
             return;
         }
         original[..position as usize].copy_from_slice(b"RBF0");
-        let Some(patched) = resource.patch(&original) else {
+        let Some(mut patched) = resource.patch(&original) else {
             tracing::warn!("pause menu: RBF resource failed its content check");
             return;
         };
+        // Exit Game's edit rides on the checked, patched copy (#3282).
+        crate::exitgame::edit_resource(&mut patched);
         tracing::info!(
             bytes = patched.len(),
             "pause menu: patched native RBF resource"

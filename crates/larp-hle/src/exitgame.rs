@@ -13,16 +13,15 @@
 //!
 //! The item itself shows only while `pause_menu.DataProvider.ExitGameVisible`
 //! is true, which a console build never sets. That binding is text in the
-//! pause menu's interface file (`pause_menu/screens/root/pause_menu_main`),
-//! which the title reads through DirectStorage: when an inflated read holds
-//! the Exit item's binding exactly as the file has it (the length-prefixed
-//! path, then `PREFAB_List_Item_Exit`), `patch_inflated` makes it bind to
-//! `SavingAvailable` (as long a name), so the item shows whenever the game can
-//! be saved, as Save does. Those 15 bytes in memory are all that changes.
-//! A read is searched for the binding's rare 21-byte tail (`memchr`'s SIMD
-//! search) and only checked in full where that is found. A binding split
-//! across two reads would not be found and the item would stay hidden; in
-//! build 1.0.2.1 it lies well inside one 64 KiB chunk of the file.
+//! pause menu's screen resource (`pause_menu/screens/root/pause_menu_main`),
+//! the resource `settings::pause` already reads whole, checks against its
+//! content hash and patches with its own row. [`edit_resource`] is called on
+//! that checked, patched copy: where it holds the Exit item's binding exactly
+//! as the file has it (the length-prefixed path, the item's fields, then
+//! `PREFAB_List_Item_Exit`), the name becomes `SavingAvailable` (as long a
+//! name), so the item shows whenever the game can be saved, as Save does.
+//! Those 15 bytes of the in-memory copy are all that changes, once a run; the
+//! title's other reads are not looked at.
 //!
 //! The item is only shown once the receiver is registered: without the shared
 //! hook (another build) choosing it would load the last save, so the title is
@@ -40,9 +39,6 @@ const EXIT_BINDING: &[u8] = b"\xfd\xff\x28\x00\x00\x00pause_menu.DataProvider.Ex
 /// Where `ExitGameVisible` starts in it, and what it becomes.
 const NAME_AT: usize = 6 + "pause_menu.DataProvider.".len();
 const BOUND_TO: &[u8; 15] = b"SavingAvailable";
-/// The largest inflated read looked at: the title reads its archives' files
-/// in chunks of 64 KiB.
-const LOOKED_AT: usize = 0x1_0000;
 
 /// Whether the item is shown: set once the receiver is registered.
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -86,31 +82,23 @@ pub fn install(dispatching: bool) {
     );
 }
 
-/// Makes the Exit item bind to `SavingAvailable` when `out`, an inflated
-/// DirectStorage read, holds its binding exactly as the interface file does.
-pub fn patch_inflated(out: &mut [u8]) {
-    static SAID: AtomicBool = AtomicBool::new(false);
-    if ACTIVE.load(Ordering::Acquire) && rebind(out) && !SAID.swap(true, Ordering::Relaxed) {
+/// Makes the Exit item bind to `SavingAvailable` in `resource`, a pause-menu
+/// resource `settings::pause` has checked and patched, when it holds the
+/// binding exactly as the interface file does.
+pub(crate) fn edit_resource(resource: &mut [u8]) {
+    if ACTIVE.load(Ordering::Acquire) && rebind(resource) {
         tracing::info!(
             "pause menu: the Game page shows its Exit item (ExitGameVisible bound to SavingAvailable)"
         );
     }
 }
 
-/// The binding's last field, the item's name: rare in the title's data, so a
-/// read is searched for it before the whole binding is compared.
-const TAIL: &[u8] = b"PREFAB_List_Item_Exit";
-
 /// Rewrites the binding's name in the first exact copy of [`EXIT_BINDING`] in
 /// `out`; whether it did.
 fn rebind(out: &mut [u8]) -> bool {
-    if out.len() < EXIT_BINDING.len() || out.len() > LOOKED_AT {
-        return false;
-    }
-    let lead = EXIT_BINDING.len() - TAIL.len();
-    let Some(at) = memchr::memmem::find_iter(out, TAIL)
-        .filter_map(|tail| tail.checked_sub(lead))
-        .find(|&at| out[at..].starts_with(EXIT_BINDING))
+    let Some(at) = out
+        .windows(EXIT_BINDING.len())
+        .position(|w| w == EXIT_BINDING)
     else {
         return false;
     };
@@ -122,8 +110,8 @@ fn rebind(out: &mut [u8]) -> bool {
 mod tests {
     use super::*;
 
-    /// A read with the binding at `at`, filler around it.
-    fn read_with_binding(len: usize, at: usize) -> Vec<u8> {
+    /// A resource with the binding at `at`, filler around it.
+    fn resource_with_binding(len: usize, at: usize) -> Vec<u8> {
         let mut out: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
         out[at..at + EXIT_BINDING.len()].copy_from_slice(EXIT_BINDING);
         out
@@ -131,8 +119,9 @@ mod tests {
 
     #[test]
     fn an_exact_binding_changes_only_its_fifteen_byte_name() {
-        let at = 0x1352d - 0x13000;
-        let before = read_with_binding(0x2000, at);
+        // As large as the patched screen resource, the binding past the 64 KiB mark.
+        let at = 79_143;
+        let before = resource_with_binding(107_135, at);
         let mut out = before.clone();
         assert!(rebind(&mut out));
         let name = at + NAME_AT..at + NAME_AT + BOUND_TO.len();
@@ -146,31 +135,10 @@ mod tests {
     }
 
     #[test]
-    fn the_searched_tail_is_the_bindings_end() {
-        assert!(EXIT_BINDING.ends_with(TAIL));
-    }
-
-    #[test]
-    fn stray_copies_of_the_tail_do_not_hide_the_binding() {
-        // One tail too early to have the binding in front of it, one with
-        // other bytes in front, then the binding itself.
-        let mut before = read_with_binding(0x1000, 0x800);
-        before[..TAIL.len()].copy_from_slice(TAIL);
-        before[0x400..0x400 + TAIL.len()].copy_from_slice(TAIL);
-        let mut out = before.clone();
-        assert!(rebind(&mut out));
-        assert_eq!(
-            &out[0x800 + NAME_AT..0x800 + NAME_AT + BOUND_TO.len()],
-            BOUND_TO
-        );
-        assert_eq!(out[..0x800 + NAME_AT], before[..0x800 + NAME_AT]);
-    }
-
-    #[test]
     fn a_near_miss_is_left_alone() {
         // Every single-byte change of the binding, at each position.
         for i in 0..EXIT_BINDING.len() {
-            let mut before = read_with_binding(0x400, 0x80);
+            let mut before = resource_with_binding(0x400, 0x80);
             before[0x80 + i] ^= 0x01;
             let mut out = before.clone();
             assert!(!rebind(&mut out), "matched with byte {i} changed");
@@ -180,7 +148,7 @@ mod tests {
 
     #[test]
     fn a_truncated_binding_is_left_alone() {
-        let full = read_with_binding(0x200, 0x200 - EXIT_BINDING.len());
+        let full = resource_with_binding(0x200, 0x200 - EXIT_BINDING.len());
         for cut in 1..EXIT_BINDING.len() {
             let before = full[..full.len() - cut].to_vec();
             let mut out = before.clone();
@@ -192,27 +160,17 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_read_is_left_alone() {
-        let before = read_with_binding(LOOKED_AT + 1, 0x100);
-        let mut out = before.clone();
-        assert!(!rebind(&mut out));
-        assert_eq!(out, before);
-        let mut largest = read_with_binding(LOOKED_AT, 0x100);
-        assert!(rebind(&mut largest));
-    }
-
-    #[test]
     fn larp_exit_game_0_leaves_the_title_alone() {
         assert!(!wanted(Some("0")));
         assert!(!wanted(Some(" 0 ")));
         assert!(wanted(None));
         assert!(wanted(Some("1")));
         assert!(wanted(Some("")));
-        // Not installed: no receiver, and a read with the binding stays as it is.
+        // Not installed: no receiver, and a resource with the binding stays as it is.
         assert!(!ACTIVE.load(Ordering::Acquire));
-        let before = read_with_binding(0x400, 0x40);
+        let before = resource_with_binding(0x400, 0x40);
         let mut out = before.clone();
-        patch_inflated(&mut out);
+        edit_resource(&mut out);
         assert_eq!(out, before);
     }
 

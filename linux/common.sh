@@ -123,6 +123,9 @@ larp_proton_has_fsr4() {
 # per-application version, HKCU\Software\Wine\AppDefaults\<exe>\Version, changes
 # that for one program alone.
 # Whether the prefix at $1 already reports Windows 11 to the program named $2.
+# user.reg spells a key's separators as two backslashes ([Software\\Wine\\...]);
+# the single-quoted key below holds exactly those two, and awk reads it through
+# ENVIRON, which does no escape processing (linux/tests/win11-appdefaults.sh).
 larp_prefix_has_win11() {
   local reg="$1/pfx/user.reg"
   [[ -f "$reg" ]] || return 1
@@ -131,6 +134,15 @@ larp_prefix_has_win11() {
     line ~ /^\[/ { inkey = (index(line, ENVIRON["LARP_REG_KEY"]) == 1); next }
     inkey && line ~ /^"version"="win11"/ { found = 1 }
     END { exit !found }' "$reg"
+}
+
+# Tells Wine that the program named $2 runs on Windows 11 in the prefix at $1,
+# once: nothing runs when the prefix's user.reg already says so. Otherwise
+# umu-run's status.
+larp_prefix_set_win11() {
+  larp_prefix_has_win11 "$1" "$2" && return 0
+  printf 'larp: telling Wine that %s runs on Windows 11, for FSR 4 frame generation (#2984)\n' "$2" >&2
+  WINEPREFIX="$1" umu-run reg add "HKCU\\Software\\Wine\\AppDefaults\\$2" /v Version /t REG_SZ /d win11 /f >/dev/null 2>&1
 }
 
 # Whether a Vulkan ICD manifest file or directory entry selects Mesa RADV.

@@ -24,6 +24,27 @@ pub fn scratch_dir(cfg: &larp_core::Config, title_id: u32) -> Result<PathBuf> {
     cfg.cache_subdir(&format!("{title_id:08X}/temp"))
 }
 
+/// The folder for this run's logs: `logs` beside the data folder, created.
+/// When that cannot be made (no right to create a folder in the data
+/// folder's parent, e.g. `LARP_DATA_DIR=C:\larpdata`), `<cache>\logs` for
+/// this run, with a warning to say: a start never fails for it. With a
+/// warning, [`tidy`] must not run, so the old files stay where they are
+/// rather than move into the cache.
+pub fn logs_dir(cfg: &larp_core::Config) -> Result<(PathBuf, Option<String>)> {
+    match cfg.logs_dir_made() {
+        Ok(dir) => Ok((dir, None)),
+        Err(e) => {
+            let dir = cfg.cache_subdir("logs")?;
+            let why = format!(
+                "cannot use {} ({e:#}); this run's crash and stall logs go to {}, and older files stay in the data folder",
+                cfg.logs_dir().display(),
+                dir.display()
+            );
+            Ok((dir, Some(why)))
+        }
+    }
+}
+
 /// Run once at start, before `T:` is mounted: moves what an older larp left
 /// in `data\` (`data\<id>\temp`, `data\<id>\crashes.log`, `data\stalls.log`)
 /// to the new places, then moves the crash dumps in `temp` to `logs\dumps`
@@ -52,7 +73,8 @@ pub fn tidy(data_dir: &Path, title_data: &Path, temp: &Path, logs: &Path) -> Vec
 /// dumps into `dumps`, then removes the emptied folder. A file that is in
 /// `temp` already wins over the old one (both are scratch).
 fn move_old_temp(old: &Path, temp: &Path, dumps: &Path) -> Vec<String> {
-    if !old.is_dir() {
+    // The cache and the data folder the same: there is nothing to move.
+    if !old.is_dir() || same_place(old, temp) {
         return Vec::new();
     }
     let mut said = Vec::new();
@@ -110,9 +132,9 @@ fn keep_newest_dumps(dumps: &Path, keep: usize) -> Vec<String> {
 
 /// Moves `old` to `new`. When `new` exists, it gets `old`'s lines first and
 /// its own after, so the file stays oldest first. `None` when there is no
-/// `old`.
+/// `old`, or when `old` is `new` (the logs folder is the data folder).
 fn move_log(old: &Path, new: &Path) -> io::Result<Option<String>> {
-    if !old.is_file() {
+    if !old.is_file() || same_place(old, new) {
         return Ok(None);
     }
     if let Some(dir) = new.parent() {
@@ -129,6 +151,17 @@ fn move_log(old: &Path, new: &Path) -> io::Result<Option<String>> {
     } else {
         move_file(old, new)?;
         Ok(Some(format!("moved {} to {}", old.display(), new.display())))
+    }
+}
+
+/// Whether `a` and `b` name the same file or folder, however written
+/// (`data` and `data\.`, a relative and an absolute path, letter case on
+/// Windows). Only what exists is resolved; two paths of which one does not
+/// exist are not the same.
+fn same_place(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
     }
 }
 
@@ -345,6 +378,72 @@ mod tests {
         assert_eq!(fs::read_to_string(logs.join("crashes.log")).unwrap(), "old crash\nnew crash\n");
         assert!(!title.join("crashes.log").exists());
         assert_eq!(names(&logs), ["crashes.log"]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The usual logs folder beside the data folder, made.
+    #[test]
+    fn the_logs_go_beside_the_data_folder() {
+        let root = scratch("logsdir");
+        let cfg = larp_core::Config {
+            cache_dir: root.join("cache"),
+            data_dir: root.join("data"),
+            ..Default::default()
+        };
+        let (dir, warning) = logs_dir(&cfg).unwrap();
+        assert_eq!((dir.clone(), warning), (root.join("logs"), None));
+        assert!(dir.is_dir());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A logs folder that cannot be made does not stop the start: the
+    /// cache's is used for the run, with a warning.
+    #[test]
+    fn a_logs_folder_that_cannot_be_made_falls_back_to_the_cache() {
+        let root = scratch("logsfallback");
+        // A file where the folder would go: creating it fails on every system.
+        write(&root.join("logs"), "not a folder");
+        let cfg = larp_core::Config {
+            cache_dir: root.join("cache"),
+            data_dir: root.join("data"),
+            ..Default::default()
+        };
+        let (dir, warning) = logs_dir(&cfg).unwrap();
+        assert_eq!(dir, root.join("cache").join("logs"));
+        assert!(dir.is_dir());
+        let warning = warning.expect("a warning");
+        assert!(warning.contains("cannot use") && warning.contains("older files stay"), "{warning}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `LARP_DATA_DIR=data` (no parent): the logs folder is the data folder,
+    /// so the old and new `stalls.log` are one file. It stays as it is.
+    #[test]
+    fn a_log_already_in_its_place_is_left_alone() {
+        let root = scratch("samelog");
+        let data = root.join("data");
+        let title = data.join("7952987A");
+        write(&data.join("stalls.log"), "stall history\n");
+        let said = tidy(&data, &title, &root.join("temp"), &data);
+        assert_eq!(fs::read_to_string(data.join("stalls.log")).unwrap(), "stall history\n", "{said:?}");
+        // The same file named another way (`data\.\stalls.log`) is still one.
+        let said = tidy(&data, &title, &root.join("temp"), &data.join("."));
+        assert_eq!(fs::read_to_string(data.join("stalls.log")).unwrap(), "stall history\n", "{said:?}");
+        assert!(said.is_empty(), "{said:?}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// `LARP_CACHE_DIR` and `LARP_DATA_DIR` the same folder: the old `T:`
+    /// folder is the new one. Nothing in it is removed.
+    #[test]
+    fn a_scratch_folder_already_in_its_place_is_left_alone() {
+        let root = scratch("sametemp");
+        let title = root.join("7952987A");
+        let temp = title.join("temp");
+        write(&temp.join("work.bin"), "scratch");
+        let said = tidy(&root, &title, &temp, &root.join("logs"));
+        assert_eq!(fs::read_to_string(temp.join("work.bin")).unwrap(), "scratch", "{said:?}");
+        assert!(said.is_empty(), "{said:?}");
         fs::remove_dir_all(&root).unwrap();
     }
 

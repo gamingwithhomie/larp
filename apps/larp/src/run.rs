@@ -88,10 +88,14 @@ pub fn run(
     // an older larp kept in `data\`, go to `logs\` first (`crate::scratch`).
     larp_hle::modules::files::mount_at('G', title_dir);
     let temp = crate::scratch::scratch_dir(&cfg, title.id)?;
-    let logs = cfg.logs_dir_made()?;
-    let title_data = cfg.data_dir.join(format!("{:08X}", title.id));
-    for line in crate::scratch::tidy(&cfg.data_dir, &title_data, &temp, &logs) {
-        println!("logs           {line}");
+    let (logs, fallback) = crate::scratch::logs_dir(&cfg)?;
+    if let Some(why) = fallback {
+        println!("logs           {why}");
+    } else {
+        let title_data = cfg.data_dir.join(format!("{:08X}", title.id));
+        for line in crate::scratch::tidy(&cfg.data_dir, &title_data, &temp, &logs) {
+            println!("logs           {line}");
+        }
     }
     larp_hle::modules::d3d12x::stalls_log_to(logs.join("stalls.log"));
     larp_hle::modules::files::mount_at('T', &temp);

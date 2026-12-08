@@ -17,10 +17,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use larp_game::hooks::DisplayMenu;
 use larp_game::settings::{SETTINGS, Setting};
 
-/// Synthetic GXT2 hash prefix for our group/item labels and descriptions.
-/// Kept in a dedicated high range so native text lookups pay only a single
-/// range check before delegating to the title's original lookup.
+/// Bounded synthetic GXT2 hash range reserved for our group/item labels and
+/// descriptions (`SYNTH_HASH_BASE..SYNTH_HASH_END`). Any native hash outside
+/// this narrow 256-slot window bypasses our lookup table completely and is
+/// forwarded directly to the title's original `CTextDatabase::Lookup`.
 const SYNTH_HASH_BASE: u32 = 0xAB10_0000;
+const SYNTH_HASH_END: u32 = SYNTH_HASH_BASE + 0x0100;
 const GROUP_HASH: u32 = SYNTH_HASH_BASE;
 const GROUP_TITLE: &str = "LARP DISPLAY";
 
@@ -310,16 +312,16 @@ pub fn install(blake3_hex: &str, base: usize) {
     );
 }
 
-/// Resolves a synthetic GXT2 text hash from our catalog, returning `None` for
-/// native hashes (`< SYNTH_HASH_BASE`) or unknown hashes so callers fall back
-/// to the title's original `CTextDatabase::Lookup`.
+/// Resolves a synthetic GXT2 text hash from our bounded catalog range
+/// (`SYNTH_HASH_BASE..SYNTH_HASH_END`), returning `None` for any native or
+/// unallocated hash so callers forward to the title's original `CTextDatabase::Lookup`.
 fn lookup_synthetic_text(
     texts: &HashMap<u32, CString>,
     items: &[ItemSpec],
     hash: u32,
     choice_for_key: impl Fn(&str) -> Option<usize>,
 ) -> Option<*const c_char> {
-    if hash < SYNTH_HASH_BASE {
+    if !(SYNTH_HASH_BASE..SYNTH_HASH_END).contains(&hash) {
         return None;
     }
     if let Some(spec) = items.iter().find(|it| it.label_hash == hash) {
@@ -333,27 +335,46 @@ fn lookup_synthetic_text(
     texts.get(&hash).map(|c| c.as_ptr())
 }
 
+/// Dispatches a `CTextDatabase::Lookup` call: only hashes inside
+/// `SYNTH_HASH_BASE..SYNTH_HASH_END` that exist in our catalog are answered
+/// synthetically; every other hash (including native hashes `>= SYNTH_HASH_END`)
+/// is forwarded to `orig`.
+fn dispatch_text_lookup(
+    texts: &HashMap<u32, CString>,
+    items: &[ItemSpec],
+    hash: u32,
+    choice_for_key: impl Fn(&str) -> Option<usize>,
+    orig: impl FnOnce() -> *const c_char,
+) -> *const c_char {
+    if let Some(ptr) = lookup_synthetic_text(texts, items, hash, choice_for_key) {
+        return ptr;
+    }
+    orig()
+}
+
 unsafe extern "C" fn hook_text_lookup(ctx: *mut c_void, hash: u32, flag: u8) -> *const c_char {
-    if hash >= SYNTH_HASH_BASE {
+    let call_orig = || {
+        let orig = ORIG_TEXT_LOOKUP.load(Ordering::Acquire);
+        if orig != 0 {
+            // SAFETY: trampoline produced by `larp_loader::detour` for this exact signature.
+            let f: TextLookupFn = unsafe { std::mem::transmute(orig) };
+            unsafe { f(ctx, hash, flag) }
+        } else {
+            std::ptr::null()
+        }
+    };
+    if (SYNTH_HASH_BASE..SYNTH_HASH_END).contains(&hash) {
         if let Some(st) = STATE.get() {
-            if let Some(ptr) = lookup_synthetic_text(
+            return dispatch_text_lookup(
                 &st.texts,
                 &st.items,
                 hash,
                 larp_hle::settings::get_setting_choice,
-            ) {
-                return ptr;
-            }
+                call_orig,
+            );
         }
     }
-    let orig = ORIG_TEXT_LOOKUP.load(Ordering::Acquire);
-    if orig != 0 {
-        // SAFETY: trampoline produced by `larp_loader::detour` for this exact signature.
-        let f: TextLookupFn = unsafe { std::mem::transmute(orig) };
-        unsafe { f(ctx, hash, flag) }
-    } else {
-        std::ptr::null()
-    }
+    call_orig()
 }
 
 unsafe extern "C" fn custom_noop_init(_this: *mut c_void) {}
@@ -718,8 +739,8 @@ mod tests {
 
         assert!(seen_text_hashes.insert(GROUP_HASH));
         for item in &items {
-            assert!(item.label_hash >= SYNTH_HASH_BASE);
-            assert!(item.desc_hash >= SYNTH_HASH_BASE);
+            assert!((SYNTH_HASH_BASE..SYNTH_HASH_END).contains(&item.label_hash));
+            assert!((SYNTH_HASH_BASE..SYNTH_HASH_END).contains(&item.desc_hash));
             assert!(item.item_id >= SYNTH_HASH_BASE);
             assert!(
                 seen_text_hashes.insert(item.label_hash),
@@ -896,5 +917,34 @@ mod tests {
             fps.value_labels[0].to_str().ok(),
             Some("Límite de fotogramas: Por defecto")
         );
+    }
+
+    #[test]
+    fn native_hash_above_synth_range_is_forwarded_to_original() {
+        use std::ffi::CStr;
+        let _guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (texts, items) = build_catalog();
+        let native_sentinel = CString::new("NATIVE_GXT2_STRING").unwrap();
+
+        // Native hashes at or above SYNTH_HASH_END (and unallocated hashes in-range)
+        // must be forwarded directly to the original lookup callback.
+        for &hash in &[SYNTH_HASH_END, 0xC0DE_BEEF, 0xFFFF_FFFF, SYNTH_HASH_END - 1] {
+            let mut forwarded = false;
+            let ptr = dispatch_text_lookup(
+                &texts,
+                &items,
+                hash,
+                |_| None,
+                || {
+                    forwarded = true;
+                    native_sentinel.as_ptr()
+                },
+            );
+            assert!(forwarded, "expected hash 0x{hash:08X} to forward to original lookup");
+            assert_eq!(
+                unsafe { CStr::from_ptr(ptr) }.to_str().unwrap(),
+                "NATIVE_GXT2_STRING"
+            );
+        }
     }
 }

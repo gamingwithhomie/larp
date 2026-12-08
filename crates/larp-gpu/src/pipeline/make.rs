@@ -24,11 +24,14 @@
 //! session draws with. Set `keep_graphics_pipelines = on` or
 //! `LARP_KEEP_GRAPHICS_PIPELINES=1` to retain those pipelines through first use.
 //!
-//! A compute pipeline is kept from its making on, as the title holds its
+//! By default, a compute pipeline is kept from its making on, as the title holds its
 //! own: it creates each of its few thousand before its world. They are the
 //! slowest to make again from a blob, a thread that dispatches with one not
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
+//! Experimental `LARP_LOW_SHADER_HEAP=1` lets unrequested compute
+//! pipelines use the existing disk-warm/recreate path instead. Once
+//! requested, they remain resident; this does not bound driver memory.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -135,7 +138,8 @@ impl Pending {
         &self.key
     }
 
-    /// Makes the host pipeline, and keeps it if it is a compute pipeline,
+    /// Makes the host pipeline, and keeps it if it is a compute pipeline
+    /// (unless experimental low-shader-heap mode is enabled),
     /// if a draw has asked for it or if it cannot be made (which is kept
     /// as the answer); a graphics pipeline nothing has asked for is
     /// released, its blob on disk, and stands as not queued again. That
@@ -191,7 +195,11 @@ impl Pending {
         // commit guard as the drawn ones and the quad mask variants.
         let world = !compute
             && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
-        let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
+        let keep_resident = keep_resident_for_warmup(
+            compute,
+            low_shader_heap_enabled(),
+            keep_quad || keep_graphics_pipelines() || keep_drawn || world,
+        );
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
@@ -536,6 +544,32 @@ fn keeps_quad_variant(is_quad_variant: bool, commit_low: bool) -> bool {
 /// [`world_load_may_mark`]).
 fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
     wanted && !commit_low
+}
+
+/// Experimental opt-in for systems with a restricted driver shader heap.
+fn low_shader_heap_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let enabled = parse_low_shader_heap(std::env::var("LARP_LOW_SHADER_HEAP").ok().as_deref());
+        if enabled {
+            tracing::info!("pipelines: experimental low shader heap mode; unused compute pipelines are not retained");
+        }
+        enabled
+    })
+}
+
+fn parse_low_shader_heap(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim() == "1")
+}
+
+/// Only the speculative compute warmup policy changes. The existing
+/// release_if_unasked check still protects pipelines that have been requested.
+fn keep_resident_for_warmup(compute: bool, low_shader_heap: bool, graphics_resident: bool) -> bool {
+    if compute {
+        !low_shader_heap
+    } else {
+        graphics_resident
+    }
 }
 
 fn keep_drawn_pipeline(key: &str) -> bool {
@@ -2527,6 +2561,26 @@ fn flushed(queued: u64, waited: Duration, limit: Duration) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn low_shader_heap_is_explicitly_opt_in() {
+        for value in [None, Some(""), Some("0"), Some("false"), Some("invalid")] {
+            assert!(!parse_low_shader_heap(value));
+        }
+        assert!(parse_low_shader_heap(Some("1")));
+        assert!(parse_low_shader_heap(Some(" 1 ")));
+    }
+
+    #[test]
+    fn low_shader_heap_changes_only_compute_warmup_retention() {
+        for graphics_resident in [false, true] {
+            assert!(keep_resident_for_warmup(true, false, graphics_resident));
+            assert!(!keep_resident_for_warmup(true, true, graphics_resident));
+            for low in [false, true] {
+                assert_eq!(keep_resident_for_warmup(false, low, graphics_resident), graphics_resident);
+            }
+        }
+    }
 
     #[test]
     fn the_world_load_marks_at_most_its_cap_and_none_when_commit_is_low() {

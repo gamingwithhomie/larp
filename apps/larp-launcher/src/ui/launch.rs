@@ -581,10 +581,12 @@ fn show_live_status_card(app: &mut LauncherApp, ui: &mut Ui) {
                     app.show_error_modal = true;
                 }
                 if app.launch_snapshot.running {
-                    theme::badge_pill(
-                        ui,
-                        &format!("{:.1}s", app.launch_snapshot.elapsed_secs),
-                        theme::ACCENT_CYAN,
+                    ui.label(
+                        RichText::new(format!("{:.1}s", app.launch_snapshot.elapsed_secs))
+                            .size(12.0)
+                            .monospace()
+                            .strong()
+                            .color(theme::ACCENT_CYAN),
                     );
                 }
             });

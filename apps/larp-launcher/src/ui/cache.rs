@@ -439,7 +439,7 @@ fn show_explorer_shortcuts(app: &mut LauncherApp, ui: &mut Ui) {
             );
             folder_shortcut_card(
                 &mut cols[1],
-                "Open logs/",
+                "Open Logs",
                 "play.log, play.log.err & bundled log zips",
                 &logs_dir.to_string_lossy(),
                 theme::ACCENT_CYAN,

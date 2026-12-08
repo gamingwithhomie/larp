@@ -1280,7 +1280,7 @@ impl LauncherApp {
                                 self.show_toast("Error diagnostics copied to clipboard", false);
                             }
 
-                            if theme::secondary_button(ui, "Open logs/").clicked() {
+                            if theme::secondary_button(ui, "Open Logs").clicked() {
                                 let logs_dir = self.paths.logs_dir.clone();
                                 self.open_folder(&logs_dir);
                             }

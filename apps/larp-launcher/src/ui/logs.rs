@@ -200,7 +200,7 @@ fn show_log_viewer_card(app: &mut LauncherApp, ui: &mut Ui) {
                 });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::secondary_button(ui, "Open logs/").clicked() {
+                if theme::secondary_button(ui, "Open Logs").clicked() {
                     let logs_dir = app.paths.logs_dir.clone();
                     app.open_folder(&logs_dir);
                 }

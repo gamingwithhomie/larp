@@ -2646,15 +2646,17 @@ mod tests {
         let (notified, observed) = std::sync::mpsc::channel();
         let (ack, proceed) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let _guard = signal.0.lock().unwrap();
-                signal.1.notify_all();
+            let signal_ref = &signal;
+            let completion_ref = &completion;
+            scope.spawn(move || {
+                let guard = signal_ref.0.lock().unwrap();
+                signal_ref.1.notify_all();
                 notified.send(()).unwrap();
-                drop(_guard);
+                drop(guard);
                 proceed.recv().unwrap();
-                let _guard = signal.0.lock().unwrap();
-                completion.set(Some(7)).unwrap();
-                signal.1.notify_all();
+                let _guard = signal_ref.0.lock().unwrap();
+                completion_ref.set(Some(7)).unwrap();
+                signal_ref.1.notify_all();
             });
             observed.recv().unwrap();
             let mut acknowledged = false;

@@ -3885,22 +3885,17 @@ impl GameMenuMouse {
         self.swallow_mb = 0;
 
         // Scroll wheel notches -> vertical menu steps (UP / DOWN).
+        // Accumulate sub-detent deltas (high-resolution wheels / precision touchpads)
+        // until a full `WHEEL_DELTA` (120) threshold is crossed.
         if wheel_delta != 0 {
             self.wheel_rem = self.wheel_rem.saturating_add(wheel_delta);
-            let mut stepped = false;
             while self.wheel_rem >= 120 {
                 self.wheel_rem -= 120;
                 self.push_dir(MenuDir::Up);
-                stepped = true;
             }
             while self.wheel_rem <= -120 {
                 self.wheel_rem += 120;
                 self.push_dir(MenuDir::Down);
-                stepped = true;
-            }
-            if !stepped {
-                self.push_dir(if wheel_delta > 0 { MenuDir::Up } else { MenuDir::Down });
-                self.wheel_rem = 0;
             }
         }
 
@@ -7255,5 +7250,59 @@ mod tests {
         let t2 = t1 + MENU_PULSE_GAP + Duration::from_millis(2);
         let (bits, _, _) = gm.step(true, 0, 0, MENU_MOVE_STEP_X, 5.0, t2);
         assert_eq!(bits, RIGHT);
+    }
+
+    #[test]
+    fn game_menu_mouse_accumulates_partial_wheel_detents() {
+        let mut gm = GameMenuMouse::default();
+        let mut t = Instant::now();
+
+        // Three partial positive deltas (+30 each = +90) accumulate without firing a step.
+        for expected_rem in [30, 60, 90] {
+            let (bits, _, _) = gm.step(true, 0, 30, 0.0, 0.0, t);
+            assert_eq!(bits, 0, "sub-120 wheel delta must not fire prematurely");
+            assert_eq!(gm.wheel_rem, expected_rem);
+            t += Duration::from_millis(8);
+        }
+
+        // Fourth +30 crosses +120 and fires exactly one UP pulse with 0 remainder.
+        let (bits, _, _) = gm.step(true, 0, 30, 0.0, 0.0, t);
+        assert_eq!(bits, UP);
+        assert_eq!(gm.wheel_rem, 0);
+        assert!(gm.queued.is_empty());
+
+        // Let the UP pulse and inter-pulse gap finish.
+        t += MENU_PULSE_HOLD + Duration::from_millis(1);
+        let (bits, _, _) = gm.step(true, 0, 0, 0.0, 0.0, t);
+        assert_eq!(bits, 0);
+        t += MENU_PULSE_GAP + Duration::from_millis(1);
+
+        // Overflowing partial negative deltas (-50 * 3 = -150) fire one DOWN and retain -30.
+        let (bits, _, _) = gm.step(true, 0, -50, 0.0, 0.0, t);
+        assert_eq!(bits, 0);
+        assert_eq!(gm.wheel_rem, -50);
+        t += Duration::from_millis(8);
+        let (bits, _, _) = gm.step(true, 0, -50, 0.0, 0.0, t);
+        assert_eq!(bits, 0);
+        assert_eq!(gm.wheel_rem, -100);
+        t += Duration::from_millis(8);
+        let (bits, _, _) = gm.step(true, 0, -50, 0.0, 0.0, t);
+        assert_eq!(bits, DOWN);
+        assert_eq!(gm.wheel_rem, -30);
+
+        // Next -90 reaches -120 using the preserved -30 remainder and queues a second DOWN.
+        t += Duration::from_millis(8);
+        let _ = gm.step(true, 0, -90, 0.0, 0.0, t);
+        assert_eq!(gm.wheel_rem, 0);
+        assert_eq!(gm.queued.len(), 1);
+        assert_eq!(gm.queued.front(), Some(&MenuDir::Down));
+
+        // Closing the menu clears any leftover partial remainder.
+        t += Duration::from_millis(8);
+        let _ = gm.step(true, 0, 45, 0.0, 0.0, t);
+        assert_eq!(gm.wheel_rem, 45);
+        t += Duration::from_millis(8);
+        let _ = gm.step(false, 0, 0, 0.0, 0.0, t);
+        assert_eq!(gm.wheel_rem, 0);
     }
 }

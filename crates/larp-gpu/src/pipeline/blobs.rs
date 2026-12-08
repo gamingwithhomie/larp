@@ -683,15 +683,7 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    // Gate actual D3D12 creation calls, not translation, cache reads or
-    // writes. Title threads can compile alongside background workers, so
-    // limiting the worker count alone would not serialize these calls.
-    static DRIVER_CREATE: Mutex<()> = Mutex::new(());
-    let serial = super::make::low_shader_heap_enabled();
-    pipeline_in(store(), name, kind, |cached| {
-        let _guard = serial.then(|| DRIVER_CREATE.lock().unwrap_or_else(|e| e.into_inner()));
-        create(cached)
-    }, cached_blob)
+    pipeline_in(store(), name, kind, create, cached_blob)
 }
 
 fn pipeline_in<T>(
@@ -703,7 +695,7 @@ fn pipeline_in<T>(
 ) -> windows::core::Result<T> {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
     // The caller decides whether a pipeline is speculative. Compute pipelines
-    // only reach this warm-only path under the opt-in low heap policy.
+    // only reach this warm-only path under the opt-in compute-on-demand policy.
     if WARMING.get().0 && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));

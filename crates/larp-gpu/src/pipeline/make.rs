@@ -29,9 +29,10 @@
 //! slowest to make again from a blob, a thread that dispatches with one not
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
-//! Experimental `LARP_LOW_SHADER_HEAP=1` lets unrequested compute
-//! pipelines use the existing disk-warm/recreate path instead. Once
-//! requested, they remain resident; this does not bound driver memory.
+//! Experimental `LARP_COMPUTE_ON_DEMAND=1` lets unrequested compute
+//! pipelines use the existing disk-warm/recreate path, only where the
+//! watchdog can be fed. A request waits for completion and retains the
+//! resulting PSO. This changes host PSO retention, not the driver's heap.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -139,7 +140,7 @@ impl Pending {
     }
 
     /// Makes the host pipeline, and keeps it if it is a compute pipeline
-    /// (unless experimental low-shader-heap mode is enabled),
+    /// (unless experimental compute-on-demand mode is active),
     /// if a draw has asked for it or if it cannot be made (which is kept
     /// as the answer); a graphics pipeline nothing has asked for is
     /// released, its blob on disk, and stands as not queued again. That
@@ -197,7 +198,7 @@ impl Pending {
             && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
         let keep_resident = keep_resident_for_warmup(
             compute,
-            low_shader_heap_enabled(),
+            compute_on_demand_enabled(),
             keep_quad || keep_graphics_pipelines() || keep_drawn || world,
         );
         let warming = self.needs_blob_only(keep_resident);
@@ -552,27 +553,37 @@ fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
     wanted && !commit_low
 }
 
-/// Experimental opt-in for systems with a restricted driver shader heap.
-pub(super) fn low_shader_heap_enabled() -> bool {
+/// Only release speculative compute PSOs when the existing unlimited-wait
+/// path is available. Otherwise retain the baseline policy for this run.
+fn compute_on_demand_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        let enabled = parse_low_shader_heap(std::env::var("LARP_LOW_SHADER_HEAP").ok().as_deref());
-        if enabled {
-            tracing::info!("pipelines: experimental low shader heap mode; unused compute pipelines released and title PSO driver creation serialized");
+        let requested = parse_compute_on_demand(std::env::var("LARP_COMPUTE_ON_DEMAND").ok().as_deref());
+        let enabled = compute_on_demand_allowed(requested, requested && waits_for_all());
+        if requested {
+            tracing::info!(enabled, "pipelines: compute-on-demand requested (requires supported watchdog)");
         }
         enabled
     })
 }
 
-fn parse_low_shader_heap(value: Option<&str>) -> bool {
+fn parse_compute_on_demand(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
+}
+
+fn compute_on_demand_allowed(requested: bool, watchdog: bool) -> bool {
+    requested && watchdog
+}
+
+fn must_wait_for_compute(compute: bool, on_demand: bool) -> bool {
+    compute && on_demand
 }
 
 /// Only the speculative compute warmup policy changes. The existing
 /// release_if_unasked check still protects pipelines that have been requested.
-fn keep_resident_for_warmup(compute: bool, low_shader_heap: bool, graphics_resident: bool) -> bool {
+fn keep_resident_for_warmup(compute: bool, compute_on_demand: bool, graphics_resident: bool) -> bool {
     if compute {
-        !low_shader_heap
+        !compute_on_demand
     } else {
         graphics_resident
     }
@@ -684,6 +695,17 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        if must_wait_for_compute(p.computes(), compute_on_demand_enabled()) {
+            // The opt-in release policy is enabled only with a supported
+            // watchdog. Never send a deferred compute PSO through the
+            // frame-budget path: its dispatch results may be needed later.
+            wait_for(p, frame);
+            let completed = p.made.get();
+            if completed.is_none() {
+                tracing::error!(pipeline = %p.key, "compute-on-demand: wait returned without terminal pipeline state");
+            }
+            return completed?.as_ref();
+        }
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
@@ -928,11 +950,8 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         // its maker under the same lock): it runs below normal, this thread
         // does not, so it is raised for as long as it makes it.
         boost_maker(p);
-        let (lock, done) = &DONE;
-        let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut said = Duration::from_secs(60);
-        while p.made.get().is_none() {
-            held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+        wait_for_completion(&p.made, &DONE, || {
             if started.elapsed() >= said {
                 said *= 2;
                 tracing::warn!(
@@ -942,7 +961,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                     "pipeline: a draw or dispatch is still waiting for it"
                 );
             }
-        }
+        });
     }
     let waited = started.elapsed();
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
@@ -985,6 +1004,18 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     } else {
         IN_WAIT.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A wakeup is not completion: a blob-only placeholder has no terminal
+/// value. Wait until the producer publishes success or a real failure,
+/// with no elapsed-time escape. The producer notifies under the same lock.
+fn wait_for_completion<T>(made: &OnceLock<T>, signal: &(Mutex<()>, Condvar), mut tick: impl FnMut()) {
+    let (lock, done) = signal;
+    let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while made.get().is_none() {
+        held = done.wait_timeout(held, Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
+        tick();
     }
 }
 
@@ -2000,24 +2031,12 @@ fn worker_count() -> (usize, usize) {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
-    let (workers, while_held) = low_heap_worker_counts(
-        low_shader_heap_enabled(),
-        asked,
-        (default, hold_workers_for(logical, ram_gib)),
-    );
+    let (workers, while_held) = match asked {
+        Some(n) => (n, n),
+        None => (default, hold_workers_for(logical, ram_gib)),
+    };
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
-}
-
-/// Explicit worker settings still control translation parallelism. In low
-/// heap mode, default to one background worker; the driver-call gate also
-/// covers title-thread creations that bypass the worker queue.
-fn low_heap_worker_counts(low_heap: bool, asked: Option<usize>, defaults: (usize, usize)) -> (usize, usize) {
-    match asked {
-        Some(n) => (n, n),
-        None if low_heap => (1, 1),
-        None => defaults,
-    }
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
@@ -2429,6 +2448,20 @@ static PEAK: AtomicU64 = AtomicU64::new(0);
 /// [`PEAK`] ([`say_drained`]); said when the hold ends ([`progress`]).
 static HOLD_PEAK: AtomicU64 = AtomicU64::new(0);
 
+/// Cumulative retention figures for matched benchmark runs; no expensive
+/// process or GPU queries on the frame path.
+pub(super) fn compute_retention_report() {
+    tracing::info!(
+        compute_on_demand = compute_on_demand_enabled(),
+        kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
+        kept_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+        released_compute = COMPUTE_RELEASED.load(Ordering::Relaxed),
+        skipped_compute = COMPUTE_PASSED_OVER.load(Ordering::Relaxed),
+        created_compute = CREATED[1].load(Ordering::Relaxed),
+        "compute retention counters"
+    );
+}
+
 /// The workers ran out of work: the "host pipelines: all made" line, after
 /// a batch of 10 or more.
 fn say_drained() {
@@ -2585,24 +2618,74 @@ mod tests {
     use super::*;
 
     #[test]
-    fn low_shader_heap_is_explicitly_opt_in() {
+    fn compute_on_demand_is_explicitly_opt_in() {
         for value in [None, Some(""), Some("0"), Some("false"), Some("invalid")] {
-            assert!(!parse_low_shader_heap(value));
+            assert!(!parse_compute_on_demand(value));
         }
-        assert!(parse_low_shader_heap(Some("1")));
-        assert!(parse_low_shader_heap(Some(" 1 ")));
+        assert!(parse_compute_on_demand(Some("1")));
+        assert!(parse_compute_on_demand(Some(" 1 ")));
     }
 
     #[test]
-    fn low_shader_heap_defaults_to_one_worker_but_honors_explicit_counts() {
-        assert_eq!(low_heap_worker_counts(false, None, (6, 12)), (6, 12));
-        assert_eq!(low_heap_worker_counts(true, None, (6, 12)), (1, 1));
-        assert_eq!(low_heap_worker_counts(true, Some(3), (6, 12)), (3, 3));
-        assert_eq!(low_heap_worker_counts(false, Some(3), (6, 12)), (3, 3));
+    fn compute_on_demand_requires_watchdog_and_unlimited_wait() {
+        for requested in [false, true] {
+            for watchdog in [false, true] {
+                let active = compute_on_demand_allowed(requested, watchdog);
+                assert_eq!(active, requested && watchdog);
+                assert_eq!(must_wait_for_compute(true, active), active);
+                assert!(!must_wait_for_compute(false, active));
+                assert_eq!(keep_resident_for_warmup(true, active, false), !active);
+            }
+        }
     }
 
     #[test]
-    fn low_shader_heap_changes_only_compute_warmup_retention() {
+    fn compute_completion_wait_ignores_placeholder_notification() {
+        let completion = OnceLock::<Option<u32>>::new();
+        let signal = (Mutex::new(()), Condvar::new());
+        let (notified, observed) = std::sync::mpsc::channel();
+        let (ack, proceed) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _guard = signal.0.lock().unwrap();
+                signal.1.notify_all();
+                notified.send(()).unwrap();
+                drop(_guard);
+                proceed.recv().unwrap();
+                let _guard = signal.0.lock().unwrap();
+                completion.set(Some(7)).unwrap();
+                signal.1.notify_all();
+            });
+            observed.recv().unwrap();
+            let mut acknowledged = false;
+            wait_for_completion(&completion, &signal, || {
+                if !acknowledged {
+                    assert!(completion.get().is_none());
+                    ack.send(()).unwrap();
+                    acknowledged = true;
+                }
+            });
+        });
+        assert_eq!(completion.get(), Some(&Some(7)));
+    }
+
+    #[test]
+    fn compute_request_racing_blob_only_warmup_materializes_pipeline() {
+        let p = pending("compute", "race");
+        assert!(p.needs_blob_only(false));
+        p.asked.store(3, Ordering::Relaxed);
+        let made = warm_or_make(
+            true,
+            || panic!("manifest already knows the blob"),
+            || p.release_if_unasked(false),
+            || Some("live PSO"),
+        );
+        assert_eq!(made, Some(Some("live PSO")));
+        assert!(!p.warmed.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn compute_on_demand_changes_only_compute_warmup_retention() {
         for graphics_resident in [false, true] {
             assert!(keep_resident_for_warmup(true, false, graphics_resident));
             assert!(!keep_resident_for_warmup(true, true, graphics_resident));

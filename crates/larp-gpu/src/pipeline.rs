@@ -1018,6 +1018,11 @@ pub fn save_pipeline_cache() {
     blobs::save_created();
 }
 
+/// Cumulative host PSO retention counters, recorded periodically for A/B.
+pub(crate) fn compute_retention_report() {
+    make::compute_retention_report();
+}
+
 /// The diagnostics report's line of the pipeline blobs (`blobs::report`).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn blobs_report() {

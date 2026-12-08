@@ -153,12 +153,12 @@ fi
 if [[ "$SKIP_D3DCOMPILER" -eq 0 ]]; then
   if [[ "$FORCE_D3DCOMPILER" -eq 1 ]] || ! larp_has_native_d3dcompiler; then
     printf 'Installing native Microsoft d3dcompiler_47.dll into %s/pfx (for host ray tracing)...\n' "$WINEPREFIX"
-    install_args=(-q)
     # A recorded verb can make winetricks skip a repair in an existing prefix.
-    if [[ "$FORCE_D3DCOMPILER" -eq 1 ]] || grep -Fxq d3dcompiler_47 "$WINEPREFIX/pfx/winetricks.log" 2>/dev/null; then
-      install_args+=(-f)
+    if grep -Fxq d3dcompiler_47 "$WINEPREFIX/pfx/winetricks.log" 2>/dev/null; then
+      sed -i '/^d3dcompiler_47$/d' "$WINEPREFIX/pfx/winetricks.log"
     fi
-    WINEPREFIX="$WINEPREFIX/pfx" winetricks "${install_args[@]}" d3dcompiler_47
+    # Unattended mode can accept a checksum mismatch. Decline prompts via EOF.
+    WINEPREFIX="$WINEPREFIX/pfx" winetricks d3dcompiler_47 </dev/null
   else
     printf 'Native d3dcompiler_47.dll already present in %s/pfx.\n' "$WINEPREFIX"
   fi
@@ -178,7 +178,7 @@ if [[ "$SKIP_D3DCOMPILER" -eq 0 ]]; then
       cabextract -q -L -F fil3585cb2ea5db13cc0838f8d06b5c9679 -d "$tmp" "$tmp/compiler.cab"
       printf '%s  %s\n' '3e56c1a0867aa04cbca948b3664fcac5d51275865cd044a45a3fd6ce636ee914' "$tmp/fil3585cb2ea5db13cc0838f8d06b5c9679" | sha256sum -c -
       dll="$(larp_wine_system32_dir)/d3dcompiler_47.dll"
-      cp -n "$dll" "$dll.old-2013"
+      [[ -e "$dll.old-2013" || -L "$dll.old-2013" ]] || cp "$dll" "$dll.old-2013"
       cp --remove-destination "$tmp/fil3585cb2ea5db13cc0838f8d06b5c9679" "$dll"
     )
   fi

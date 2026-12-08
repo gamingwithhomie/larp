@@ -1,6 +1,5 @@
 use std::mem::transmute;
 use std::ptr::null;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -16,15 +15,13 @@ use super::{
 };
 use crate::host::wait_test_support::{QueueGate, adapter_name, queue_state};
 use crate::host::{Host, host, late};
-use crate::queue::{Plane, Releaser, release_held, release_held_at_present};
+use crate::queue::{Plane, Releaser, TEST_LOCK as QUEUE_TESTS, release_held, release_held_at_present};
 use crate::queues::{COMPUTE, GRAPHICS, for_kind};
 
 const DIRECT: u32 = D3D12_COMMAND_LIST_TYPE_DIRECT.0 as u32;
 const COMPUTE_KIND: u32 = D3D12_COMMAND_LIST_TYPE_COMPUTE.0 as u32;
 const EQUAL: u32 = D3D12_COMPARISON_FUNC_EQUAL.0 as u32;
 const TIMEOUT: Duration = Duration::from_secs(5);
-// These tests share the release pass and host submissions with every guest queue.
-static QUEUE_TESTS: Mutex<()> = Mutex::new(());
 
 struct GuestObject(This);
 

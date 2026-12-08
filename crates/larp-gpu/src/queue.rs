@@ -113,6 +113,10 @@ enum Held {
     Pix(PixOp),
 }
 
+/// Serializes tests that share the global `WAITING` / `RELEASING` queue state.
+#[cfg(test)]
+pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The queues that hold something (their addresses). A queue is taken off
 /// it and freed with this lock and [`RELEASING`] held ([`release`]): who
 /// reads a queue through it holds one of the two.
@@ -385,7 +389,15 @@ fn drain_held(presenting: Option<usize>) {
     drain_held_with(presenting, emit_pix_op);
 }
 
-fn drain_held_with(presenting: Option<usize>, mut on_pix: impl FnMut(&Queue, PixOp)) {
+fn drain_held_with(presenting: Option<usize>, on_pix: impl FnMut(&Queue, PixOp)) {
+    drain_held_with_value(presenting, on_pix, value_met);
+}
+
+fn drain_held_with_value(
+    presenting: Option<usize>,
+    mut on_pix: impl FnMut(&Queue, PixOp),
+    mut check_value: impl FnMut(&crate::list::ValueWait) -> Option<[u64; 2]>,
+) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
@@ -408,7 +420,7 @@ fn drain_held_with(presenting: Option<usize>, mut on_pix: impl FnMut(&Queue, Pix
                     {
                         break;
                     }
-                    Some(Held::Value(wait)) => match value_met(wait) {
+                    Some(Held::Value(wait)) => match check_value(wait) {
                         None if !force => {
                             at_value = true;
                             break;
@@ -1752,6 +1764,7 @@ mod tests {
 
     #[test]
     fn held_pix_drains_in_strict_order_behind_fence_waits_and_signals() {
+        let _test_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::pix::{DecodedMarker, EventKind, MarkerColor};
 
         let make_fence = |initial: u64| -> This {
@@ -1864,6 +1877,7 @@ mod tests {
 
     #[test]
     fn queued_wait_and_signal_retain_fence_until_drained_or_queue_released() {
+        let _test_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let make_fence = |initial: u64| -> This {
             let mut out: This = std::ptr::null();
             assert_eq!(
@@ -1932,6 +1946,89 @@ mod tests {
         assert_eq!(release_com(q), 0);
         assert_eq!(refs(gate), 1, "releasing the queue must drop held fence references");
         assert_eq!(release_com(gate), 0);
+    }
+
+    #[test]
+    fn present_x_value_wait_override_is_scoped_to_presenting_queue() {
+        let _test_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        static PRESENTING_WORD: AtomicU64 = AtomicU64::new(0);
+        static OTHER_WORD: AtomicU64 = AtomicU64::new(0);
+        const EQUAL: u32 = 3;
+
+        let make_fence = || -> This {
+            let mut out: This = std::ptr::null();
+            assert_eq!(
+                crate::fence::create(std::ptr::null(), 0, 0, &crate::fence::FENCE_IIDS[0], &mut out),
+                S_OK
+            );
+            out
+        };
+        let make_queue = |kind: u32| -> This {
+            let desc = QueueDesc { kind, priority: 0, flags: 0, nodes: 0 };
+            let mut q: This = std::ptr::null();
+            assert_eq!(create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q), S_OK);
+            q
+        };
+        let release_com = |obj: This| -> u32 {
+            let rel: extern "system" fn(This) -> u32 =
+                unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+            rel(obj)
+        };
+        let queue_value_wait = |q: This, word: &'static AtomicU64| {
+            let wait = crate::list::ValueWait::for_test(word.as_ptr() as u64, EQUAL, 1, Some(u32::MAX));
+            lock(&queue(q).held).push(Held::Value(wait));
+            let mut waiting = lock(&WAITING);
+            if !waiting.contains(&(q as usize)) {
+                waiting.push(q as usize);
+            }
+        };
+
+        for other_kind in [2u32, 0u32] {
+            PRESENTING_WORD.store(0, Ordering::Release);
+            OTHER_WORD.store(0, Ordering::Release);
+
+            let presenting = make_queue(0);
+            let other = make_queue(other_kind);
+            let presenting_done = make_fence();
+            let other_done = make_fence();
+
+            queue_value_wait(presenting, &PRESENTING_WORD);
+            assert_eq!(signal(presenting, presenting_done, 5), S_OK);
+            queue_value_wait(other, &OTHER_WORD);
+            assert_eq!(signal(other, other_done, 7), S_OK);
+
+            let other_addr = OTHER_WORD.as_ptr() as usize;
+            let mut other_ready = false;
+            {
+                let _guard = releasing(Releaser::Present);
+                // Present on `presenting`: only `presenting`'s unmet Held::Value is forced.
+                drain_held_with_value(Some(presenting as usize), |_, _| {}, |w| {
+                    (other_ready && w.place().0 == other_addr).then_some([0; 2])
+                });
+            }
+            assert_eq!(crate::fence::value(presenting_done), 5);
+            assert_eq!(crate::fence::value(other_done), 0);
+            assert!(!lock(&WAITING).contains(&(presenting as usize)));
+            assert!(lock(&WAITING).contains(&(other as usize)));
+            assert!(*lock(&STANDS_AT_VALUE.0));
+
+            // Satisfy `other`'s value wait through the seam: normal pass drains it and clears STANDS_AT_VALUE.
+            other_ready = true;
+            {
+                let _guard = releasing(Releaser::Watcher);
+                drain_held_with_value(None, |_, _| {}, |w| {
+                    (other_ready && w.place().0 == other_addr).then_some([0; 2])
+                });
+            }
+            assert_eq!(crate::fence::value(other_done), 7);
+            assert!(!lock(&WAITING).contains(&(other as usize)));
+            assert!(!*lock(&STANDS_AT_VALUE.0));
+
+            assert_eq!(release_com(presenting), 0);
+            assert_eq!(release_com(other), 0);
+            assert_eq!(release_com(presenting_done), 0);
+            assert_eq!(release_com(other_done), 0);
+        }
     }
 
     /// Suspend returns only once what was sent to the card has landed: with

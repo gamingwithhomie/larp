@@ -281,12 +281,65 @@ const MEM_COALESCE_PLACEHOLDERS: u32 = 0x1;
 /// `ADDRESS_32BIT` `XMemVirtualAlloc` (185 MiB descriptor heap) runs.
 static LOW4G_CUSHION: Mutex<Option<usize>> = Mutex::new(None);
 
-/// Reserves a 512 MiB virtual-only (`MEM_RESERVE`, zero commit) cushion below
-/// 4 GiB before the host D3D12 device is created. Released automatically if a
-/// 32-bit `XMemVirtualAlloc` needs the space.
+/// The shipped cushion size, the default of `LARP_LOW4G_CUSHION_MB`.
+const LOW4G_CUSHION_DEFAULT_MB: usize = 512;
+
+/// `LARP_LOW4G_CUSHION_MB`: the cushion size in MiB the user asks for
+/// (`0` disables the cushion entirely); anything else invalid falls back to
+/// the default with a warning.
+fn low4g_cushion_mb() -> usize {
+    static MB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        let value = std::env::var("LARP_LOW4G_CUSHION_MB").ok();
+        match value.as_deref().and_then(cushion_size) {
+            Some(mb) => mb,
+            None => {
+                if value.is_some() {
+                    tracing::warn!(value = ?value, "LARP_LOW4G_CUSHION_MB is not a MiB count (0 disables the cushion): using the default");
+                }
+                LOW4G_CUSHION_DEFAULT_MB
+            }
+        }
+    })
+}
+
+/// What a value of `LARP_LOW4G_CUSHION_MB` asks: a MiB count (`0` disables
+/// the cushion), or `None` for anything not a number, or above the 4 GiB the
+/// requirements below constrain reservations to.
+fn cushion_size(value: &str) -> Option<usize> {
+    let mb: usize = value.trim().parse().ok()?;
+    (mb <= 4096).then_some(mb)
+}
+
+/// The cushion sizes to try, largest first, without duplicates or zeros:
+/// `mb`, half of it, then 256 MiB. The default (512) keeps the shipped
+/// ladder exactly — 512, 384, 256 — so unset runs behave as before; note
+/// 512/2 is 256, so a derived ladder would drop the 384 MiB step.
+fn low4g_cushion_attempts(mb: usize) -> Vec<usize> {
+    if mb == LOW4G_CUSHION_DEFAULT_MB {
+        return vec![512, 384, 256];
+    }
+    let mut attempts = Vec::new();
+    for size in [mb, mb / 2, 256] {
+        if size > 0 && !attempts.contains(&size) {
+            attempts.push(size);
+        }
+    }
+    attempts
+}
+
+/// Reserves the `LARP_LOW4G_CUSHION_MB` MiB (512 by default; `0` disables it)
+/// virtual-only (`MEM_RESERVE`, zero commit) cushion below 4 GiB before the
+/// host D3D12 device is created. Released automatically if a 32-bit
+/// `XMemVirtualAlloc` needs the space.
 pub fn reserve_low4g_cushion() {
     let mut slot = LOW4G_CUSHION.lock().unwrap_or_else(|e| e.into_inner());
     if slot.is_some() {
+        return;
+    }
+    let mb = low4g_cushion_mb();
+    if mb == 0 {
+        tracing::info!("xmem: low-4GiB cushion disabled (LARP_LOW4G_CUSHION_MB=0)");
         return;
     }
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
@@ -297,7 +350,7 @@ pub fn reserve_low4g_cushion() {
     let mut parameter = MEM_EXTENDED_PARAMETER::default();
     parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
     parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
-    for mb in [512usize, 384, 256] {
+    for mb in low4g_cushion_attempts(mb) {
         // SAFETY: reserves virtual address space only (no commit).
         let at = unsafe {
             VirtualAlloc2(
@@ -316,6 +369,16 @@ pub fn reserve_low4g_cushion() {
                 at = format_args!("{at:p}"),
                 size_mb = mb,
                 "xmem: reserved low-4GiB cushion for 32-bit title allocations"
+            );
+            // The map once at startup, so a run that never fails still shows
+            // what occupies the low 4 GiB before the device is created (the
+            // failure path logs it again).
+            let (max_free_mb, total_free_mb, large_regions) = low4g_map();
+            tracing::info!(
+                max_free_mb = max_free_mb / MIB,
+                total_free_mb = total_free_mb / MIB,
+                large_regions = ?large_regions,
+                "xmem: low 4 GiB address space map"
             );
             return;
         }
@@ -429,7 +492,9 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    let mut retried_after_cushion = false;
     if at.is_null() && constrained && flags & ADDRESS_32BIT != 0 && release_low4g_cushion() {
+        retried_after_cushion = true;
         // SAFETY: same arguments, retrying into the freshly freed low-4GiB cushion.
         at = unsafe {
             VirtualAlloc2(
@@ -445,6 +510,16 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
+        if retried_after_cushion {
+            // The cushion was spent on this call and did not save it: a
+            // different line than a first-attempt failure in `play.log`.
+            tracing::warn!(
+                size,
+                size_mb = size / MIB,
+                %error,
+                "XMemVirtualAlloc: retry after releasing the low-4GiB cushion also failed"
+            );
+        }
         tracing::warn!(
             base = format_args!("{base:p}"),
             size,
@@ -486,9 +561,9 @@ pub extern "system" fn XMemVirtualAlloc(
     at
 }
 
-/// Logs the largest free gap and large occupied regions (>= 32 MiB) below 4 GiB
-/// when a 32-bit `XMemVirtualAlloc` fails.
-fn log_low4g_map() {
+/// Walks the low 4 GiB: the largest free gap and the total free space, and
+/// the occupied regions of 32 MiB or more.
+fn low4g_map() -> (usize, usize, Vec<String>) {
     use windows_sys::Win32::System::Memory::MEM_FREE;
     let mut addr: usize = 0;
     let limit: usize = 1usize << 32;
@@ -524,6 +599,13 @@ fn log_low4g_map() {
         }
         addr = end;
     }
+    (max_free, total_free, busy)
+}
+
+/// Logs the largest free gap and large occupied regions (>= 32 MiB) below 4 GiB
+/// when a 32-bit `XMemVirtualAlloc` fails.
+fn log_low4g_map() {
+    let (max_free, total_free, busy) = low4g_map();
     tracing::warn!(
         max_free_mb = max_free / MIB,
         total_free_mb = total_free / MIB,
@@ -1877,6 +1959,38 @@ mod tests {
     /// A complete walk's total.
     fn walk(reservations: &mut BTreeMap<usize, usize>) -> usize {
         committed_private(reservations).expect("a complete walk")
+    }
+
+    /// The default keeps the shipped ladder exactly: 512, 384, 256.
+    #[test]
+    fn the_default_cushion_ladder_is_the_shipped_512_384_256() {
+        assert_eq!(
+            low4g_cushion_attempts(LOW4G_CUSHION_DEFAULT_MB),
+            vec![512, 384, 256]
+        );
+    }
+
+    /// A knobbed ladder: `mb`, half of it, then 256, without duplicates or
+    /// zeros (512/2 is 256, so the 256 step is listed once).
+    #[test]
+    fn a_knobbed_cushion_ladder_has_no_duplicates_or_zeros() {
+        assert_eq!(low4g_cushion_attempts(1024), vec![1024, 512, 256]);
+        assert_eq!(low4g_cushion_attempts(256), vec![256, 128]);
+        assert_eq!(low4g_cushion_attempts(1), vec![1, 256]);
+    }
+
+    /// A `LARP_LOW4G_CUSHION_MB` value: a trimmed MiB count (`0` disables
+    /// the cushion); anything else — text, a negative, above 4096 — is not
+    /// one.
+    #[test]
+    fn a_cushion_knob_value_is_a_mib_count_or_nothing() {
+        assert_eq!(cushion_size("0"), Some(0));
+        assert_eq!(cushion_size(" 512 "), Some(512));
+        assert_eq!(cushion_size("4096"), Some(4096));
+        assert_eq!(cushion_size("lots"), None);
+        assert_eq!(cushion_size("-1"), None);
+        assert_eq!(cushion_size("5000"), None);
+        assert_eq!(cushion_size(""), None);
     }
 
     /// A query that fails partway gives no total, and the reservation is

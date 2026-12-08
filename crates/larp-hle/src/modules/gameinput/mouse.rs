@@ -259,8 +259,8 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta {
         key: "crouch",
         aliases: &["ls"],
-        label: "Sprint / Horn (LS)",
-        about: "Default game layout: sprint on foot, horn in vehicles.",
+        label: "Sprint (LS)",
+        about: "Runs on foot in the Default layout. With Keyboard driving on, use the separate vehicle Horn binding.",
         default_text: "Ctrl",
     },
     ControlMeta {
@@ -358,7 +358,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "horn",
         aliases: &[],
         label: "Horn (in vehicle)",
-        about: "Hold to sound the horn while driving (presses LS; needs keyboard_driving). Replaces that key's on-foot action in a vehicle. Unbound by default.",
+        about: "Hold to sound the horn while Keyboard driving is active. Classic PC uses G. Replaces that key's on-foot action at the wheel.",
         default_text: "none",
     },
     ControlMeta {

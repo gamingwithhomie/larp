@@ -1799,6 +1799,7 @@ mod host {
     pub(super) struct Host {
         packets: Packets,
         ps_cache: Vec<(u64, PadState)>,
+        ps_seen_ids: Vec<u64>,
     }
 
     impl Source for Host {
@@ -1820,8 +1821,25 @@ mod host {
             if slot == 0 {
                 if ps_mode == super::playstation::Mode::Off {
                     self.ps_cache.clear();
+                    self.ps_seen_ids.clear();
                 } else {
                     super::playstation::pads_into(&mut self.ps_cache);
+                    // Sync ownership whenever the set of open HID pads changes
+                    // (e.g. a pad opens while an XInput remapper is already on
+                    // slot 0 so `PS_SLOT_IDS` itself does not change).
+                    let changed = self.ps_seen_ids.len() != self.ps_cache.len()
+                        || self
+                            .ps_seen_ids
+                            .iter()
+                            .zip(self.ps_cache.iter())
+                            .any(|(&prev, &(cur, _))| prev != cur);
+                    if changed {
+                        self.ps_seen_ids.clear();
+                        self.ps_seen_ids.extend(self.ps_cache.iter().map(|&(id, _)| id));
+                        let slots: [u64; PADS] =
+                            std::array::from_fn(|i| PS_SLOT_IDS[i].load(Ordering::Relaxed));
+                        super::playstation::owners(&slots);
+                    }
                 }
             }
             if CONNECTED[slot].load(Ordering::Relaxed) {
@@ -1900,22 +1918,25 @@ mod host {
     mod hid_fallback_tests {
         use super::*;
         use crate::modules::gameinput::playstation::{
-            Mode, OutputOptions, Sony, Triggers, effect_off, output_report,
+            Mode, OutputOptions, Sony, Triggers, effect_off, insert_unowned_test_pad,
+            output_report, owners, pad_owned_for_test, remove_test_pad,
         };
 
         #[test]
-        fn auto_mode_with_xinput_remapper_leaves_hid_pad_unowned_for_output_only() {
-            let hid_id = 42u64;
+        fn auto_mode_with_xinput_remapper_present_before_hid_opens_keeps_pad_output_only() {
+            let hid_id = 0xDEAD_BEEF_0001u64;
             let hid_state = PadState {
                 buttons: A,
                 ..Default::default()
             };
             let ps_cache = [(hid_id, hid_state)];
+            // XInput remapper is already on slot 0 before the HID pad opens.
             let xinput_connected = [true, false, false, false];
-
-            // With an XInput remapper occupying slot 0, Auto must not assign the
-            // matching HID pad to slot 1 (or any other slot).
             let mut slot_ids = [u64::MAX; PADS];
+
+            // HID pad opens (starts unowned) and `owners()` syncs against the
+            // unchanged all-empty `PS_SLOT_IDS`.
+            insert_unowned_test_pad(hid_id);
             for slot in 0..PADS {
                 if !xinput_connected[slot]
                     && let Some((id, _)) =
@@ -1925,7 +1946,9 @@ mod host {
                 }
             }
             assert_eq!(slot_ids, [u64::MAX; PADS]);
-            let owned = slot_ids.contains(&hid_id);
+            owners(&slot_ids);
+            let owned = pad_owned_for_test(hid_id).expect("test pad registered");
+            remove_test_pad(hid_id);
             assert!(!owned);
 
             // Output-only HID report omits rumble motor flags (0x01 | 0x02) while
@@ -1944,7 +1967,6 @@ mod host {
                 Some([0x10, 0x20, 0x30]),
                 OutputOptions {
                     motors: owned,
-                    haptics: false,
                     seq: 0,
                 },
             );
@@ -1962,7 +1984,7 @@ mod host {
 
         #[test]
         fn both_mode_assigns_hid_pad_beside_xinput_and_marks_it_owned() {
-            let hid_id = 42u64;
+            let hid_id = 0xDEAD_BEEF_0002u64;
             let hid_state = PadState {
                 buttons: B,
                 ..Default::default()
@@ -1970,6 +1992,7 @@ mod host {
             let ps_cache = [(hid_id, hid_state)];
             let xinput_connected = [true, false, false, false];
 
+            insert_unowned_test_pad(hid_id);
             // Explicit Both mode (`LARP_DUALSENSE=1`) keeps dual-source assignment:
             // XInput owns slot 0, HID pad takes slot 1 and owns its motors.
             let mut slot_ids = [u64::MAX; PADS];
@@ -1982,7 +2005,9 @@ mod host {
                 }
             }
             assert_eq!(slot_ids, [u64::MAX, hid_id, u64::MAX, u64::MAX]);
-            let owned = slot_ids.contains(&hid_id);
+            owners(&slot_ids);
+            let owned = pad_owned_for_test(hid_id).expect("test pad registered");
+            remove_test_pad(hid_id);
             assert!(owned);
 
             let report = output_report(
@@ -1995,7 +2020,6 @@ mod host {
                 None,
                 OutputOptions {
                     motors: owned,
-                    haptics: false,
                     seq: 0,
                 },
             );

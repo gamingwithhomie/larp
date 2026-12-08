@@ -934,7 +934,7 @@ pub(super) fn rumble_report(
     rumble_report_with_lightbar(pad, bluetooth, length, low, high, triggers, None)
 }
 
-/// Extra DualSense output-report flags beyond motors, triggers, and light bar.
+/// Extra PlayStation output-report options beyond motors, triggers, and light bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct OutputOptions {
     /// Whether this pad holds a console pad slot (its rumble motors are ours).
@@ -942,10 +942,6 @@ pub(super) struct OutputOptions {
     /// Steam Input or DS4Windows), rumble flags are omitted so the remapper
     /// keeps motor control while triggers and light bar still reach the pad.
     pub motors: bool,
-    /// Whether USB HD haptics (`PadHaptics`) is actively driving the DualSense
-    /// voice-coil actuators. When `true`, rumble emulation flags (`0x01 | 0x02`)
-    /// are omitted so the actuators play the USB audio channels instead.
-    pub haptics: bool,
     /// Rolling 4-bit sequence number for DualSense Bluetooth `0x31` reports.
     pub seq: u8,
 }
@@ -954,7 +950,6 @@ impl Default for OutputOptions {
     fn default() -> Self {
         Self {
             motors: true,
-            haptics: false,
             seq: 0,
         }
     }
@@ -1021,15 +1016,10 @@ pub(super) fn output_report(
             3
         }
     };
-    // DualSense: compatible vibration and haptics select (omitted while USB HD
-    // haptics drives the actuators or when a remapper owns the pad's motors),
-    // plus triggers, speaker routing, and light bar. DualShock 4: motors (when
-    // owned), plus RGB light bar when set.
-    let write_motors = match pad {
-        Sony::DualSense => options.motors && !options.haptics,
-        Sony::DualShock4 => options.motors,
-    };
-    if write_motors {
+    // DualSense: compatible vibration and haptics select (omitted when a
+    // remapper owns the pad's motors), plus triggers and light bar.
+    // DualShock 4: motors (when owned), plus RGB light bar when set.
+    if options.motors {
         r[common] = match pad {
             Sony::DualSense => 0x03,
             Sony::DualShock4 => 0x01,
@@ -1109,6 +1099,8 @@ pub(super) fn release_report(
 
 #[cfg(windows)]
 pub(super) use host::{hid_paths, owners, pads_into, rumble, stop_rumble};
+#[cfg(all(windows, test))]
+pub(super) use host::{insert_unowned_test_pad, pad_owned_for_test, remove_test_pad};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -1454,6 +1446,31 @@ mod host {
         });
         CONNECTED_NOW.store(true, Ordering::Release);
         sync_active_hooks();
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn insert_unowned_test_pad(id: u64) {
+        lock().push(Pad {
+            id,
+            handle: 0,
+            path: Vec::new(),
+            mac: None,
+            state: Some(PadState::default()),
+            touch_pulse: None,
+            rumble: (0, 0),
+            owned: false,
+            releasing: false,
+        });
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn pad_owned_for_test(id: u64) -> Option<bool> {
+        lock().iter().find(|pad| pad.id == id).map(|pad| pad.owned)
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn remove_test_pad(id: u64) {
+        lock().retain(|pad| pad.id != id);
     }
 
     #[cfg(test)]
@@ -1803,7 +1820,6 @@ mod host {
         let (mut sent, mut wanted) = ((0, 0), (0, 0));
         let mut owned = false;
         let mut sent_motors = true;
-        let mut sent_haptics = false;
         // A pad keeps the last trigger effect it was sent (a run that ended,
         // or crashed, with one set leaves it stiff); as if one were set, so
         // the first report releases both triggers.
@@ -1827,12 +1843,9 @@ mod host {
             }
             let wanted_triggers = triggers();
             let lightbar = lightbar();
-            let haptics_active =
-                kind == Sony::DualSense && !bluetooth && super::super::haptics::active();
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
-            let state_changed = (owned && !haptics_active && wanted != sent)
+            let state_changed = (owned && wanted != sent)
                 || owned != sent_motors
-                || haptics_active != sent_haptics
                 || wanted_triggers != sent_triggers
                 || need_lightbar;
             if state_changed
@@ -1851,7 +1864,6 @@ mod host {
                     lightbar,
                     OutputOptions {
                         motors: owned,
-                        haptics: haptics_active,
                         seq,
                     },
                 );
@@ -1859,7 +1871,6 @@ mod host {
                 if write(handle, wrote, &report) {
                     sent = wanted;
                     sent_motors = owned;
-                    sent_haptics = haptics_active;
                     sent_triggers = wanted_triggers;
                     sent_lightbar = lightbar;
                     retry_at = None;
@@ -2594,29 +2605,11 @@ mod tests {
     }
 
     #[test]
-    fn dualsense_haptics_and_output_only_omit_rumble_flags_and_bt_sets_seq() {
+    fn dualsense_output_only_omits_rumble_flags_and_bt_sets_seq() {
         let triggers = Triggers {
             left: effect_off(),
             right: effect_off(),
         };
-        // USB HD haptics active: omit 0x01 | 0x02 so actuators play USB audio, keep trigger flags.
-        let haptics = output_report(
-            Sony::DualSense,
-            false,
-            48,
-            0xC800,
-            0x6400,
-            triggers,
-            None,
-            OutputOptions {
-                motors: true,
-                haptics: true,
-                seq: 0,
-            },
-        );
-        assert_eq!(&haptics[..5], &[0x02, 0x04 | 0x08, 0, 0, 0]);
-        assert_eq!(&haptics[11..22], &effect_off());
-
         // Output-only (unowned / remapper owns motors): omit 0x01 | 0x02, keep triggers & light bar.
         let unowned = output_report(
             Sony::DualSense,
@@ -2628,11 +2621,11 @@ mod tests {
             Some([9, 8, 7]),
             OutputOptions {
                 motors: false,
-                haptics: false,
                 seq: 0,
             },
         );
         assert_eq!(&unowned[..5], &[0x02, 0x04 | 0x08, 0x04, 0, 0]);
+        assert_eq!(&unowned[11..22], &effect_off());
         assert_eq!(&unowned[45..48], &[9, 8, 7]);
 
         // Bluetooth sequence number is encoded in the high nibble of byte 1.
@@ -2646,7 +2639,6 @@ mod tests {
             None,
             OutputOptions {
                 motors: true,
-                haptics: false,
                 seq: 3,
             },
         );

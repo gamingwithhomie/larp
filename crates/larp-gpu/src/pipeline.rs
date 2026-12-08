@@ -1018,6 +1018,11 @@ pub fn save_pipeline_cache() {
     blobs::save_created();
 }
 
+/// Both explicit flag values opt into matched benchmark instrumentation.
+pub(crate) fn compute_measurement_requested() -> bool {
+    make::compute_measurement_requested()
+}
+
 /// First requests observed since the preceding present. Used to mark
 /// present intervals containing first-use activity, not GPU execution.
 pub(crate) fn take_first_compute_requests() -> u64 {

@@ -569,7 +569,7 @@ fn compute_on_demand_enabled() -> bool {
 
 /// Both explicit values opt into first-use interval measurements, so the
 /// baseline and experiment incur the same logging overhead. Unset does not.
-fn compute_measurement_requested() -> bool {
+pub(super) fn compute_measurement_requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("LARP_COMPUTE_ON_DEMAND").ok().is_some_and(|v| matches!(v.trim(), "0" | "1")))
 }

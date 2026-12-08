@@ -14771,7 +14771,11 @@ impl Meter {
     /// Counts a frame at `now`, also allowing the meter's interval boundaries
     /// to be tested without depending on how long the test machine takes.
     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
-        let first_compute_requests = crate::pipeline::take_first_compute_requests();
+        let first_compute_requests = if crate::pipeline::compute_measurement_requested() {
+            crate::pipeline::take_first_compute_requests()
+        } else {
+            0
+        };
         if let Some(before) = self.presented.replace(now) {
             let interval_us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(interval_us);
@@ -14968,8 +14972,10 @@ impl Meter {
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
             self.intervals_line();
-            crate::pipeline::compute_retention_report();
-            crate::draw::compute_recording_report();
+            if crate::pipeline::compute_measurement_requested() {
+                crate::pipeline::compute_retention_report();
+                crate::draw::compute_recording_report();
+            }
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
             #[cfg(feature = "diagnostics")]

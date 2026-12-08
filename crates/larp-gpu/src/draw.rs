@@ -4240,9 +4240,11 @@ impl State {
             );
             return;
         }
-        let mut attempt = ComputeAttempt::new();
+        let mut attempt = crate::pipeline::compute_measurement_requested().then(ComputeAttempt::new);
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
-            attempt.missing_pso();
+            if let Some(attempt) = &attempt {
+                attempt.missing_pso();
+            }
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "dispatch: dropped, no host pipeline"
@@ -4300,7 +4302,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
-        attempt.recorded();
+        if let Some(attempt) = &mut attempt {
+            attempt.recorded();
+        }
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -6850,7 +6854,8 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
-        let mut compute_attempt = (kind == DISPATCH).then(ComputeAttempt::new);
+        let mut compute_attempt = (kind == DISPATCH && crate::pipeline::compute_measurement_requested())
+            .then(ComputeAttempt::new);
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             if let Some(attempt) = &compute_attempt {
                 attempt.missing_pso();

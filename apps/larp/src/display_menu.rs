@@ -103,6 +103,27 @@ type SetObservableCountFn = unsafe extern "C" fn(*mut c_void, u32, u8);
 type GrowItemArrayFn = unsafe extern "C" fn(*mut c_void, u32);
 type PoolRegisterAllocFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
 
+/// Minimum byte size of a `CSettingsItem` pool slot required by `build_item`
+/// (writes up through `+0x7C..+0x80` for stepper items).
+const MIN_ITEM_SLOT_BYTES: usize = 0x80;
+/// Sentinel free-list head indicating the title's item pool is exhausted.
+const POOL_EMPTY_HEAD: u32 = 0x1FFFE;
+
+/// Validates the live pool header before any free-list CAS or counter mutation.
+fn validate_pool_header(storage: usize, elem_size: usize, capacity: u32, next_arr: usize) -> bool {
+    storage != 0
+        && next_arr != 0
+        && elem_size >= MIN_ITEM_SLOT_BYTES
+        && capacity > 0
+        && capacity <= POOL_EMPTY_HEAD
+}
+
+/// Validates a free-list head index against the pool's capacity before indexing
+/// `next_arr` or mutating `free_head`.
+fn validate_slot_index(head: u32, capacity: u32) -> bool {
+    head != POOL_EMPTY_HEAD && head < capacity
+}
+
 /// Capitalizes the first ASCII letter of a choice name for inline display.
 fn format_choice_name(text: &str) -> String {
     let mut chars = text.chars();
@@ -117,26 +138,45 @@ fn format_choice_name(text: &str) -> String {
     }
 }
 
-/// Formats a concise right-pane description directly from `larp_game::settings::Setting`.
+/// Returns the localized label for `def` via `larp_core::i18n`, falling back
+/// to the built-in English `def.label`.
+fn localized_label(def: &Setting) -> String {
+    let key = format!("setting.{}.label", def.key);
+    larp_core::i18n::lookup(&key).unwrap_or(def.label).to_owned()
+}
+
+/// Returns the localized description for `def` via `larp_core::i18n`, falling
+/// back to the built-in English `def.about`.
+fn localized_about(def: &Setting) -> String {
+    let key = format!("setting.{}.about", def.key);
+    larp_core::i18n::lookup(&key).unwrap_or(def.about).to_owned()
+}
+
+/// Formats a concise right-pane description directly from `larp_game::settings::Setting`
+/// using the active `larp_core::i18n` locale.
 fn format_description(def: &Setting, kind: WidgetKind) -> String {
+    let about = localized_about(def);
     match kind {
-        WidgetKind::Toggle { .. } => def.about.to_owned(),
+        WidgetKind::Toggle { .. } => about,
         WidgetKind::Stepper => {
+            let default_word = larp_core::i18n::text("menu.value.default");
             let mut choices = Vec::with_capacity(def.choices.len() + 1);
-            choices.push("1=default".to_owned());
+            choices.push(format!("1={default_word}"));
             for (i, ch) in def.choices.iter().enumerate() {
-                choices.push(format!("{}={}", i + 2, ch.text));
+                let text = larp_hle::settings::display_choice(def.target, ch.text);
+                choices.push(format!("{}={text}", i + 2));
             }
-            if def.about.is_empty() {
+            if about.is_empty() {
                 choices.join(", ")
             } else {
-                format!("{} — {}", choices.join(", "), def.about)
+                format!("{} — {about}", choices.join(", "))
             }
         }
     }
 }
 
-/// Builds the immutable text table and item specs from `SETTINGS`.
+/// Builds the immutable text table and item specs from `SETTINGS` using the
+/// active `larp_core::i18n` locale.
 fn build_catalog() -> (HashMap<u32, CString>, Vec<ItemSpec>) {
     let mut texts = HashMap::new();
     if let Ok(c) = CString::new(GROUP_TITLE) {
@@ -153,23 +193,26 @@ fn build_catalog() -> (HashMap<u32, CString>, Vec<ItemSpec>) {
         h
     };
 
+    let default_label = format_choice_name(larp_core::i18n::text("menu.value.default"));
     let mut items = Vec::with_capacity(DISPLAY_ENTRIES.len());
     for (idx, entry) in DISPLAY_ENTRIES.iter().enumerate() {
         let Some(def) = SETTINGS.iter().find(|s| s.key == entry.key) else {
             continue;
         };
-        let label_hash = alloc_text(def.label);
+        let label = localized_label(def);
+        let label_hash = alloc_text(&label);
         let desc = format_description(def, entry.kind);
         let desc_hash = alloc_text(&desc);
         let value_labels = match entry.kind {
             WidgetKind::Toggle { .. } => Vec::new(),
             WidgetKind::Stepper => {
                 let mut v = Vec::with_capacity(def.choices.len() + 1);
-                if let Ok(c) = CString::new(format!("{}: Default", def.label)) {
+                if let Ok(c) = CString::new(format!("{label}: {default_label}")) {
                     v.push(c);
                 }
                 for ch in def.choices {
-                    let s = format!("{}: {}", def.label, format_choice_name(ch.text));
+                    let choice_text = larp_hle::settings::display_choice(def.target, ch.text);
+                    let s = format!("{label}: {}", format_choice_name(&choice_text));
                     if let Ok(c) = CString::new(s) {
                         v.push(c);
                     }
@@ -399,24 +442,36 @@ unsafe fn init_custom_vtables(base: usize, meta: &DisplayMenu) {
     }
 }
 
-unsafe fn pool_alloc_item(base: usize, meta: &DisplayMenu) -> Option<*mut u8> {
-    // SAFETY: reads the title's lock-free `CSettingsItem` pool header and pops
-    // one free slot via CAS, matching the title's own pool allocator.
+unsafe fn pool_alloc_from_header(
+    pool: usize,
+    register_alloc: Option<PoolRegisterAllocFn>,
+) -> Option<*mut u8> {
+    if pool == 0 {
+        return None;
+    }
+    // SAFETY: validates `storage`, `elem_size`, `capacity`, and `next_arr`
+    // before mutating the free-list head or incrementing the pool count.
     unsafe {
-        let pool = *((base + meta.item_pool) as *const usize);
-        if pool == 0 {
+        let storage = *(pool as *const usize);
+        let elem_size = *((pool + 0x08) as *const u32) as usize;
+        let capacity = *((pool + 0x0C) as *const u32);
+        let next_arr = *((pool + 0x28) as *const usize);
+        if !validate_pool_header(storage, elem_size, capacity, next_arr) {
             return None;
         }
+        let next_arr_ptr = next_arr as *mut u32;
         let free_head_ptr = (pool + 0x20) as *const AtomicUsize;
-        let next_arr = *((pool + 0x28) as *const *mut u32);
         let slot_idx: u32;
         loop {
             let cur = (*free_head_ptr).load(Ordering::Acquire);
             let head = (cur & 0xFFFF_FFFF) as u32;
-            if head == 0x1FFFE {
+            if !validate_slot_index(head, capacity) {
                 return None;
             }
-            let next_entry = next_arr.add(head as usize).read() & 0x1FFFF;
+            let next_entry = next_arr_ptr.add(head as usize).read() & 0x1FFFF;
+            if next_entry != POOL_EMPTY_HEAD && next_entry >= capacity {
+                return None;
+            }
             let new_val = (cur & 0xFFFF_FFFF_0000_0000) | (next_entry as usize);
             if (*free_head_ptr)
                 .compare_exchange(cur, new_val, Ordering::AcqRel, Ordering::Acquire)
@@ -426,25 +481,33 @@ unsafe fn pool_alloc_item(base: usize, meta: &DisplayMenu) -> Option<*mut u8> {
                 break;
             }
         }
+        let offset = (slot_idx as usize).checked_mul(elem_size)?;
+        let ptr_addr = storage.checked_add(offset)?;
         let count_ptr = (pool + 0x10) as *const AtomicU32;
         (*count_ptr).fetch_add(1, Ordering::AcqRel);
         let flag = *((pool + 0x30) as *const u32);
-        let slot_entry = next_arr.add(slot_idx as usize);
+        let slot_entry = next_arr_ptr.add(slot_idx as usize);
         slot_entry.write(slot_entry.read() | flag);
 
-        let storage = *(pool as *const usize);
-        if storage == 0 {
-            return None;
-        }
-        let elem_size = *((pool + 0x08) as *const u32) as usize;
-        let ptr = (storage + (slot_idx as usize) * elem_size) as *mut u8;
+        let ptr = ptr_addr as *mut u8;
         let tracker = *((pool + 0x18) as *const usize);
         if tracker != 0 {
-            let reg_fn: PoolRegisterAllocFn = std::mem::transmute(base + meta.pool_register_alloc);
-            reg_fn(pool as *mut c_void, ptr as *mut c_void);
+            if let Some(reg_fn) = register_alloc {
+                reg_fn(pool as *mut c_void, ptr as *mut c_void);
+            }
         }
         std::ptr::write_bytes(ptr, 0, elem_size);
         Some(ptr)
+    }
+}
+
+unsafe fn pool_alloc_item(base: usize, meta: &DisplayMenu) -> Option<*mut u8> {
+    // SAFETY: reads the title's global `CSettingsItem` pool pointer and
+    // delegates to `pool_alloc_from_header` with its allocation tracker hook.
+    unsafe {
+        let pool = *((base + meta.item_pool) as *const usize);
+        let reg_fn: PoolRegisterAllocFn = std::mem::transmute(base + meta.pool_register_alloc);
+        pool_alloc_from_header(pool, Some(reg_fn))
     }
 }
 
@@ -586,10 +649,17 @@ unsafe extern "C" fn hook_load_category(list: *mut c_void, tab_id: *const u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static LOCALE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn every_display_entry_exists_in_settings_catalog() {
+        let _guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = larp_core::i18n::language();
+        larp_core::i18n::set_language(Some("en"));
         let (texts, items) = build_catalog();
+        larp_core::i18n::set_language(Some(prev));
         assert_eq!(items.len(), DISPLAY_ENTRIES.len());
         assert!(texts.contains_key(&GROUP_HASH));
         for item in &items {
@@ -673,7 +743,11 @@ mod tests {
     #[test]
     fn text_lookup_resolves_synthetic_hashes_and_falls_back_for_native_or_unknown() {
         use std::ffi::CStr;
+        let _guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = larp_core::i18n::language();
+        larp_core::i18n::set_language(Some("en"));
         let (texts, items) = build_catalog();
+        larp_core::i18n::set_language(Some(prev));
 
         // Native GXT2 hashes (< SYNTH_HASH_BASE) must fall back (None).
         assert!(lookup_synthetic_text(&texts, &items, 0x0000_0000, |_| None).is_none());
@@ -712,5 +786,115 @@ mod tests {
         assert!(STATE.get().is_none());
         assert_eq!(ORIG_LOAD_CATEGORY.load(Ordering::Acquire), 0);
         assert_eq!(ORIG_TEXT_LOOKUP.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn pool_header_validation_rejects_invalid_and_preserves_state() {
+        #[repr(C)]
+        struct FakePool {
+            storage: usize,
+            elem_size: u32,
+            capacity: u32,
+            count: u32,
+            _pad0: u32,
+            tracker: usize,
+            free_head: usize,
+            next_arr: usize,
+            used_flag: u32,
+            _pad1: u32,
+        }
+
+        let mut storage = [0xAAu8; 0x100 * 2];
+        let mut next_arr = [1u32, POOL_EMPTY_HEAD];
+
+        // 1. Null storage must be rejected BEFORE mutating free_head or count.
+        let mut null_storage = FakePool {
+            storage: 0,
+            elem_size: 0x100,
+            capacity: 2,
+            count: 0,
+            _pad0: 0,
+            tracker: 0,
+            free_head: 0,
+            next_arr: next_arr.as_mut_ptr() as usize,
+            used_flag: 0x8000_0000,
+            _pad1: 0,
+        };
+        assert!(unsafe { pool_alloc_from_header((&raw mut null_storage) as usize, None) }.is_none());
+        assert_eq!(null_storage.free_head, 0);
+        assert_eq!(null_storage.count, 0);
+
+        // 2. Undersized elem_size (< 0x80) must be rejected BEFORE mutating pool.
+        let mut undersized = FakePool {
+            storage: storage.as_mut_ptr() as usize,
+            elem_size: 0x7C,
+            capacity: 2,
+            count: 0,
+            _pad0: 0,
+            tracker: 0,
+            free_head: 0,
+            next_arr: next_arr.as_mut_ptr() as usize,
+            used_flag: 0x8000_0000,
+            _pad1: 0,
+        };
+        assert!(unsafe { pool_alloc_from_header((&raw mut undersized) as usize, None) }.is_none());
+        assert_eq!(undersized.free_head, 0);
+        assert_eq!(undersized.count, 0);
+
+        // 3. Out-of-bounds free_head (>= capacity) must be rejected without mutation.
+        let mut oob_head = FakePool {
+            storage: storage.as_mut_ptr() as usize,
+            elem_size: 0x100,
+            capacity: 2,
+            count: 0,
+            _pad0: 0,
+            tracker: 0,
+            free_head: 2,
+            next_arr: next_arr.as_mut_ptr() as usize,
+            used_flag: 0x8000_0000,
+            _pad1: 0,
+        };
+        assert!(unsafe { pool_alloc_from_header((&raw mut oob_head) as usize, None) }.is_none());
+        assert_eq!(oob_head.free_head, 2);
+        assert_eq!(oob_head.count, 0);
+
+        // 4. Valid pool allocates slot 0, zeroes it, advances free_head to 1, and increments count.
+        let mut valid = FakePool {
+            storage: storage.as_mut_ptr() as usize,
+            elem_size: 0x100,
+            capacity: 2,
+            count: 0,
+            _pad0: 0,
+            tracker: 0,
+            free_head: 0,
+            next_arr: next_arr.as_mut_ptr() as usize,
+            used_flag: 0x8000_0000,
+            _pad1: 0,
+        };
+        let ptr = unsafe { pool_alloc_from_header((&raw mut valid) as usize, None) }
+            .expect("valid pool allocates slot 0");
+        assert_eq!(ptr as usize, storage.as_ptr() as usize);
+        assert_eq!(valid.free_head, 1);
+        assert_eq!(valid.count, 1);
+        assert!(storage[..0x100].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn build_catalog_respects_active_i18n_locale() {
+        let _guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = larp_core::i18n::language();
+        larp_core::i18n::set_language(Some("es"));
+        let (texts, items) = build_catalog();
+        larp_core::i18n::set_language(Some(prev));
+
+        let fps = items.iter().find(|it| it.key == "frame_rate").expect("frame_rate");
+        assert_eq!(
+            texts.get(&fps.label_hash).and_then(|c| c.to_str().ok()),
+            Some("Límite de fotogramas")
+        );
+        assert_eq!(
+            fps.value_labels[0].to_str().ok(),
+            Some("Límite de fotogramas: Por defecto")
+        );
     }
 }

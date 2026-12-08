@@ -369,7 +369,7 @@ fn ours(target: Target, value: Option<f64>) {
     }
 }
 
-fn display_choice(target: Target, text: &str) -> String {
+pub fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
     }
@@ -1325,8 +1325,11 @@ mod tests {
     /// ours goes in); an explicit 0, 1 or 2 is written over it. Either way
     /// the title's value is read first. The only test of this module that
     /// sets [`super::STATE`].
+    static STATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn taa_at_default_leaves_the_titles_value_untouched() {
+        let _test_guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let taa = SETTINGS
             .iter()
             .find(|s| s.key == "taa")
@@ -1410,6 +1413,7 @@ mod tests {
 
     #[test]
     fn setting_choice_round_trips_and_persists_to_file() {
+        let _test_guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!(
             "larp-settings-choice-test-{}",
             std::process::id()

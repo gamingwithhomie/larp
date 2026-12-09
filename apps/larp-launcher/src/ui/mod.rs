@@ -19,7 +19,7 @@ use larp_launcher::launcher::{self, ConsoleProfile, LaunchController, LaunchPhas
 use larp_launcher::options_ini::OptionsIni;
 use larp_launcher::paths::{self, GameDirStatus, LarpPaths, TitleSettingsFile};
 use larp_launcher::settings_ini::{SettingSection, SettingsIniDoc};
-use larp_launcher::updater::{self, InstallSummary, PlatformTarget, ReleaseAsset, ReleaseInfo, UpdateProgress};
+use larp_launcher::updater::{self, GpuFilter, InstallSummary, OsFilter, PlatformTarget, ReleaseAsset, ReleaseInfo, UpdateProgress};
 
 use crate::theme;
 
@@ -105,6 +105,8 @@ pub struct LauncherApp {
     pub updates_fetch_error: Option<String>,
     updates_fetch_rx: Option<Receiver<anyhow::Result<Vec<ReleaseInfo>>>>,
     pub updates_selected_assets: HashMap<String, usize>,
+    pub updates_os_filter: OsFilter,
+    pub updates_gpu_filter: GpuFilter,
     pub updates_installing: bool,
     pub updates_installing_asset: Option<String>,
     pub updates_progress: Option<UpdateProgress>,
@@ -144,7 +146,7 @@ impl LauncherApp {
             show_error_modal: false, shown_error_key: None, show_rebuild_modal: false, show_restart_save_modal: false, pending_relaunch: false,
             installed_version: None, updates_version_checking: false, updates_version_rx: None, platform_target: updater::detect_platform_target(),
             updates_releases: Vec::new(), updates_fetching: false, updates_fetch_error: None, updates_fetch_rx: None,
-            updates_selected_assets: HashMap::new(), updates_installing: false, updates_installing_asset: None,
+            updates_selected_assets: HashMap::new(), updates_os_filter: OsFilter::All, updates_gpu_filter: GpuFilter::All, updates_installing: false, updates_installing_asset: None,
             updates_progress: None, updates_last_summary: None, updates_install_error: None, updates_progress_rx: None, updates_install_rx: None, toast: None,
         };
         app.start_cache_scan(); app.refresh_logs(); app.refresh_installed_version(); app.start_fetch_releases();
@@ -376,7 +378,8 @@ impl LauncherApp {
 
         let active = self.launch_snapshot.running || self.pending_relaunch || self.cache_scanning || self.cache_op_busy
             || self.folder_pick_busy || self.tool_busy.is_some() || self.updates_fetching || self.updates_installing || self.updates_version_checking;
-        if active { ctx.request_repaint_after(Duration::from_millis(90)); }
+        if self.active_tab == NavTab::Launch { ctx.request_repaint_after(Duration::from_millis(50)); }
+        else if active { ctx.request_repaint_after(Duration::from_millis(90)); }
         else if self.toast.is_some() { ctx.request_repaint_after(Duration::from_millis(250)); }
         else { ctx.request_repaint_after(Duration::from_secs(2)); }
     }

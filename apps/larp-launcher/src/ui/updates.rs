@@ -1,9 +1,12 @@
 use eframe::egui::{self, CornerRadius, CursorIcon, Margin, Rect, RichText, Sense, Stroke, Ui, Vec2};
 use larp_launcher::cache_ops;
-use larp_launcher::updater::{self, PlatformTarget, ReleaseAsset, UpdateStage};
+use larp_launcher::updater::{self, GpuFilter, OsFilter, PlatformTarget, ReleaseAsset, UpdateStage};
 
 use crate::theme;
-use crate::ui::graphics::{boxed_frame, callout, card, paint_row_divider, paint_section_rule, rect_button, rt, rtl, BTN_FG};
+use crate::ui::graphics::{
+    boxed_frame, callout, card, paint_row_divider, paint_section_rule, rect_button, rt, rtl,
+    segmented_frame, BTN_FG,
+};
 use crate::ui::LauncherApp;
 
 pub fn show(app: &mut LauncherApp, ui: &mut Ui) {
@@ -56,6 +59,31 @@ fn show_status_card(app: &mut LauncherApp, ui: &mut Ui) {
             ui.label(rt(format!("Target: {}", app.platform_target.label()), 12.2, target_col));
             ui.label(rt("|", 11.5, theme::BORDER));
             ui.label(rt("Preserves data/, cache/, *.ini", 12.0, theme::TEXT_DIM));
+        });
+
+        paint_row_divider(ui);
+
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(rt("Machine / OS:", 12.0, theme::TEXT_MUTED).strong());
+            segmented_frame(ui, |ui| {
+                for &os in OsFilter::ALL {
+                    if theme::segmented_pill(ui, os.label(), app.updates_os_filter == os, theme::ACCENT_CYAN).clicked() {
+                        app.updates_os_filter = os;
+                    }
+                }
+            });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(rt("GPU / Device:", 12.0, theme::TEXT_MUTED).strong());
+            segmented_frame(ui, |ui| {
+                for &gpu in GpuFilter::ALL {
+                    if theme::segmented_pill(ui, gpu.label(), app.updates_gpu_filter == gpu, theme::ACCENT_PINK).clicked() {
+                        app.updates_gpu_filter = gpu;
+                    }
+                }
+            });
         });
 
         if app.launch_snapshot.running {
@@ -209,10 +237,22 @@ fn show_releases_section(app: &mut LauncherApp, ui: &mut Ui) {
                 return;
             }
 
-            ui.spacing_mut().item_spacing.y = 5.0;
-            for (idx, asset) in release.assets.iter().enumerate() {
-                if show_asset_row(ui, asset, rec_idx == Some(idx), sel_idx == Some(idx)) {
-                    app.updates_selected_assets.insert(release.tag_name.clone(), idx);
+            let mut matching: Vec<(usize, &ReleaseAsset)> = release
+                .assets
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| updater::asset_matches_filters(&a.name, app.updates_os_filter, app.updates_gpu_filter))
+                .collect();
+            matching.sort_by_key(|&(idx, _)| usize::from(rec_idx != Some(idx)));
+
+            if matching.is_empty() {
+                ui.label(rt("No packages match the selected OS / GPU filter", 12.0, theme::TEXT_DIM));
+            } else {
+                ui.spacing_mut().item_spacing.y = 5.0;
+                for (idx, asset) in matching {
+                    if show_asset_row(ui, asset, rec_idx == Some(idx), sel_idx == Some(idx)) {
+                        app.updates_selected_assets.insert(release.tag_name.clone(), idx);
+                    }
                 }
             }
 

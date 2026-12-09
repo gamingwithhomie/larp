@@ -153,14 +153,54 @@ pub fn detect_platform_target() -> PlatformTarget {
     { return target; }
     PlatformTarget::Unknown
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OsFilter { All, Windows, Linux }
+impl OsFilter {
+    pub const ALL: &'static [Self] = &[Self::All, Self::Windows, Self::Linux];
+    pub fn label(self) -> &'static str {
+        match self { Self::All => "All", Self::Windows => "Windows", Self::Linux => "Linux" }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GpuFilter { All, Nvidia, Amd, Intel }
+impl GpuFilter {
+    pub const ALL: &'static [Self] = &[Self::All, Self::Nvidia, Self::Amd, Self::Intel];
+    pub fn label(self) -> &'static str {
+        match self { Self::All => "All", Self::Nvidia => "NVIDIA", Self::Amd => "AMD", Self::Intel => "Intel" }
+    }
+}
+
+pub fn asset_matches_filters(name: &str, os: OsFilter, gpu: GpuFilter) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let os_ok = match os {
+        OsFilter::All => true,
+        OsFilter::Windows => lower.contains("windows") && !lower.contains("linux"),
+        OsFilter::Linux => lower.contains("linux") || lower.contains("proton") || lower.contains("steamos"),
+    };
+    let is_amd = lower.contains("amd") || lower.contains("radeon");
+    let is_intel = lower.contains("intel") || lower.contains("arc");
+    let gpu_ok = match gpu {
+        GpuFilter::All => true,
+        GpuFilter::Amd => is_amd,
+        GpuFilter::Intel => is_intel,
+        GpuFilter::Nvidia => lower.contains("nvidia") || (!is_amd && !is_intel),
+    };
+    os_ok && gpu_ok
+}
+
 pub fn recommend_asset(assets: &[ReleaseAsset], target: PlatformTarget) -> Option<usize> {
     let hint = target.asset_hint()?;
     assets.iter().position(|a| a.name.to_ascii_lowercase().ends_with(hint)).or_else(|| {
-        let kw = match target {
-            PlatformTarget::WindowsNvidia => "nvidia", PlatformTarget::WindowsAmd => "amd",
-            PlatformTarget::LinuxProton => "linux", PlatformTarget::Unknown => return None,
-        };
-        assets.iter().position(|a| a.name.to_ascii_lowercase().contains(kw))
+        match target {
+            PlatformTarget::WindowsNvidia => assets.iter().position(|a| {
+                a.name.to_ascii_lowercase().contains("nvidia")
+                    || asset_matches_filters(&a.name, OsFilter::Windows, GpuFilter::Nvidia)
+            }),
+            PlatformTarget::WindowsAmd => assets.iter().position(|a| a.name.to_ascii_lowercase().contains("amd")),
+            PlatformTarget::LinuxProton => assets.iter().position(|a| a.name.to_ascii_lowercase().contains("linux")),
+            PlatformTarget::Unknown => None,
+        }
     })
 }
 pub fn validate_release_url(url: &str) -> Result<()> {
@@ -989,5 +1029,45 @@ mod tests {
         assert_eq!(root.read("bin/larp.exe"), b"orig-larp");
         assert_eq!(root.read("LarpLauncher.exe"), b"orig-launcher");
         assert!(!root.path().join("LarpLauncher.exe.old").exists());
+    }
+
+    #[test]
+    fn asset_filter_matches_os_and_gpu_combinations() {
+        let win_nv = "larp-v1.2.6-rc.1-windows-UPDATE.zip";
+        let win_nv_explicit = "larp-v1.2.6-rc.1-windows-nvidia-UPDATE.zip";
+        let win_amd = "larp-v1.2.6-rc.1-windows-amd-UPDATE.zip";
+        let win_intel = "larp-v1.2.6-rc.1-windows-intel-UPDATE.zip";
+        let lin_nv = "larp-v1.2.6-rc.1-linux-nvidia-UPDATE.zip";
+        let lin_amd = "larp-v1.2.6-rc.1-linux-amd-UPDATE.zip";
+        let lin_intel = "larp-v1.2.6-rc.1-linux-intel-UPDATE.zip";
+
+        for (name, os, gpu, expected) in [
+            (win_nv, OsFilter::Windows, GpuFilter::Nvidia, true),
+            (win_nv, OsFilter::Windows, GpuFilter::Amd, false),
+            (win_nv, OsFilter::Windows, GpuFilter::Intel, false),
+            (win_nv, OsFilter::Linux, GpuFilter::Nvidia, false),
+            (win_nv_explicit, OsFilter::Windows, GpuFilter::Nvidia, true),
+            (win_amd, OsFilter::Windows, GpuFilter::Amd, true),
+            (win_amd, OsFilter::Windows, GpuFilter::Nvidia, false),
+            (win_intel, OsFilter::Windows, GpuFilter::Intel, true),
+            (win_intel, OsFilter::Windows, GpuFilter::Nvidia, false),
+            (lin_nv, OsFilter::Linux, GpuFilter::Nvidia, true),
+            (lin_nv, OsFilter::Windows, GpuFilter::Nvidia, false),
+            (lin_amd, OsFilter::Linux, GpuFilter::Amd, true),
+            (lin_amd, OsFilter::Linux, GpuFilter::Nvidia, false),
+            (lin_intel, OsFilter::Linux, GpuFilter::Intel, true),
+            (lin_intel, OsFilter::All, GpuFilter::All, true),
+        ] {
+            assert_eq!(asset_matches_filters(name, os, gpu), expected, "{name} ({os:?}, {gpu:?})");
+        }
+
+        let assets = [win_amd, win_nv, lin_amd].map(|n| ReleaseAsset {
+            name: n.into(),
+            download_url: format!("https://github.com/larpcity/larp/releases/download/v1.2.6-rc.1/{n}"),
+            size: 100,
+        });
+        assert_eq!(recommend_asset(&assets, PlatformTarget::WindowsNvidia), Some(1));
+        assert_eq!(recommend_asset(&assets, PlatformTarget::WindowsAmd), Some(0));
+        assert_eq!(recommend_asset(&assets, PlatformTarget::LinuxProton), Some(2));
     }
 }

@@ -200,10 +200,23 @@ pub fn paint_leonida_loading_backdrop(painter: &Painter, rect: Rect, radius: f32
     let refl_count = ((water_h / 5.5) as usize).clamp(3, 10);
     for i in 0..refl_count {
         let frac = (i as f32 + 0.5) / refl_count as f32;
-        let sway = ((time_secs * 0.45 + i as f64 * 0.9).sin() as f32) * 3.5;
-        let (hw, alpha) = ((sun_r * (1.05 - frac * 0.72)).max(6.0), ((1.0 - frac * 0.72) * 115.0) as u8);
+        let phase = time_secs * 1.15 + i as f64 * 0.95;
+        let sway = (phase.sin() as f32) * 4.5;
+        let pulse = 0.85 + 0.15 * (phase * 1.3).cos() as f32;
+        let (hw, alpha) = ((sun_r * (1.05 - frac * 0.72) * pulse).max(6.0), ((1.0 - frac * 0.72) * 120.0 * pulse) as u8);
         let col = if i % 2 == 0 { with_alpha(ACCENT_AMBER, alpha) } else { with_alpha(ACCENT_CORAL, (alpha as f32 * 0.85) as u8) };
         hline(&clipped, sun_c.x - hw + sway, sun_c.x + hw + sway, horizon_y + 3.0 + frac * (water_h - 5.0), 1.5, col);
+    }
+
+    // Slow-drifting warm sunset embers / glow motes rising gently across the twilight sky
+    for i in 0..10_usize {
+        let fi = i as f64;
+        let life = (time_secs * (0.055 + (i % 3) as f64 * 0.018) + fi * 0.173).fract() as f32;
+        let mx = rect.left() + rect.width() * (0.08 + ((i * 37) % 84) as f32 / 100.0) + ((time_secs * 0.5 + fi * 1.7).sin() as f32) * 6.0;
+        let my = horizon_y - 4.0 - life * (horizon_y - rect.top()).max(12.0);
+        let fade = (life * std::f32::consts::PI).sin().clamp(0.0, 1.0);
+        let col = if i % 2 == 0 { SUN_GOLD } else { ACCENT_CORAL };
+        clipped.circle_filled(Pos2::new(mx, my), 1.2 + (i % 3) as f32 * 0.45, with_alpha(col, (fade * 58.0) as u8));
     }
 
     let (distant, fg) = (rgb(0x23, 0x16, 0x2C), rgb(0x11, 0x0C, 0x16));
@@ -243,6 +256,13 @@ pub fn paint_loading_progress_bar(painter: &Painter, rect: Rect, progress: Optio
             let fill = Rect::from_min_max(inner.min, Pos2::new(inner.left() + inner.width() * p.clamp(0.0, 1.0), inner.bottom()));
             paint_rounded_gradient(painter, fill, 1.0, ACCENT_PINK, ACCENT_AMBER);
             hline(painter, fill.left() + 1.0, fill.right() - 1.0, fill.top() + 0.5, 1.0, with_alpha(TEXT_PRIMARY, 55));
+            let sweep_w = (fill.width() * 0.24).clamp(16.0, 56.0);
+            let phase = (time_secs * 0.48).fract() as f32;
+            let sx0 = (fill.left() - sweep_w + (fill.width() + sweep_w) * phase).max(fill.left());
+            let sx1 = (fill.left() + (fill.width() + sweep_w) * phase).min(fill.right());
+            if sx1 > sx0 + 2.0 {
+                paint_rounded_gradient(painter, Rect::from_min_max(Pos2::new(sx0, fill.top()), Pos2::new(sx1, fill.bottom())), 1.0, with_alpha(SUN_GOLD, 0), with_alpha(SUN_GOLD, 95));
+            }
         }
         Some(_) => {}
         None => {

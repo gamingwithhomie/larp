@@ -4,6 +4,7 @@ use eframe::egui::{
     self, Align, CollapsingHeader, Color32, ComboBox, CornerRadius, CursorIcon, Frame, Layout,
     Margin, Pos2, Rect, Response, RichText, Sense, Stroke, TextEdit, Ui, Vec2,
 };
+use larp_launcher::launcher::ConsoleProfile;
 use larp_launcher::settings_ini::{ParsedSetting, SettingCategory, SettingSection, ValueKind};
 
 use crate::theme;
@@ -227,6 +228,27 @@ const UNTESTED_CATEGORIES: [SettingCategory; 4] = [
     SettingCategory::UntestedWorldQuality,
 ];
 
+pub fn default_value_hint(key: &str, profile: ConsoleProfile) -> String {
+    let console = match profile {
+        ConsoleProfile::SeriesS => "Series S",
+        ConsoleProfile::SeriesX => "Series X",
+    };
+    if let Some(val) = larp_game::settings::SETTINGS.iter().find(|s| s.key == key).and_then(|s| s.target.layer_default()) {
+        let short = if val == "DLSS where the card has it, else FSR" { "DLSS/FSR" } else { val };
+        return format!("Default ({short})");
+    }
+    match key {
+        "resolution" => format!("Default ({console}: {})", if profile == ConsoleProfile::SeriesS { "1920x1080" } else { "3840x2160" }),
+        "frame_rate" => format!("Default ({console}: 30 fps)"),
+        "sync_interval" => format!("Default ({console}: VSync on)"),
+        "taa" => format!("Default ({console}: on)"),
+        "gamma" => format!("Default ({console}: 1.0)"),
+        "pipeline_cache_dir" => "Default (cache/pipelines)".into(),
+        "keep_graphics_pipelines" | "darner_mouse" | "antilag2" | "borderless" => "Default (off)".into(),
+        _ => format!("Default ({console})"),
+    }
+}
+
 pub fn show(app: &mut LauncherApp, ui: &mut Ui) {
     ui.spacing_mut().item_spacing.y = 12.0;
 
@@ -262,11 +284,12 @@ pub fn show(app: &mut LauncherApp, ui: &mut Ui) {
 
     let (mut pending_changes, mut pending_browse) = (Vec::new(), None);
     let settings = &app.settings_doc.settings;
+    let profile = app.profile;
     let mut render_cat = |ui: &mut Ui, category: SettingCategory, force_open: bool| {
         let cat_indices: Vec<usize> = visible.iter().copied().filter(|&i| settings[i].category == category).collect();
         if !cat_indices.is_empty() {
             let open = force_open || !query.is_empty() || modified_only || cat_indices.iter().any(|&i| settings[i].is_modified());
-            render_category_card(ui, category, settings, &cat_indices, open, &mut pending_changes, &mut pending_browse);
+            render_category_card(ui, category, settings, &cat_indices, open, profile, &mut pending_changes, &mut pending_browse);
         }
     };
 
@@ -361,12 +384,14 @@ fn show_toolbar(app: &mut LauncherApp, ui: &mut Ui, shown_count: usize) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_category_card(
     ui: &mut Ui,
     category: SettingCategory,
     settings: &[ParsedSetting],
     indices: &[usize],
     default_open: bool,
+    profile: ConsoleProfile,
     pending_changes: &mut Vec<(String, String)>,
     pending_browse: &mut Option<(String, Option<PathBuf>)>,
 ) {
@@ -387,7 +412,7 @@ fn render_category_card(
                 if pos > 0 {
                     paint_row_divider(ui);
                 }
-                render_setting_row(ui, &settings[idx], pending_changes, pending_browse);
+                render_setting_row(ui, &settings[idx], profile, pending_changes, pending_browse);
             }
         });
     });
@@ -396,10 +421,12 @@ fn render_category_card(
 pub fn render_setting_row(
     ui: &mut Ui,
     setting: &ParsedSetting,
+    profile: ConsoleProfile,
     pending_changes: &mut Vec<(String, String)>,
     pending_browse: &mut Option<(String, Option<PathBuf>)>,
 ) {
     let is_mod = setting.is_modified();
+    let default_hint = default_value_hint(&setting.key, profile);
     option_row_frame(ui, is_mod, theme::ACCENT_PINK, 9, |ui| {
         ui.horizontal(|ui| {
             let info_width = (ui.available_width() - 276.0 - 14.0).max(200.0);
@@ -409,6 +436,8 @@ pub fn render_setting_row(
                     ui.label(rt(&setting.label, 14.0, theme::TEXT_PRIMARY).strong());
                     if is_mod {
                         theme::badge_pill(ui, "MODIFIED", theme::ACCENT_PINK);
+                    } else if matches!(setting.value_kind, ValueKind::Toggle | ValueKind::Path | ValueKind::FreeText) {
+                        ui.label(rt(&default_hint, 11.5, theme::TEXT_DIM));
                     }
                 });
                 if !setting.description.is_empty() {
@@ -443,12 +472,18 @@ pub fn render_setting_row(
                     }
                     ValueKind::Choices(choices) => {
                         let (mut selected, prev) = (setting.current_value.clone(), setting.current_value.clone());
-                        ComboBox::from_id_salt(("setting_combo", &setting.key)).width(196.0).selected_text(selected.clone()).show_ui(ui, |ui| {
+                        let sel_label = if selected.is_empty() || selected.eq_ignore_ascii_case("default") {
+                            default_hint.clone()
+                        } else {
+                            selected.clone()
+                        };
+                        ComboBox::from_id_salt(("setting_combo", &setting.key)).width(196.0).selected_text(sel_label).show_ui(ui, |ui| {
                             if !selected.is_empty() && !choices.iter().any(|c| c.eq_ignore_ascii_case(&selected)) {
                                 ui.selectable_value(&mut selected, setting.current_value.clone(), format!("{} (custom)", setting.current_value));
                             }
                             for choice in choices {
-                                ui.selectable_value(&mut selected, choice.clone(), choice);
+                                let lbl = if choice.eq_ignore_ascii_case("default") { default_hint.as_str() } else { choice.as_str() };
+                                ui.selectable_value(&mut selected, choice.clone(), lbl);
                             }
                         });
                         if selected != prev {
@@ -462,7 +497,7 @@ pub fn render_setting_row(
                             *pending_browse = Some((setting.key.clone(), (!t.is_empty() && !t.eq_ignore_ascii_case("default")).then(|| PathBuf::from(t))));
                         }
                         let mut buf = setting.current_value.clone();
-                        if ui.add(TextEdit::singleline(&mut buf).desired_width(if is_path { 148.0 } else { 196.0 }).hint_text("default")).changed() {
+                        if ui.add(TextEdit::singleline(&mut buf).desired_width(if is_path { 148.0 } else { 196.0 }).hint_text(&default_hint)).changed() {
                             pending_changes.push((setting.key.clone(), buf));
                         }
                     }

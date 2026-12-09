@@ -1,10 +1,12 @@
 use eframe::egui::{Color32, ComboBox, DragValue, Slider, Ui};
 
+use larp_launcher::launcher::ConsoleProfile;
+
 use crate::theme;
 use crate::ui::graphics::{
-    callout, card, is_layer_setting, option_row_frame, paint_row_divider, paint_section_rule,
-    render_resource_impact_row, render_setting_row, rt, rtl, segmented_frame, ImpactLevel,
-    ResourceImpact,
+    callout, card, default_value_hint, is_layer_setting, option_row_frame, paint_row_divider,
+    paint_section_rule, render_resource_impact_row, render_setting_row, rt, rtl, segmented_frame,
+    ImpactLevel, ResourceImpact,
 };
 use crate::ui::{FolderPickTarget, LauncherApp};
 
@@ -200,8 +202,15 @@ fn show_options_ini_card(app: &mut LauncherApp, ui: &mut Ui) {
         });
         paint_section_rule(ui);
 
+        let console = match app.profile {
+            ConsoleProfile::SeriesS => "Series S",
+            ConsoleProfile::SeriesX => "Series X",
+        };
         let cur_fps = app.options_ini.frame_rate;
-        let (fps_badge, fps_col) = cur_fps.map_or_else(|| ("PROFILE DEFAULT".into(), theme::ACCENT_CYAN), |fps| (format!("{fps} FPS"), theme::ACCENT_AMBER));
+        let (fps_badge, fps_col) = cur_fps.map_or_else(
+            || (default_value_hint("frame_rate", app.profile), theme::ACCENT_CYAN),
+            |fps| (format!("{fps} FPS"), theme::ACCENT_AMBER),
+        );
         option_row_frame(ui, cur_fps.is_some(), theme::ACCENT_AMBER, 8, |ui| {
             ui.horizontal(|ui| {
                 option_row_header(
@@ -232,7 +241,10 @@ fn show_options_ini_card(app: &mut LauncherApp, ui: &mut Ui) {
         paint_row_divider(ui);
 
         let cur_budget = app.options_ini.stream_budget;
-        let (budget_badge, budget_col) = cur_budget.map_or_else(|| ("PROFILE DEFAULT".into(), theme::ACCENT_CYAN), |mb| (format!("{mb} MB"), theme::ACCENT_PINK));
+        let (budget_badge, budget_col) = cur_budget.map_or_else(
+            || (format!("Default ({console})"), theme::ACCENT_CYAN),
+            |mb| (format!("{mb} MB"), theme::ACCENT_PINK),
+        );
         option_row_frame(ui, cur_budget.is_some(), theme::ACCENT_PINK, 8, |ui| {
             ui.spacing_mut().item_spacing.y = 10.0;
             ui.horizontal(|ui| {
@@ -313,7 +325,7 @@ fn show_layer_settings_card(app: &mut LauncherApp, ui: &mut Ui) {
                 if pos > 0 {
                     paint_row_divider(ui);
                 }
-                render_setting_row(ui, &app.settings_doc.settings[idx], &mut pending_changes, &mut pending_browse);
+                render_setting_row(ui, &app.settings_doc.settings[idx], app.profile, &mut pending_changes, &mut pending_browse);
             }
         }
 

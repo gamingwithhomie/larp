@@ -98,13 +98,21 @@ struct SentOutput {
 #[cfg(any(windows, test))]
 impl SentOutput {
     fn needs_write(self, wanted: Self) -> bool {
+        // None omits the lightbar command; it does not clear the pad's last color.
         self.rumble != wanted.rumble
             || self.triggers != wanted.triggers
             || (wanted.lightbar.is_some() && self.lightbar != wanted.lightbar)
     }
 
     fn after_write(self, wanted: Self, written: bool) -> Self {
-        if written { wanted } else { self }
+        if written {
+            Self {
+                lightbar: wanted.lightbar.or(self.lightbar),
+                ..wanted
+            }
+        } else {
+            self
+        }
     }
 }
 
@@ -2106,6 +2114,31 @@ mod tests {
         let succeeded = failed.after_write(wanted, true);
         assert_eq!(succeeded, wanted);
         assert!(!succeeded.needs_write(wanted));
+    }
+
+    #[test]
+    fn no_lightbar_command_keeps_the_last_sent_color() {
+        use super::{SentOutput, Triggers};
+
+        let sent = SentOutput {
+            rumble: (0, 0),
+            triggers: Triggers::default(),
+            lightbar: Some([1, 2, 3]),
+        };
+        let no_lightbar = SentOutput {
+            lightbar: None,
+            ..sent
+        };
+        assert!(!sent.needs_write(no_lightbar));
+
+        let rumble_only = SentOutput {
+            rumble: (100, 0),
+            ..no_lightbar
+        };
+        assert!(sent.needs_write(rumble_only));
+        let delivered = sent.after_write(rumble_only, true);
+        assert_eq!(delivered.lightbar, sent.lightbar);
+        assert!(!delivered.needs_write(rumble_only));
     }
 
     /// An effect the title keeps on one trigger leaves the other trigger

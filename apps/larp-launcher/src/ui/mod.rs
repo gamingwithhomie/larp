@@ -481,7 +481,10 @@ impl LauncherApp {
                 let f10_mod = self.settings_doc.modified_count();
                 let eng_mod = usize::from(self.options_ini.frame_rate.is_some()) + usize::from(self.options_ini.stream_budget.is_some());
                 let cache_badge = self.cache_stats.as_ref().map(|s| cache_ops::format_bytes(s.total_bytes));
-                let has_err = !self.err_log_text.trim().is_empty();
+                let has_err = self.err_log_text.lines().any(|line| {
+                    let lc = line.to_ascii_lowercase();
+                    lc.contains(" error ") || lc.starts_with("error ") || lc.contains("panic") || lc.contains("fatal") || lc.contains("0x887a")
+                });
                 for tab in NavTab::ALL {
                     let badge = match tab {
                         NavTab::Graphics if f10_mod > 0 => Some((f10_mod.to_string(), theme::ACCENT_PINK)),

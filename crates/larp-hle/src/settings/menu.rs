@@ -1334,7 +1334,7 @@ fn show_classic(s: &State) {
         };
         let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
         if locked.is_some() {
-            spans.push(span(VALUE_AT, opt.display_text(opt.wanted), Tone::Dim));
+            spans.push(span(VALUE_AT, larp_core::i18n::text("menu.choice.off"), Tone::Dim));
             spans.push(span(WHEN_AT, "--", Tone::Fixed));
         } else {
             match (&opt.env, s.menu.edit.filter(|_| selected)) {

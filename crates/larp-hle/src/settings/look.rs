@@ -730,29 +730,47 @@ fn view(s: &State) -> View {
                 Item::Opt(o) => {
                     let opt = &s.opts[o];
                     let label = menu::setting_label(opt.def).to_owned();
-                    match &opt.env {
-                        Some((text, _)) => Line::Row {
+                    if super::opt_locked(opt).is_some() {
+                        let off = t("menu.choice.off").to_owned();
+                        let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
+                        let control = if texts == ["off", "on"] {
+                            Control::Switch(false)
+                        } else {
+                            Control::Choice
+                        };
+                        Line::Row {
                             label,
-                            value: text.clone(),
-                            values: vec![text.clone()],
-                            control: Control::Choice,
+                            value: off.clone(),
+                            values: vec![off],
+                            control,
                             dim: true,
                             pending: false,
-                        },
-                        None => {
-                            let values: Vec<String> = std::iter::once(opt.display_text(None))
-                                .chain((0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))))
-                                .collect();
-                            let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
-                            let control = match opt.wanted {
-                                Some(i) if texts == ["off", "on"] => Control::Switch(i == 1),
-                                _ => Control::Choice,
-                            };
-                            let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
-                            pending_any |= pending;
-                            let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
-                            let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
-                            Line::Row { label, value, values, control, dim: super::opt_locked(opt).is_some() || unused(s, opt), pending }
+                        }
+                    } else {
+                        match &opt.env {
+                            Some((text, _)) => Line::Row {
+                                label,
+                                value: text.clone(),
+                                values: vec![text.clone()],
+                                control: Control::Choice,
+                                dim: true,
+                                pending: false,
+                            },
+                            None => {
+                                let values: Vec<String> = std::iter::once(opt.display_text(None))
+                                    .chain((0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))))
+                                    .collect();
+                                let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
+                                let control = match opt.wanted {
+                                    Some(i) if texts == ["off", "on"] => Control::Switch(i == 1),
+                                    _ => Control::Choice,
+                                };
+                                let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
+                                pending_any |= pending;
+                                let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
+                                let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
+                                Line::Row { label, value, values, control, dim: unused(s, opt), pending }
+                            }
                         }
                     }
                 }

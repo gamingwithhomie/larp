@@ -370,21 +370,61 @@ impl PresentQueue {
     }
 
     /// Waits until everything sent to this queue so far has run (bounded:
-    /// a removed device never signals).
+    /// a removed device never signals), and lets the earlier pictures of the
+    /// title's present go only once it has ([`run_to`]): after a wait that
+    /// timed out, or a signal that was not sent, work still queued may read
+    /// them, so they are kept for the next call.
     pub(crate) fn idle(&self) {
         let value = self.idle_sent.fetch_add(1, Relaxed) + 1;
         let event = HANDLE(self.event as *mut c_void);
         // SAFETY: our queue, fence and event; a finite wait.
-        unsafe {
-            if self.queue.Signal(&self.idle, value).is_ok()
+        let (signalled, completed) = unsafe {
+            let signalled = self.queue.Signal(&self.idle, value).is_ok();
+            if signalled
                 && self.idle.GetCompletedValue() < value
                 && self.idle.SetEventOnCompletion(value, event).is_ok()
             {
                 WaitForSingleObject(event, 2000);
             }
+            (signalled, self.idle.GetCompletedValue())
+        };
+        if run_to(signalled, completed, value) {
+            self.plain.lock().unwrap_or_else(|e| e.into_inner()).old.clear();
+        } else {
+            tracing::warn!(
+                signalled,
+                completed,
+                value,
+                "presents: their queue has not run all it was sent; the title's present's earlier pictures are kept"
+            );
         }
-        self.plain.lock().unwrap_or_else(|e| e.into_inner()).old.clear();
     }
+}
+
+/// The queue has run everything sent to it before the signal of `value` on
+/// its idle fence: the signal was sent and the fence has come to it. A
+/// removed device's fence reads `u64::MAX`: nothing more runs on it, so
+/// that counts. A signal not sent, or a fence short of the value (the wait
+/// timed out), does not.
+fn run_to(signalled: bool, completed: u64, value: u64) -> bool {
+    signalled && completed >= value
+}
+
+#[cfg(test)]
+#[test]
+fn the_earlier_pictures_go_only_once_the_queue_has_run_to_the_idle_signal() {
+    // The wait timed out: the fence is short of the value.
+    assert!(!run_to(true, 6, 7));
+    assert!(!run_to(true, 0, 1));
+    // The fence came to the value, or past it (a later call's signal).
+    assert!(run_to(true, 7, 7));
+    assert!(run_to(true, 9, 7));
+    // A removed device: its fence reads all ones, and nothing more runs.
+    assert!(run_to(true, u64::MAX, 7));
+    // The signal was not sent: whatever the fence reads says nothing of
+    // what the queue still holds, a removed device's included.
+    assert!(!run_to(false, 7, 7));
+    assert!(!run_to(false, u64::MAX, 7));
 }
 
 /// A present on this queue ([`PresentQueue::present`]), in its turn: the

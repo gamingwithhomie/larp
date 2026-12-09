@@ -355,6 +355,8 @@
         "setting.hdr_paper_white.label": "Blanc papier HDR (nits)",
         "setting.hdr_peak_nits.about": "La luminosité maximale de l'écran telle qu'elle est indiquée au jeu, que vise son mappage tonal HDR. Par défaut, celle que l'écran annonce.",
         "setting.hdr_peak_nits.label": "Luminosité maximale HDR (nits)",
+        "setting.hdr_tonemap.about": "Le mappage tonal avec lequel l'image HDR10 est créée. Vanilla est la courbe ACES du jeu. RenoDX est RenoDRT, qui vise la luminosité maximale et le blanc papier ci-dessus. Prend effet immédiatement sans redémarrage.",
+        "setting.hdr_tonemap.label": "Mappage tonal HDR",
         "setting.hud_placement.about": "Position expérimentale du radar sur une sortie ultralarge native.",
         "setting.hud_placement.label": "Position du HUD",
         "setting.hud_scale.about": "Taille expérimentale du radar, ancré en bas à gauche.",

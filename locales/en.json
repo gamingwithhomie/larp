@@ -352,6 +352,8 @@
         "setting.hdr_paper_white.label": "HDR paper white (nits)",
         "setting.hdr_peak_nits.about": "The display's peak brightness as the title is told it, which its HDR tone mapping aims at. Default is what the display reports.",
         "setting.hdr_peak_nits.label": "HDR peak brightness (nits)",
+        "setting.hdr_tonemap.about": "The tone mapping that makes the HDR10 picture. Vanilla is the title's own ACES curve. RenoDX is RenoDRT, which aims at the peak brightness and the paper white above. Works immediately without restarting.",
+        "setting.hdr_tonemap.label": "HDR tone mapping",
         "setting.hud_placement.about": "Experimental radar placement on native ultrawide output.",
         "setting.hud_placement.label": "HUD placement",
         "setting.hud_scale.about": "Experimental radar size, anchored at the bottom left.",

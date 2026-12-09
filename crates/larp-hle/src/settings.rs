@@ -287,7 +287,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         // One of the option's own values, by its text.
-        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::HdrTonemap => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
         // to each frame, 3 two, 4 three, 5 four, 6 five.
         Target::FrameGeneration => match text.trim() {
@@ -377,6 +377,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HdrOutput => larp_gpu::hdr::ask_hdr(value.map(|v| v >= 0.5)),
         Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
         Target::HdrPeakNits => larp_gpu::hdr::ask_max_nits(value.map(|v| v as f32)),
+        Target::HdrTonemap => larp_gpu::renodx::ask_mode(value.map(|v| v as u32)),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
@@ -442,6 +443,7 @@ fn ours_status(target: Target) -> String {
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::WeatherFix => crate::weather::status(),
+        Target::HdrTonemap => larp_gpu::renodx::status(),
         Target::Language
         | Target::FirstPerson
         | Target::Vignette
@@ -1033,6 +1035,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HdrOutput
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
+            | Target::HdrTonemap
             | Target::Fov(_)
             | Target::Language => None,
         }
@@ -1087,6 +1090,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HdrOutput
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
+            | Target::HdrTonemap
             | Target::Fov(_)
             | Target::Language => {}
         }

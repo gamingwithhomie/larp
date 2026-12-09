@@ -49,6 +49,10 @@ pub enum Target {
     /// The peak luminance the title is told the display has, in nits
     /// (`larp_gpu::hdr`): 200 to 10000.
     HdrPeakNits,
+    /// The HDR picture's tone mapping (`larp_gpu::renodx`): 0 vanilla (the
+    /// title's own ACES), 1 RenoDX (RenoDRT), which aims at
+    /// [`Target::HdrPeakNits`] and [`Target::HdrPaperWhite`].
+    HdrTonemap,
     HudPlacement,
     HudScale,
     /// The pictures frame generation makes to each of the title's frames
@@ -103,6 +107,7 @@ impl Target {
             Target::HdrOutput => Some("off"),
             Target::HdrPaperWhite => Some("150 nits"),
             Target::HdrPeakNits => Some("the display's own"),
+            Target::HdrTonemap => Some("vanilla"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
@@ -133,6 +138,7 @@ impl Target {
             | Target::HdrOutput
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
+            | Target::HdrTonemap
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -514,6 +520,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_HDR_MAX_NITS"),
     },
     Setting {
+        key: "hdr_tonemap",
+        page: Page::Picture,
+        label: "HDR tone mapping",
+        about: "The tone mapping the HDR10 picture is made with. Vanilla is the title's own ACES curve. RenoDX is RenoDRT, aiming at the peak brightness and the paper white above. Works immediately without restarting.",
+        target: Target::HdrTonemap,
+        choices: &[c("vanilla", 0.0), c("renodx", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "frame_generation",
         page: Page::Picture,
         label: "Frame generation",
@@ -846,7 +862,13 @@ mod picture_effect_tests {
         assert_eq!((peak.target, peak.env), (Target::HdrPeakNits, Some("LARP_HDR_MAX_NITS")));
         assert!(matches!(peak.when, When::Start(_)));
         assert!(peak.choices.iter().all(|c| (200.0..=10_000.0).contains(&c.value)));
-        for s in [hdr, white, peak] {
+        // The tone mapping row is the layer's own, live, and reads the
+        // peak and the paper white above.
+        let tone = option("hdr_tonemap");
+        assert_eq!((tone.target, tone.env, tone.when), (Target::HdrTonemap, None, When::Now));
+        assert_eq!(tone.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("vanilla", 0.0), ("renodx", 1.0)]);
+        assert_eq!(tone.target.layer_default(), Some("vanilla"));
+        for s in [hdr, white, peak, tone] {
             assert!(!s.target.in_block());
         }
     }

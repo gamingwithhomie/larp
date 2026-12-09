@@ -351,6 +351,8 @@
         "setting.hdr_paper_white.label": "Branco de papel HDR (nits)",
         "setting.hdr_peak_nits.about": "O brilho de pico da tela como é informado ao jogo, que o mapeamento de tons HDR dele usa como alvo. O padrão é o que a tela informa.",
         "setting.hdr_peak_nits.label": "Brilho de pico HDR (nits)",
+        "setting.hdr_tonemap.about": "O mapeamento de tons com que a imagem HDR10 é criada. Vanilla é a curva ACES do próprio jogo. RenoDX é o RenoDRT, que mira no brilho de pico e no branco do papel acima. Funciona imediatamente, sem reiniciar.",
+        "setting.hdr_tonemap.label": "Mapeamento de tons HDR",
         "setting.hud_placement.about": "Posicionamento experimental do radar na saída ultrawide nativa.",
         "setting.hud_placement.label": "Posição do HUD",
         "setting.hud_scale.about": "Tamanho experimental do radar, ancorado no canto inferior esquerdo.",

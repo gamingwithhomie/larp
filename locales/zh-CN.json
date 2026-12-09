@@ -355,6 +355,8 @@
         "setting.hdr_paper_white.label": "HDR 纸白亮度（尼特）",
         "setting.hdr_peak_nits.about": "告知游戏的显示器峰值亮度，游戏的 HDR 色调映射以此为目标。默认为显示器报告的数值。",
         "setting.hdr_peak_nits.label": "HDR 峰值亮度（尼特）",
+        "setting.hdr_tonemap.about": "生成 HDR10 画面所用的色调映射。vanilla 是游戏自带的 ACES 曲线；renodx 是 RenoDX 的 RenoDRT，峰值和纸白跟随上面的「峰值亮度」和「纸白」。立即生效，无需重启。",
+        "setting.hdr_tonemap.label": "HDR 色调映射",
         "setting.hud_placement.about": "原生超宽屏输出时的实验性雷达位置。",
         "setting.hud_placement.label": "HUD 位置",
         "setting.hud_scale.about": "锚定在左下角的实验性雷达尺寸。",

@@ -78,6 +78,7 @@ mod draw;
 mod perf_flags;
 pub mod threadcpu;
 mod copybench;
+mod causal;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;

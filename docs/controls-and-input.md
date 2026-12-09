@@ -37,6 +37,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Pause** | `Esc` or `P` | Menu |
 | **Larp Settings Menu** | **`F10`** | — |
 | **Larp Performance Overlay** | **`F9`** | — |
+| **Analog Trigger Keys (minigames)** | **`F11`** | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 
 ### Controls profiles
@@ -61,6 +62,20 @@ These need build 1.0.2.1 (checked at start) and change nothing when left off.
 When a puzzle shows the **R** stick icon, hold **R** or **Mouse5** and move the mouse in the indicated direction. You can keep the mouse still to hold the angle, or trace a circle to turn the stick. Release the button to center it.
 
 Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editable in F10 or with `left_stick_drag` and `right_stick_drag`. The camera pauses during a drag. `stick_drag_range` (default 400 mouse counts) sets how far you move the mouse to reach the edge of the stick's range.
+
+### Analog trigger pressure (F11)
+
+Press F11 during play to turn on pressure control for the safe drill and similar minigames.
+Holding both normal triggers together while unarmed and on foot shows a reminder. The Controls tab also lists the shortcut. While pressure control is on, the on-screen hint shows the current bindings.
+
+| Trigger | Increase | Decrease |
+|---|---|---|
+| Left (LT) | Right click or D | A |
+| Right (RT) | Left click or Up | Down |
+
+Tap to make a small adjustment, or hold for up to 0.8 seconds to sweep from zero to full pressure. Release the button when the gauge reaches the target. Each trigger keeps its own pressure. Your configured movement, D-pad and trigger keys also work in this mode.
+
+F11 again returns to normal input. Opening a menu or losing mouse capture releases both triggers. The mode starts off and the F11 shortcut uses the current session only.
 
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
 `controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:

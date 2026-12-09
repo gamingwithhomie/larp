@@ -128,11 +128,11 @@ pub fn active() -> bool {
 }
 
 /// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
-pub fn refresh_radial_wheel_cache() -> bool {
-    let open = is_radial_wheel_active();
-    RADIAL_WHEEL_CACHED.store(open, Ordering::Relaxed);
+pub fn refresh_radial_wheel_cache() -> (bool, bool) {
+    let (wheel, frontend) = hud_input_state();
+    RADIAL_WHEEL_CACHED.store(wheel, Ordering::Relaxed);
     RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
-    open
+    (wheel, frontend)
 }
 
 fn cached_radial_wheel_active() -> bool {
@@ -306,9 +306,13 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
 /// Whether the title shows its weapon / equipment / radio wheel
 /// (`hud_quick_select`), and no pause or shop menu.
 pub fn is_radial_wheel_active() -> bool {
+    hud_input_state().0
+}
+
+fn hud_input_state() -> (bool, bool) {
     let base = BASE.load(Ordering::Acquire);
     if base == 0 {
-        return false;
+        return (false, false);
     }
     // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
     unsafe {
@@ -318,18 +322,18 @@ pub fn is_radial_wheel_active() -> bool {
             || *((base + SYS_PAUSE) as *const u8) != 0
             || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
         {
-            return false;
+            return (false, true);
         }
         if let Some((entries, count)) = hud_table(base) {
             if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
                 || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
             {
-                return false;
+                return (false, true);
             }
-            return hud_comp_visible(base, entries, count, HUD_QUICK_SELECT);
+            return (hud_comp_visible(base, entries, count, HUD_QUICK_SELECT), false);
         }
     }
-    false
+    (false, false)
 }
 
 /// Places the look hook when `LARP_MOUSE_CAMERA=direct` and the image is

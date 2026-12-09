@@ -1013,6 +1013,9 @@ impl State {
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
+        if !mapped || !mouse::mnk_enabled() {
+            mouse::hide_pressure_hint();
+        }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(PadState::default);

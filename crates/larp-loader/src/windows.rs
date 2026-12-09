@@ -105,7 +105,8 @@ pub fn load_title_dlls(
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<(String, LoadedImage)>> {
     let mut loaded = Vec::new();
-    let dirs = (title_dir, cache_dir);
+    let title_dir = canonical_title_dir(title_dir);
+    let dirs = (title_dir.as_path(), cache_dir);
     map_imports(main, dirs, wanted, &mut HashSet::new(), &mut loaded)?;
     Ok(loaded)
 }
@@ -121,7 +122,8 @@ pub fn load_title_dll(
     wanted: &dyn Fn(&str) -> bool,
 ) -> Result<Vec<(String, LoadedImage)>> {
     let mut loaded = Vec::new();
-    let dirs = (title_dir, cache_dir);
+    let title_dir = canonical_title_dir(title_dir);
+    let dirs = (title_dir.as_path(), cache_dir);
     map_dll(name, dirs, wanted, &mut HashSet::new(), &mut loaded)?;
     Ok(loaded)
 }
@@ -139,6 +141,36 @@ fn map_imports(
     Ok(())
 }
 
+/// The canonical title folder, resolved once per entry point so that
+/// [`map_dll`] can check each file against it without re-resolving.
+fn canonical_title_dir(title_dir: &Path) -> PathBuf {
+    std::fs::canonicalize(title_dir).unwrap_or_else(|_| title_dir.to_path_buf())
+}
+
+/// The flat file name in the title folder that `name` refers to,
+/// lowercased, or `None` if `name` is a path rather than a file name.
+///
+/// Title DLLs sit beside the executable: PE import names are bare file
+/// names, and `LoadLibrary` names reach us already stripped to theirs.
+/// Anything with a separator, a drive prefix, a trailing dot or space,
+/// or a `.`/`..` component other than a leading `./` is not a title DLL,
+/// so a crafted import
+/// cannot escape the folder or defeat the `seen` guard in [`map_dll`]
+/// with spellings like `./a.dll` beside `a.dll`.
+fn normalize_title_dll_name(name: &str) -> Option<String> {
+    let mut name = name;
+    while let Some(rest) = name.strip_prefix("./").or_else(|| name.strip_prefix(".\\")) {
+        name = rest;
+    }
+    if name.is_empty() || name == "." || name == ".." || name.ends_with(['.', ' ']) {
+        return None;
+    }
+    if name.bytes().any(|b| matches!(b, b'/' | b'\\' | b':')) {
+        return None;
+    }
+    Some(name.to_ascii_lowercase())
+}
+
 fn map_dll(
     name: &str,
     dirs: (&Path, &Path),
@@ -146,9 +178,32 @@ fn map_dll(
     seen: &mut HashSet<String>,
     loaded: &mut Vec<(String, LoadedImage)>,
 ) -> Result<()> {
-    let name = name.to_ascii_lowercase();
+    let Some(name) = normalize_title_dll_name(name) else {
+        return Ok(());
+    };
+    if !seen.insert(name.clone()) || !wanted(&name) {
+        return Ok(());
+    }
     let path = dirs.0.join(&name);
-    if !seen.insert(name.clone()) || !wanted(&name) || !path.is_file() {
+    if !path.is_file() {
+        return Ok(());
+    }
+    // `dirs.0` was canonicalized once by the entry points. A file that
+    // resolves outside it (a symlink) is not a title DLL: skip it like a
+    // missing one instead of failing the whole load, so a staged or shared
+    // DLL library cannot keep the title from starting. A file deleted
+    // since the `is_file` check above is missing the same way.
+    let canonical = match std::fs::canonicalize(&path) {
+        Ok(canonical) => canonical,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("resolving {}", path.display())),
+    };
+    if !canonical.starts_with(dirs.0) {
+        tracing::warn!(
+            path = %path.display(),
+            title_dir = %dirs.0.display(),
+            "title DLL resolves outside the title folder, skipped"
+        );
         return Ok(());
     }
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
@@ -546,4 +601,70 @@ unsafe fn write_slot(slot: *mut usize, rva: u32, value: usize) -> Result<(), Slo
     let mut ignored = 0;
     unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_title_dll_name;
+
+    #[test]
+    fn accepts_flat_dll_names() {
+        assert_eq!(normalize_title_dll_name("a.dll").as_deref(), Some("a.dll"));
+        assert_eq!(normalize_title_dll_name("A.DLL").as_deref(), Some("a.dll"));
+        // Spellings of the same file normalize to one key for `seen`.
+        assert_eq!(
+            normalize_title_dll_name("./a.dll").as_deref(),
+            Some("a.dll")
+        );
+        assert_eq!(
+            normalize_title_dll_name(".\\a.dll").as_deref(),
+            Some("a.dll")
+        );
+        assert_eq!(
+            normalize_title_dll_name("GameInput.dll").as_deref(),
+            Some("gameinput.dll")
+        );
+        // Alternating and repeated leading separators collapse the same way.
+        assert_eq!(
+            normalize_title_dll_name(".\\./a.dll").as_deref(),
+            Some("a.dll")
+        );
+        assert_eq!(
+            normalize_title_dll_name("././a.dll").as_deref(),
+            Some("a.dll")
+        );
+        // An empty stem is an ordinary flat name; no such file ships, so it
+        // simply misses below like any other absent DLL.
+        assert_eq!(normalize_title_dll_name(".dll").as_deref(), Some(".dll"));
+    }
+
+    #[test]
+    fn rejects_escaping_or_pathed_names() {
+        for name in [
+            "../../evil.dll",
+            "..\\..\\evil.dll",
+            "../evil.dll",
+            "..\\evil.dll",
+            "/abs/evil.dll",
+            "\\abs\\evil.dll",
+            "C:\\evil.dll",
+            "C:evil.dll",
+            "//server/share/evil.dll",
+            "\\\\server\\share\\evil.dll",
+            "sub/dir.dll",
+            "sub\\dir.dll",
+            "a/b.dll",
+            // NTFS alternate data streams name a stream, not a file.
+            "a.dll:hidden",
+            // Windows strips trailing dots and spaces when opening a file.
+            "a.dll.",
+            "a.dll ",
+            ".",
+            "..",
+            "./",
+            "",
+        ] {
+            assert_eq!(normalize_title_dll_name(name), None, "{name:?}");
+        }
+    }
 }

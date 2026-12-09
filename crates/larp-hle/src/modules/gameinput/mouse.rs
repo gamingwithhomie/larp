@@ -1977,6 +1977,13 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
             then(first, &[vk])
         }
     };
+    let trigger_keys = |bound, mouse| {
+        if is_mouse_vk(bound) {
+            vec![bound]
+        } else {
+            then(vec![mouse], &[bound])
+        }
+    };
     vec![
         (C::Menu, keys(MENU)),
         (C::View, keys(VIEW)),
@@ -1992,9 +1999,10 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::RightShoulder, then_mouse(keys(RIGHT_SHOULDER), VK_XBUTTON2)),
         (C::LeftStick, keys(LEFT_STICK)),
         (C::RightStick, then_mouse(keys(RIGHT_STICK), VK_MBUTTON)),
-        // The mouse buttons are the triggers first (`mnk_pad`): aim and shoot.
-        (C::LeftTrigger, then(vec![VK_RBUTTON], &[cfg.left_trigger_vk])),
-        (C::RightTrigger, then(vec![VK_LBUTTON], &[cfg.right_trigger_vk])),
+        // `trigger_for_seat` drops the default mouse button when the custom
+        // binding is itself a mouse button.
+        (C::LeftTrigger, trigger_keys(cfg.left_trigger_vk, VK_RBUTTON)),
+        (C::RightTrigger, trigger_keys(cfg.right_trigger_vk, VK_LBUTTON)),
         (C::LeftStickUp, cfg.move_up.clone()),
         (C::LeftStickDown, cfg.move_down.clone()),
         (C::LeftStickLeft, cfg.move_left.clone()),
@@ -3976,6 +3984,23 @@ mod tests {
         let bound = bound_keys_of(&cfg);
         assert_eq!(keys_of(&bound, C::Y), vec![b'F']);
         assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01]);
+    }
+
+    #[test]
+    fn prompts_use_the_remapped_trigger_mouse_buttons() {
+        use larp_core::pad::PadControl as C;
+        let cfg = build_bindings(&parse_ini_text("LT = Mouse4\nRT = Mouse5\n"));
+        let bound = bound_keys_of(&cfg);
+        assert_eq!(keys_of(&bound, C::LeftTrigger), [0x05]);
+        assert_eq!(keys_of(&bound, C::RightTrigger), [0x06]);
+        let aim = |buttons| {
+            trigger_for_seat(&[], buttons, cfg.left_trigger_vk, MB_RIGHT, 0x02, false, &cfg.flight)
+        };
+        let fire = |buttons| {
+            trigger_for_seat(&[], buttons, cfg.right_trigger_vk, MB_LEFT, 0x01, false, &cfg.flight)
+        };
+        assert_eq!((aim(MB_RIGHT), aim(MB_X1)), (0.0, 1.0));
+        assert_eq!((fire(MB_LEFT), fire(MB_X2)), (0.0, 1.0));
     }
 
     #[test]

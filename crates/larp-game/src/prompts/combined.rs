@@ -620,6 +620,24 @@ fn picture(picture: KeyPicture, room: [f64; 4]) -> Vec<Contour<Twips>> {
     }
 }
 
+/// The keys `controls` show: the bound ones, or for the right stick's
+/// directions, which no key is bound to (the mouse moves it), the keys
+/// mouse & keyboard always has for it: I J K L, as W A S D are the left's.
+fn key_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
+    input_labels(controls).or_else(|| controls.iter().map(|&c| right_stick_key(c)).collect())
+}
+
+fn right_stick_key(control: PadControl) -> Option<&'static str> {
+    use PadControl as C;
+    Some(match control {
+        C::RightStickUp => "I",
+        C::RightStickLeft => "J",
+        C::RightStickDown => "K",
+        C::RightStickRight => "L",
+        _ => return None,
+    })
+}
+
 /// The key labels as rows: two rows of two keys for four, else one row.
 fn key_rows(keys: &[&str]) -> Vec<String> {
     if keys.len() == 4 {
@@ -865,7 +883,7 @@ pub(crate) fn combined(
         button_names(controls, family)
             .iter()
             .for_each(|name| ask(name));
-        input_labels(controls)
+        key_labels(controls)
             .into_iter()
             .flatten()
             .for_each(|key| ask(key));
@@ -886,7 +904,7 @@ pub(crate) fn combined(
         let Some(name) = found.copied().or((!shape.lettered()).then_some("")) else {
             continue;
         };
-        let Some(keys) = input_labels(controls) else {
+        let Some(keys) = key_labels(controls) else {
             continue;
         };
         let Some((white, black)) = icon(name, shape, &key_for(controls, &keys), &glyphs) else {
@@ -912,7 +930,7 @@ mod tests {
     use super::super::fixtures::{icon_movie, known_icons};
     use super::{
         CAP_FROM, CAP_RADIUS, DISC_MIDDLE, DISC_RADIUS, Family, Key, KeyPicture, MouseButton,
-        SHIFT_ARROW, combined, inset_polygon, key, key_rows,
+        SHIFT_ARROW, combined, inset_polygon, key, key_rows, right_stick_key,
     };
 
     fn square(_: char) -> Option<Glyph> {
@@ -953,6 +971,10 @@ mod tests {
             Key::Picture(KeyPicture::Mouse(MouseButton::Left))
         );
         assert_eq!(key(&["Space"]), Key::Picture(KeyPicture::Space));
+        use super::PadControl as C;
+        assert_eq!(right_stick_key(C::RightStickUp), Some("I"));
+        assert_eq!(right_stick_key(C::RightStickRight), Some("L"));
+        assert_eq!(right_stick_key(C::RightStick), None);
         assert_eq!(key(&["E"]), Key::Rows(vec!["E".into()]));
         assert_eq!(key(&["Shift", "E"]), Key::Rows(vec!["ShiftE".into()]));
     }

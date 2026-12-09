@@ -129,6 +129,7 @@ fn choice_code(style: Option<Style>) -> u8 {
         None => 0,
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
+        Some(Style::Quest) => 3,
     }
 }
 
@@ -143,6 +144,7 @@ fn log_choice(style: Option<Style>) {
         Some(Style::PlayStation) => {
             tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
         }
+        Some(Style::Quest) => tracing::info!("prompts: the title loads the icon movie with Quest buttons"),
     }
 }
 
@@ -460,6 +462,10 @@ fn redrawn(
                     bytes = redrawn.len(),
                     "prompts: PlayStation symbols drawn into the icon movie"
                 ),
+                Style::Quest => tracing::info!(
+                    bytes = redrawn.len(),
+                    "prompts: Quest buttons drawn into the icon movie"
+                ),
             }
             return Ok(Some(redrawn));
         }
@@ -686,7 +692,9 @@ fn look_index(style: Option<Style>) -> usize {
     match style {
         None => 0,
         Some(Style::KeyCaps) => 1,
-        Some(Style::PlayStation) => 2,
+        // Quest buttons take the PlayStation look's place: the two are never
+        // drawn in the same run ([`Style::look_slot`]).
+        Some(Style::PlayStation | Style::Quest) => 2,
     }
 }
 

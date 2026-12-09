@@ -152,6 +152,7 @@ pub fn run(
     //       no controller at all                   -> keyboard key caps
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
+    //   LARP_PROMPTS=quest|meta|touch: force Meta Quest Touch prompts (VR)
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
     {
         use larp_game::prompts::Style;
@@ -177,6 +178,7 @@ pub fn run(
                 let label = match style {
                     Style::PlayStation => "PlayStation symbols",
                     Style::KeyCaps => "Keyboard key caps",
+                    Style::Quest => "Meta Quest buttons",
                 };
                 let pick: larp_game::prompts::hook::Pick = Box::new(move || Some(style));
                 (vec![style], pick, label)
@@ -794,12 +796,16 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
         "keycaps",
         "keyboard",
         "kb",
+        "quest",
+        "meta",
+        "touch",
         "xbox",
     ];
     match larp_core::switch::word_in("LARP_PROMPTS", value, &words) {
         Some("xbox") => PromptsAsked::Xbox,
         Some("playstation" | "ps" | "dualsense") => PromptsAsked::Forced(Style::PlayStation),
         Some("keys" | "keycaps" | "keyboard" | "kb") => PromptsAsked::Forced(Style::KeyCaps),
+        Some("quest" | "meta" | "touch") => PromptsAsked::Forced(Style::Quest),
         _ => PromptsAsked::Auto,
     }
 }
@@ -825,6 +831,7 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
         style = match style {
             Some(larp_game::prompts::Style::KeyCaps) => "key caps",
             Some(larp_game::prompts::Style::PlayStation) => "PlayStation",
+            Some(larp_game::prompts::Style::Quest) => "Quest",
             None => "Xbox",
         },
         "prompts: LARP_PROMPTS=auto picked the button style"

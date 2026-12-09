@@ -1293,6 +1293,12 @@ pub struct DisplayMenu {
     pub text_lookup: Function,
     /// `CSettingsList::FindOrCreateGroup(list, &[group_hash, 0]) -> group`.
     pub find_or_create_group: usize,
+    /// `CSettingsItem::NotifyInt(field_ptr, new_val, ctx, prop_hash)`: updates
+    /// an integer/hash property and notifies Scaleform when its value changes.
+    pub notify_int: usize,
+    /// Posts a `PAUSE_PAGE_SETTINGS` (`0x7241_7E17`) refresh event so the UI
+    /// runs `Sync(this, ctx)` immediately after an option changes.
+    pub post_settings_sync: usize,
     /// `CSettingsList::CountVisibleRows(list, &mut vis_items) -> total_rows`.
     pub count_visible_rows: usize,
     /// `CSettingsList::SetRowCount(list, rows)`.
@@ -1898,6 +1904,8 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[],
         },
         find_or_create_group: 0x0239_E120,
+        notify_int: 0x023A_38E0,
+        post_settings_sync: 0x023A_3420,
         count_visible_rows: 0x0239_E0A0,
         set_row_count: 0x0230_F020,
         set_observable_count: 0x05A0_ECA0,

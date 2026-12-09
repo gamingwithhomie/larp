@@ -1,7 +1,7 @@
 //! Self-contained GitHub Releases updater and folder-merging ZIP extractor for `LarpLauncher`.
 
 use std::{
-    collections::HashMap, ffi::OsStr, fs::{self, File}, io::{Read, Write},
+    collections::{HashMap, HashSet}, ffi::OsStr, fs::{self, File}, io::{Cursor, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf}, process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering}, time::{SystemTime, UNIX_EPOCH},
 };
@@ -505,9 +505,12 @@ pub fn install_update(paths: &LarpPaths, asset: &ReleaseAsset, game_running: boo
     let staging = StagingDirGuard::create_in(&std::env::temp_dir())?;
     let archive_path = staging.0.join("download.zip");
     download_asset_to_file(asset, &archive_path, MAX_DOWNLOAD_BYTES, &mut on_progress)?;
-    let zip_bytes = fs::read(&archive_path).with_context(|| format!("failed reading staged archive {}", archive_path.display()))?;
+    let mut archive_file = File::open(&archive_path)
+        .with_context(|| format!("failed opening staged archive {}", archive_path.display()))?;
+    let summary = extract_update_zip_reader(&mut archive_file, &paths.root, &staging.0, game_running, on_progress)?;
+    drop(archive_file);
     let _ = fs::remove_file(&archive_path);
-    extract_update_zip_into_staging(&zip_bytes, &paths.root, &staging.0, game_running, on_progress)
+    Ok(summary)
 }
 pub fn install_release(paths: &LarpPaths, release_tag: &str, asset: &ReleaseAsset, game_running: bool, on_progress: impl FnMut(UpdateProgress)) -> Result<InstallSummary> {
     let summary = install_update(paths, asset, game_running, on_progress)?;
@@ -539,29 +542,78 @@ pub fn is_protected_user_path(rel: &Path) -> bool {
 
 struct ZipEntry {
     path: PathBuf, is_dir: bool, compression_method: u16,
-    compressed_size: usize, uncompressed_size: u64, local_header_offset: usize,
+    compressed_size: u64, uncompressed_size: u64, local_header_offset: u64,
 }
 fn le_u16(b: &[u8], o: usize) -> u16 { u16::from_le_bytes([b[o], b[o + 1]]) }
 fn le_u32(b: &[u8], o: usize) -> u32 { u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) }
 
-fn parse_zip_entries(zip: &[u8]) -> Result<Vec<ZipEntry>> {
-    if zip.len() < 22 { bail!("Archive is too small to be a valid ZIP file"); }
-    let eocd = (zip.len().saturating_sub(22 + 65_535)..=zip.len() - 22).rev()
-        .find(|&i| zip[i..i + 4] == [0x50, 0x4B, 0x05, 0x06])
-        .ok_or_else(|| anyhow!("ZIP End of Central Directory record not found"))?;
-    let (total, cd_size, cd_offset) = (le_u16(zip, eocd + 10) as usize, le_u32(zip, eocd + 12) as usize, le_u32(zip, eocd + 16) as usize);
-    if cd_offset.saturating_add(cd_size) > zip.len() { bail!("ZIP Central Directory extends past end of archive"); }
+fn validate_unique_zip_paths<'a>(entries: impl IntoIterator<Item = (&'a Path, bool)>) -> Result<()> {
+    let (mut seen_files, mut seen_dirs) = (HashSet::<String>::new(), HashSet::<String>::new());
+    for (path, is_dir) in entries {
+        let parts: Vec<String> = path.components().map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase()).collect();
+        let mut prefix = String::new();
+        for (idx, part) in parts.iter().enumerate() {
+            if idx > 0 { prefix.push('/'); }
+            prefix.push_str(part);
+            let is_last = idx + 1 == parts.len();
+            if !is_last || is_dir {
+                if seen_files.contains(&prefix) {
+                    bail!("ZIP archive has file/directory collision at {:?}", path.display());
+                }
+                seen_dirs.insert(prefix.clone());
+            } else {
+                if seen_files.contains(&prefix) {
+                    bail!("ZIP archive contains duplicate destination path {:?}", path.display());
+                }
+                if seen_dirs.contains(&prefix) {
+                    bail!("ZIP archive has file/directory collision at {:?}", path.display());
+                }
+                seen_files.insert(prefix.clone());
+            }
+        }
+    }
+    Ok(())
+}
 
-    let (mut entries, mut total_uncomp, mut pos) = (Vec::with_capacity(total), 0u64, cd_offset);
+fn parse_zip_entries(reader: &mut (impl Read + Seek)) -> Result<Vec<ZipEntry>> {
+    let archive_len = reader.seek(SeekFrom::End(0)).context("failed seeking ZIP archive")?;
+    if archive_len < 22 { bail!("Archive is too small to be a valid ZIP file"); }
+    let tail_len = archive_len.min(22 + 65_535) as usize;
+    reader.seek(SeekFrom::Start(archive_len - tail_len as u64)).context("failed seeking ZIP tail")?;
+    let mut tail = vec![0u8; tail_len];
+    reader.read_exact(&mut tail).context("failed reading ZIP tail")?;
+
+    let eocd = (0..=tail_len - 22).rev()
+        .find(|&i| tail[i..i + 4] == [0x50, 0x4B, 0x05, 0x06])
+        .ok_or_else(|| anyhow!("ZIP End of Central Directory record not found"))?;
+    let (total, cd_size, cd_offset) = (
+        le_u16(&tail, eocd + 10) as usize,
+        u64::from(le_u32(&tail, eocd + 12)),
+        u64::from(le_u32(&tail, eocd + 16)),
+    );
+    if cd_offset.checked_add(cd_size).is_none_or(|end| end > archive_len) {
+        bail!("ZIP Central Directory extends past end of archive");
+    }
+    if cd_size > MAX_ZIP_ENTRY_BYTES {
+        bail!("ZIP Central Directory size {cd_size} bytes exceeds limit");
+    }
+
+    reader.seek(SeekFrom::Start(cd_offset)).context("failed seeking ZIP Central Directory")?;
+    let mut cd = vec![0u8; cd_size as usize];
+    reader.read_exact(&mut cd).context("failed reading ZIP Central Directory")?;
+
+    let (mut entries, mut total_uncomp, mut pos) = (Vec::with_capacity(total), 0u64, 0usize);
     for _ in 0..total {
-        if pos + 46 > zip.len() || zip[pos..pos + 4] != [0x50, 0x4B, 0x01, 0x02] { bail!("Invalid ZIP Central Directory header at offset {pos}"); }
-        let (ver_by, method) = (le_u16(zip, pos + 4), le_u16(zip, pos + 10));
-        let (comp_sz, uncomp_sz) = (le_u32(zip, pos + 20) as usize, u64::from(le_u32(zip, pos + 24)));
-        let (name_len, extra_len, comment_len) = (le_u16(zip, pos + 28) as usize, le_u16(zip, pos + 30) as usize, le_u16(zip, pos + 32) as usize);
-        let (ext_attr, lfh_off) = (le_u32(zip, pos + 38), le_u32(zip, pos + 42) as usize);
+        if pos + 46 > cd.len() || cd[pos..pos + 4] != [0x50, 0x4B, 0x01, 0x02] {
+            bail!("Invalid ZIP Central Directory header at offset {pos}");
+        }
+        let (ver_by, method) = (le_u16(&cd, pos + 4), le_u16(&cd, pos + 10));
+        let (comp_sz, uncomp_sz) = (u64::from(le_u32(&cd, pos + 20)), u64::from(le_u32(&cd, pos + 24)));
+        let (name_len, extra_len, comment_len) = (le_u16(&cd, pos + 28) as usize, le_u16(&cd, pos + 30) as usize, le_u16(&cd, pos + 32) as usize);
+        let (ext_attr, lfh_off) = (le_u32(&cd, pos + 38), u64::from(le_u32(&cd, pos + 42)));
         let name_end = pos + 46 + name_len;
-        if name_end + extra_len + comment_len > zip.len() { bail!("ZIP Central Directory entry truncated at offset {pos}"); }
-        let raw_name = std::str::from_utf8(&zip[pos + 46..name_end]).context("ZIP entry filename is not valid UTF-8")?;
+        if name_end + extra_len + comment_len > cd.len() { bail!("ZIP Central Directory entry truncated at offset {pos}"); }
+        let raw_name = std::str::from_utf8(&cd[pos + 46..name_end]).context("ZIP entry filename is not valid UTF-8")?;
         let (host_os, unix_mode) = (ver_by >> 8, ext_attr >> 16);
         if (host_os == 3 || unix_mode != 0) && (unix_mode & 0o170_000) == 0o120_000 { bail!("ZIP entry is a symlink and is rejected for safety: {raw_name:?}"); }
         if uncomp_sz > MAX_ZIP_ENTRY_BYTES { bail!("ZIP entry {raw_name:?} declares uncompressed size {uncomp_sz} bytes, exceeding limit of {MAX_ZIP_ENTRY_BYTES}"); }
@@ -573,6 +625,7 @@ fn parse_zip_entries(zip: &[u8]) -> Result<Vec<ZipEntry>> {
         });
         pos = name_end + extra_len + comment_len;
     }
+    validate_unique_zip_paths(entries.iter().map(|e| (e.path.as_path(), e.is_dir)))?;
     Ok(entries)
 }
 
@@ -591,44 +644,72 @@ fn detect_single_top_level_wrapper(entries: &[ZipEntry]) -> Option<String> {
     wrapper
 }
 
-fn read_zip_entry_data(zip: &[u8], entry: &ZipEntry) -> Result<Vec<u8>> {
-    if entry.uncompressed_size > MAX_ZIP_ENTRY_BYTES { bail!("ZIP entry {} exceeds max uncompressed size of {MAX_ZIP_ENTRY_BYTES} bytes", entry.path.display()); }
+fn extract_zip_entry_to_file(reader: &mut (impl Read + Seek), archive_len: u64, entry: &ZipEntry, dest: &Path) -> Result<()> {
+    if entry.uncompressed_size > MAX_ZIP_ENTRY_BYTES {
+        bail!("ZIP entry {} exceeds max uncompressed size of {MAX_ZIP_ENTRY_BYTES} bytes", entry.path.display());
+    }
     let off = entry.local_header_offset;
-    if off + 30 > zip.len() || zip[off..off + 4] != [0x50, 0x4B, 0x03, 0x04] { bail!("Invalid ZIP local file header for {}", entry.path.display()); }
-    let lfh_uncomp = u64::from(le_u32(zip, off + 22));
-    if lfh_uncomp > MAX_ZIP_ENTRY_BYTES { bail!("ZIP local header for {} declares uncompressed size {lfh_uncomp} bytes, exceeding limit of {MAX_ZIP_ENTRY_BYTES}", entry.path.display()); }
-    let data_start = off + 30 + le_u16(zip, off + 26) as usize + le_u16(zip, off + 28) as usize;
-    let data_end = data_start.saturating_add(entry.compressed_size);
-    if data_end > zip.len() { bail!("ZIP entry data extends past end of archive for {}", entry.path.display()); }
-    let compressed = &zip[data_start..data_end];
+    if off.saturating_add(30) > archive_len { bail!("Invalid ZIP local file header for {}", entry.path.display()); }
+    reader.seek(SeekFrom::Start(off)).context("failed seeking ZIP local header")?;
+    let mut lfh = [0u8; 30];
+    reader.read_exact(&mut lfh).context("failed reading ZIP local header")?;
+    if lfh[..4] != [0x50, 0x4B, 0x03, 0x04] { bail!("Invalid ZIP local file header for {}", entry.path.display()); }
+    let lfh_uncomp = u64::from(le_u32(&lfh, 22));
+    if lfh_uncomp > MAX_ZIP_ENTRY_BYTES {
+        bail!("ZIP local header for {} declares uncompressed size {lfh_uncomp} bytes, exceeding limit of {MAX_ZIP_ENTRY_BYTES}", entry.path.display());
+    }
+    let data_start = off + 30 + u64::from(le_u16(&lfh, 26)) + u64::from(le_u16(&lfh, 28));
+    if data_start.checked_add(entry.compressed_size).is_none_or(|end| end > archive_len) {
+        bail!("ZIP entry data extends past end of archive for {}", entry.path.display());
+    }
+    reader.seek(SeekFrom::Start(data_start)).context("failed seeking ZIP entry payload")?;
+    let mut out_file = File::create(dest).with_context(|| format!("failed to create staged file {}", dest.display()))?;
+
     match entry.compression_method {
         0 => {
-            let comp_u64 = entry.compressed_size as u64;
-            if comp_u64 != entry.uncompressed_size || comp_u64 > MAX_ZIP_ENTRY_BYTES {
-                bail!("Stored ZIP entry {} has invalid sizes (compressed={comp_u64}, uncompressed={})", entry.path.display(), entry.uncompressed_size);
+            if entry.compressed_size != entry.uncompressed_size || entry.compressed_size > MAX_ZIP_ENTRY_BYTES {
+                bail!("Stored ZIP entry {} has invalid sizes (compressed={}, uncompressed={})", entry.path.display(), entry.compressed_size, entry.uncompressed_size);
             }
-            Ok(compressed.to_vec())
+            let copied = std::io::copy(&mut reader.take(entry.compressed_size), &mut out_file)
+                .with_context(|| format!("failed streaming stored entry {}", entry.path.display()))?;
+            if copied != entry.compressed_size {
+                bail!("Truncated stored ZIP entry {}", entry.path.display());
+            }
+            Ok(())
         }
         8 => {
             let limit = entry.uncompressed_size.min(MAX_ZIP_ENTRY_BYTES);
             let mut inflate = zlib_rs::Inflate::new(false, 15);
-            let mut out = Vec::with_capacity((limit as usize).min(64 * 1024));
-            let (mut chunk, mut in_pos) = ([0u8; 64 * 1024], 0usize);
+            let (mut in_buf, mut out_buf) = ([0u8; 64 * 1024], [0u8; 64 * 1024]);
+            let (mut remaining_in, mut in_pos, mut in_len, mut written) = (entry.compressed_size, 0usize, 0usize, 0u64);
             loop {
+                if in_pos == in_len && remaining_in > 0 {
+                    let to_read = (remaining_in as usize).min(in_buf.len());
+                    let n = reader.read(&mut in_buf[..to_read])
+                        .with_context(|| format!("failed reading deflate payload for {}", entry.path.display()))?;
+                    if n == 0 { bail!("Unexpected EOF in deflate stream for {}", entry.path.display()); }
+                    in_pos = 0;
+                    in_len = n;
+                    remaining_in -= n as u64;
+                }
                 let (b_in, b_out) = (inflate.total_in(), inflate.total_out());
-                let status = inflate.decompress(&compressed[in_pos..], &mut chunk, zlib_rs::InflateFlush::NoFlush)
+                let status = inflate.decompress(&in_buf[in_pos..in_len], &mut out_buf, zlib_rs::InflateFlush::NoFlush)
                     .map_err(|e| anyhow!("Failed to deflate-decompress {} (zlib-rs error: {e:?})", entry.path.display()))?;
                 in_pos += (inflate.total_in() - b_in) as usize;
                 let produced = (inflate.total_out() - b_out) as usize;
-                if (out.len() as u64).saturating_add(produced as u64) > limit { bail!("ZIP entry {} decompressed output exceeds limit of {limit} bytes", entry.path.display()); }
-                out.extend_from_slice(&chunk[..produced]);
+                written = written.checked_add(produced as u64).filter(|&w| w <= limit)
+                    .ok_or_else(|| anyhow!("ZIP entry {} decompressed output exceeds limit of {limit} bytes", entry.path.display()))?;
+                if produced > 0 {
+                    out_file.write_all(&out_buf[..produced])
+                        .with_context(|| format!("failed writing staged file {}", dest.display()))?;
+                }
                 match status {
                     zlib_rs::Status::StreamEnd => break,
-                    zlib_rs::Status::Ok | zlib_rs::Status::BufError if produced > 0 || in_pos < compressed.len() => {}
+                    zlib_rs::Status::Ok | zlib_rs::Status::BufError if produced > 0 || in_pos < in_len || remaining_in > 0 => {}
                     other => bail!("Incomplete deflate stream for {} ({other:?})", entry.path.display()),
                 }
             }
-            Ok(out)
+            Ok(())
         }
         other => bail!("Unsupported ZIP compression method {other} for {}", entry.path.display()),
     }
@@ -711,35 +792,39 @@ where F: FnMut(&Path, &Path, &Path) -> Result<()> {
     Ok(InstallSummary { files_written, files_skipped_protected, self_updated })
 }
 
-fn extract_update_zip_into_staging(
-    zip_bytes: &[u8], root: &Path, staging_dir: &Path, game_running: bool, mut on_progress: impl FnMut(UpdateProgress),
+fn extract_update_zip_reader(
+    reader: &mut (impl Read + Seek), root: &Path, staging_dir: &Path, game_running: bool, mut on_progress: impl FnMut(UpdateProgress),
 ) -> Result<InstallSummary> {
     ensure_larp_not_running(root, game_running)?;
-    let entries = parse_zip_entries(zip_bytes)?;
+    let archive_len = reader.seek(SeekFrom::End(0)).context("failed seeking ZIP archive")?;
+    let entries = parse_zip_entries(reader)?;
     if entries.is_empty() { bail!("Update archive is empty"); }
     let wrapper = detect_single_top_level_wrapper(&entries);
+    let resolved: Vec<(&ZipEntry, PathBuf)> = entries.iter().filter_map(|entry| {
+        let rel = match &wrapper {
+            Some(prefix) => match entry.path.strip_prefix(prefix) { Ok(s) if !s.as_os_str().is_empty() => s.to_path_buf(), _ => return None },
+            None => entry.path.clone(),
+        };
+        Some((entry, rel))
+    }).collect();
+    validate_unique_zip_paths(resolved.iter().map(|(e, p)| (p.as_path(), e.is_dir)))?;
+
     let (files_root, backup_root) = (staging_dir.join("files"), staging_dir.join("rollback"));
     ensure_dir(&files_root, "staging files directory")?;
     let total_files = entries.iter().filter(|e| !e.is_dir).count();
     on_progress(UpdateProgress::extracting(UpdateStage::Extracting, 0, total_files, String::new()));
 
     let (mut staged_dirs, mut staged_files, mut files_skipped_protected) = (Vec::new(), Vec::new(), 0usize);
-    for entry in &entries {
-        let rel_path = match &wrapper {
-            Some(prefix) => match entry.path.strip_prefix(prefix) { Ok(s) if !s.as_os_str().is_empty() => s.to_path_buf(), _ => continue },
-            None => entry.path.clone(),
-        };
+    for (entry, rel_path) in resolved {
         if is_protected_user_path(&rel_path) { files_skipped_protected += usize::from(!entry.is_dir); continue; }
         let staged_dest = files_root.join(&rel_path);
         if entry.is_dir { ensure_dir(&staged_dest, "staging directory")?; staged_dirs.push(rel_path); continue; }
         ensure_parent(&staged_dest, "staging directory")?;
-        let data = read_zip_entry_data(zip_bytes, entry)?;
-        fs::write(&staged_dest, &data).with_context(|| format!("failed to write staged file {}", staged_dest.display()))?;
+        extract_zip_entry_to_file(reader, archive_len, entry, &staged_dest)?;
         staged_files.push(rel_path);
     }
     ensure_larp_not_running(root, game_running)?;
     commit_staged_files_with(&files_root, &backup_root, root, &staged_dirs, &staged_files, files_skipped_protected, total_files,
-
         |_, src, dest| { fs::copy(src, dest).with_context(|| format!("failed to write updated file {}", dest.display()))?; Ok(()) },
         &mut on_progress)
 }
@@ -748,7 +833,7 @@ fn extract_update_zip_with_staging_parent(
     zip_bytes: &[u8], root: &Path, staging_parent: &Path, game_running: bool, on_progress: impl FnMut(UpdateProgress),
 ) -> Result<InstallSummary> {
     let staging = StagingDirGuard::create_in(staging_parent)?;
-    extract_update_zip_into_staging(zip_bytes, root, &staging.0, game_running, on_progress)
+    extract_update_zip_reader(&mut Cursor::new(zip_bytes), root, &staging.0, game_running, on_progress)
 }
 #[cfg(test)]
 mod tests {
@@ -1069,5 +1154,77 @@ mod tests {
         assert_eq!(recommend_asset(&assets, PlatformTarget::WindowsNvidia), Some(1));
         assert_eq!(recommend_asset(&assets, PlatformTarget::WindowsAmd), Some(0));
         assert_eq!(recommend_asset(&assets, PlatformTarget::LinuxProton), Some(2));
+    }
+
+    #[test]
+    fn rejects_exact_duplicate_zip_paths_and_preserves_original_file() {
+        let root = TempDir::new("dup-exact");
+        root.write("bin/larp.exe", b"orig-binary");
+        let zip = TestZipBuilder::new()
+            .file("bin/larp.exe", b"first")
+            .file("bin/larp.exe", b"second")
+            .finish();
+        let err = parse_zip_entries(&mut Cursor::new(&zip)).err().expect("expected duplicate error");
+        assert!(err.to_string().contains("duplicate"), "unexpected error: {err}");
+        assert!(extract_update_zip(&zip, root.path(), false, |_| {}).is_err());
+        assert_eq!(root.read("bin/larp.exe"), b"orig-binary");
+    }
+
+    #[test]
+    fn rejects_case_only_duplicate_zip_paths_and_preserves_original_file() {
+        let root = TempDir::new("dup-case");
+        root.write("bin/larp.exe", b"orig-binary");
+        let zip = TestZipBuilder::new()
+            .file("bin/larp.exe", b"first")
+            .file("BIN/LARP.EXE", b"second")
+            .finish();
+        let err = parse_zip_entries(&mut Cursor::new(&zip)).err().expect("expected case duplicate error");
+        assert!(err.to_string().contains("duplicate"), "unexpected error: {err}");
+        assert!(extract_update_zip(&zip, root.path(), false, |_| {}).is_err());
+        assert_eq!(root.read("bin/larp.exe"), b"orig-binary");
+    }
+
+    #[test]
+    fn rejects_file_directory_collision_in_zip_archive() {
+        for zip in [
+            TestZipBuilder::new().file("bin/x", b"file").file("bin/x/y", b"nested").finish(),
+            TestZipBuilder::new().dir("bin/x/").file("bin/x", b"file").finish(),
+            TestZipBuilder::new().file("bin/x", b"file").dir("BIN/X/").finish(),
+        ] {
+            let err = parse_zip_entries(&mut Cursor::new(&zip)).err().expect("expected collision error");
+            assert!(err.to_string().contains("collision"), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn streaming_file_backed_extraction_handles_stored_and_deflate_entries() {
+        let payload = b"LarpCity streaming deflate test payload! ".repeat(2000);
+        let mut comp_buf = vec![0u8; zlib_rs::compress_bound(payload.len()) + 64];
+        let (compressed, rc) = zlib_rs::compress_slice(
+            &mut comp_buf,
+            &payload,
+            zlib_rs::DeflateConfig { window_bits: -15, ..Default::default() },
+        );
+        assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+        let compressed = compressed.to_vec();
+
+        let zip_bytes = TestZipBuilder::new()
+            .file("bin/stored.txt", b"hello-stored")
+            .add_raw("bin/deflated.bin", &compressed, payload.len() as u32, 8, 0o100_644 << 16)
+            .finish();
+
+        let work = TempDir::new("stream-file");
+        let zip_path = work.write("archive.zip", &zip_bytes);
+        let mut file = File::open(&zip_path).unwrap();
+        let archive_len = file.seek(SeekFrom::End(0)).unwrap();
+        let entries = parse_zip_entries(&mut file).unwrap();
+        assert_eq!(entries.len(), 2);
+
+        let out_stored = work.path().join("out_stored.txt");
+        let out_deflated = work.path().join("out_deflated.bin");
+        extract_zip_entry_to_file(&mut file, archive_len, &entries[0], &out_stored).unwrap();
+        extract_zip_entry_to_file(&mut file, archive_len, &entries[1], &out_deflated).unwrap();
+        assert_eq!(fs::read(&out_stored).unwrap(), b"hello-stored");
+        assert_eq!(fs::read(&out_deflated).unwrap(), payload);
     }
 }

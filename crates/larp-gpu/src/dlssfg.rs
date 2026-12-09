@@ -1307,6 +1307,23 @@ struct Presenting {
 /// back along them (`crate::planes::Moved`). Ours: the shared input copies
 /// ([`COPIES`]) are written again by the title's next frame before the last
 /// of them is shown. At rest readable by pixel shaders.
+///
+/// One texture is enough, because no generated picture of frame N reads it
+/// once frame N+1's copy is recorded:
+/// - On the CPU, [`present`] and the pacer's [`Presenting::show`] both run
+///   under [`PRESENTING`]. [`present`] calls [`Presenting::catch_up`] before it
+///   records the copy, and that drops every generated picture still waiting
+///   ([`left_at_next_frame`]); only the title's own picture, which reads no
+///   vectors, is still shown. `current` is cleared before the copy and set
+///   only after it, so nothing between reads a half-made copy.
+/// - On the GPU, every list of ours goes to the one graphics queue in order
+///   ([`Presenting::run`], `Host::run_own`), and the copy's
+///   `PIXEL_SHADER_RESOURCE -> COPY_DEST` barrier waits for the reads of the
+///   texture recorded before it on that queue.
+///
+/// The generated pictures themselves ([`Pictures::generated`]) are one set
+/// written again by the next frame for the same reason, so a ring of vector
+/// copies would outlive nothing it could be read for.
 struct Motion {
     texture: ID3D12Resource,
     made_for: (u64, u32, i32),
@@ -1318,6 +1335,31 @@ struct Motion {
     each: u32,
     /// The copy holds the frame of the generated pictures that wait.
     current: bool,
+}
+
+/// What of `waiting` is still shown when the title's next frame arrives: its
+/// own picture (`Kept`), never a generated one, whose pictures and motion
+/// vector copy ([`Motion`]) that frame is about to write again.
+fn left_at_next_frame(waiting: VecDeque<(Instant, Shown)>) -> impl Iterator<Item = Shown> {
+    waiting.into_iter().map(|(_, shown)| shown).filter(|shown| *shown == Shown::Kept)
+}
+
+#[test]
+fn a_generated_picture_late_past_the_next_frame_never_reads_its_vectors() {
+    // Frame N with 3x generation: its first generated picture is shown at
+    // once, the others and its own picture wait (as `present` queues them).
+    let start = Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut waiting = VecDeque::from([(at(8), Shown::Generated(1)), (at(16), Shown::Generated(2)), (at(24), Shown::Kept)]);
+    // The pacer shows Generated(1), then is held up: Generated(2) is late.
+    assert!(take_due(&mut waiting, at(9)) == Some((Shown::Generated(1), 0)));
+    // Frame N+1 arrives (at 12 ms) before Generated(2) has been shown. Before
+    // its vectors are copied over frame N's, `catch_up` leaves only frame N's
+    // own picture: the late generated one is dropped, so it can neither read
+    // frame N+1's vectors nor go without frame N's.
+    let left: Vec<Shown> = left_at_next_frame(waiting).collect();
+    assert!(left == [Shown::Kept], "only the title's own picture is left at the next frame");
+    assert!(!left.iter().any(|s| matches!(s, Shown::Generated(_))));
 }
 
 /// What a generated picture `index` (from 0) of `each` is short of its real
@@ -1583,17 +1625,14 @@ impl Presenting {
     fn catch_up(&mut self, host: &Host) {
         self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
-        for (_, shown) in waiting {
-            match shown {
-                Shown::Generated(_) => {
-                    DROPPED.fetch_add(1, Relaxed);
-                }
-                Shown::Kept => {
-                    LATE.fetch_add(1, Relaxed);
-                    self.show(host, Shown::Kept);
-                }
-            }
+        let all = waiting.len();
+        let mut kept = 0;
+        for shown in left_at_next_frame(waiting) {
+            kept += 1;
+            LATE.fetch_add(1, Relaxed);
+            self.show(host, shown);
         }
+        DROPPED.fetch_add((all - kept) as u64, Relaxed);
     }
 
     /// Waits until every list of ours has run (bounded: a removed device

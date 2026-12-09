@@ -76,6 +76,47 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(len(intervals), 10)
         self.assertEqual(len(times), 11)
 
+    def test_csv_rows_are_consumed_incrementally(self):
+        # A long PresentMon capture must not keep every parsed CSV row alive
+        # while also building the interval and timestamp arrays.
+        import weakref
+        from unittest import mock
+
+        class Row(list):
+            __slots__ = ("__weakref__",)
+
+        class Reader:
+            def __init__(self):
+                self.rows = iter([
+                    ["ProcessId", "MsBetweenPresents", "TimeInSeconds"],
+                    ["", "", ""],
+                    ["larp.exe", "NA", "0"],
+                    ["larp.exe", "16.7", "0.0167"],
+                    ["larp.exe", "33.3", "0.05"],
+                ])
+                self.refs = []
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                import gc
+
+                gc.collect()
+                if sum(ref() is not None for ref in self.refs) > 1:
+                    raise AssertionError("CSV parser retained previously consumed rows")
+                row = Row(next(self.rows))
+                self.refs.append(weakref.ref(row))
+                return row
+
+        reader = Reader()
+        with mock.patch.object(analyze.csv, "reader", return_value=reader):
+            error, intervals, times = analyze.parse_csv_text("synthetic CSV")
+
+        self.assertIsNone(error)
+        self.assertEqual(intervals, [16.7, 33.3])
+        self.assertEqual(times, [0.0, 0.0167, 0.05])
+
     def test_metrics_computed_from_csv_when_summary_lacks_them(self):
         summary = support.make_summary()
         for key in ("fps", "median_ms", "p95_ms", "p99_ms", "max_ms",

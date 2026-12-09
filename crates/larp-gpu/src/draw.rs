@@ -432,6 +432,18 @@ pub(crate) struct State {
     host_pipeline: usize,
     /// Graphics, compute.
     host_roots: [usize; 2],
+    /// The run of single-record indirect mesh draws open, one prep for all of them
+    /// (`crate::mesh_emu::Run`).
+    mesh_run: Option<crate::mesh_emu::Run>,
+    /// The open regions run asks its list to be split (`crate::list` `split_for_mesh`).
+    mesh_split: bool,
+    /// The host list the bind state (`host_pipeline`, `host_roots`, `host_heaps`, `sent`) is of,
+    /// and the other list's of a hoisted mesh run (`Self::use_list`).
+    cache_list: u64,
+    other_cache: Option<ListCache>,
+    /// The host lists of this list split from each other for hoisted mesh runs since its last
+    /// cut or reset: a copy of an upload block in one serves all (`Self::upload_view`).
+    upload_share: Vec<u64>,
     /// The root arguments the host list has under those root signatures.
     sent: Sent,
     host_heaps: [usize; 2],
@@ -808,6 +820,9 @@ struct UploadBlock {
     /// offset there and the host GPU address. Made at the first bind, and
     /// again after a cut (the part before keeps its own memory).
     copy: Option<(ID3D12Resource, u64, u64)>,
+    /// The host list `copy` is in. The lists of a split for a hoisted mesh run share it
+    /// ([`State::upload_share`]).
+    copy_list: u64,
 }
 
 /// Root views bound inside a list's upload block, and their bytes, since
@@ -2140,6 +2155,16 @@ struct Sent {
     had: [Vec<Had>; 2],
 }
 
+/// The bind state a host list was last given, kept while the other list of a hoisted mesh run
+/// is bound (`State::use_list`).
+struct ListCache {
+    list: u64,
+    pipeline: usize,
+    roots: [usize; 2],
+    heaps: [usize; 2],
+    had: [Vec<Had>; 2],
+}
+
 impl Sent {
     /// A root signature was set at the bind point: none of its arguments is
     /// known.
@@ -2498,6 +2523,11 @@ impl State {
             views,
             host_pipeline,
             host_roots,
+            mesh_run,
+            mesh_split,
+            cache_list,
+            other_cache,
+            upload_share,
             sent: _,
             host_heaps,
             heap_tables,
@@ -2560,6 +2590,11 @@ impl State {
         views.reuse();
         *host_pipeline = 0;
         *host_roots = [0; 2];
+        *mesh_run = None;
+        *mesh_split = false;
+        *cache_list = 0;
+        *other_cache = None;
+        upload_share.clear();
         *host_heaps = [0; 2];
         *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
@@ -2596,7 +2631,7 @@ impl State {
     /// `allocate_upload`).
     pub(crate) fn upload_block(&mut self, at: u64, len: u64) {
         if len > 0 {
-            self.upload_blocks.push(UploadBlock { start: at, len, copy: None });
+            self.upload_blocks.push(UploadBlock { start: at, len, copy: None, copy_list: 0 });
         }
     }
 
@@ -2611,11 +2646,16 @@ impl State {
     /// of the block from there on. The bytes are filled when the list is
     /// submitted, once per block and host list.
     fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(ID3D12Resource, u64, u64, u64)> {
-        let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
-        if block.copy.is_none() {
+        let (blocks, share) = (&mut self.upload_blocks, &self.upload_share);
+        let block = blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
+        let id = list.id();
+        // a copy in another host list serves this one when both are of one split
+        let serves = |other: u64| other == id || (share.contains(&other) && share.contains(&id)); // Self::same_list
+        if block.copy.is_none() || !serves(block.copy_list) {
             let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
             list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
             block.copy = Some((buffer.to_owned(), offset, gpu));
+            block.copy_list = id;
         }
         let (buffer, offset, gpu) = block.copy.as_ref()?;
         let into = address - block.start;
@@ -3054,7 +3094,72 @@ impl State {
         for block in &mut self.upload_blocks {
             block.copy = None;
         }
+        self.upload_share.clear();
+        self.other_cache = None;
         self.set_again(list);
+        self.cache_list = list.id();
+    }
+
+    /// As [`Self::replay`], for the split of a hoisted mesh run (`crate::list` `split_for_mesh`):
+    /// `pre`, the host list so far, stays open for the run's dispatches and `list` takes the rest.
+    /// No wait lies between them, so they go to the card in one submission, whose steps fill
+    /// every list's upload memory before any list runs: the copies of upload blocks made in
+    /// either serve both ([`Self::upload_share`]). What `pre` was last given (pipeline, root
+    /// signatures, heaps, root arguments) is kept for its next bind ([`Self::use_list`]).
+    ///
+    /// The part stays: no wait lies between the lists, so the title's memory a table was built
+    /// from cannot change between them, and a table built in either stands in both
+    /// ([`Self::same_list`]).
+    pub(crate) fn replay_split(&mut self, pre: &HostList, list: &HostList) {
+        crate::cardzones::own(list, crate::cardzones::START);
+        if self.upload_share.is_empty() {
+            self.upload_share.push(pre.id());
+        }
+        self.upload_share.push(list.id());
+        self.other_cache = Some(ListCache {
+            list: pre.id(),
+            pipeline: self.host_pipeline,
+            roots: self.host_roots,
+            heaps: self.host_heaps,
+            had: std::mem::take(&mut self.sent.had),
+        });
+        self.set_again(list);
+        self.cache_list = list.id();
+    }
+
+    /// Host lists `a` and `b` are one, or of one split for hoisted mesh runs: they go to the card
+    /// in one submission and land together, so memory one of them holds serves the other.
+    fn same_list(&self, a: u64, b: u64) -> bool {
+        a == b || (self.upload_share.contains(&a) && self.upload_share.contains(&b))
+    }
+
+    /// The next bind is into host list `list`: when it is not the list the bind state is of,
+    /// that state is kept for its list and `list`'s own taken back (the two lists of a hoisted
+    /// mesh run, `crate::list` `split_for_mesh`), or none for a list not seen.
+    fn use_list(&mut self, list: &HostList) {
+        let id = list.id();
+        if self.cache_list == id {
+            return;
+        }
+        let mine = ListCache {
+            list: self.cache_list,
+            pipeline: self.host_pipeline,
+            roots: self.host_roots,
+            heaps: self.host_heaps,
+            had: std::mem::take(&mut self.sent.had),
+        };
+        match self.other_cache.take() {
+            Some(c) if c.list == id => {
+                (self.host_pipeline, self.host_roots, self.host_heaps, self.sent.had) = (c.pipeline, c.roots, c.heaps, c.had);
+            }
+            _ => {
+                self.host_pipeline = 0;
+                self.host_roots = [0; 2];
+                self.host_heaps = [0; 2];
+            }
+        }
+        self.other_cache = Some(mine);
+        self.cache_list = id;
     }
 
     /// Something not of ours recorded into `list` and left it in a state of
@@ -4627,7 +4732,7 @@ impl State {
                 let host: Host = match block {
                     // A view inside a block the list handed out: the
                     // block's bytes in the list's upload memory.
-                    Some(UploadBlock { start, len, copy: Some((buffer, offset, gpu)) })
+                    Some(UploadBlock { start, len, copy: Some((buffer, offset, gpu)), .. })
                         if what != "uav" && (what == "srv" || (gpu + address - start) % 256 == 0) =>
                     {
                         let into = address - start;
@@ -5242,6 +5347,21 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && p.mesh_emu.is_some()
+            && !crate::pipeline::is_skipped(self.pipeline as This)
+        {
+            let ran = self.dispatch_mesh_emulated(list, p, x);
+            self.queried(list, ran);
+            if ran {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                dropped(self.pipeline);
+            }
+            return;
+        }
         let ran = self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
@@ -5274,6 +5394,318 @@ impl State {
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// Swaps what the title set for graphics with what it set for compute: an emulated mesh
+    /// program runs as compute (`crate::mesh_emu`) on the graphics bindings, which a bind of
+    /// its compute pipeline reads between two swaps.
+    fn swap_sides(&mut self) {
+        std::mem::swap(&mut self.graphics, &mut self.compute);
+        self.table_slots.swap(0, 1);
+    }
+
+    /// The compute step of an emulated mesh dispatch bound: the mesh stage's bindings (the
+    /// title's graphics ones), the output, the chunk's first group `base`, the dispatch's
+    /// entry of a run's region table (`region`, 0 for none: `crate::mesh_emu` regions) and
+    /// the slot map.
+    fn emulated_compute(
+        &mut self,
+        list: &HostList,
+        e: &crate::pipeline::host::MeshEmuPipe,
+        b: &crate::mesh_emu::Buffers,
+        base: u32,
+        region: u32,
+    ) -> bool {
+        self.swap_sides();
+        let bound = self.bind(list, &e.cs, true);
+        self.swap_sides();
+        if !bound {
+            return false;
+        }
+        // SAFETY: an open list with the compute pipeline's root signature; our buffers live as
+        // long as the process.
+        unsafe {
+            list.list.SetComputeRootUnorderedAccessView(e.uav_param, b.output_gpu);
+            if let Some(param) = e.base_param {
+                let words = [base, region, b.table_at(), 0];
+                list.list.SetComputeRoot32BitConstants(param, 4, words.as_ptr().cast(), 0);
+            }
+            if let Some(param) = e.map_param {
+                list.list.SetComputeRootShaderResourceView(param, b.slot_map_gpu);
+            }
+        }
+        true
+    }
+
+    /// The draw step of an emulated mesh dispatch bound: the pixel stage's bindings, the
+    /// output for the unpack vertex program and its region entry (as
+    /// [`Self::emulated_compute`]'s), triangles.
+    fn emulated_draw(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        e: &crate::pipeline::host::MeshEmuPipe,
+        b: &crate::mesh_emu::Buffers,
+        region: u32,
+    ) -> bool {
+        if !self.bind(list, p, false) {
+            return false;
+        }
+        // SAFETY: an open list with the draw's root signature.
+        unsafe {
+            list.list.SetGraphicsRootShaderResourceView(e.draw_srv_param, b.output_gpu);
+            // the unpack program's b0: a run's region entry and the table's offset
+            let words = [0, region, b.table_at(), 0];
+            list.list.SetGraphicsRoot32BitConstants(e.draw_base_param, 4, words.as_ptr().cast(), 0);
+            list.list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        }
+        self.targets_used(list);
+        true
+    }
+
+    /// Whether the open regions run asked for its list to be split, the ask taken.
+    pub(crate) fn take_mesh_split(&mut self) -> bool {
+        std::mem::take(&mut self.mesh_split)
+    }
+
+    /// The title list was split for the open run (`crate::list` `split_for_mesh`): the run goes
+    /// on in `list`, whose draws wait once for the dispatches in the list before.
+    pub(crate) fn mesh_split_done(&mut self, list: &HostList) {
+        let Some(run) = self.mesh_run.as_mut() else { return };
+        run.rekey(list.id(), list.mesh_runs());
+        if let Some(b) = crate::mesh_emu::buffers() {
+            b.before_draw(list);
+        }
+    }
+
+    /// After an emulated mesh dispatch: the next bind sets its root signature and pipeline
+    /// again, and the title's topology is the list's again.
+    fn emulated_done(&mut self, list: &HostList) {
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        if self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+    }
+
+    /// A mesh dispatch of `x` groups by emulation (`crate::mesh_emu`), in chunks the output
+    /// holds. False if it cannot run.
+    fn dispatch_mesh_emulated(&mut self, list: &HostList, p: &HostPipeline, x: u32) -> bool {
+        let Some(e) = p.mesh_emu.as_deref() else { return false };
+        if x == 0 {
+            return true;
+        }
+        let Some(b) = crate::mesh_emu::buffers() else { return false };
+        let cap = b.group_cap(e.emu.group_bytes());
+        if cap == 0 {
+            once!("mesh emulation: a group's slice is larger than the output buffer, dropped");
+            return false;
+        }
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| self.op_text(format!("mesh {x} (emulated)"), false));
+        #[cfg(not(feature = "diagnostics"))]
+        list.note_program(|| self.program_text("mesh"));
+        let mut base = 0;
+        let mut ran = true;
+        while base < x {
+            let chunk = (x - base).min(cap);
+            if !self.emulated_compute(list, e, b, base, 0) {
+                ran = false;
+                break;
+            }
+            b.before_compute(list);
+            // SAFETY: an open list with the compute step bound.
+            unsafe { list.list.Dispatch(chunk, 1, 1) };
+            b.before_draw(list);
+            let drew = self.emulated_draw(list, p, e, b, 0);
+            if drew {
+                // SAFETY: an open list with the draw step bound.
+                unsafe { list.list.DrawInstanced(chunk * e.emu.max_primitives * 3, 1, 0, 0) };
+            }
+            b.after_draw(list);
+            if !drew {
+                ran = false;
+                break;
+            }
+            base += chunk;
+        }
+        self.emulated_done(list);
+        ran
+    }
+
+    /// The slot of the open run's arguments (`crate::mesh_emu::Run`) for one more
+    /// single-record indirect mesh dispatch, its record at byte `at` of the buffer at host
+    /// address `records`: a new run, its prep recorded here, when none is open on the list for
+    /// that buffer or the open one is full. None if the record is not on 4 bytes or the list
+    /// has no upload memory for the run's table.
+    fn mesh_run_slot(
+        &mut self,
+        list: &HostList,
+        b: &crate::mesh_emu::Buffers,
+        (records, at): (u64, u64),
+        max_primitives: u32,
+        cap: u32,
+        group_bytes: u32,
+    ) -> Option<u32> {
+        if at % 4 != 0 {
+            return None;
+        }
+        if !self.mesh_run.as_ref().is_some_and(|r| r.takes((list.id(), list.mesh_runs(), records))) {
+            self.mesh_run = None;
+            // the open run's arguments back in the common state for the new run's prep
+            list.end_mesh_runs();
+            let key = (list.id(), list.mesh_runs(), records);
+            let run = b.start_run(list, key)?;
+            // (the prep bound a compute root and pipeline of its own)
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+            self.mesh_run = Some(run);
+        }
+        self.mesh_run.as_mut().map(|r| r.add((at / 4) as u32, max_primitives, cap, group_bytes))
+    }
+
+    /// An indirect mesh dispatch by emulation: `max` records `stride` bytes apart in `args` at
+    /// title address `arguments`, the count in `counter` if the title gives one. The prep pass
+    /// turns them into one host dispatch and one draw.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_indirect_mesh_emulated(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        (stride, max): (u32, u32),
+        args: &std::sync::Arc<crate::shadow::Shadow>,
+        arguments: u64,
+        counter: Option<&(std::sync::Arc<crate::shadow::Shadow>, u64)>,
+        why: &dyn Fn(&str),
+    ) -> bool {
+        let Some(e) = p.mesh_emu.as_deref() else { return false };
+        let Some(b) = crate::mesh_emu::buffers() else {
+            why("no mesh emulation buffers");
+            return false;
+        };
+        let cap = b.group_cap(e.emu.group_bytes());
+        let (Some(dispatch), Some(draw)) = (host_signature(2, 12), host_signature(0, 16)) else {
+            why("no host signature (mesh emulation)");
+            return false;
+        };
+        if cap == 0 {
+            why("mesh emulation: a group's slice is larger than the output buffer");
+            return false;
+        }
+        let len = u64::from(stride) * u64::from(max.max(1));
+        // a hoisted run's prep and dispatches are in the list before: the records there
+        let rec = list.mesh_pre().unwrap_or(list);
+        args.refresh(rec, arguments, len, Ask::sized(Who::Indirect, len));
+        if let Some((s, at)) = counter {
+            s.refresh(rec, *at, 4, Ask::sized(Who::Indirect, 4));
+        }
+        rec.keep(&args.buffer);
+        // SAFETY: live host copies.
+        let start = |s: &crate::shadow::Shadow| unsafe { s.buffer.GetGPUVirtualAddress() };
+        let records = (start(args), args.offset(arguments));
+        let count = counter.map(|(s, at)| (start(s), s.offset(*at)));
+        list.keep(&args.buffer);
+        if let Some((s, _)) = counter {
+            list.keep(&s.buffer);
+        }
+        if max == 1 && count.is_none() && crate::perf_flags::mesh_runs()
+            && let Some(slot) = self.mesh_run_slot(list, b, records, e.emu.max_primitives, cap, e.emu.group_bytes())
+        {
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("indirect mesh max 1 at {arguments:#x} (emulated) run slot {slot}"), false));
+            #[cfg(not(feature = "diagnostics"))]
+            list.note_program(|| self.program_text("indirect"));
+            let at = u64::from(slot) * crate::mesh_emu::SLOT_BYTES;
+            // with regions the run's prep left the output writable and this dispatch writes a
+            // part of its own: no wait for the draw before; the output is common again at the
+            // run's end (`crate::mesh_emu::release_args`)
+            let regions = self.mesh_run.as_ref().is_some_and(crate::mesh_emu::Run::regions);
+            if regions && let Some(pre) = list.mesh_pre() {
+                // hoisted: the dispatch into the list before, the draw here behind the one wait
+                // at this list's start (`Self::mesh_split_done`)
+                self.use_list(pre);
+                let mut ran = self.emulated_compute(pre, e, b, 0, slot + 1);
+                if ran {
+                    // SAFETY: an open list with the compute step bound; our arguments.
+                    unsafe { pre.list.ExecuteIndirect(&dispatch, 1, &b.args, at, None, 0) };
+                    self.use_list(list);
+                    ran = self.emulated_draw(list, p, e, b, slot + 1);
+                    if ran {
+                        let draw_at = at + crate::mesh_emu::DRAW_ARGS_AT;
+                        // SAFETY: an open list with the draw step bound; our arguments.
+                        unsafe { list.list.ExecuteIndirect(&draw, 1, &b.args, draw_at, None, 0) };
+                    }
+                } else {
+                    why("mesh emulation: the compute step could not be bound");
+                }
+                self.emulated_done(list);
+                if ran {
+                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                }
+                return ran;
+            }
+            // the run's second draw: from its third on, hoisted
+            self.mesh_split = regions && slot == 1 && crate::perf_flags::mesh_hoist();
+            let mut ran = self.emulated_compute(list, e, b, 0, if regions { slot + 1 } else { 0 });
+            if ran {
+                if !regions {
+                    b.before_compute(list);
+                }
+                // SAFETY: an open list with the compute step bound; our arguments.
+                unsafe { list.list.ExecuteIndirect(&dispatch, 1, &b.args, at, None, 0) };
+                b.before_draw(list);
+                ran = self.emulated_draw(list, p, e, b, if regions { slot + 1 } else { 0 });
+                if ran {
+                    let draw_at = at + crate::mesh_emu::DRAW_ARGS_AT;
+                    // SAFETY: an open list with the draw step bound; our arguments.
+                    unsafe { list.list.ExecuteIndirect(&draw, 1, &b.args, draw_at, None, 0) };
+                }
+                if !regions {
+                    b.after_draw(list);
+                }
+            } else {
+                why("mesh emulation: the compute step could not be bound");
+            }
+            self.emulated_done(list);
+            if ran {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            }
+            return ran;
+        }
+        list.end_mesh_runs();
+        if !b.prepare_indirect(list, records, count, stride, max, e.emu.max_primitives, cap) {
+            why("mesh emulation: records or count not on 4 bytes");
+            return false;
+        }
+        // (the prep bound a compute root and pipeline of its own)
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| self.op_text(format!("indirect mesh max {max} at {arguments:#x} (emulated)"), false));
+        #[cfg(not(feature = "diagnostics"))]
+        list.note_program(|| self.program_text("indirect"));
+        let base = if max > 1 { larp_shader::emit::INDIRECT_SLOT_MAP_FLAG } else { 0 };
+        let mut ran = self.emulated_compute(list, e, b, base, 0);
+        if ran {
+            b.before_compute(list);
+            // SAFETY: an open list with the compute step bound; our arguments.
+            unsafe { list.list.ExecuteIndirect(&dispatch, 1, &b.args, 0, None, 0) };
+            b.before_draw(list);
+            ran = self.emulated_draw(list, p, e, b, 0);
+            if ran {
+                // SAFETY: an open list with the draw step bound; our arguments.
+                unsafe { list.list.ExecuteIndirect(&draw, 1, &b.args, crate::mesh_emu::DRAW_ARGS_AT, None, 0) };
+            }
+            b.after_draw(list);
+        } else {
+            why("mesh emulation: the compute step could not be bound");
+        }
+        b.after_indirect(list);
+        self.emulated_done(list);
+        if ran {
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+        }
+        ran
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
@@ -5713,7 +6145,7 @@ impl State {
         };
         let stands = built.made
             && built.part == self.part
-            && built.list == list.id()
+            && self.same_list(built.list, list.id())
             && built.live == self.live.serial()
             && built.heap == heap_key
             && built.writes == writes;
@@ -5736,7 +6168,7 @@ impl State {
                 && layout != 0
                 && built.layout == layout
                 && built.part == self.part
-                && built.list == list.id()
+                && self.same_list(built.list, list.id())
                 && built.live == self.live.serial()
                 && built.heap == heap_key
                 && built.counts.moved == now.moved;
@@ -7058,6 +7490,10 @@ impl State {
             },
             None => None,
         };
+        if kind == MESH && p.mesh_emu.is_some() {
+            return self.execute_indirect_mesh_emulated(list, p, (stride, max), &args, arguments, counter.as_ref(), &why);
+        }
+        list.end_mesh_runs();
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
             .flatten()

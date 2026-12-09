@@ -203,7 +203,7 @@ fn build_stream(
     let n_lanes = widths.len();
     let stride = n_lanes * per;
     let valid_ctrl7: Vec<u16> = (0..512u16)
-        .filter(|&i| t.ctrl7[usize::from(i)] != 0)
+        .filter(|&i| t.ctrl7_meta[usize::from(i)].ctrl != 0)
         .collect();
 
     let mut expected_records = vec![0u8; blocks * stride];
@@ -615,6 +615,98 @@ fn simd_matches_scalar_malformed_and_fuzz() {
     }
 }
 
+/// The SWAR rebuild against #1881's (`reference`), bit for bit, on the
+/// records the lanes give: every format, realistic and stress streams end to
+/// end, then random records (any symbol each lane's width allows, every BC7
+/// control code in use, BC6H modes in and out of range) straight into both
+/// rebuilds, errors included.
+#[test]
+fn rebuild_matches_reference() {
+    let t = Tables::builtin().unwrap();
+    let rt = reference::RefTables::new(&t);
+    let check = |bc: u8, records: &[u8], blocks: usize, what: &str| {
+        let (block, _, _) = bc_params(bc);
+        let mut got = vec![0u8; blocks * block];
+        let mut want = vec![0u8; blocks * block];
+        let r_got = match bc {
+            1 => {
+                rebuild_bc1(records, &mut got, &t);
+                Ok(())
+            }
+            3 => {
+                rebuild_bc3(records, &mut got, &t);
+                Ok(())
+            }
+            4 => {
+                rebuild_bc4(records, &mut got, &t);
+                Ok(())
+            }
+            5 => {
+                rebuild_bc5(records, &mut got, &t);
+                Ok(())
+            }
+            6 => rebuild_bc6(records, &mut got, &t),
+            _ => rebuild_bc7(records, &mut got, &t),
+        };
+        let r_want = reference::rebuild(bc, records, &mut want, &rt);
+        assert_eq!(r_got, r_want, "BC{bc} {what}: result");
+        if r_want.is_ok() {
+            assert!(got == want, "BC{bc} {what}: blocks differ");
+        }
+    };
+    for bc in [1u8, 3, 4, 5, 6, 7] {
+        let (block, widths, per) = bc_params(bc);
+        let stride = widths.len() * per;
+        // End to end: decode() against the lanes plus the reference rebuild.
+        for (k, &(blocks, realistic)) in [
+            (1, true),
+            (255, true),
+            (257, false),
+            (4100, true),
+            (3000, false),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let seed = 0x5eed_0000 + u64::from(bc) * 16 + k as u64;
+            let (src, records) = build_stream(&t, bc, blocks, seed, 700, realistic);
+            let mut got = vec![0u8; blocks * block];
+            decode(bc, &src, &mut got, &t).unwrap();
+            let mut want = vec![0u8; blocks * block];
+            reference::rebuild(bc, &records, &mut want, &rt).unwrap();
+            assert!(
+                got == want,
+                "BC{bc} stream {k}: decode differs from the reference"
+            );
+            check(bc, &records, blocks, "stream records");
+        }
+        // Random records.
+        let valid7: Vec<u16> = (0..512u16)
+            .filter(|&i| t.ctrl7_meta[usize::from(i)].ctrl != 0)
+            .collect();
+        let mut rng = Rng(0xb10c_0000 + u64::from(bc));
+        for round in 0..40 {
+            let blocks = 1 + rng.range(700);
+            let mut records = vec![0u8; blocks * stride];
+            for rec in records.chunks_exact_mut(stride) {
+                for (j, &w) in widths.iter().enumerate() {
+                    for p in 0..per {
+                        rec[j * per + p] = rng.range(1 << (w + 1)) as u8;
+                    }
+                }
+                if bc == 6 && round % 8 != 7 {
+                    rec[30] = rng.range(14) as u8;
+                } else if bc == 7 && round % 8 != 7 {
+                    let idx = valid7[rng.range(valid7.len())];
+                    rec[30] = (idx & 31) as u8;
+                    rec[31] = (idx >> 5 & 15) as u8;
+                }
+            }
+            check(bc, &records, blocks, &format!("random round {round}"));
+        }
+    }
+}
+
 #[test]
 #[ignore = "benchmark"]
 fn bcpack_throughput_compare() {
@@ -642,8 +734,16 @@ fn bcpack_throughput_compare() {
     ] {
         println!("\n=== {mode_name} (median of 5 trials, 1 core) ===");
         println!(
-            "{:<4} | {:>7} | {:>10} | {:>10} | {:>10} | {:>10} | {:>8}",
-            "Fmt", "Ratio", "Sc lanes", "AVX2 lanes", "Sc full", "SIMD full", "Speedup"
+            "{:<4} | {:>7} | {:>10} | {:>10} | {:>10} | {:>10} | {:>8} | {:>10} | {:>8}",
+            "Fmt",
+            "Ratio",
+            "Sc lanes",
+            "AVX2 lanes",
+            "Sc full",
+            "SIMD full",
+            "Speedup",
+            "#1881 full",
+            "vs #1881"
         );
         for &bc in &[1u8, 3, 4, 5, 6, 7] {
             let (block_sz, widths, per) = bc_params(bc);
@@ -701,15 +801,27 @@ fn bcpack_throughput_compare() {
                 }
             });
 
+            // #1881's rebuild (the reference) after the same AVX2/scalar lanes.
+            let rt = reference::RefTables::new(&t);
+            let mut rec_full = vec![0u8; blocks * widths.len() * per];
+            let ref_full_mbs = median_mbs(out_mb, 5, || {
+                for _ in 0..iters {
+                    lanes_decode(&t, widths, per, blocks, &src, &mut rec_full).unwrap();
+                    reference::rebuild(bc, &rec_full, &mut dst, &rt).unwrap();
+                    std::hint::black_box(&dst);
+                }
+            });
             let ratio = 100.0 * src.len() as f64 / dst.len() as f64;
             println!(
-                "BC{bc:<2} | {:>6.1}% | {:>8.1}/s | {:>8.1}/s | {:>8.1}/s | {:>8.1}/s | {:>7.2}x",
+                "BC{bc:<2} | {:>6.1}% | {:>8.1}/s | {:>8.1}/s | {:>8.1}/s | {:>8.1}/s | {:>7.2}x | {:>8.1}/s | {:>7.2}x",
                 ratio,
                 sc_lanes_mbs,
                 avx2_lanes_mbs,
                 sc_full_mbs,
                 simd_full_mbs,
                 simd_full_mbs / sc_full_mbs,
+                ref_full_mbs,
+                simd_full_mbs / ref_full_mbs,
             );
         }
     }

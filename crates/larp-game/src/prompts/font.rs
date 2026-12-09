@@ -8,7 +8,8 @@ use std::ptr;
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontW, DEFAULT_CHARSET, DeleteDC, DeleteObject, FIXED, FW_BOLD,
     GGI_MARK_NONEXISTING_GLYPHS, GGO_NATIVE, GGO_UNHINTED, GLYPHMETRICS, GetGlyphIndicesW,
-    GetGlyphOutlineW, GetTextFaceW, HDC, HFONT, MAT2, SelectObject, TT_PRIM_LINE, TT_PRIM_QSPLINE,
+    GetGlyphOutlineW, GetOutlineTextMetricsW, HDC, HFONT, MAT2, OUTLINETEXTMETRICW, SelectObject,
+    TT_PRIM_LINE, TT_PRIM_QSPLINE,
 };
 
 use larp_formats::gfx::{Contour, Edge};
@@ -60,6 +61,8 @@ impl Fonts {
 }
 /// The size outlines are taken at.
 const EM_PIXELS: i32 = 1024;
+/// The most bytes a font's metrics and names take.
+const LARGEST_METRICS_BYTES: usize = 1 << 16;
 /// The largest outline taken.
 const LARGEST_OUTLINE_BYTES: u32 = 1 << 20;
 /// The glyph index GDI gives a character the font lacks.
@@ -84,15 +87,39 @@ impl Font {
             .or_else(|| Self::open_named(names[0]))
     }
 
-    /// Whether GDI gave this font the face `name` asked for.
+    /// Whether GDI gave this font the face `name` asked for: its full name,
+    /// read from the font itself, holds the name. The face name GDI gives
+    /// back does not tell: Proton's prefix replaces Segoe UI with Times New
+    /// Roman (Liberation Serif) and still calls it Segoe UI.
     fn is_named(&self, name: &str) -> bool {
-        let mut got = [0u16; 64];
-        // SAFETY: the buffer has room for the count given.
-        let len = unsafe { GetTextFaceW(self.dc, got.len() as i32, got.as_mut_ptr()) };
-        let len = usize::try_from(len).unwrap_or(0).min(got.len());
-        String::from_utf16_lossy(&got[..len])
-            .trim_end_matches('\0')
-            .eq_ignore_ascii_case(name)
+        self.full_name()
+            .is_some_and(|full| full.to_lowercase().contains(&name.to_lowercase()))
+    }
+
+    /// The font's full name, as its name table gives it.
+    fn full_name(&self) -> Option<String> {
+        // SAFETY: the first call asks only for the size; the second fills a
+        // buffer of that size, which GDI lays out as an OUTLINETEXTMETRICW
+        // followed by the strings its offsets point at.
+        unsafe {
+            let size = GetOutlineTextMetricsW(self.dc, 0, ptr::null_mut());
+            let bytes = usize::try_from(size).ok()?;
+            if bytes < size_of::<OUTLINETEXTMETRICW>() || bytes > LARGEST_METRICS_BYTES {
+                return None;
+            }
+            // u64 words: aligned for the metrics' fields.
+            let mut words = vec![0u64; bytes.div_ceil(8)];
+            if GetOutlineTextMetricsW(self.dc, size, words.as_mut_ptr().cast()) == 0 {
+                return None;
+            }
+            let metrics = &*words.as_ptr().cast::<OUTLINETEXTMETRICW>();
+            // An offset from the buffer's start, in a pointer's field.
+            let from = metrics.otmpFullName as usize;
+            let units: &[u16] = std::slice::from_raw_parts(words.as_ptr().cast::<u16>(), bytes / 2);
+            let name = units.get(from / 2..)?;
+            let end = name.iter().position(|&unit| unit == 0)?;
+            Some(String::from_utf16_lossy(&name[..end]))
+        }
     }
 
     fn open_named(name: &str) -> Option<Self> {

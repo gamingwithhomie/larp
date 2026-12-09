@@ -104,9 +104,95 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
 
-/// Resets an allocator no lease and no thread holds and keeps it for reuse.
+/// `LARP_ALLOC_RESET_ASIDE`: `1`, an allocator whose last lease comes back
+/// is reset by a thread of the layer's ([`resetter`]) instead of the thread
+/// giving the lease back, often the submitting one with the card waiting
+/// for its submission; `ab`, that and the reset in place by turns, one
+/// report line each ([`aside_line_ended`]). Until its reset an allocator is
+/// in no pool: a thread that needs one meanwhile takes another or makes one.
+fn aside_mode() -> (bool, bool) {
+    static MODE: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_ALLOC_RESET_ASIDE").as_deref().map(str::trim) {
+            Ok("1") => (true, false),
+            Ok("ab") => (true, true),
+            _ => (false, false),
+        };
+        if mode.0 {
+            tracing::info!(ab = mode.1, "command allocators: reset by a thread of the layer's (LARP_ALLOC_RESET_ASIDE)");
+        }
+        mode
+    })
+}
+
+static ASIDE_NOW: AtomicBool = AtomicBool::new(true);
+
+fn aside_now() -> bool {
+    match aside_mode() {
+        (false, _) => false,
+        (true, false) => true,
+        (true, true) => ASIDE_NOW.load(Relaxed),
+    }
+}
+
+/// At a report line, with `LARP_ALLOC_RESET_ASIDE=ab`: says where the
+/// allocators were reset for the line above and turns it the other way.
+pub(crate) fn aside_line_ended() {
+    if aside_mode() == (true, true) {
+        let was = ASIDE_NOW.fetch_xor(true, Relaxed);
+        tracing::info!(
+            "command allocators: reset {} for the line above (LARP_ALLOC_RESET_ASIDE)",
+            if was { "aside" } else { "in place" }
+        );
+    }
+}
+
+/// The thread that resets allocators set aside ([`aside_mode`]).
+fn resetter() -> Option<&'static std::sync::mpsc::Sender<Arc<Pooled>>> {
+    static SEND: std::sync::OnceLock<Option<std::sync::mpsc::Sender<Arc<Pooled>>>> = std::sync::OnceLock::new();
+    SEND.get_or_init(|| {
+        let (send, freed) = std::sync::mpsc::channel::<Arc<Pooled>>();
+        std::thread::Builder::new()
+            .name("larp-allocator-reset".into())
+            .spawn(move || {
+                crate::host::frame_thread();
+                while let Ok(pooled) = freed.recv() {
+                    reset_now(pooled);
+                }
+            })
+            .ok()
+            .map(|_| send)
+    })
+    .as_ref()
+}
+
+/// Since the last report line: allocator resets on the thread giving the
+/// last lease back, and their time (nanoseconds).
+pub(crate) static RESETS_IN_PLACE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Resets an allocator no lease and no thread holds and keeps it for reuse
+/// (by a thread of the layer's, [`aside_mode`]).
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
+    if aside_now()
+        && let Some(send) = resetter()
+    {
+        match send.send(pooled) {
+            Ok(()) => return,
+            Err(std::sync::mpsc::SendError(pooled)) => return reset_in_place(pooled),
+        }
+    }
+    reset_in_place(pooled);
+}
+
+fn reset_in_place(pooled: Arc<Pooled>) {
+    let at = std::time::Instant::now();
+    reset_now(pooled);
+    RESETS_IN_PLACE[0].fetch_add(1, Relaxed);
+    RESETS_IN_PLACE[1].fetch_add(at.elapsed().as_nanos() as u64, Relaxed);
+}
+
+fn reset_now(pooled: Arc<Pooled>) {
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {

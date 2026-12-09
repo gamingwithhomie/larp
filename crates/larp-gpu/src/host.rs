@@ -678,6 +678,17 @@ pub(crate) fn copy_parallel_line_ended() {
 /// copies, their copies, and their runs (a barrier between two).
 static COPY_RUNS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Since the last report line, of the copy queue's sends (nanoseconds):
+/// taking a list (leases given back, the allocator and the list opened),
+/// recording the copies, closing the list, executing it.
+static COPY_HOST_NS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn copy_host_ns(k: usize, since: std::time::Instant) -> std::time::Instant {
+    let now = std::time::Instant::now();
+    COPY_HOST_NS[k].fetch_add(now.duration_since(since).as_nanos() as u64, Ordering::Relaxed);
+    now
+}
+
 /// The fewest copies recorded in pieces, and the fewest of a piece.
 const COPY_PARALLEL_LEAST: usize = 96;
 const COPY_PARALLEL_PIECE: usize = 48;
@@ -1154,6 +1165,8 @@ pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let runs = COPY_RUNS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    let host_ms = COPY_HOST_NS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
+    let resets = crate::allocators::RESETS_IN_PLACE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
     }
@@ -1171,7 +1184,8 @@ pub(crate) fn copy_line(frames: f64) {
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
          signals; host submissions put behind it {:.1}, of them {:.1} it had not reached; sends {:.1} of {:.0} copies \
-         in {:.1} runs (a barrier between two)",
+         in {:.1} runs (a barrier between two); of the sends, ms taking a list {:.2}, recording {:.2}, closing {:.2}, \
+         executing {:.2}; allocators reset in place by the thread giving them back {:.1} ({:.2} ms)",
         h.0,
         h.1,
         o.0,
@@ -1187,6 +1201,12 @@ pub(crate) fn copy_line(frames: f64) {
         n(runs[0]),
         n(runs[1]),
         n(runs[2]),
+        host_ms[0],
+        host_ms[1],
+        host_ms[2],
+        host_ms[3],
+        n(resets[0]),
+        resets[1] as f64 / 1e6 / frames,
     );
 }
 
@@ -8474,6 +8494,13 @@ impl Host {
     /// this thread's copy allocators: one whose submission has finished, or
     /// a new one. [`keep_copy`] keeps it once it is closed and sent.
     fn copy_list(&self) -> Option<Small> {
+        let taking = std::time::Instant::now();
+        let taken = self.copy_list_untimed();
+        copy_host_ns(0, taking);
+        taken
+    }
+
+    fn copy_list_untimed(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
         let mut dropped_leases = Vec::new();
         let kept = {
@@ -8681,14 +8708,18 @@ impl Host {
                 // enhanced barrier orders overlapping runs on a COPY queue.
                 let sent = unsafe {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
+                        let at = std::time::Instant::now();
                         for r_idx in 0..count {
                             if r_idx > 0 {
                                 list7.Barrier(&[group]);
                             }
                             emit_run(&list, r_idx, &mut local);
                         }
+                        let at = copy_host_ns(1, at);
                         list.Close()?;
+                        let at = copy_host_ns(2, at);
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        copy_host_ns(3, at);
                         Ok(())
                     })
                 };
@@ -8717,9 +8748,13 @@ impl Host {
             // caller keeps them until this one has).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
+                    let at = std::time::Instant::now();
                     emit_run(&list, r_idx, &mut local);
+                    let at = copy_host_ns(1, at);
                     list.Close()?;
+                    let at = copy_host_ns(2, at);
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    copy_host_ns(3, at);
                     Ok(())
                 })
             };
@@ -15377,6 +15412,7 @@ impl Meter {
             );
             crate::draw::table_cache_line_ended();
             copy_parallel_line_ended();
+            crate::allocators::aside_line_ended();
             crate::threadcpu::line_ended();
             crate::threadcpu::report(line_frames, draws);
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {

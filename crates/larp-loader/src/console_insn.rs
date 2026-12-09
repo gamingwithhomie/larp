@@ -491,10 +491,14 @@ static EMULATED: AtomicU64 = AtomicU64::new(0);
 /// Questions to Windows about memory (diagnostics).
 #[cfg(windows)]
 static QUERIES: AtomicU64 = AtomicU64::new(0);
-/// Questions to Windows about resident pages, `QueryWorkingSetEx`
-/// (diagnostics).
+/// `QueryWorkingSetEx` answers that gave a resident writable run, so no
+/// `VirtualQuery` was asked (diagnostics).
 #[cfg(windows)]
-static RESIDENT_QUERIES: AtomicU64 = AtomicU64::new(0);
+static RESIDENT_ANSWERS: AtomicU64 = AtomicU64::new(0);
+/// `QueryWorkingSetEx` answers that did not, so `writable_end` went on to
+/// `VirtualQuery` (diagnostics).
+#[cfg(windows)]
+static RESIDENT_MISSES: AtomicU64 = AtomicU64::new(0);
 /// Bytes the zeroing loops zeroed (diagnostics).
 #[cfg(windows)]
 static ZEROED: AtomicU64 = AtomicU64::new(0);
@@ -545,7 +549,8 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         tracing::debug!(
             emulated = count,
             memory_queries = QUERIES.load(Relaxed),
-            resident_queries = RESIDENT_QUERIES.load(Relaxed),
+            resident_answers = RESIDENT_ANSWERS.load(Relaxed),
+            resident_misses = RESIDENT_MISSES.load(Relaxed),
             zeroed_mib = ZEROED.load(Relaxed) >> 20,
             "console instructions"
         );
@@ -804,7 +809,6 @@ fn resident_writable_end(at: u64) -> Option<u64> {
     for (i, entry) in info.iter_mut().enumerate() {
         entry.VirtualAddress = first.wrapping_add(i as u64 * PAGE) as *mut _;
     }
-    RESIDENT_QUERIES.fetch_add(1, Relaxed);
     // SAFETY: `RESIDENT_ASK` entries of the size given; our own process.
     let asked = unsafe {
         K32QueryWorkingSetEx(
@@ -813,14 +817,16 @@ fn resident_writable_end(at: u64) -> Option<u64> {
             std::mem::size_of_val(&info) as u32,
         )
     } != 0;
-    if !asked {
-        return None;
-    }
-    let run = info
-        .iter()
-        // SAFETY: plain data the query filled in.
-        .take_while(|entry| resident_writable(unsafe { entry.VirtualAttributes.Flags } as u64))
-        .count() as u64;
+    let run = if asked {
+        info.iter()
+            // SAFETY: plain data the query filled in.
+            .take_while(|entry| resident_writable(unsafe { entry.VirtualAttributes.Flags } as u64))
+            .count() as u64
+    } else {
+        0
+    };
+    let counter = if run > 0 { &RESIDENT_ANSWERS } else { &RESIDENT_MISSES };
+    counter.fetch_add(1, Relaxed);
     (run > 0).then(|| first + run * PAGE)
 }
 
@@ -943,6 +949,43 @@ mod tests {
 mod resident_tests {
     use super::*;
 
+    /// 16 pages reserved, the first 8 committed read-write and touched: a
+    /// resident run that ends at `base + 8 pages` whatever other test threads
+    /// do to the heap.
+    #[cfg(windows)]
+    struct Fixed(u64);
+
+    #[cfg(windows)]
+    impl Fixed {
+        fn new() -> Self {
+            use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc};
+            // SAFETY: fresh reservation of our own, released in `drop`.
+            let base = unsafe {
+                let size = 16 * PAGE as usize;
+                let base = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE, PAGE_NOACCESS);
+                assert!(!base.is_null());
+                let committed = VirtualAlloc(base, 8 * PAGE as usize, MEM_COMMIT, PAGE_READWRITE);
+                assert!(!committed.is_null());
+                std::ptr::write_bytes(base.cast::<u8>(), 1, 8 * PAGE as usize);
+                base as u64
+            };
+            Fixed(base)
+        }
+
+        fn end(&self) -> u64 {
+            self.0 + 8 * PAGE
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Fixed {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+            // SAFETY: made by `new`, released once.
+            unsafe { VirtualFree(self.0 as *mut _, 0, MEM_RELEASE) };
+        }
+    }
+
     #[test]
     fn resident_writable_reads_valid_and_protection() {
         let page = |valid: u64, protect: u64| valid | protect << 4;
@@ -968,10 +1011,10 @@ mod resident_tests {
     #[cfg(windows)]
     #[test]
     fn resident_writable_end_takes_touched_heap_pages_only() {
-        let mut v = vec![1u8; 8 * PAGE as usize];
-        let at = v.as_mut_ptr() as u64;
-        let end = resident_writable_end(at).expect("touched heap memory is resident and writable");
-        assert!(end > at && (end - (at & !(PAGE - 1))) % PAGE == 0);
+        let fixed = Fixed::new();
+        let at = fixed.0 + 100;
+        let end = resident_writable_end(at);
+        assert_eq!(end, Some(fixed.end()), "the 8 touched pages, not the reserved rest");
         assert!(resident_writable_end(0x10).is_none(), "the null page");
         let code = resident_writable_end as *const () as usize as u64;
         assert!(
@@ -985,13 +1028,13 @@ mod resident_tests {
     #[cfg(windows)]
     #[test]
     fn a_resident_run_takes_no_region_slot() {
-        let mut v = vec![1u8; 8 * PAGE as usize];
-        let at = v.as_mut_ptr() as u64;
+        let fixed = Fixed::new();
+        let (at, end) = (fixed.0, fixed.end());
         REGIONS.with(|r| r.set(Regions::EMPTY));
         RUN.with(|r| r.set((0, 0, 0)));
-        let end = writable_end(at).expect("touched heap memory is writable");
+        assert_eq!(writable_end(at), Some(end), "the 8 touched pages");
         let (start, run_end, uses) = RUN.with(|r| r.get());
-        assert_eq!((start, run_end, uses), (at & !(PAGE - 1), end, REGION_USES));
+        assert_eq!((start, run_end, uses), (at, end, REGION_USES));
         assert!(
             REGIONS.with(|r| r.get().slots.iter().all(|s| s.2 == 0)),
             "no region slot taken"

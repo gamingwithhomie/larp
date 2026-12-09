@@ -1,0 +1,26 @@
+name: Release notes
+
+# A release body with a control character XML 1.0 forbids breaks the
+# releases.atom feed (#4971): this run fails on one, with its line and
+# column, so the release can be edited. It only reads the body.
+on:
+  release:
+    types: [published, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  xml-safe:
+    name: Release notes are valid in an XML feed
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tools/markdown-xml
+          persist-credentials: false
+
+      - name: Check the release body
+        env:
+          BODY: ${{ github.event.release.body }}
+        run: printf '%s' "$BODY" | python3 tools/markdown-xml/check_markdown_xml.py -

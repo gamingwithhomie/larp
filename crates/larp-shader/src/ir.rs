@@ -267,7 +267,7 @@ pub fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderErr
 /// of those two forms with a constant lane is such a store: lane K of it is a
 /// scalar register by another name. Each (VGPR, lane) gets a register code
 /// the program does not use (the trap temporaries first, then SGPRs it never
-/// names, then codes from [`PARKED`] up, which no machine word can hold), and
+/// names, then codes from [`PARKED`] up, which name no machine register), and
 /// the save and the restore become `s_mov_b32` to and from it. Returns those
 /// moves (index in `list`, destination code, source code) in order, for
 /// `build` to put the codes into the decoded fields. They are then copies for
@@ -2249,8 +2249,10 @@ fn effects(
     };
     let mask = |code: u8| (0..lanes).map(move |i| Reg::S(code + i));
     let (mut r, mut w) = (Vec::new(), Vec::new());
+    // Parked scalars (`unspill`) become scalar ALU moves.
+    let parked = matches!(fields, Fields::Sop { .. });
     let regs = |op: &Operand, out: &mut Vec<Reg>| {
-        add_regs(op, lanes, out).map_err(|_| ShaderError::Isa {
+        add_regs(op, lanes, parked, out).map_err(|_| ShaderError::Isa {
             offset: inst.offset,
             reason: "register range out of bounds",
         })
@@ -2570,15 +2572,22 @@ fn atomic_result(data: &Operand, name: &str) -> Operand {
 }
 
 /// Appends the register dwords an operand names; reading `vccz`, `execz`,
-/// `scc` or `lds_direct` reads the register behind it.
-fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
+/// `scc` or `lds_direct` reads the register behind it. Scalar codes from
+/// [`PARKED`] up name parked scalars only where `parked` allows them.
+fn add_regs(op: &Operand, lanes: u8, parked: bool, out: &mut Vec<Reg>) -> Result<(), ()> {
     match *op {
         Operand::Scalar { code, .. } if code == gfx10::NULL => {}
         Operand::Scalar { code, dwords } => {
             let end = u16::from(code) + u16::from(dwords);
             // A machine operand ends within the machine's codes, a parked
-            // scalar (`unspill`) within those past them.
-            let limit = if code < PARKED { 128 } else { 256 };
+            // scalar (`unspill`) within those past them. An 8-bit VALU scalar
+            // destination can encode a code past the machine's, which names
+            // no register.
+            let limit = match code {
+                ..PARKED => 128,
+                _ if parked => 256,
+                _ => return Err(()),
+            };
             if end > limit {
                 return Err(());
             }

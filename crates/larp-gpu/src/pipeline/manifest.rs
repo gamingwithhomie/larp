@@ -47,9 +47,9 @@ const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
-/// runtime knobs, logging, stall and crash diagnostics, and this switch
-/// itself.
-const RUNTIME_ONLY: [&str; 19] = [
+/// runtime knobs, logging, stall and crash diagnostics, this switch itself,
+/// and the knobs of scheduling, pacing, input and audio.
+const RUNTIME_ONLY: [&str; 30] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -69,6 +69,24 @@ const RUNTIME_ONLY: [&str; 19] = [
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
+    // Scheduling and pacing: where threads run, the frame interval the title
+    // aims for, the driver's pre-tick sleep, how long a wait spins first, a
+    // decoder thread's priority, a worker count, and which locks serialize
+    // writes to descriptor slots. Each is read at one place, for that alone.
+    "LARP_CORES",
+    "LARP_FRAME_RATE",
+    "LARP_REFLEX",
+    "LARP_REFLEX_SLEEP",
+    "LARP_WAIT_SPIN_US",
+    "LARP_XMA_PRIORITY",
+    "LARP_DSTORAGE_WORKERS",
+    "LARP_DESCRIPTOR_STRIPES",
+    // Scripted input (the path a test harness gives each run), the CPU
+    // reverb's bypass and the recording-thread count: read for input, audio
+    // and threads only.
+    "LARP_INPUT_SCRIPT",
+    "LARP_DSP_REVERB",
+    "LARP_SUBRENDER_WORKERS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -665,6 +683,9 @@ mod tests {
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "larp_log", "PATH", "LARPX",
+            "LARP_CORES", "LARP_FRAME_RATE", "LARP_REFLEX", "LARP_REFLEX_SLEEP", "LARP_WAIT_SPIN_US",
+            "LARP_XMA_PRIORITY", "LARP_DSTORAGE_WORKERS", "LARP_DESCRIPTOR_STRIPES",
+            "LARP_INPUT_SCRIPT", "LARP_DSP_REVERB", "LARP_SUBRENDER_WORKERS",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
@@ -685,19 +706,22 @@ mod tests {
         }
     }
 
+    /// [`parts()`]'s identity with `LARP_SHADER_REPLACE=1` in the
+    /// environment and, when given, one more variable.
+    fn identity_with(extra: Option<(&str, &str)>) -> [u8; IDENTITY] {
+        let mut p = parts();
+        let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+        p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+        p.identity()
+    }
+
     /// The stall, stack-dump and watchdog switches only change what a run
     /// reports or whether the title's watchdog may end it, so turning one on
     /// for a diagnostic run keeps the normal run's manifest, and the other
     /// way round. A description input still changes the identity.
     #[test]
     fn diagnostic_switches_keep_the_warm_manifest() {
-        let with = |extra: Option<(&str, &str)>| {
-            let mut p = parts();
-            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
-            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
-            p.identity()
-        };
-        let base = with(None);
+        let base = identity_with(None);
         for (key, value) in [
             ("LARP_STALL_S", "20"),
             ("LARP_STALL_S", "0"),
@@ -705,9 +729,63 @@ mod tests {
             ("LARP_STACKS_AT_KILL", "1"),
             ("LARP_TITLE_WATCHDOG", "0"),
         ] {
-            assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
+            assert_eq!(
+                identity_with(Some((key, value))),
+                base,
+                "{key}={value} changed the identity"
+            );
         }
-        assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
+        assert_ne!(identity_with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
+    }
+
+    /// A knob of scheduling or pacing only changes where threads run, how
+    /// long they wait or when a frame is presented, so a run that sets one
+    /// to try it keeps the normal run's manifest, and the other way round:
+    /// trying one costs no start that translates every listed pipeline again.
+    #[test]
+    fn scheduling_knobs_keep_the_warm_manifest() {
+        let base = identity_with(None);
+        for (key, value) in [
+            ("LARP_CORES", "free"),
+            ("LARP_FRAME_RATE", "60"),
+            ("LARP_REFLEX", "off"),
+            ("LARP_REFLEX_SLEEP", "0"),
+            ("LARP_WAIT_SPIN_US", "50"),
+            ("LARP_XMA_PRIORITY", "0"),
+            ("LARP_DSTORAGE_WORKERS", "4"),
+            ("LARP_DESCRIPTOR_STRIPES", "2"),
+        ] {
+            assert_eq!(
+                identity_with(Some((key, value))),
+                base,
+                "{key}={value} changed the identity"
+            );
+        }
+        // A setting the translation follows still changes the identity.
+        assert_ne!(identity_with(Some(("LARP_HOST_FLOAT", "1"))), base);
+    }
+
+    /// Scripted input, the CPU reverb's bypass and the recording-thread count
+    /// are read for input, audio and threads only, so a harness that gives each
+    /// run its own script, or a run that tries one, keeps the manifest. Only the
+    /// exact name is left out: a longer one still changes the identity.
+    #[test]
+    fn input_and_audio_knobs_keep_the_warm_manifest() {
+        let base = identity_with(None);
+        for (key, value) in [
+            ("LARP_INPUT_SCRIPT", "C:/runs/a/input.route"),
+            ("Larp_Input_Script", "C:/runs/b/input.route"),
+            ("LARP_INPUT_SCRIPT", ""),
+            ("LARP_DSP_REVERB", "0"),
+            ("LARP_SUBRENDER_WORKERS", "6"),
+        ] {
+            assert_eq!(
+                identity_with(Some((key, value))),
+                base,
+                "{key}={value:?} changed the identity"
+            );
+        }
+        assert_ne!(identity_with(Some(("LARP_INPUT_SCRIPT_2", "x"))), base);
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a

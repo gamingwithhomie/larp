@@ -10750,14 +10750,21 @@ impl Host {
     /// reads the texture the title presents and textures of the caller's
     /// own, and writes those and the swap chain's buffer: nothing a flight
     /// lands, so it is no flight and nothing settles for it.
-    pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+    pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> RunOwn {
+        let cmd = match list.cast() {
+            Ok(cmd) => cmd,
+            Err(e) => return RunOwn::NotExecuted(e),
+        };
         // SAFETY: a closed list, our queue and the caller's fence.
-        unsafe {
-            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-            self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
+        let signaled = unsafe {
+            self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(cmd)]);
+            self.card_sent(crate::queues::GRAPHICS);
+            self.queues[crate::queues::GRAPHICS].Signal(fence, value)
+        };
+        match signaled {
+            Ok(()) => RunOwn::Signaled,
+            Err(e) => RunOwn::SignalFailed(e),
         }
-        self.card_sent(crate::queues::GRAPHICS);
-        Ok(())
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -11826,6 +11833,35 @@ impl Host {
     }
 }
 
+/// Outcome of [`Host::run_own`], distinguishing failures before GPU queue
+/// submission from an executed submission whose fence signal failed.
+pub(crate) enum RunOwn {
+    /// Executed on the graphics queue and signaled the fence.
+    Signaled,
+    /// Failed before `ExecuteCommandLists` (nothing was queued on the GPU).
+    NotExecuted(windows::core::Error),
+    /// `ExecuteCommandLists` ran on the graphics queue, but `Signal` failed:
+    /// GPU completion is unconfirmed by the fence.
+    SignalFailed(windows::core::Error),
+}
+
+#[cfg(test)]
+impl RunOwn {
+    pub(crate) fn unwrap(self) {
+        match self {
+            Self::Signaled => {}
+            Self::NotExecuted(e) => panic!("run_own failed before execution: {e}"),
+            Self::SignalFailed(e) => panic!("run_own executed but failed to signal: {e}"),
+        }
+    }
+}
+
+impl Drop for HostList {
+    fn drop(&mut self) {
+        crate::hudless::cancel(self.take_hudless());
+    }
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -12038,7 +12074,7 @@ impl HostList {
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
-        self.hudless.store(0, Ordering::Relaxed);
+        crate::hudless::cancel(self.take_hudless());
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
             // in the common state again.

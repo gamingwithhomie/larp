@@ -170,6 +170,15 @@ impl<T: Clone> HudlessRing<T> {
         self.submitted.push(copied);
     }
 
+    fn cancel(&mut self, id: u64) {
+        if id == 0 {
+            return;
+        }
+        if let Some(i) = self.pending.iter().position(|c| c.id == id) {
+            self.pending.swap_remove(i);
+        }
+    }
+
     fn presented(&mut self, shown_addr: usize) -> Option<CopyLease<T>> {
         let first = self.submitted.iter().position(|c| c.target == shown_addr).map(|i| self.submitted.remove(i));
         self.submitted.retain(|c| c.target != shown_addr);
@@ -340,6 +349,14 @@ pub(crate) fn submitted(id: u64) {
     lock(&HUD_RING_STATE).submitted(id);
 }
 
+/// Cancels a pending copy `id` when its recording list is reset or dropped
+/// without being submitted, freeing its ring slot immediately.
+pub(crate) fn cancel(id: u64) {
+    if id != 0 {
+        lock(&HUD_RING_STATE).cancel(id);
+    }
+}
+
 /// At a present of host texture `shown`: it is one the title presents
 /// ([`SHOWN`]), and the first copy of it submitted since its last present,
 /// if any, is the frame's colour without the interface with an active lease on
@@ -467,5 +484,23 @@ mod tests {
         // while slot 0 (texture 10) stays locked by `kept`.
         let next = ring.acquire([1920, 1080], 28, 0, alloc_with(10)).unwrap();
         assert_eq!(next.texture, 11);
+    }
+
+    #[test]
+    fn cancelling_abandoned_pending_copies_frees_ring_slots() {
+        let mut ring = make_ring();
+        let busy = std::sync::atomic::AtomicU64::new(0);
+        for id in 1..=HUD_RING as u64 {
+            let copy = ring.acquire_or_busy([1920, 1080], 28, id, &busy, alloc_with(10)).unwrap();
+            ring.record_pending(id, 0xA, copy);
+        }
+        assert!(ring.acquire_or_busy([1920, 1080], 28, 99, &busy, alloc_with(10)).is_none());
+        assert_eq!(busy.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+        // Cancelling an abandoned recording immediately frees its slot without
+        // waiting for a future acquisition to prune old pending entries.
+        ring.cancel(2);
+        let recovered = ring.acquire_or_busy([1920, 1080], 28, 100, &busy, alloc_with(10)).unwrap();
+        assert_eq!(recovered.texture, 12);
     }
 }

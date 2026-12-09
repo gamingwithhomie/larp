@@ -61,10 +61,9 @@ struct Placement {
 /// `ready` publishes a made heap; a failed make leaves the cell not ready
 /// so the next slow-path call tries again. Written only under the heap's
 /// `pending` lock; read lock-free once `ready`.
-#[derive(Default)]
-struct HostCell {
+struct HostCell<T> {
     ready: std::sync::atomic::AtomicBool,
-    value: std::cell::UnsafeCell<Option<host::HostHeap>>,
+    value: std::cell::UnsafeCell<Option<T>>,
 }
 
 // SAFETY: `value` is written only by `set`, whose caller holds the heap's
@@ -72,9 +71,15 @@ struct HostCell {
 // after an Acquire load of `ready` saw `true`, which happens-after the
 // Release store that published the written value. A published value is
 // never written again.
-unsafe impl Sync for HostCell {}
+unsafe impl<T> Sync for HostCell<T> {}
 
-impl HostCell {
+impl<T> Default for HostCell<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> HostCell<T> {
     const fn new() -> Self {
         Self {
             ready: std::sync::atomic::AtomicBool::new(false),
@@ -82,9 +87,9 @@ impl HostCell {
         }
     }
 
-    /// The made heap as `OnceLock<Option<HostHeap>>::get` would give it:
+    /// The made value as `OnceLock<Option<T>>::get` would give it:
     /// `Some` once a make succeeded, `None` before (and after a failure).
-    fn get(&self) -> Option<&Option<host::HostHeap>> {
+    fn get(&self) -> Option<&Option<T>> {
         if self.ready.load(std::sync::atomic::Ordering::Acquire) {
             // SAFETY: published by `set`'s Release store, never rewritten.
             Some(unsafe { &*self.value.get() })
@@ -96,7 +101,7 @@ impl HostCell {
     /// Publishes a make's result, called under the heap's `pending` lock
     /// with the cell observed not ready. A failed make (`None`) leaves
     /// `ready` false: the next call retries.
-    fn set(&self, made: Option<host::HostHeap>) {
+    fn set(&self, made: Option<T>) {
         let ready = made.is_some();
         // SAFETY: the caller holds the pending lock and observed the cell
         // not ready; readers touch `value` only when `ready` is true.
@@ -105,6 +110,23 @@ impl HostCell {
             self.ready.store(true, std::sync::atomic::Ordering::Release);
         }
     }
+}
+
+/// One slow-path make attempt under the pending lock: returns the published
+/// value if a make already succeeded; otherwise runs `make`, which may
+/// drain `pending` only on success (mirroring the queued writes into the
+/// new heap). A failed make publishes nothing and leaves `pending`
+/// intact, so the next call retries instead of dropping the queued writes.
+fn make_or_retry<'a, T>(
+    cell: &'a HostCell<T>,
+    pending: &mut Vec<u32>,
+    make: impl FnOnce(&mut Vec<u32>) -> Option<T>,
+) -> Option<&'a T> {
+    if let Some(h) = cell.get() {
+        return h.as_ref();
+    }
+    cell.set(make(pending));
+    cell.get().and_then(|h| h.as_ref())
 }
 
 #[repr(C)]
@@ -117,7 +139,7 @@ pub(crate) struct Heap {
     /// Shader-visible view and sampler heaps get a host heap with the same
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
-    host: HostCell,
+    host: HostCell<host::HostHeap>,
     pending: std::sync::Mutex<Vec<u32>>,
 }
 
@@ -152,16 +174,14 @@ impl Heap {
         if let Some(h) = self.host.get() {
             return h.as_ref();
         }
-        let made = (|| {
+        make_or_retry(&self.host, &mut pending, |pending| {
             let step = u64::from(increment(self.desc.kind)?);
             let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
             for i in pending.drain(..) {
                 h.mirror(i, self.start + u64::from(i) * step, false);
             }
             Some(h)
-        })();
-        self.host.set(made);
-        self.host.get().and_then(|h| h.as_ref())
+        })
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -2022,6 +2042,33 @@ mod tests {
         assert!(heap.host.get().is_none());
         assert!(heap.host().is_none());
         assert!(heap.host.get().is_none());
+    }
+
+    #[test]
+    fn a_failed_make_retries_and_replays_pending_writes() {
+        // Deterministic fail-then-success through the same slow path
+        // host() uses, with the replayed slots standing in for the writes
+        // mirror() would make into a real host heap: a failed make leaves
+        // the cell unpublished and the queue intact; the retry drains it.
+        let cell = super::HostCell::<Vec<u32>>::new();
+        let mut pending = vec![3, 7];
+        let attempts = std::cell::Cell::new(0);
+        let first = super::make_or_retry(&cell, &mut pending, |_| {
+            attempts.set(attempts.get() + 1);
+            None
+        });
+        assert!(first.is_none());
+        assert!(cell.get().is_none(), "a failed make must not be cached");
+        assert_eq!(pending, [3, 7], "queued writes survive a failed make");
+        let second = super::make_or_retry(&cell, &mut pending, |pending| {
+            attempts.set(attempts.get() + 1);
+            Some(pending.drain(..).collect())
+        });
+        assert_eq!(second, Some(&vec![3, 7]), "the retry replays the queued writes");
+        assert!(pending.is_empty());
+        let third = super::make_or_retry(&cell, &mut pending, |_| panic!("make must not run once published"));
+        assert_eq!(third, Some(&vec![3, 7]), "a published heap is reused, not remade");
+        assert_eq!(attempts.get(), 2);
     }
 
     #[test]

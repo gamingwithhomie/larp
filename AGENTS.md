@@ -8,9 +8,9 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 - **No binaries or copyrighted assets:** Never commit `.exe`, `.dll`, `.pdb`, `.zip`, game dumps, proprietary SDKs, or trademarked game titles.
 - **Pure LF on `linux/*`:** Every `linux/*.sh` and `linux/*.env` file must be pure LF (`0` CR bytes) and pass `bash -n`.
 - **Valid `locales/*.json`:** Every locale file must parse as valid UTF-8 JSON (checked in Hygiene CI).
-- **Shader cache & milestones:**
-  - `Cache: NONE` (does not touch `crates/larp-shader/`, `shaders/`, `crates/larp-gpu/src/shader_cache.rs`, or blob keys) -> target the active `Cache: NONE` milestone.
-  - `Cache: PARTIAL` / `Cache: FULL` (touches `crates/larp-shader/`, `shaders/`, or `crates/larp-gpu/src/shader_cache.rs`) -> batch into the active `Cache: FULL` milestone. Any new `crates/larp-shader/src/` module outside `emit/by_hash/*.rs` and `emit/sites/table.rs` must be registered in `larp_shader::sources()` (`crates/larp-shader/src/lib.rs`) so stale translations are never silently reused.
+- **Shader cache impact:**
+  - State `NONE`, `PARTIAL` or `FULL` in the PR, as defined in [docs/releases.md](docs/releases.md#shaderpipeline-cache-label-in-every-releases-notes). Shader PRs merge when they are ready; they don't wait for a cache milestone.
+  - Any new `crates/larp-shader/src/` module outside `emit/by_hash/*.rs` and `emit/sites/table.rs` must be registered in `larp_shader::sources()` (`crates/larp-shader/src/lib.rs`) so stale translations are never silently reused.
 
 ## 2. Issues & Bug Reports (NEVER Create Duplicates)
 - **Start at the grouped backlog (issue 2714):** Check issue 2714 (*Backlog: open issues grouped into fixes*) before claiming work or filing a new issue. When closing or merging duplicates, name it in code format (`` `#2714` ``), never as a link (see [docs/backlog-maintenance.md](docs/backlog-maintenance.md)).

@@ -23,6 +23,29 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
+/// Runs of single-record indirect mesh dispatches share one prep pass (`crate::mesh_emu::Run`):
+/// on unless `LARP_MESH_RUNS=0`.
+pub(crate) fn mesh_runs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_MESH_RUNS", "one prep pass a run of single-record indirect mesh dispatches")
+}
+
+/// Each dispatch of a run (`crate::mesh_emu::Run`) writes its own part of the output, so its
+/// compute step does not wait for the draw before it: on unless `LARP_MESH_REGIONS=0`.
+pub(crate) fn mesh_regions() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_MESH_REGIONS", "each mesh dispatch of a run its own part of the output")
+}
+
+/// `LARP_MESH_HOIST` (on unless `0`/`off`): a regions run of three or more draws records its
+/// dispatches into the host list before (kept open) and its draws into a new one, one wait
+/// between them (`crate::list` `split_for_mesh`): the dispatches run together, not one draw at a
+/// time.
+pub(crate) fn mesh_hoist() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_MESH_HOIST", "a mesh run's dispatches ahead of its draws, one wait")
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

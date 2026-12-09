@@ -2653,17 +2653,97 @@ fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, w
         "host device: unsupported GPU: it does not support {missing}, which translated pipelines require \
          (D3D12 would refuse them with E_INVALIDARG and the world would not draw). This is a missing GPU \
          capability, not a lost device. GPUs lacking required D3D12 shader capabilities (GTX 10-series, \
-         RX 5000 / RDNA 1, Vega, many integrated GPUs) are not supported: {SUPPORTED_GPUS}.{}",
+         RX 5000 / RDNA 1, Vega, many integrated GPUs) depend on larp's emulation of them, turned off \
+         here by LARP_EMULATE_BARYCENTRICS=0 or LARP_MESH_EMULATION=0: {SUPPORTED_GPUS}.{}",
         if wine { WINE_SHADER_CAPS } else { "" }
     )
+}
+
+/// The startup line for a GPU that runs on emulated shader capabilities, None if it needs
+/// none: which fallbacks are in use, so a report says it.
+fn shader_fallbacks_note(barycentrics: bool, mesh_shaders: bool) -> Option<String> {
+    let what = match (barycentrics, mesh_shaders) {
+        (false, false) => return None,
+        (true, true) => "SV_Barycentrics and mesh shaders",
+        (true, false) => "SV_Barycentrics",
+        (false, true) => "mesh shaders",
+    };
+    Some(format!(
+        "host device: no {what} on this GPU; larp emulates them (LARP_EMULATE_BARYCENTRICS, \
+         LARP_MESH_EMULATION). Expect lower frame rates than on a GPU that has them."
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn shader_fallbacks_note_names_the_emulated_caps() {
+    assert_eq!(shader_fallbacks_note(false, false), None);
+    let both = shader_fallbacks_note(true, true).unwrap();
+    assert!(both.contains("SV_Barycentrics and mesh shaders"), "{both}");
+    let mesh = shader_fallbacks_note(false, true).unwrap();
+    assert!(mesh.contains("no mesh shaders") && !mesh.contains("Barycentrics on"), "{mesh}");
+}
+
+/// Whether pixel programs read emulated barycentrics: on a device that reports no
+/// `SV_Barycentrics` (`supported`, `None` if the query failed), unless
+/// `LARP_EMULATE_BARYCENTRICS` (`switch`) is `1` (always) or `0` (never).
+fn barycentrics_emulation(supported: Option<bool>, switch: Option<&str>) -> bool {
+    match switch {
+        Some("1") => true,
+        Some("0") => false,
+        _ => supported == Some(false),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn barycentrics_are_emulated_only_where_missing_or_asked() {
+    assert!(barycentrics_emulation(Some(false), None));
+    assert!(!barycentrics_emulation(Some(true), None));
+    assert!(!barycentrics_emulation(None, None), "an unread capability is not taken as missing");
+    assert!(barycentrics_emulation(Some(true), Some("1")));
+    assert!(!barycentrics_emulation(Some(false), Some("0")));
+    assert!(
+        barycentrics_emulation(Some(false), Some("yes")),
+        "other values leave the probe to decide"
+    );
+}
+
+/// Whether an adapter of DXGI vendor id `vendor` and UTF-16 `description` is NVIDIA's: its
+/// vendor id, or (DXVK reporting AMD's `0x1002` for it) a name that says NVIDIA.
+fn nvidia_adapter(vendor: u32, description: &[u16]) -> bool {
+    let len = description.iter().position(|&c| c == 0).unwrap_or(description.len());
+    vendor == 0x10de
+        || String::from_utf16_lossy(&description[..len]).to_ascii_uppercase().contains("NVIDIA")
+}
+
+#[cfg(test)]
+#[test]
+fn nvidia_adapters_are_known_by_vendor_or_name() {
+    let name = |s: &str| s.encode_utf16().chain([0, 0]).collect::<Vec<u16>>();
+    assert!(nvidia_adapter(0x10de, &name("NVIDIA GeForce GTX 1080 Ti")));
+    assert!(nvidia_adapter(0x1002, &name("NVIDIA GeForce GTX 1080 Ti")), "DXVK's vendor id");
+    assert!(!nvidia_adapter(0x1002, &name("AMD Radeon RX 5700 XT")));
+    assert!(!nvidia_adapter(0x8086, &name("Intel(R) Arc(TM) B580 Graphics")));
 }
 
 /// Stops the run on a host device missing `SV_Barycentrics` or mesh shaders
 /// (SM 6.6), before `require_ray_queries` runs so cards without these
 /// capabilities are not told `LARP_ALLOW_NO_RT=1` can bypass them.
 fn require_shader_caps(device: &ID3D12Device) {
-    let barycentrics = barycentrics_supported(device);
-    let mesh_shaders = mesh_shaders_supported(device);
+    // Barycentrics the translator emulates are not missing.
+    let emulated_barycentrics = larp_shader::emit::barycentrics_emulated();
+    let barycentrics =
+        if emulated_barycentrics { Some(true) } else { barycentrics_supported(device) };
+    // Mesh shaders the host emulates (`crate::mesh_emu`) are not missing either; only
+    // `LARP_MESH_EMULATION=0` leaves a GPU without them to be refused.
+    let reported_mesh_shaders = mesh_shaders_supported(device);
+    let emulated_mesh_shaders = reported_mesh_shaders == Some(false)
+        && std::env::var("LARP_MESH_EMULATION").as_deref() != Ok("0");
+    let mesh_shaders = if emulated_mesh_shaders { Some(true) } else { reported_mesh_shaders };
+    if let Some(line) = shader_fallbacks_note(emulated_barycentrics, emulated_mesh_shaders) {
+        tracing::warn!("{line}");
+    }
     match required_shader_caps(barycentrics, mesh_shaders) {
         RequiredShaderCaps::Supported => {}
         RequiredShaderCaps::Unknown {
@@ -3180,6 +3260,15 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        // No `SV_Barycentrics` (GTX 10 series, RDNA 1 under Windows): pixel programs read
+        // inputs of ours in their place, which a geometry stage writes
+        // (`larp_shader::emit::barycentric_gs`). `LARP_EMULATE_BARYCENTRICS=1` or `0`
+        // decides instead (1 on a card with barycentrics compares the two paths).
+        let barycentrics = barycentrics_supported(&device);
+        let switch = std::env::var("LARP_EMULATE_BARYCENTRICS").ok();
+        let emulate = barycentrics_emulation(barycentrics, switch.as_deref());
+        tracing::info!(supported = ?barycentrics, emulated = emulate, "host device: barycentrics");
+        larp_shader::emit::set_emulate_barycentrics(emulate);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -3212,10 +3301,12 @@ fn create() -> windows::core::Result<Host> {
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen;
         // `LARP_HOST_FLOAT` only acts there too.
+        // Under Wine, DXVK's DXGI reports an NVIDIA card with AMD's vendor id unless NVAPI
+        // is on; its name still says NVIDIA (`nvidia_adapter`).
         let nvidia = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x10de);
+            .is_some_and(|d| nvidia_adapter(d.VendorId, &d.Description));
         larp_shader::emit::set_host_nvidia(nvidia);
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
@@ -3489,6 +3580,16 @@ pub(crate) struct HostList {
     /// [`HostList::skippable_after_steps`] does not skip submitting a list that
     /// carries barriers.
     has_barrier: std::sync::atomic::AtomicBool,
+    /// Counts the title's commands that may write memory or order work on the list
+    /// ([`HostList::end_mesh_runs`]): a run of single-record indirect mesh draws
+    /// (`crate::mesh_emu::Run`) holds only while it is unchanged.
+    mesh_runs: std::sync::atomic::AtomicU64,
+    /// The mesh emulation's arguments are in the indirect argument state for the open run
+    /// ([`HostList::hold_mesh_args`]): [`HostList::end_mesh_runs`] moves them back.
+    mesh_args_held: std::sync::atomic::AtomicBool,
+    /// The host list before this one, kept open while a run hoisted into it goes on
+    /// ([`HostList::hoist_into`]): its address, 0 for none.
+    mesh_pre: std::sync::atomic::AtomicUsize,
     /// True for title-owned command lists created by `crate::list`; false for
     /// internal layer lists (`present`, `rt`, `capture`, `passrec`), which
     /// record commands directly onto the host list without touching `deferred`.
@@ -7997,6 +8098,9 @@ impl Host {
                 away: Mutex::default(),
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
+                mesh_runs: std::sync::atomic::AtomicU64::new(0),
+                mesh_args_held: std::sync::atomic::AtomicBool::new(false),
+                mesh_pre: std::sync::atomic::AtomicUsize::new(0),
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
@@ -12642,6 +12746,51 @@ impl HostList {
     /// Notes that a buffer or global barrier was recorded on this list.
     pub(crate) fn noted_barrier(&self) {
         self.has_barrier.store(true, Ordering::Relaxed);
+        self.end_mesh_runs();
+    }
+
+    /// Ends the run of single-record indirect mesh draws open on the list, if any
+    /// (`crate::mesh_emu::Run`): a command of the title's that may write memory or order
+    /// work came between its draws.
+    pub(crate) fn end_mesh_runs(&self) {
+        self.mesh_runs.fetch_add(1, Ordering::Relaxed);
+        // a run hoisted into the list before: its end there, and that list closed
+        let pre = self.mesh_pre.swap(0, Ordering::Relaxed);
+        if pre != 0 {
+            // SAFETY: the list before, in its title list's earlier parts, which take no new
+            // part while a run is open (each command that cuts a list ends the run first).
+            let pre = unsafe { &*(pre as *const HostList) };
+            pre.end_mesh_runs();
+            pre.close();
+        }
+        if self.mesh_args_held.swap(false, Ordering::Relaxed) {
+            crate::mesh_emu::release_args(self);
+        }
+    }
+
+    /// The open run's dispatches go on in `pre`, the host list before this one, still open
+    /// (`crate::list` `split_for_mesh`); [`HostList::end_mesh_runs`] closes it.
+    pub(crate) fn hoist_into(&self, pre: &HostList) {
+        self.mesh_pre.store(std::ptr::from_ref(pre) as usize, Ordering::Relaxed);
+    }
+
+    /// The open host list before this one that the open run records its dispatches into.
+    pub(crate) fn mesh_pre(&self) -> Option<&HostList> {
+        let pre = self.mesh_pre.load(Ordering::Relaxed);
+        // SAFETY: as in `end_mesh_runs`: set only while the run is open.
+        (pre != 0).then(|| unsafe { &*(pre as *const HostList) })
+    }
+
+    /// The open run left the mesh emulation's arguments in the indirect argument state on the
+    /// list: [`HostList::end_mesh_runs`] records their move back to the common state, before
+    /// the command of the title's that ends the run.
+    pub(crate) fn hold_mesh_args(&self) {
+        self.mesh_args_held.store(true, Ordering::Relaxed);
+    }
+
+    /// What [`HostList::end_mesh_runs`] has counted on the list.
+    pub(crate) fn mesh_runs(&self) -> u64 {
+        self.mesh_runs.load(Ordering::Relaxed)
     }
 
     /// Whether nothing recorded since the list was opened does any work:
@@ -19522,6 +19671,9 @@ pub(crate) mod pix_test_support {
             away: Mutex::default(),
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
+            mesh_runs: std::sync::atomic::AtomicU64::new(0),
+            mesh_args_held: std::sync::atomic::AtomicBool::new(false),
+            mesh_pre: std::sync::atomic::AtomicUsize::new(0),
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),

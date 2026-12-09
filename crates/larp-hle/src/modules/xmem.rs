@@ -1896,6 +1896,17 @@ mod tests {
         assert_eq!(physical_mapping_end(usize::MAX - PAGE + 1, 2), None);
     }
 
+    /// A span that ends exactly at the top of the address space fits, so the
+    /// guard must accept it: what it rejects is the overflow, not a base that
+    /// is merely close to `usize::MAX`.
+    #[test]
+    fn physical_mapping_end_accepts_a_span_that_reaches_the_top() {
+        let base = usize::MAX - 2 * PAGE;
+        assert_eq!(physical_mapping_end(base, 2), Some(usize::MAX));
+        // A third page does not fit past the top.
+        assert_eq!(physical_mapping_end(base, 3), None);
+    }
+
     /// A complete walk's total.
     fn walk(reservations: &mut BTreeMap<usize, usize>) -> usize {
         committed_private(reservations).expect("a complete walk")

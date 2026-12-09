@@ -2,6 +2,7 @@
 //! with the user's own profile path and common profile paths redacted in
 //! text entries.
 
+use std::borrow::Cow;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -11,8 +12,8 @@ use anyhow::{Context, Result};
 
 // Wine's Windows user can differ from the host account. Match the profile
 // directory itself, including mixed separators and escaped log paths.
-fn sanitize_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+fn sanitize_text(input: &str) -> Option<String> {
+    let mut out: Option<String> = None;
     let mut copied = 0;
     let sep = ['/', '\\'];
     for (i, _) in input.match_indices(sep) {
@@ -47,12 +48,15 @@ fn sanitize_text(input: &str) -> String {
             continue;
         }
         let start = input.len() - rest.len();
+        let out = out.get_or_insert_with(|| String::with_capacity(input.len()));
         out.push_str(&input[copied..start]);
         out.push_str("<user>");
         copied = start + user.len();
     }
-    out.push_str(&input[copied..]);
-    out
+    out.map(|mut out| {
+        out.push_str(&input[copied..]);
+        out
+    })
 }
 
 #[cfg(test)]
@@ -75,23 +79,21 @@ mod redaction_tests {
             ),
             ("\"/home/Example Name\"\r\nnext", "\"/home/<user>\"\r\nnext"),
         ] {
-            assert_eq!(sanitize_text(input), expected);
-            assert_eq!(sanitize_text(expected), expected);
+            assert_eq!(sanitize_text(input).as_deref().unwrap_or(input), expected);
+            assert_eq!(sanitize_text(expected), None);
         }
     }
 
     #[test]
     fn preserves_unrelated_diagnostics() {
+        let input = r"C:\Users\Example Name: access denied";
         assert_eq!(
-            sanitize_text(r"C:\Users\Example Name: access denied"),
+            sanitize_text(input).as_deref().unwrap_or(input),
             r"C:\Users\<user>: access denied"
         );
-        assert_eq!(
-            sanitize_text("https://users/example/log"),
-            "https://users/example/log"
-        );
+        assert_eq!(sanitize_text("https://users/example/log"), None);
         let input = r"data/users/mesh /home/../lib D:\UsersBackup\file C:\Users\";
-        assert_eq!(sanitize_text(input), input);
+        assert_eq!(sanitize_text(input), None);
     }
 }
 
@@ -149,12 +151,12 @@ fn ends_component(rest: &str) -> bool {
 /// above it (`Users`, `home`); this one knows the folder Windows gives
 /// (`USERPROFILE`), which can be anywhere (`D:\Profiles\Alice`) and need not
 /// be named as the account is.
-fn redact_profile(input: &str, profile: &str) -> String {
+fn redact_profile(input: &str, profile: &str) -> Option<String> {
     let Some(parts) = profile_components(profile) else {
-        return input.to_owned();
+        return None;
     };
     let sep = ['/', '\\'];
-    let mut out = String::with_capacity(input.len());
+    let mut out: Option<String> = None;
     let mut copied = 0;
     for (start, _) in input.char_indices() {
         if start < copied {
@@ -186,13 +188,16 @@ fn redact_profile(input: &str, profile: &str) -> String {
             }
         }
         if matched && ends_component(&input[at..]) {
+            let out = out.get_or_insert_with(|| String::with_capacity(input.len()));
             out.push_str(&input[copied..name]);
             out.push_str("<user>");
             copied = at;
         }
     }
-    out.push_str(&input[copied..]);
-    out
+    out.map(|mut out| {
+        out.push_str(&input[copied..]);
+        out
+    })
 }
 
 /// The user's profile folder as Windows gives it (`USERPROFILE`), read once.
@@ -206,10 +211,16 @@ fn own_profile() -> Option<&'static str> {
 /// Every redaction of a text entry: the user's own profile folder by its
 /// exact path ([`redact_profile`]), then profile folders by where they
 /// lie ([`sanitize_text`]).
-fn redact(input: &str, profile: Option<&str>) -> String {
-    match profile {
-        Some(profile) => sanitize_text(&redact_profile(input, profile)),
-        None => sanitize_text(input),
+fn redact<'a>(input: &'a str, profile: Option<&str>) -> Cow<'a, str> {
+    match profile.and_then(|profile| redact_profile(input, profile)) {
+        Some(exact) => match sanitize_text(&exact) {
+            Some(clean) => Cow::Owned(clean),
+            None => Cow::Owned(exact),
+        },
+        None => match sanitize_text(input) {
+            Some(clean) => Cow::Owned(clean),
+            None => Cow::Borrowed(input),
+        },
     }
 }
 
@@ -232,10 +243,13 @@ mod profile_redaction_tests {
             (r"a D:\Profiles\Alice\x b D:/Profiles/Alice/y", r"a D:\Profiles\<user>\x b D:/Profiles/<user>/y"),
             (r"left D:\Profiles\Alice.", r"left D:\Profiles\<user>."),
         ] {
-            assert_eq!(redact_profile(input, profile), expected);
+            assert_eq!(
+                redact_profile(input, profile).as_deref().unwrap_or(input),
+                expected
+            );
             // What is redacted stays as it is.
-            assert_eq!(redact_profile(expected, profile), expected);
-            assert_eq!(redact(input, Some(profile)), expected);
+            assert_eq!(redact_profile(expected, profile), None);
+            assert_eq!(redact(input, Some(profile)).as_ref(), expected);
         }
     }
 
@@ -253,28 +267,35 @@ mod profile_redaction_tests {
             r"Alice opened D:\Profiles",
             "",
         ] {
-            assert_eq!(redact_profile(input, profile), input, "{input}");
+            assert_eq!(redact_profile(input, profile), None, "{input}");
         }
     }
 
     #[test]
     fn short_and_unicode_names_and_other_drives_are_redacted() {
-        assert_eq!(redact_profile(r"E:\P\A\log", r"E:\P\A"), r"E:\P\<user>\log");
-        assert_eq!(redact_profile(r"E:\P\AB\log", r"E:\P\A"), r"E:\P\AB\log");
         assert_eq!(
-            redact_profile(r"x:\хранилище\ЖЕНЯ\play.log", r"X:\Хранилище\Женя"),
-            r"x:\хранилище\<user>\play.log"
+            redact_profile(r"E:\P\A\log", r"E:\P\A").as_deref(),
+            Some(r"E:\P\<user>\log")
+        );
+        assert_eq!(redact_profile(r"E:\P\AB\log", r"E:\P\A"), None);
+        assert_eq!(
+            redact_profile(r"x:\хранилище\ЖЕНЯ\play.log", r"X:\Хранилище\Женя").as_deref(),
+            Some(r"x:\хранилище\<user>\play.log")
         );
         assert_eq!(
-            redact_profile(r"\\server\share\Tést-user\cache", r"\\server\share\Tést-user"),
-            r"\\server\share\<user>\cache"
+            redact_profile(
+                r"\\server\share\Tést-user\cache",
+                r"\\server\share\Tést-user"
+            )
+            .as_deref(),
+            Some(r"\\server\share\<user>\cache")
         );
     }
 
     #[test]
     fn a_profile_with_no_folder_above_it_redacts_nothing() {
         for profile in ["", "Alice", r"D:\", "/"] {
-            assert_eq!(redact_profile(r"D:\ Alice D:\Alice", profile), r"D:\ Alice D:\Alice");
+            assert_eq!(redact_profile(r"D:\ Alice D:\Alice", profile), None);
         }
     }
 
@@ -284,14 +305,17 @@ mod profile_redaction_tests {
         // profile is named on the same line.
         let line = r"C:\Users\Bob\x and D:\Profiles\Alice\y";
         assert_eq!(
-            redact(line, Some(r"D:\Profiles\Alice")),
+            redact(line, Some(r"D:\Profiles\Alice")).as_ref(),
             r"C:\Users\<user>\x and D:\Profiles\<user>\y"
         );
         // Without a profile folder to go by, the common folders still are.
-        assert_eq!(redact(line, None), r"C:\Users\<user>\x and D:\Profiles\Alice\y");
+        assert_eq!(
+            redact(line, None).as_ref(),
+            r"C:\Users\<user>\x and D:\Profiles\Alice\y"
+        );
         // A profile under `Users` is redacted once, not twice.
         assert_eq!(
-            redact(r"C:\Users\Alice\x", Some(r"C:\Users\Alice")),
+            redact(r"C:\Users\Alice\x", Some(r"C:\Users\Alice")).as_ref(),
             r"C:\Users\<user>\x"
         );
     }
@@ -315,7 +339,7 @@ fn crc32(data: &[u8]) -> u32 {
 /// UTF-8 with the bytes that are not UTF-8 replaced, so no file is left out of
 /// the zip for its encoding. A UTF-16 file cut off after an odd byte ends
 /// in U+FFFD for it.
-fn decode_text(bytes: &[u8]) -> String {
+fn decode_text(bytes: &[u8]) -> Cow<'_, str> {
     let utf16 = |rest: &[u8], word: fn([u8; 2]) -> u16| {
         let words = rest.chunks_exact(2).map(|c| word([c[0], c[1]]));
         let mut text: String = char::decode_utf16(words)
@@ -327,20 +351,35 @@ fn decode_text(bytes: &[u8]) -> String {
         text
     };
     match bytes {
-        [0xFF, 0xFE, rest @ ..] => utf16(rest, u16::from_le_bytes),
-        [0xFE, 0xFF, rest @ ..] => utf16(rest, u16::from_be_bytes),
-        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
-        _ => String::from_utf8_lossy(bytes).into_owned(),
+        [0xFF, 0xFE, rest @ ..] => Cow::Owned(utf16(rest, u16::from_le_bytes)),
+        [0xFE, 0xFF, rest @ ..] => Cow::Owned(utf16(rest, u16::from_be_bytes)),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => Cow::Owned(String::from_utf8_lossy(rest).into_owned()),
+        _ => match std::str::from_utf8(bytes) {
+            Ok(text) => Cow::Borrowed(text),
+            Err(_) => Cow::Owned(String::from_utf8_lossy(bytes).into_owned()),
+        },
     }
 }
 
-/// Adds the file at `path`, decoded ([`decode_text`]) and redacted
-/// ([`redact`]), to `entries` as `zip_name`; a file that cannot be
-/// read is left out.
+/// Converts file bytes to the redacted text stored in the ZIP.
+/// Keeps valid UTF-8 bytes when no redaction is needed.
+fn prepare_text(bytes: Vec<u8>, profile: Option<&str>) -> Vec<u8> {
+    match decode_text(&bytes) {
+        Cow::Borrowed(text) => match redact(text, profile) {
+            Cow::Borrowed(_) => bytes,
+            Cow::Owned(clean) => clean.into_bytes(),
+        },
+        Cow::Owned(text) => match redact(&text, profile) {
+            Cow::Borrowed(_) => text.into_bytes(),
+            Cow::Owned(clean) => clean.into_bytes(),
+        },
+    }
+}
+
+/// Adds the decoded and redacted file at `path` to `entries` as `zip_name`.
 fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &Path) {
     if let Ok(bytes) = fs::read(path) {
-        let clean = redact(&decode_text(&bytes), own_profile());
-        entries.push((zip_name, clean.into_bytes()));
+        entries.push((zip_name, prepare_text(bytes, own_profile())));
     }
 }
 
@@ -851,7 +890,8 @@ mod zip_path_tests {
 
 #[cfg(test)]
 mod encoding_tests {
-    use super::{add_text_file, decode_text};
+    use super::{add_text_file, decode_text, prepare_text, redact};
+    use std::borrow::Cow;
 
     #[test]
     fn unicode_entry_names_are_marked_as_utf8_in_both_headers() {
@@ -909,6 +949,57 @@ mod encoding_tests {
             got,
             r"INFO mods: C:\Users\<user>\Larp\bin\larp.exe".to_owned()
                 + "\r\nERROR device removed\r\n"
+        );
+    }
+
+    #[test]
+    fn valid_utf8_without_redactions_borrows_and_reuses_the_original_bytes() {
+        let bytes = b"INFO renderer initialized; no profile path".to_vec();
+        assert!(matches!(decode_text(&bytes), Cow::Borrowed(_)));
+        assert!(matches!(
+            redact(std::str::from_utf8(&bytes).unwrap(), None),
+            Cow::Borrowed(_)
+        ));
+        assert_eq!(prepare_text(bytes.clone(), None), bytes);
+
+        let path = r"C:\Users\Alice\logs\play.log";
+        assert!(matches!(redact(path, None), Cow::Owned(_)));
+    }
+
+    #[test]
+    fn synthetic_ab_utf8_log_preparation_reuses_one_buffer_instead_of_three() {
+        const INPUT_BYTES: usize = 8 * 1024 * 1024;
+        let input = vec![b'x'; INPUT_BYTES];
+
+        // Previous path: read bytes, decode to String, then redact into a
+        // second String even when the text contains nothing to redact.
+        let old_bytes = input.clone();
+        let decoded = String::from_utf8_lossy(&old_bytes).into_owned();
+        let cleaned = decoded.clone();
+        let old_peak = old_bytes.capacity() + decoded.capacity() + cleaned.capacity();
+        let old_output = cleaned.into_bytes();
+        let old_output_len = old_output.len();
+        let old_output_crc = super::crc32(&old_output);
+        drop(old_output);
+        drop(decoded);
+        drop(old_bytes);
+
+        // New path: a valid UTF-8 log with no profile path keeps its read
+        // buffer and moves that allocation straight into the ZIP entry.
+        let new_bytes = input.clone();
+        let new_ptr = new_bytes.as_ptr();
+        let new_capacity = new_bytes.capacity();
+        let new_output = prepare_text(new_bytes, None);
+        let new_peak = new_output.capacity();
+
+        assert_eq!(new_output.len(), old_output_len);
+        assert_eq!(super::crc32(&new_output), old_output_crc);
+        assert_eq!(new_output.as_ptr(), new_ptr);
+        assert_eq!(new_peak, new_capacity);
+        assert!(old_peak >= new_peak * 3);
+        eprintln!(
+            "8 MiB UTF-8/no-redaction: legacy peak buffers={old_peak} B, Cow={new_peak} B ({:.2}x lower)",
+            old_peak as f64 / new_peak as f64
         );
     }
 

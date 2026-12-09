@@ -9,6 +9,12 @@
 //! drawn apart, not overlapping: a shape here is one fill, and overlapping
 //! contours of one fill may cancel out. The back shape takes the white,
 //! the front shape the black, and any shapes between are drawn empty.
+//!
+//! Some buttons are drawn rather than lettered: View as its two squares,
+//! the direction pad as a cross with the arms to press filled. Two or more
+//! directions (WASD, the arrow keys) get a key each, placed as on the
+//! keyboard (W above A S D), across the icon's bottom, under a smaller
+//! button.
 
 use std::collections::{HashMap, HashSet};
 
@@ -54,13 +60,7 @@ fn button_names(controls: &[PadControl]) -> &'static [&'static str] {
         [C::RightTrigger] => &["RT"],
         [C::LeftStick] => &["LS"],
         [C::RightStick] => &["RS"],
-        [C::View] => &["\u{29C9}", "V"],
         [C::Menu] => &["\u{2261}", "M"],
-        [C::Up] => &["\u{2191}"],
-        [C::Down] => &["\u{2193}"],
-        [C::Left] => &["\u{2190}"],
-        [C::Right] => &["\u{2192}"],
-        _ if all(&[C::Up, C::Down, C::Left, C::Right]) => &["+"],
         _ if all(&[
             C::LeftStickUp,
             C::LeftStickDown,
@@ -86,8 +86,14 @@ fn button_names(controls: &[PadControl]) -> &'static [&'static str] {
 /// The outline a button's name is drawn in, after the pad's own parts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Outline {
-    /// A round button: A, B, X, Y, View, Menu and the direction pad.
+    /// A round button with its name: A, B, X, Y and Menu.
     Disc,
+    /// The View button: a disc holding two overlapping squares, drawn
+    /// rather than lettered, as the font may lack the sign.
+    View,
+    /// The direction pad: a wide cross, the arms to press filled (up,
+    /// down, left, right).
+    Pad([bool; 4]),
     /// A thumbstick seen from above: a disc with a ring inside.
     Stick,
     /// A wide shoulder button, its inner end taller.
@@ -100,6 +106,21 @@ enum Outline {
 enum Side {
     Left,
     Right,
+}
+
+/// The direction pad's arms, in the order of [`Outline::Pad`].
+const PAD: [PadControl; 4] = [
+    PadControl::Up,
+    PadControl::Down,
+    PadControl::Left,
+    PadControl::Right,
+];
+
+impl Outline {
+    /// Whether the button's name is lettered in it.
+    fn lettered(self) -> bool {
+        !matches!(self, Self::View | Self::Pad(_))
+    }
 }
 
 fn outline(controls: &[PadControl]) -> Outline {
@@ -124,9 +145,89 @@ fn outline(controls: &[PadControl]) -> Outline {
         [C::RightShoulder] => Outline::Bumper(Side::Right),
         [C::LeftTrigger] => Outline::Trigger(Side::Left),
         [C::RightTrigger] => Outline::Trigger(Side::Right),
+        [C::View] => Outline::View,
+        _ if !controls.is_empty() && controls.iter().all(|c| PAD.contains(c)) => {
+            Outline::Pad(PAD.map(|arm| controls.contains(&arm)))
+        }
         _ if !controls.is_empty() && controls.iter().all(stick) => Outline::Stick,
         _ => Outline::Disc,
     }
+}
+
+/// The direction pad's cross: its arms' half width and reach from its
+/// middle (at the disc's), as shares of the cell. Clear of the key cap: the
+/// arms beside the cap end above it and left of it.
+const PAD_HALF: f64 = 0.12;
+const PAD_REACH: f64 = 0.25;
+/// The white gap between a filled arm and the cross's edge, as a share of
+/// the edge: without it a filled arm merges with the edge into one shape.
+const PAD_GAP: f64 = 0.7;
+/// The View button's squares: each one's side and the front one's offset
+/// down and right, as shares of the disc's lettering room, and their
+/// stroke as a share of a side.
+const VIEW_SIDE: f64 = 0.74;
+const VIEW_OFFSET: f64 = 0.26;
+const VIEW_STROKE: f64 = 0.14;
+
+/// The direction pad's cross around `middle`, clockwise (y down), from the
+/// top arm's left corner.
+fn pad_cross(middle: Twips, half: f64, reach: f64) -> Vec<Twips> {
+    let [x, y] = middle;
+    let (h, r) = (half, reach);
+    vec![
+        [x - h, y - r],
+        [x + h, y - r],
+        [x + h, y - h],
+        [x + r, y - h],
+        [x + r, y + h],
+        [x + h, y + h],
+        [x + h, y + r],
+        [x - h, y + r],
+        [x - h, y + h],
+        [x - r, y + h],
+        [x - r, y - h],
+        [x - h, y - h],
+    ]
+}
+
+/// A filled box, clockwise (y down).
+fn filled_box(left: f64, top: f64, right: f64, bottom: f64) -> Contour<Twips> {
+    polygon(
+        &[[left, top], [right, top], [right, bottom], [left, bottom]],
+        true,
+    )
+}
+
+/// The View button's two squares in `room` (left, top, right, bottom),
+/// black: the front one whole, the back one up and left of it only where
+/// the front one does not cover it. The pieces only touch, none overlap.
+fn view_squares(room: [f64; 4]) -> Vec<Contour<Twips>> {
+    let [left, top, right, bottom] = room;
+    let size = (right - left).min(bottom - top);
+    let (side, offset, stroke) = (
+        VIEW_SIDE * size,
+        VIEW_OFFSET * size,
+        VIEW_STROKE * VIEW_SIDE * size,
+    );
+    let (bl, bt) = (
+        (left + right - side - offset) / 2.0,
+        (top + bottom - side - offset) / 2.0,
+    );
+    let (br, bb) = (bl + side, bt + side);
+    let (fl, ft, fr, fb) = (bl + offset, bt + offset, br + offset, bb + offset);
+    vec![
+        // The back square: its top, left side, the right side down to the
+        // front square, and the bottom across to it.
+        filled_box(bl, bt, br, bt + stroke),
+        filled_box(bl, bt + stroke, bl + stroke, bb),
+        filled_box(br - stroke, bt + stroke, br, ft),
+        filled_box(bl + stroke, bb - stroke, fl, bb),
+        // The front square's frame.
+        filled_box(fl, ft, fr, ft + stroke),
+        filled_box(fl, fb - stroke, fr, fb),
+        filled_box(fl, ft + stroke, fl + stroke, fb - stroke),
+        filled_box(fr - stroke, ft + stroke, fr, fb - stroke),
+    ]
 }
 
 /// The stick's inner ring: its radius as a share of the disc's, and its
@@ -241,7 +342,64 @@ enum Key {
     /// Lettering, in one or two rows.
     Rows(Vec<String>),
     Picture(KeyPicture),
+    /// Directions on keys of their own, each where it sits on the keyboard:
+    /// up above down, left and right beside it (W over A S D). Each key
+    /// with its place: column and row of [`SPREAD_COLUMNS`] and
+    /// [`SPREAD_ROWS`].
+    Spread(Vec<([usize; 2], Key)>),
 }
+
+/// Where a direction's key sits in the spread keys: up at the top in the
+/// middle, left, down and right below.
+fn spread_place(control: PadControl) -> Option<[usize; 2]> {
+    use PadControl as C;
+    Some(match control {
+        C::Up | C::LeftStickUp | C::RightStickUp => [1, 0],
+        C::Left | C::LeftStickLeft | C::RightStickLeft => [0, 1],
+        C::Down | C::LeftStickDown | C::RightStickDown => [1, 1],
+        C::Right | C::LeftStickRight | C::RightStickRight => [2, 1],
+        _ => return None,
+    })
+}
+
+/// The key side for `controls`, `keys` their labels in the same order:
+/// two or more directions spread over keys of their own, else one cap.
+fn key_for(controls: &[PadControl], keys: &[&str]) -> Key {
+    let places: Option<Vec<[usize; 2]>> = controls.iter().map(|&c| spread_place(c)).collect();
+    match places {
+        Some(places) if places.len() >= 2 && places.len() == keys.len() => Key::Spread(
+            places
+                .into_iter()
+                .zip(keys)
+                .map(|(place, &label)| (place, key(&[label])))
+                .collect(),
+        ),
+        _ => key(keys),
+    }
+}
+
+/// The spread keys: three columns across the icon's bottom and two rows,
+/// each key a square, as shares of the cell. With them the button is drawn
+/// smaller, in the corner above them.
+const SPREAD_LEFT: f64 = 0.08;
+const SPREAD_RIGHT: f64 = 0.985;
+const SPREAD_GAP: f64 = 0.02;
+const SPREAD_KEY: f64 = (SPREAD_RIGHT - SPREAD_LEFT - 2.0 * SPREAD_GAP) / 3.0;
+const SPREAD_COLUMNS: [f64; 3] = [
+    SPREAD_LEFT,
+    SPREAD_LEFT + SPREAD_KEY + SPREAD_GAP,
+    SPREAD_LEFT + 2.0 * (SPREAD_KEY + SPREAD_GAP),
+];
+const SPREAD_ROWS: [f64; 2] = [
+    SPREAD_RIGHT - 2.0 * SPREAD_KEY - SPREAD_GAP,
+    SPREAD_RIGHT - SPREAD_KEY,
+];
+/// A spread key's corner radius, edge and lettering inset against the one
+/// big cap's.
+const SPREAD_SCALE: f64 = 0.64;
+/// The button's disc above spread keys: its middle and radius.
+const SPREAD_DISC_MIDDLE: f64 = 0.205;
+const SPREAD_DISC_RADIUS: f64 = 0.19;
 
 fn key(keys: &[&str]) -> Key {
     match keys {
@@ -408,10 +566,18 @@ fn icon(
     // The button: its white outline, its black edge and lettering.
     let mut white = Vec::new();
     let mut black = Vec::new();
+    let spread = matches!(key, Key::Spread(_));
+    let (disc_middle, disc_radius) = if spread {
+        (SPREAD_DISC_MIDDLE, SPREAD_DISC_RADIUS)
+    } else {
+        (DISC_MIDDLE, DISC_RADIUS)
+    };
+    // The direction pad's cross shrinks with the disc.
+    let pad_scale = disc_radius / DISC_RADIUS;
     match shape {
         Outline::Disc | Outline::Stick => {
-            let middle = [at(DISC_MIDDLE); 2];
-            let radius = at(DISC_RADIUS);
+            let middle = [at(disc_middle); 2];
+            let radius = at(disc_radius);
             let disc = circle(middle, radius, true);
             black.extend(ring(disc.clone(), &circle(middle, radius - at(EDGE), true)));
             white.push(disc);
@@ -433,6 +599,49 @@ fn icon(
             ];
             black.extend(lettering(name, glyphs, room)?.concat());
         }
+        Outline::View => {
+            let middle = [at(disc_middle); 2];
+            let radius = at(disc_radius);
+            let disc = circle(middle, radius, true);
+            black.extend(ring(disc.clone(), &circle(middle, radius - at(EDGE), true)));
+            white.push(disc);
+            let half = radius * DISC_LETTERING;
+            black.extend(view_squares([
+                middle[0] - half,
+                middle[1] - half,
+                middle[0] + half,
+                middle[1] + half,
+            ]));
+        }
+        Outline::Pad(pressed) => {
+            let middle = [at(disc_middle); 2];
+            let (half, reach, edge) = (
+                at(PAD_HALF * pad_scale),
+                at(PAD_REACH * pad_scale),
+                at(EDGE),
+            );
+            let outer = pad_cross(middle, half, reach);
+            let inner = pad_cross(middle, half - edge, reach - edge);
+            black.extend(ring(polygon(&outer, true), &polygon(&inner, true)));
+            white.push(polygon(&outer, true));
+            // Each arm to press filled, a white gap from the edge and open to the
+            // middle square: no piece touches another.
+            let [x, y] = middle;
+            let gap = edge * PAD_GAP;
+            let (h, r) = (half - edge - gap, reach - edge - gap);
+            let inner_half = half - edge;
+            let arms = [
+                [x - h, y - r, x + h, y - inner_half],
+                [x - h, y + inner_half, x + h, y + r],
+                [x - r, y - h, x - inner_half, y + h],
+                [x + inner_half, y - h, x + r, y + h],
+            ];
+            for (arm, [l, t, r, b]) in pressed.into_iter().zip(arms) {
+                if arm {
+                    black.push(filled_box(l, t, r, b));
+                }
+            }
+        }
         Outline::Bumper(side) | Outline::Trigger(side) => {
             let (area, corners, radii, letters) = if matches!(shape, Outline::Bumper(_)) {
                 (BUMPER_BOX, BUMPER_CORNERS, BUMPER_RADII, BUMPER_LETTERING)
@@ -452,19 +661,53 @@ fn icon(
         }
     }
 
-    let cap_middle = [at((CAP_FROM + CAP_TO) / 2.0); 2];
-    let cap_half = at((CAP_TO - CAP_FROM) / 2.0);
-    let cap = rounded_box(cap_middle, [cap_half; 2], at(CAP_RADIUS));
+    match key {
+        Key::Spread(keys) => {
+            for ([column, row], one) in keys {
+                let (left, top) = (SPREAD_COLUMNS[*column], SPREAD_ROWS[*row]);
+                let area = [left, top, left + SPREAD_KEY, top + SPREAD_KEY].map(at);
+                key_cap(
+                    area,
+                    at(1.0) * SPREAD_SCALE,
+                    one,
+                    glyphs,
+                    &mut white,
+                    &mut black,
+                )?;
+            }
+        }
+        one => {
+            let area = [CAP_FROM, CAP_FROM, CAP_TO, CAP_TO].map(at);
+            key_cap(area, at(1.0), one, glyphs, &mut white, &mut black)?;
+        }
+    }
+    Some((white, black))
+}
+
+/// One key cap in `area` (left, top, right, bottom, in twips): white, its
+/// black edge and its lettering or picture. `cell` sizes the corner, edge
+/// and inset as shares of it (the whole cell for the one big cap, less for
+/// spread keys).
+fn key_cap(
+    area: [f64; 4],
+    cell: f64,
+    key: &Key,
+    glyphs: &HashMap<char, Glyph>,
+    white: &mut Vec<Contour<Twips>>,
+    black: &mut Vec<Contour<Twips>>,
+) -> Option<()> {
+    let [l, t, r, b] = area;
+    let middle = [(l + r) / 2.0, (t + b) / 2.0];
+    let half = [(r - l) / 2.0, (b - t) / 2.0];
+    let (radius, edge, inset) = (CAP_RADIUS * cell, EDGE * cell, CAP_INSET * cell);
+    let cap = rounded_box(middle, half, radius);
     let cap_inner = rounded_box(
-        cap_middle,
-        [cap_half - at(EDGE); 2],
-        (at(CAP_RADIUS) - at(EDGE)).max(0.0),
+        middle,
+        [half[0] - edge, half[1] - edge],
+        (radius - edge).max(0.0),
     );
-
     black.extend(ring(cap.clone(), &cap_inner));
-
-    let (left, right) = (at(CAP_FROM + CAP_INSET), at(CAP_TO - CAP_INSET));
-    let (top, bottom) = (left, right);
+    let (left, right, top, bottom) = (l + inset, r - inset, t + inset, b - inset);
     match key {
         Key::Picture(drawn) => black.extend(picture(*drawn, [left, top, right, bottom])),
         Key::Rows(rows) => {
@@ -475,9 +718,11 @@ fn icon(
                 black.extend(lettering(row, glyphs, room)?.concat());
             }
         }
+        // Spread keys are laid out by `icon`, never one inside another.
+        Key::Spread(_) => return None,
     }
     white.push(cap);
-    Some((white, black))
+    Some(())
 }
 
 /// `movie` with each known icon drawn as its button's disc and its key's
@@ -521,16 +766,18 @@ pub(crate) fn combined(
         let Some(controls) = controls(*number) else {
             continue;
         };
-        let Some(name) = button_names(controls)
+        let shape = outline(controls);
+        // A drawn button (View, the direction pad) needs no name.
+        let found = button_names(controls)
             .iter()
-            .find(|name| name.chars().all(|c| glyphs.contains_key(&c)))
-        else {
+            .find(|name| name.chars().all(|c| glyphs.contains_key(&c)));
+        let Some(name) = found.copied().or((!shape.lettered()).then_some("")) else {
             continue;
         };
         let Some(keys) = input_labels(controls) else {
             continue;
         };
-        let Some((white, black)) = icon(name, outline(controls), &key(&keys), &glyphs) else {
+        let Some((white, black)) = icon(name, shape, &key_for(controls, &keys), &glyphs) else {
             continue;
         };
         bodies.push(gfx::shape(*back, WHITE, &rounded(&white)).ok_or(Refusal::Unreadable)?);
@@ -667,6 +914,117 @@ mod tests {
                 .map(|(a, b)| a[0] * b[1] - b[0] * a[1])
                 .sum();
             assert!(turn > 0.0, "{side:?}");
+        }
+    }
+
+    #[test]
+    fn the_direction_pad_fills_only_the_arms_to_press() {
+        use super::{Outline, outline};
+        use larp_core::pad::PadControl as C;
+        assert_eq!(
+            outline(&[C::Up, C::Down]),
+            Outline::Pad([true, true, false, false])
+        );
+        assert_eq!(
+            outline(&[C::Left, C::Right]),
+            Outline::Pad([false, false, true, true])
+        );
+        assert_eq!(
+            outline(&[C::Right]),
+            Outline::Pad([false, false, false, true])
+        );
+        assert_eq!(
+            outline(&[C::Up, C::Down, C::Left, C::Right]),
+            Outline::Pad([true; 4])
+        );
+        assert_eq!(outline(&[C::View]), Outline::View);
+        assert!(!Outline::View.lettered() && Outline::Disc.lettered());
+    }
+
+    #[test]
+    fn the_cross_stays_in_the_cell_and_clear_of_the_cap() {
+        use super::{CAP_FROM, PAD_HALF, PAD_REACH};
+        assert!(DISC_MIDDLE - PAD_REACH >= 0.0);
+        // The arms beside the cap end above and left of it.
+        assert!(DISC_MIDDLE + PAD_HALF < CAP_FROM);
+    }
+
+    #[test]
+    fn the_view_squares_do_not_overlap() {
+        use super::view_squares;
+        let boxes: Vec<[f64; 4]> = view_squares([0.0, 0.0, 1000.0, 1000.0])
+            .iter()
+            .map(|c| {
+                c.points().fold(
+                    [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
+                    |[l, t, r, b], [x, y]| [l.min(x), t.min(y), r.max(x), b.max(y)],
+                )
+            })
+            .collect();
+        for (i, a) in boxes.iter().enumerate() {
+            assert!(a[0] < a[2] && a[1] < a[3], "{i} {a:?}");
+            assert!(a[0] >= 0.0 && a[1] >= 0.0 && a[2] <= 1000.0 && a[3] <= 1000.0);
+            for b in &boxes[i + 1..] {
+                let apart = a[2] <= b[0] + 1e-9
+                    || b[2] <= a[0] + 1e-9
+                    || a[3] <= b[1] + 1e-9
+                    || b[3] <= a[1] + 1e-9;
+                assert!(apart, "{a:?} {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn directions_are_spread_where_they_sit_on_the_keyboard() {
+        use super::key_for;
+        use larp_core::pad::PadControl as C;
+        let wasd = key_for(
+            &[
+                C::LeftStickUp,
+                C::LeftStickLeft,
+                C::LeftStickDown,
+                C::LeftStickRight,
+            ],
+            &["W", "A", "S", "D"],
+        );
+        let rows = |l: &str| Key::Rows(vec![l.into()]);
+        assert_eq!(
+            wasd,
+            Key::Spread(vec![
+                ([1, 0], rows("W")),
+                ([0, 1], rows("A")),
+                ([1, 1], rows("S")),
+                ([2, 1], rows("D")),
+            ])
+        );
+        assert_eq!(
+            key_for(&[C::Left, C::Right], &["\u{2190}", "\u{2192}"]),
+            Key::Spread(vec![([0, 1], rows("\u{2190}")), ([2, 1], rows("\u{2192}"))])
+        );
+        // One direction, or anything not a direction, stays one cap.
+        assert_eq!(key_for(&[C::Up], &["\u{2191}"]), rows("\u{2191}"));
+        assert_eq!(key_for(&[C::A], &["E"]), rows("E"));
+    }
+
+    #[test]
+    fn spread_keys_stay_in_the_cell_and_clear_of_the_button() {
+        use super::{
+            PAD_HALF, PAD_REACH, SPREAD_COLUMNS, SPREAD_DISC_MIDDLE, SPREAD_DISC_RADIUS,
+            SPREAD_KEY, SPREAD_ROWS,
+        };
+        let (middle, radius) = (SPREAD_DISC_MIDDLE, SPREAD_DISC_RADIUS);
+        assert!(middle - radius >= 0.0);
+        let reach = PAD_REACH * radius / DISC_RADIUS;
+        let half = PAD_HALF * radius / DISC_RADIUS;
+        assert!(middle - reach >= 0.0);
+        for (column, row) in [(1, 0), (0, 1), (1, 1), (2, 1)] {
+            let (left, top) = (SPREAD_COLUMNS[column], SPREAD_ROWS[row]);
+            assert!(left >= 0.0 && top >= 0.0);
+            assert!(left + SPREAD_KEY <= 1.0 && top + SPREAD_KEY <= 1.0);
+            // The key's nearest corner is outside the disc and the cross.
+            let (dx, dy) = ((left - middle).max(0.0), (top - middle).max(0.0));
+            assert!(dx.hypot(dy) > radius, "{column} {row}");
+            assert!(left > middle + half || top > middle + reach);
         }
     }
 

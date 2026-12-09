@@ -54,6 +54,9 @@ pub(crate) fn note_status(text: impl Into<String>) {
 
 /// Current CVV status line shown in the F10 menu.
 pub fn status() -> String {
+    if crate::vendor::nvidia_locked() {
+        return larp_core::i18n::text("status.nvidia_only").to_owned();
+    }
     if let Some(s) = STATUS.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         return s.clone();
     }
@@ -97,12 +100,21 @@ fn parse_env_bool(value: &str) -> Option<bool> {
 }
 
 fn cvv_asked() -> bool {
-    if let Ok(v) = std::env::var("LARP_CVV")
-        && let Some(parsed) = parse_env_bool(&v)
-    {
-        return parsed;
+    let env_on = std::env::var("LARP_CVV")
+        .ok()
+        .and_then(|v| parse_env_bool(&v));
+    let wanted = env_on.unwrap_or_else(|| ASKED.load(Ordering::Relaxed));
+    if wanted && crate::vendor::nvidia_locked() {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                "ignored LARP_CVV / nvapi_cvv: NVIDIA-only option on an {} GPU",
+                crate::vendor::vendor().label()
+            );
+        }
+        return false;
     }
-    ASKED.load(Ordering::Relaxed)
+    wanted
 }
 
 /// Dynamically load `nvapi64.dll` from `System32`, initialise NVAPI once, and resolve the CVV

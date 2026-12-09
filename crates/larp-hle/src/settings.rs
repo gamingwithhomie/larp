@@ -64,10 +64,19 @@ struct Opt {
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
+        if opt_locked(self).is_some() || env_choice_locked(self).is_some() {
+            return None;
+        }
         self.env
             .as_ref()
             .map(|e| e.1)
-            .or_else(|| self.running.map(|i| self.def.choices[i].value))
+            .or_else(|| {
+                if choice_locked(self, self.running).is_some() {
+                    None
+                } else {
+                    self.running.map(|i| self.def.choices[i].value)
+                }
+            })
     }
 
     /// When a change takes effect in this run. One of the layer's own
@@ -396,6 +405,58 @@ fn display_choice(target: Target, text: &str) -> String {
     key.map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())
 }
 
+/// Localization key for a vendor lock status message.
+pub(super) fn vendor_status_key(req: larp_gpu::vendor::Requirement) -> &'static str {
+    match req {
+        larp_gpu::vendor::Requirement::NvidiaOnly => "status.nvidia_only",
+        larp_gpu::vendor::Requirement::AmdOnly => "status.amd_only",
+    }
+}
+
+/// GPU vendor requirement label for log lines.
+pub(super) fn requirement_label(req: larp_gpu::vendor::Requirement) -> &'static str {
+    match req {
+        larp_gpu::vendor::Requirement::NvidiaOnly => "NVIDIA-only",
+        larp_gpu::vendor::Requirement::AmdOnly => "AMD-only",
+    }
+}
+
+/// Banner shown in F10 when vendor-locked NVIDIA options are disabled.
+pub(super) fn vendor_banner() -> Option<String> {
+    if !larp_gpu::vendor::nvidia_locked() {
+        return None;
+    }
+    let detected = larp_gpu::vendor::detected();
+    let gpu_name = if detected.name.is_empty() {
+        detected.vendor.label()
+    } else {
+        detected.name.as_str()
+    };
+    Some(larp_core::i18n::format("menu.vendor.banner", &[&gpu_name]))
+}
+
+/// Returns the unsatisfied vendor requirement if `opt` is locked on this GPU.
+fn opt_locked(opt: &Opt) -> Option<larp_gpu::vendor::Requirement> {
+    larp_gpu::vendor::setting_locked(opt.def.key, larp_gpu::vendor::vendor())
+}
+
+/// Returns the unsatisfied vendor requirement if `pick` of `opt` is locked on this GPU.
+fn choice_locked(opt: &Opt, pick: Pick) -> Option<larp_gpu::vendor::Requirement> {
+    let i = pick?;
+    larp_gpu::vendor::choice_locked(opt.def.key, opt.def.choices[i].text, larp_gpu::vendor::vendor())
+}
+
+/// Returns the unsatisfied vendor requirement if `opt`'s env override picks a locked choice.
+fn env_choice_locked(opt: &Opt) -> Option<larp_gpu::vendor::Requirement> {
+    let (_, val) = opt.env.as_ref()?;
+    let idx = opt
+        .def
+        .choices
+        .iter()
+        .position(|c| (c.value - *val).abs() < 1e-4)?;
+    choice_locked(opt, Some(idx))
+}
+
 /// How one of the layer's own options stands, where it can say: a line
 /// for the menu, empty with nothing to say.
 fn ours_status(target: Target) -> String {
@@ -677,8 +738,29 @@ pub fn load(path: PathBuf) {
             ),
         }
     }
+    let vendor = larp_gpu::vendor::vendor();
     for o in &mut opts {
-        o.running = o.wanted;
+        if let Some(req) = opt_locked(o).or_else(|| choice_locked(o, o.wanted)).or_else(|| env_choice_locked(o)) {
+            if let Some((ref text, _)) = o.env {
+                println!(
+                    "settings       ignored {}={text}: {} option on an {} GPU",
+                    o.def.key,
+                    requirement_label(req),
+                    vendor.label()
+                );
+            } else if o.wanted.is_some() {
+                println!(
+                    "settings       ignored {}={}: {} option on an {} GPU",
+                    o.def.key,
+                    o.text(o.wanted),
+                    requirement_label(req),
+                    vendor.label()
+                );
+            }
+            o.running = None;
+        } else {
+            o.running = o.wanted;
+        }
         if o.def.target != Target::Language || o.written().is_some() {
             ours(o.def.target, o.written());
         }

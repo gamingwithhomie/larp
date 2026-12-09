@@ -77,11 +77,20 @@ macro_rules! once {
 pub fn backend_streamline() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = asks_streamline(std::env::var_os("LARP_FG_BACKEND").as_deref());
-        if on {
+        let asked = asks_streamline(std::env::var_os("LARP_FG_BACKEND").as_deref());
+        let preferred = PREFERRED.load(Acquire);
+        if (asked || preferred) && crate::vendor::nvidia_locked() {
+            once!(
+                info,
+                "ignored LARP_FG_BACKEND=streamline: NVIDIA-only option on an {} GPU",
+                crate::vendor::vendor().label()
+            );
+            return false;
+        }
+        if asked {
             tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
         }
-        on || PREFERRED.load(Acquire)
+        asked || preferred
     })
 }
 

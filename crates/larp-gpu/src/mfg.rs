@@ -75,7 +75,20 @@ pub(crate) fn parse_enabled(value: Option<&str>) -> bool {
 
 /// Whether `LARP_MFG_UNLOCKER` is enabled (`1`, `true`, or `on`).
 pub fn enabled() -> bool {
-    parse_enabled(std::env::var("LARP_MFG_UNLOCKER").ok().as_deref())
+    if !parse_enabled(std::env::var("LARP_MFG_UNLOCKER").ok().as_deref()) {
+        return false;
+    }
+    if crate::vendor::nvidia_locked() {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                "ignored LARP_MFG_UNLOCKER: NVIDIA-only option on an {} GPU",
+                crate::vendor::vendor().label()
+            );
+        }
+        return false;
+    }
+    true
 }
 
 /// Records whether an external `mfg\winmm.dll` / `MFGUnlocker.dll` was loaded.

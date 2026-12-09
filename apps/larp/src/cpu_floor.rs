@@ -27,30 +27,42 @@ const NEEDED: [(u32, &str); 6] = [
     (20, "SSE4.2"),
     (23, "POPCNT"),
 ];
+/// And of leaf 0x8000_0001's `ecx`: LAHF and SAHF in 64-bit mode.
+const NEEDED_X1: [(u32, &str); 1] = [(0, "LAHF/SAHF")];
 
 /// Whether leaf 1's `ecx` lacks the feature at `bit`.
 fn lacks(ecx: u32, bit: u32) -> bool {
     ecx & (1 << bit) == 0
 }
 
+/// What x86-64-v2 needs that the processor lacks, from CPUID leaf 1 `ecx`
+/// and leaf 0x8000_0001 `ecx` (0 where that leaf is past the processor's
+/// last).
+fn v2_lacks(leaf_1: u32, leaf_x1: u32) -> impl Iterator<Item = &'static str> {
+    let in_leaf = |word: u32, bits: &'static [(u32, &'static str)]| {
+        bits.iter().filter(move |&&(bit, _)| lacks(word, bit)).map(|&(_, name)| name)
+    };
+    in_leaf(leaf_1, &NEEDED).chain(in_leaf(leaf_x1, &NEEDED_X1))
+}
+
 /// Ends the process with a message when the processor lacks one of
-/// [`NEEDED`].
+/// [`NEEDED`] or [`NEEDED_X1`].
 #[inline(never)]
 pub fn check() {
-    let ecx = std::arch::x86_64::__cpuid(1).ecx;
-    if NEEDED.iter().all(|&(bit, _)| !lacks(ecx, bit)) {
+    use std::arch::x86_64::{__cpuid, __get_cpuid_max};
+    let leaf_1 = __cpuid(1).ecx;
+    let leaf_x1 = if __get_cpuid_max(0x8000_0000).0 >= 0x8000_0001 { __cpuid(0x8000_0001).ecx } else { 0 };
+    if v2_lacks(leaf_1, leaf_x1).next().is_none() {
         return;
     }
     let mut err = std::io::stderr().lock();
     let _ = err.write_all(b"larp: this processor lacks");
-    for &(bit, name) in &NEEDED {
-        if lacks(ecx, bit) {
-            let _ = err.write_all(b" ");
-            let _ = err.write_all(name.as_bytes());
-        }
+    for name in v2_lacks(leaf_1, leaf_x1) {
+        let _ = err.write_all(b" ");
+        let _ = err.write_all(name.as_bytes());
     }
     let _ = err.write_all(
-        b", which this build needs (x86-64-v2: SSE4.2 and POPCNT; \
+        b", which this build needs (x86-64-v2: SSE4.2, POPCNT and LAHF/SAHF; \
           Intel Nehalem, AMD Bulldozer and later)\n",
     );
     let _ = err.flush();
@@ -160,31 +172,35 @@ mod tests {
         // SSE3 0, SSSE3 9, CMPXCHG16B 13, SSE4.1 19, SSE4.2 20, POPCNT 23.
         let mask = NEEDED.iter().fold(0u32, |m, &(bit, _)| m | 1 << bit);
         assert_eq!(mask, 0x0098_2201);
+        // LAHF/SAHF 0 of leaf 0x8000_0001.
+        assert_eq!(NEEDED_X1.iter().fold(0u32, |m, &(bit, _)| m | 1 << bit), 0x0000_0001);
     }
 
     #[test]
     fn a_v2_processor_lacks_nothing() {
-        // Nehalem's leaf 1 `ecx` (Core i7-920): no AVX, everything of v2.
-        let nehalem = 0x0098_E3BD;
-        assert!(NEEDED.iter().all(|&(bit, _)| !lacks(nehalem, bit)));
+        // Nehalem (Core i7-920): leaf 1 `ecx`, leaf 0x8000_0001 `ecx`.
+        assert_eq!(v2_lacks(0x0098_E3BD, 0x0000_0001).count(), 0);
     }
 
     #[test]
     fn a_core_2_lacks_sse4_and_popcnt() {
         // Merom's leaf 1 `ecx` (Core 2 Duo E6600): SSE3, SSSE3, CMPXCHG16B.
         let merom = 0x0000_E3BD;
-        let missing: Vec<_> = NEEDED
-            .iter()
-            .filter(|&&(bit, _)| lacks(merom, bit))
-            .map(|&(_, n)| n)
-            .collect();
-        assert_eq!(missing, ["SSE4.1", "SSE4.2", "POPCNT"]);
+        assert_eq!(v2_lacks(merom, 0x0000_0001).collect::<Vec<_>>(), ["SSE4.1", "SSE4.2", "POPCNT"]);
+    }
+
+    #[test]
+    fn a_processor_without_lahf_sahf_fails_alone() {
+        // Nehalem's leaf 1, but leaf 0x8000_0001 without LAHF/SAHF (as the
+        // first 64-bit Athlons and Pentium 4s, or no extended leaf at all).
+        assert_eq!(v2_lacks(0x0098_E3BD, 0).collect::<Vec<_>>(), ["LAHF/SAHF"]);
+        assert_eq!(v2_lacks(0x0098_E3BD, !1).collect::<Vec<_>>(), ["LAHF/SAHF"]);
     }
 
     #[test]
     fn this_processor_passes() {
         // The test binary itself is built for x86-64-v2 and is running.
-        let ecx = std::arch::x86_64::__cpuid(1).ecx;
-        assert!(NEEDED.iter().all(|&(bit, _)| !lacks(ecx, bit)));
+        use std::arch::x86_64::__cpuid;
+        assert_eq!(v2_lacks(__cpuid(1).ecx, __cpuid(0x8000_0001).ecx).count(), 0);
     }
 }

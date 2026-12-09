@@ -1010,6 +1010,26 @@ mod tests {
         assert!(again.is_empty(), "{again:?}");
     }
 
+    /// The reasons name what players report, never this PC's measured limit:
+    /// `propose` reads no frame rate, so it cannot know whether this machine
+    /// is processor- or card-limited (#4899: GPU at 100% under a "processor
+    /// is the limit" reason; #4930: frame generation sold at a stated rate).
+    #[test]
+    fn reasons_do_not_assert_this_pcs_bottleneck_or_rate() {
+        let t = larp_core::i18n::text;
+        for key in ["recommend.why.mode_quality", "recommend.why.mode_balanced", "recommend.advice.cpu"] {
+            let s = t(key);
+            assert!(s.contains("Players report"), "{key}: {s}");
+        }
+        for key in ["recommend.why.mode_quality", "recommend.why.mode_balanced", "recommend.why.fg_2x", "recommend.advice.cpu"] {
+            let s = t(key);
+            for banned in ["processor is the limit", "on any card", "25 to 30", "50 to 60", "15 to 25"] {
+                assert!(!s.contains(banned), "{key}: still claims {banned:?}: {s}");
+            }
+        }
+        assert!(t("recommend.why.fg_2x").contains("ghosting"), "fg reason warns on ghosting");
+    }
+
     fn state_in(dir: &Path) -> State {
         State {
             path: dir.join("settings.ini"),

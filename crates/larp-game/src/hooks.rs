@@ -2113,7 +2113,11 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_mode_at: 0x98,
     }),
     // ja +326h becomes nops.
-    turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0, 0], new: &[0x90; 6] }),
+    turn_limit: Some(Load {
+        rva: 0x87_52D4,
+        old: &[0x0F, 0x87, 0x26, 0x03, 0, 0],
+        new: &[0x90; 6],
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches

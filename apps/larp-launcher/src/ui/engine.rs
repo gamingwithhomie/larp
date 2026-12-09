@@ -1,4 +1,4 @@
-use eframe::egui::{Color32, DragValue, Slider, Ui};
+use eframe::egui::{Color32, ComboBox, DragValue, Slider, Ui};
 
 use crate::theme;
 use crate::ui::graphics::{
@@ -23,10 +23,142 @@ const VRAM_PRESETS: [(u32, &str); 5] = [
     (8192, "8192 MB (24 GB+)"),
 ];
 
+struct CtrlRow {
+    key: &'static str,
+    title: &'static str,
+    desc: &'static str,
+    default: &'static str,
+    choices: &'static [(&'static str, &'static str)],
+}
+
+const CTRL_ROWS: &[CtrlRow] = &[
+    CtrlRow {
+        key: "controls",
+        title: "Input Mode",
+        desc: "Switch between automatic detection, mouse & keyboard, or controller input.",
+        default: "auto",
+        choices: &[("Auto", "auto"), ("Mouse & Keyboard", "mnk"), ("Controller", "pad")],
+    },
+    CtrlRow {
+        key: "prompts",
+        title: "Button Icons",
+        desc: "Choose which button prompts are displayed on screen.",
+        default: "auto",
+        choices: &[("Auto", "auto"), ("Xbox", "xbox"), ("PlayStation", "playstation"), ("Keyboard", "keys")],
+    },
+    CtrlRow {
+        key: "ds_triggers",
+        title: "DualSense Adaptive Triggers",
+        desc: "Enable adaptive trigger resistance on PlayStation DualSense controllers.",
+        default: "auto",
+        choices: &[("Auto", "auto"), ("On", "1"), ("Off", "0")],
+    },
+    CtrlRow {
+        key: "ds_trigger_strength",
+        title: "Trigger Strength",
+        desc: "Adjust how strong DualSense adaptive trigger resistance feels.",
+        default: "strong",
+        choices: &[("Strong", "strong"), ("Medium", "medium"), ("Weak", "weak"), ("Off", "off")],
+    },
+    CtrlRow {
+        key: "ds_lightbar",
+        title: "DualSense Lightbar",
+        desc: "Set the LED lightbar color on DualSense controllers.",
+        default: "dynamic",
+        choices: &[
+            ("Dynamic", "dynamic"), ("Off", "off"), ("Blue", "blue"), ("Red", "red"),
+            ("Amber", "amber"), ("Magenta", "magenta"), ("White", "white"),
+        ],
+    },
+    CtrlRow {
+        key: "ds_haptics",
+        title: "DualSense Haptics",
+        desc: "Enable high-definition haptic feedback on DualSense controllers.",
+        default: "auto",
+        choices: &[("Auto", "auto"), ("On", "1"), ("Off", "0")],
+    },
+    CtrlRow {
+        key: "haptics_gain",
+        title: "Haptics Gain",
+        desc: "Boost or soften DualSense haptic vibration intensity.",
+        default: "8",
+        choices: &[
+            ("+8 dB", "8"), ("0 dB", "0"), ("+4 dB", "4"), ("+6 dB", "6"),
+            ("+10 dB", "10"), ("+12 dB", "12"), ("+14 dB", "14"),
+        ],
+    },
+];
+
 pub fn show(app: &mut LauncherApp, ui: &mut Ui) {
     ui.spacing_mut().item_spacing.y = 14.0;
     show_options_ini_card(app, ui);
+    show_controller_card(app, ui);
     show_layer_settings_card(app, ui);
+}
+
+fn show_controller_card(app: &mut LauncherApp, ui: &mut Ui) {
+    card(ui, Some(10.0), |ui| {
+        theme::section_heading(ui, "Controller & Button Icons", "Configure input mode, on-screen button prompts, and DualSense features.");
+        ui.horizontal(|ui| {
+            ui.label(rt(app.active_menu_style_path().to_string_lossy().to_string(), 11.5, theme::TEXT_DIM).monospace());
+            if !app.menu_style_ini.source_exists {
+                theme::badge_pill(ui, "WILL CREATE ON SAVE", theme::ACCENT_CYAN);
+            }
+        });
+        paint_section_rule(ui);
+
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for (idx, row) in CTRL_ROWS.iter().enumerate() {
+            if idx > 0 {
+                paint_row_divider(ui);
+            }
+            let cur = app.menu_style_ini.get(row.key).unwrap_or(row.default).trim().to_ascii_lowercase();
+            let is_mod = cur != row.default;
+            let mut next = None;
+
+            option_row_frame(ui, is_mod, theme::ACCENT_PINK, 8, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_max_width((ui.available_width() - 295.0).max(180.0));
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(rt(row.title, 14.0, theme::TEXT_PRIMARY).strong());
+                            if is_mod {
+                                theme::badge_pill(ui, "MODIFIED", theme::ACCENT_PINK);
+                            }
+                        });
+                        ui.label(rt(row.desc, 12.2, theme::TEXT_MUTED));
+                    });
+                    rtl(ui, |ui| {
+                        if row.choices.len() <= 4 {
+                            segmented_frame(ui, |ui| {
+                                for &(label, val) in row.choices {
+                                    let accent = if val == row.default { theme::ACCENT_CYAN } else { theme::ACCENT_PINK };
+                                    if theme::segmented_pill(ui, label, cur == val, accent).clicked() && cur != val {
+                                        next = Some(val);
+                                    }
+                                }
+                            });
+                        } else {
+                            let cur_label = row.choices.iter().find(|&&(_, v)| v == cur).map_or(cur.as_str(), |&(l, _)| l);
+                            ComboBox::from_id_salt(("menu_style_combo", row.key)).width(160.0).selected_text(cur_label).show_ui(ui, |ui| {
+                                for &(label, val) in row.choices {
+                                    if ui.selectable_label(cur == val, label).clicked() && cur != val {
+                                        next = Some(val);
+                                    }
+                                }
+                            });
+                        }
+                    });
+                });
+            });
+
+            if let Some(val) = next {
+                app.menu_style_ini.set(row.key, val);
+                app.menu_style_dirty = true;
+            }
+        }
+    });
 }
 
 fn option_row_header(ui: &mut Ui, max_w: f32, title: &str, badge: (&str, Color32), desc: &str, impact: ResourceImpact) {

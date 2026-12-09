@@ -17,7 +17,7 @@ use eframe::egui::{
 use larp_launcher::cache_ops::{self, CacheStats, ClearReport};
 use larp_launcher::gamepad::{GamepadAction, GamepadPoller};
 use larp_launcher::launcher::{self, ConsoleProfile, LaunchController, LaunchPhase, LaunchSnapshot};
-use larp_launcher::options_ini::OptionsIni;
+use larp_launcher::options_ini::{MenuStyleIni, OptionsIni};
 use larp_launcher::paths::{self, GameDirStatus, LarpPaths, TitleSettingsFile};
 use larp_launcher::settings_ini::{SettingSection, SettingsIniDoc};
 use larp_launcher::updater::{self, GpuFilter, InstallSummary, OsFilter, PlatformTarget, ReleaseAsset, ReleaseInfo, UpdateProgress};
@@ -66,6 +66,8 @@ pub struct LauncherApp {
     pub options_ini: OptionsIni,
     pub options_dirty: bool,
     pub stream_budget_draft: u32,
+    pub menu_style_ini: MenuStyleIni,
+    pub menu_style_dirty: bool,
     pub settings_files: Vec<TitleSettingsFile>,
     pub selected_settings_idx: usize,
     pub settings_doc: SettingsIniDoc,
@@ -133,6 +135,7 @@ impl LauncherApp {
             settings_files.push(TitleSettingsFile { title_id: "default".into(), exists: path.is_file(), path });
         }
         let settings_doc = SettingsIniDoc::load_or_default(&settings_files[0].path);
+        let menu_style_ini = MenuStyleIni::load_or_default(&settings_files[0].path.with_file_name("menu_style.ini"));
         let saved_settings_values = snapshot_settings_values(&settings_doc);
         let launch_controller = LaunchController::new();
         launch_controller.start_external_watcher(paths.clone());
@@ -140,6 +143,7 @@ impl LauncherApp {
         let profile = load_profile_pref(&paths.root);
         let mut app = Self {
             paths, game_dir, game_dir_status, profile, skip_intro: false, options_ini, options_dirty: false, stream_budget_draft,
+            menu_style_ini, menu_style_dirty: false,
             settings_files, selected_settings_idx: 0, settings_doc, saved_settings_values, settings_dirty: false,
             active_tab: NavTab::Launch, graphics_search: String::new(), graphics_modified_only: false,
             cache_stats: None, cache_scanning: false, cache_rx: None, cache_op_busy: false, cache_op_rx: None, last_cache_report: None,
@@ -161,10 +165,12 @@ impl LauncherApp {
         self.settings_files.get(self.selected_settings_idx).map(|f| f.path.clone()).unwrap_or_else(|| self.paths.default_settings_path())
     }
 
-    pub fn has_unsaved_changes(&self) -> bool { self.options_dirty || self.settings_dirty }
+    pub fn active_menu_style_path(&self) -> PathBuf { self.active_settings_path().with_file_name("menu_style.ini") }
+
+    pub fn has_unsaved_changes(&self) -> bool { self.options_dirty || self.settings_dirty || self.menu_style_dirty }
 
     pub fn has_restart_required_changes(&self) -> bool {
-        self.options_dirty || (self.settings_dirty && self.settings_doc.settings.iter().any(|s| {
+        self.options_dirty || self.menu_style_dirty || (self.settings_dirty && self.settings_doc.settings.iter().any(|s| {
             self.saved_settings_values.get(&s.key).map(String::as_str).unwrap_or("") != s.current_value
                 && (s.section == SettingSection::Layer || s.when_note.as_deref().is_some_and(|n| {
                     let lc = n.to_ascii_lowercase();
@@ -183,6 +189,8 @@ impl LauncherApp {
         self.settings_doc = SettingsIniDoc::load_or_default(&self.active_settings_path());
         self.saved_settings_values = snapshot_settings_values(&self.settings_doc);
         self.settings_dirty = false;
+        self.menu_style_ini = MenuStyleIni::load_or_default(&self.active_menu_style_path());
+        self.menu_style_dirty = false;
         self.start_cache_scan();
     }
 
@@ -199,6 +207,10 @@ impl LauncherApp {
             if let Some(entry) = self.settings_files.get_mut(self.selected_settings_idx) { entry.exists = true; }
             saved.push("settings.ini"); self.start_cache_scan();
         }
+        if self.menu_style_dirty {
+            if let Err(err) = self.menu_style_ini.save(&self.active_menu_style_path()) { self.show_toast(format!("Failed to save menu_style.ini: {err}"), true); return false; }
+            self.menu_style_dirty = false; self.menu_style_ini.source_exists = true; saved.push("menu_style.ini");
+        }
         if !saved.is_empty() { self.show_toast(format!("Saved {}", saved.join(" & ")), false); }
         true
     }
@@ -213,6 +225,10 @@ impl LauncherApp {
             self.settings_doc = SettingsIniDoc::load_or_default(&self.active_settings_path());
             self.saved_settings_values = snapshot_settings_values(&self.settings_doc);
             self.settings_dirty = false;
+        }
+        if self.menu_style_dirty {
+            self.menu_style_ini = MenuStyleIni::load_or_default(&self.active_menu_style_path());
+            self.menu_style_dirty = false;
         }
         self.show_toast("Discarded unsaved changes", false);
     }

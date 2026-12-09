@@ -79,6 +79,37 @@ impl OptionsIni {
     pub fn save(&self, path: &Path) -> Result<()> { atomic_write(path, "ini.new", self.render().as_bytes()) }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct MenuStyleIni { entries: Vec<(String, String)>, pub source_exists: bool }
+
+impl MenuStyleIni {
+    pub fn load_or_default(path: &Path) -> Self {
+        let Ok(bytes) = std::fs::read(path) else { return Self::default(); };
+        let entries = decode_text(&bytes).lines().filter_map(|l| {
+            let (k, v) = parse_ini_entry(l)?;
+            Some((k.to_owned(), v.to_owned()))
+        }).collect();
+        Self { entries, source_exists: true }
+    }
+
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.entries.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.as_str())
+    }
+
+    pub fn set(&mut self, key: &str, value: &str) {
+        if let Some((_, v)) = self.entries.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(key)) {
+            *v = value.to_owned();
+        } else {
+            self.entries.push((key.to_owned(), value.to_owned()));
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let content: String = self.entries.iter().map(|(k, v)| format!("{k} = {v}\n")).collect();
+        atomic_write(path, "ini.new", content.as_bytes())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,6 +140,28 @@ mod tests {
         assert!(path.is_file() && !path.with_extension("ini.new").exists());
         let reloaded = OptionsIni::load_or_default(&path);
         assert_eq!((reloaded.source_exists, reloaded.frame_rate, reloaded.stream_budget), (true, Some(60), Some(2000)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn menu_style_ini_preserves_other_keys_on_update_and_append() {
+        let dir = test_temp_dir("menu-style");
+        let path = dir.join("data/7952987A/menu_style.ini");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "advisor = 1\nfg_backend = dlss\ncontrols = auto\nstyle = dark\n").unwrap();
+
+        let mut doc = MenuStyleIni::load_or_default(&path);
+        assert!(doc.source_exists);
+        assert_eq!((doc.get("advisor"), doc.get("controls"), doc.get("prompts")), (Some("1"), Some("auto"), None));
+        doc.set("controls", "pad");
+        doc.set("prompts", "playstation");
+        doc.save(&path).unwrap();
+
+        let reloaded = MenuStyleIni::load_or_default(&path);
+        assert_eq!(
+            (reloaded.get("advisor"), reloaded.get("fg_backend"), reloaded.get("controls"), reloaded.get("style"), reloaded.get("prompts")),
+            (Some("1"), Some("dlss"), Some("pad"), Some("dark"), Some("playstation")),
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

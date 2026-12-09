@@ -1066,6 +1066,13 @@ pub(super) fn latest_motion() -> Option<super::playstation_imu::MotionSample> {
     }
 }
 
+pub(super) fn latest_motion_with_id() -> Option<(u64, super::playstation_imu::MotionSample)> {
+    #[cfg(windows)]
+    { host::latest_motion_with_id() }
+    #[cfg(not(windows))]
+    { None }
+}
+
 /// Latest normalized 6-axis IMU sample for PlayStation pad connection `id`,
 /// or `None` if disconnected or not reporting IMU data.
 pub(super) fn pad_motion(id: u64) -> Option<super::playstation_imu::MotionSample> {
@@ -1328,6 +1335,10 @@ mod host {
     /// Does not spawn threads or perform HID I/O.
     pub(super) fn latest_motion() -> Option<MotionSample> {
         lock().iter().find_map(|pad| pad.motion)
+    }
+
+    pub(super) fn latest_motion_with_id() -> Option<(u64, MotionSample)> {
+        lock().iter().find_map(|pad| pad.motion.map(|sample| (pad.id, sample)))
     }
 
     /// Latest normalized IMU sample for PlayStation connection `id`, or `None`

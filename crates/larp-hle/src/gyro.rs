@@ -18,7 +18,7 @@
 //!   `dot(gyro, g_hat)` yields player-space yaw (`+dHeading` = turn left) at
 //!   any controller tilt angle, from upright to flat on a lap.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 /// Fixed-point scale for atomic radian accumulation (1 unit = 1 micro-radian).
@@ -46,6 +46,19 @@ pub const MIN_SENSITIVITY: f32 = 0.25;
 pub const MAX_SENSITIVITY: f32 = 5.0;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static ALWAYS_ON: AtomicBool = AtomicBool::new(false);
+
+pub fn always_on() -> bool {
+    ALWAYS_ON.load(Ordering::Acquire)
+}
+
+pub fn set_always_on(on: bool) {
+    if ALWAYS_ON.swap(on, Ordering::AcqRel) != on {
+        clear_motion();
+        set_aiming_active(false);
+    }
+}
+
 static SENS_BITS: AtomicU32 = AtomicU32::new(DEFAULT_SENSITIVITY.to_bits());
 static FREE_AIM: AtomicBool = AtomicBool::new(true);
 static INVERT_Y_ENV: LazyLock<bool> = LazyLock::new(|| {
@@ -144,6 +157,78 @@ pub fn set_enabled(on: bool) {
     });
     if was != on {
         tracing::info!(enabled = on, "gyro aim: {}", if on { "on" } else { "off" });
+    }
+}
+
+/// Latest-sample integration runs on the existing 8 ms input poll, never the
+/// rendering thread. Connection IDs and a 100 ms timeout prevent stale motion
+/// after reconnects or a silent controller.
+struct NativeIntegrator {
+    id: Option<u64>,
+    sequence: u64,
+    last: Option<std::time::Instant>,
+    processor: GyroProcessor,
+}
+
+impl NativeIntegrator {
+    fn new() -> Self {
+        Self { id: None, sequence: 0, last: None, processor: GyroProcessor::new() }
+    }
+
+    fn step(&mut self, id: u64, sample: crate::modules::gameinput::MotionSample,
+            now: std::time::Instant) -> Option<(f32, f32)> {
+        if self.id == Some(id) && sample.sequence == self.sequence { return None; }
+        let reset = self.id != Some(id) || sample.sequence < self.sequence
+            || self.last.is_none_or(|t| now.duration_since(t).as_millis() >= 100);
+        if reset {
+            self.processor.reset();
+            self.id = Some(id);
+            self.sequence = sample.sequence;
+            self.last = Some(now);
+            return None;
+        }
+        let dt = now.duration_since(self.last.unwrap()).as_secs_f32();
+        self.sequence = sample.sequence;
+        self.last = Some(now);
+        Some(self.processor.process(sample.gyro_rad_s, Some(sample.accel_m_s2), dt, invert_y()))
+    }
+
+    fn live(&self, now: std::time::Instant) -> bool {
+        self.last.is_some_and(|t| now.duration_since(t).as_millis() < 100)
+    }
+}
+
+static NATIVE_INTEGRATOR: LazyLock<Mutex<NativeIntegrator>> =
+    LazyLock::new(|| Mutex::new(NativeIntegrator::new()));
+const NO_NATIVE_PAD: u64 = u64::MAX;
+static NATIVE_PUBLISHED: AtomicU64 = AtomicU64::new(NO_NATIVE_PAD);
+
+pub(crate) fn poll_native_hid(blocked: bool) {
+    if !enabled() || !crate::mousehook::look_hook_installed() {
+        if NATIVE_PUBLISHED.swap(NO_NATIVE_PAD, Ordering::AcqRel) != NO_NATIVE_PAD {
+            set_backend_available(SensorBackend::NativeHid, false, None);
+            *NATIVE_INTEGRATOR.lock().unwrap_or_else(|e| e.into_inner()) = NativeIntegrator::new();
+        }
+        return;
+    }
+    let now = std::time::Instant::now();
+    let sample = crate::modules::gameinput::playstation_motion_with_id();
+    let mut integrator = NATIVE_INTEGRATOR.lock().unwrap_or_else(|e| e.into_inner());
+    let delta = sample.and_then(|(id, sample)| integrator.step(id, sample, now));
+    if sample.is_none() { *integrator = NativeIntegrator::new(); }
+    let id = if integrator.live(now) { integrator.id.unwrap_or(NO_NATIVE_PAD) } else { NO_NATIVE_PAD };
+    drop(integrator);
+    if NATIVE_PUBLISHED.swap(id, Ordering::AcqRel) != id {
+        set_backend_available(SensorBackend::NativeHid, id != NO_NATIVE_PAD, None);
+        if id != NO_NATIVE_PAD {
+            set_backend_sensor_state(SensorBackend::NativeHid,
+                Some("PlayStation controller".to_owned()), true, true, false);
+        }
+    }
+    if blocked || !aiming_active() || id == NO_NATIVE_PAD {
+        clear_motion_from(SensorBackend::NativeHid);
+    } else if let Some((heading, pitch)) = delta {
+        add_radians_from(SensorBackend::NativeHid, heading, pitch);
     }
 }
 
@@ -743,4 +828,30 @@ mod tests {
         assert_eq!(active_backend(), None);
         clear_motion();
     }
+    #[test]
+    fn native_integration_deduplicates_and_resets_on_handoff() {
+        use std::time::{Duration, Instant};
+        use crate::modules::gameinput::MotionSample;
+        let mut integrator = NativeIntegrator::new();
+        let t = Instant::now();
+        let mut sample = MotionSample { gyro_rad_s: [0.0, 1.0, 0.0],
+            accel_m_s2: [0.0, 9.80665, 0.0], sequence: 1 };
+        // Connection zero is a valid native HID connection ID.
+        assert_eq!(integrator.step(0, sample, t), None);
+        assert_eq!(integrator.id, Some(0));
+        assert_eq!(integrator.step(1, sample, t), None);
+        assert_eq!(integrator.step(1, sample, t + Duration::from_millis(8)), None);
+        sample.sequence = 2;
+        let heading = integrator.step(1, sample, t + Duration::from_millis(16)).unwrap().0;
+        assert!(heading > 0.0 && heading < 0.02);
+        assert!(!integrator.live(t + Duration::from_millis(200)));
+        assert_eq!(integrator.step(1, sample, t + Duration::from_millis(200)), None);
+        assert!(!integrator.live(t + Duration::from_millis(200)));
+        sample.sequence = 3;
+        assert_eq!(integrator.step(1, sample, t + Duration::from_millis(200)), None);
+        assert_eq!(integrator.step(2, sample, t + Duration::from_millis(208)), None);
+        sample.sequence = 1;
+        assert_eq!(integrator.step(2, sample, t + Duration::from_millis(216)), None);
+    }
+
 }

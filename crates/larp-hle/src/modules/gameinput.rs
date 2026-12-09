@@ -43,6 +43,10 @@ pub fn playstation_pad_present() -> bool {
     playstation::present()
 }
 
+pub(crate) fn playstation_motion_with_id() -> Option<(u64, MotionSample)> {
+    playstation::latest_motion_with_id()
+}
+
 /// Latest normalized 6-axis IMU sample from the native PlayStation HID backend
 /// (SDL3 right-handed convention: `rad/s`, `m/s²`), or `None` when no pad is
 /// reporting motion. Read-only snapshot; never spawns threads or performs I/O.
@@ -1072,6 +1076,8 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        crate::settings::apply_native_setting_changes();
+        crate::gyro::poll_native_hid(blocked);
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);

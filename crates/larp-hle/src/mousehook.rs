@@ -649,6 +649,7 @@ unsafe fn is_supported_gyro_aim_active_in(
     menu_open: bool,
     holding_input: bool,
     map_active: bool,
+    always_on: bool,
 ) -> bool {
     if base == 0 || !camera_live || menu_open || holding_input || map_active {
         return false;
@@ -665,7 +666,7 @@ unsafe fn is_supported_gyro_aim_active_in(
         }
 
         let zoomed = is_camera_zoomed(zoom_x, zoom_y);
-        let reticle_model = if zoomed {
+        let reticle_model = if zoomed || always_on {
             0
         } else {
             let model = ((base + RETICLE_DATA_MODEL) as *const u64).read_unaligned();
@@ -694,7 +695,8 @@ unsafe fn is_supported_gyro_aim_active_in(
         {
             return false;
         }
-        if !zoomed {
+        // Idle look in Always-on mode has no reticle model to query.
+        if reticle_model != 0 {
             let hud_vis_mgr = ((base + HUD_VISIBILITY_MGR) as *const u64).read_unaligned();
             if reticle_hud_suppressed(reticle_model, hud_vis_mgr) {
                 return false;
@@ -715,6 +717,7 @@ fn is_supported_gyro_aim_active(base: usize, zoom_x: f32, zoom_y: f32, camera_li
             crate::settings::is_open(),
             larp_gpu::pipeline::holding_input(),
             crate::mapmouse::is_map_active(),
+            crate::gyro::always_on(),
         )
     }
 }
@@ -1019,11 +1022,17 @@ mod tests {
             arena.write_u64(PED_COMP_POOLS, comp_pools.as_ptr() as u64);
 
             let eval = |cam_live: bool, menu: bool, hold: bool, map: bool| {
-                is_supported_gyro_aim_active_in(base, 1.0, 1.0, cam_live, menu, hold, map)
+                is_supported_gyro_aim_active_in(base, 1.0, 1.0, cam_live, menu, hold, map, false)
             };
 
             // 1. On foot idle -> false.
             assert!(!eval(true, false, false, false));
+
+            // Always-on permits idle looking but still suspends in menus and stale cameras.
+            assert!(is_supported_gyro_aim_active_in(base, 1.0, 1.0, true, false, false, false, true));
+            assert!(!is_supported_gyro_aim_active_in(base, 1.0, 1.0, true, true, false, false, true));
+            assert!(!is_supported_gyro_aim_active_in(base, 1.0, 1.0, false, false, false, false, true));
+            assert!(!is_supported_gyro_aim_active_in(base, 1.0, 1.0, true, false, false, true, true));
 
             // 2. On foot aiming (`sfIsAiming=1`) -> true.
             reticle_model[RETICLE_IS_AIMING_AT] = 1;

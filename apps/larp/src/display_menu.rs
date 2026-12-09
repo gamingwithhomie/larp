@@ -1,4 +1,4 @@
-//! Narrow native `Settings -> Display` UI hook for larp-owned Display settings.
+//! Native Settings UI for larp-owned Display and Camera gyro options.
 //!
 //! Version-gated by executable BLAKE3 (`larp_game::hooks::DisplayMenu`) and
 //! signature-checked via `larp_loader::detour` before any byte is written. On
@@ -25,8 +25,9 @@ const SYNTH_HASH_BASE: u32 = 0xAB10_0000;
 const SYNTH_HASH_END: u32 = SYNTH_HASH_BASE + 0x0100;
 const GROUP_HASH: u32 = SYNTH_HASH_BASE;
 const GROUP_TITLE: &str = "LARP DISPLAY";
+const GYRO_GROUP_HASH: u32 = SYNTH_HASH_BASE + 1;
 
-/// Larp-owned Display settings surfaced in `Settings -> Display`.
+/// Native widget types used by the Display and Camera groups.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WidgetKind {
     /// Native boolean toggle switch (`off_idx` = Off, `on_idx` = On).
@@ -39,6 +40,10 @@ enum WidgetKind {
     /// Displays the active value name in the row label (e.g. `Frame-rate cap: 60`)
     /// and the full numbered legend in the right-pane description.
     Stepper,
+    /// A single Off / Aiming / Always control over the existing gyro settings.
+    GyroMode,
+    /// Native floating-point sensitivity slider, without a Default position.
+    Slider,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -46,6 +51,17 @@ struct DisplayEntry {
     key: &'static str,
     kind: WidgetKind,
 }
+
+const GYRO_ENTRIES: &[DisplayEntry] = &[
+    DisplayEntry {
+        key: "gyro_aim",
+        kind: WidgetKind::GyroMode,
+    },
+    DisplayEntry {
+        key: "gyro_sensitivity",
+        kind: WidgetKind::Slider,
+    },
+];
 
 const DISPLAY_ENTRIES: &[DisplayEntry] = &[
     DisplayEntry { key: "upscaler", kind: WidgetKind::Stepper },
@@ -68,6 +84,7 @@ const DISPLAY_ENTRIES: &[DisplayEntry] = &[
 ];
 
 struct ItemSpec {
+    camera: bool,
     key: &'static str,
     kind: WidgetKind,
     item_id: u32,
@@ -82,6 +99,36 @@ struct ItemSpec {
     /// Pre-formatted `"<Label>: <Value>"` strings indexed by choice (`0` = Default).
     /// Non-empty for `WidgetKind::Stepper`; looked up dynamically in `hook_text_lookup`.
     value_labels: Vec<CString>,
+}
+
+impl ItemSpec {
+    fn selected_choice(&self, choice: impl Fn(&str) -> Option<usize>) -> usize {
+        if matches!(self.kind, WidgetKind::GyroMode) {
+            if choice("gyro_aim") != Some(2) {
+                0
+            } else if choice("gyro_mode") == Some(2) {
+                2
+            } else {
+                1
+            }
+        } else {
+            choice(self.key)
+                .unwrap_or(0)
+                .min(self.max_choice.max(0) as usize)
+        }
+    }
+
+    fn select_choice(&self, index: usize) -> bool {
+        let index = index.min(self.max_choice.max(0) as usize);
+        if matches!(self.kind, WidgetKind::GyroMode) {
+            if !larp_hle::settings::set_setting_choice("gyro_aim", if index == 0 { 1 } else { 2 }) {
+                return false;
+            }
+            index == 0 || larp_hle::settings::set_setting_choice("gyro_mode", index)
+        } else {
+            larp_hle::settings::set_setting_choice(self.key, index)
+        }
+    }
 }
 
 struct HookState {
@@ -100,6 +147,8 @@ static mut CUSTOM_TOGGLE_MAIN_VT: [usize; 10] = [0; 10];
 static mut CUSTOM_TOGGLE_INNER_VT: [usize; 2] = [0; 2];
 static mut CUSTOM_INT_MAIN_VT: [usize; 10] = [0; 10];
 static mut CUSTOM_INT_INNER_VT: [usize; 2] = [0; 2];
+static mut CUSTOM_FLOAT_MAIN_VT: [usize; 10] = [0; 10];
+static mut CUSTOM_FLOAT_INNER_VT: [usize; 2] = [0; 2];
 
 type LoadCategoryFn = unsafe extern "C" fn(*mut c_void, *const u32);
 type TextLookupFn = unsafe extern "C" fn(*mut c_void, u32, u8) -> *const c_char;
@@ -110,6 +159,41 @@ type SetObservableCountFn = unsafe extern "C" fn(*mut c_void, u32, u8);
 type GrowItemArrayFn = unsafe extern "C" fn(*mut c_void, u32);
 type PoolRegisterAllocFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
 type NotifyIntFn = unsafe extern "C" fn(*mut i32, i32, *mut c_void, u32);
+type NotifyFloatFn = unsafe extern "C" fn(*mut f32, f32, *mut c_void, u32);
+
+const SLIDER_MIN: f32 = larp_hle::gyro::MIN_SENSITIVITY;
+const SLIDER_MAX: f32 = larp_hle::gyro::MAX_SENSITIVITY;
+const SLIDER_STEP: f32 = 0.25;
+// The title's default numeric format for a float Slider (its template setup).
+const FLOAT_FORMAT_HASH: u32 = 0x0D2A_5170;
+
+fn sensitivity_value(choice: Option<usize>) -> f32 {
+    let def = SETTINGS
+        .iter()
+        .find(|s| s.key == "gyro_sensitivity")
+        .expect("gyro sensitivity");
+    choice
+        .and_then(|i| i.checked_sub(1))
+        .and_then(|i| def.choices.get(i))
+        .map(|c| c.value as f32)
+        .unwrap_or(larp_hle::gyro::DEFAULT_SENSITIVITY)
+        .clamp(SLIDER_MIN, SLIDER_MAX)
+}
+
+fn sensitivity_choice(value: f32) -> Option<usize> {
+    if !value.is_finite() {
+        return None;
+    }
+    let value = (value.clamp(SLIDER_MIN, SLIDER_MAX) / SLIDER_STEP).round() * SLIDER_STEP;
+    SETTINGS
+        .iter()
+        .find(|s| s.key == "gyro_sensitivity")?
+        .choices
+        .iter()
+        .position(|c| (c.value as f32 - value).abs() < 1e-5)
+        .map(|i| i + 1)
+}
+
 type PostSettingsSyncFn = unsafe extern "C" fn(*mut c_void);
 
 /// Scaleform / UI data-model property hashes for `CSettingsItem::NotifyInt`.
@@ -172,7 +256,8 @@ fn localized_about(def: &Setting) -> String {
 fn format_description(def: &Setting, kind: WidgetKind) -> String {
     let about = localized_about(def);
     match kind {
-        WidgetKind::Toggle { .. } => about,
+        WidgetKind::Toggle { .. } | WidgetKind::Slider => about,
+        WidgetKind::GyroMode => larp_core::i18n::text("menu.gyro_mode.about").to_owned(),
         WidgetKind::Stepper => {
             let default_word = larp_core::i18n::text("menu.value.default");
             let mut choices = Vec::with_capacity(def.choices.len() + 1);
@@ -198,7 +283,8 @@ fn build_catalog() -> (HashMap<u32, CString>, Vec<ItemSpec>) {
         texts.insert(GROUP_HASH, c);
     }
 
-    let mut next_hash = SYNTH_HASH_BASE + 1;
+    texts.insert(GYRO_GROUP_HASH, CString::new("GYRO AIMING").unwrap());
+    let mut next_hash = SYNTH_HASH_BASE + 2;
     let mut alloc_text = |s: &str| -> u32 {
         let h = next_hash;
         next_hash += 1;
@@ -209,8 +295,10 @@ fn build_catalog() -> (HashMap<u32, CString>, Vec<ItemSpec>) {
     };
 
     let default_label = format_choice_name(larp_core::i18n::text("menu.value.default"));
-    let mut items = Vec::with_capacity(DISPLAY_ENTRIES.len());
-    for (idx, entry) in DISPLAY_ENTRIES.iter().enumerate() {
+    let mut items = Vec::with_capacity(DISPLAY_ENTRIES.len() + GYRO_ENTRIES.len());
+    for (idx, (entry, camera)) in DISPLAY_ENTRIES.iter()
+        .map(|e| (e, false))
+        .chain(GYRO_ENTRIES.iter().map(|e| (e, true))).enumerate() {
         let Some(def) = SETTINGS.iter().find(|s| s.key == entry.key) else {
             continue;
         };
@@ -220,7 +308,15 @@ fn build_catalog() -> (HashMap<u32, CString>, Vec<ItemSpec>) {
         let desc = format_description(def, entry.kind);
         let desc_hash = alloc_text(&desc);
         let value_labels = match entry.kind {
-            WidgetKind::Toggle { .. } => Vec::new(),
+            WidgetKind::Toggle { .. } | WidgetKind::Slider => Vec::new(),
+            WidgetKind::GyroMode => ["off", "aiming", "always"]
+                .iter()
+                .map(|value| {
+                    let value = larp_hle::settings::display_choice(def.target, value);
+                    CString::new(format!("{label}: {}", format_choice_name(&value)))
+                        .expect("fixed gyro label")
+                })
+                .collect(),
             WidgetKind::Stepper => {
                 let mut v = Vec::with_capacity(def.choices.len() + 1);
                 if let Ok(c) = CString::new(format!("{label}: {default_label}")) {
@@ -237,13 +333,18 @@ fn build_catalog() -> (HashMap<u32, CString>, Vec<ItemSpec>) {
             }
         };
         items.push(ItemSpec {
+            camera,
             key: entry.key,
             kind: entry.kind,
             item_id: SYNTH_HASH_BASE + 0x1000 + idx as u32,
             label_hash,
             alt_label_hash,
             desc_hash,
-            max_choice: def.choices.len() as i32,
+            max_choice: if matches!(entry.kind, WidgetKind::GyroMode) {
+                2
+            } else {
+                def.choices.len() as i32
+            },
             last_label_state: AtomicU64::new(u64::MAX),
             value_labels,
         });
@@ -261,7 +362,7 @@ fn choice_to_toggle(choice: Option<usize>, off_idx: usize, on_idx: usize, defaul
     }
 }
 
-/// Installs the narrow `Settings -> Display` hook on known builds whose
+/// Installs the native Display and Camera hook on known builds whose
 /// function prologues match the checked signatures. Refuses cleanly otherwise.
 pub fn install(blake3_hex: &str, base: usize) {
     let Some(meta) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.display_menu) else {
@@ -323,8 +424,8 @@ pub fn install(blake3_hex: &str, base: usize) {
         items,
     });
     tracing::info!(
-        "display_menu: hooked Settings -> Display ({} larp options)",
-        DISPLAY_ENTRIES.len()
+        "display_menu: hooked Settings -> Display and Camera ({} larp options)",
+        DISPLAY_ENTRIES.len() + GYRO_ENTRIES.len()
     );
 }
 
@@ -345,8 +446,7 @@ fn lookup_synthetic_text(
         .find(|it| it.label_hash == hash || it.alt_label_hash == hash)
     {
         if !spec.value_labels.is_empty() {
-            let idx = choice_for_key(spec.key)
-                .unwrap_or(0)
+            let idx = spec.selected_choice(&choice_for_key)
                 .min(spec.value_labels.len() - 1);
             return Some(spec.value_labels[idx].as_ptr());
         }
@@ -426,9 +526,7 @@ unsafe extern "C" fn custom_sync_stepper(this: *mut c_void, ctx: *mut c_void) {
         };
         let min_v = ((addr + 0x6C) as *const i32).read_unaligned();
         let max_v = ((addr + 0x70) as *const i32).read_unaligned().max(min_v);
-        let cur = larp_hle::settings::get_setting_choice(spec.key)
-            .map(|v| (v as i32).clamp(min_v, max_v))
-            .unwrap_or_else(|| ((addr + 0x68) as *const i32).read_unaligned().clamp(min_v, max_v));
+        let cur = (spec.selected_choice(larp_hle::settings::get_setting_choice) as i32).clamp(min_v, max_v);
         let idx = (cur - min_v).max(0);
         let max_idx = (max_v - min_v).max(0);
 
@@ -487,11 +585,7 @@ unsafe extern "C" fn on_custom_stepper(inner: *mut c_void) {
     };
     if val >= 0 {
         if let Some(spec) = st.items.iter().find(|it| it.item_id == item_id) {
-            let max_idx = larp_hle::settings::setting_choice_count(spec.key)
-                .map(|c| c.saturating_sub(1))
-                .unwrap_or(spec.max_choice.max(0) as usize);
-            let clamped = (val as usize).min(max_idx);
-            let _ = larp_hle::settings::set_setting_choice(spec.key, clamped);
+            let _ = spec.select_choice(val as usize);
             // SAFETY: called on the UI thread, same as native `INT_ON_CHANGE`;
             // dispatches `PAUSE_PAGE_SETTINGS` sync so `N / M` and label update immediately.
             unsafe {
@@ -499,6 +593,85 @@ unsafe extern "C" fn on_custom_stepper(inner: *mut c_void) {
                     std::mem::transmute(st.base + st.meta.post_settings_sync);
                 post_sync(std::ptr::null_mut());
             }
+        }
+    }
+}
+
+unsafe extern "C" fn custom_sync_slider(this: *mut c_void, ctx: *mut c_void) {
+    if this.is_null() {
+        return;
+    }
+    let Some(st) = STATE.get() else {
+        return;
+    };
+    // SAFETY: this is our checked native float item; its item ID is at +0x2C.
+    unsafe {
+        let addr = this as usize;
+        let id = ((addr + 0x2C) as *const u32).read_unaligned();
+        let Some(spec) = st
+            .items
+            .iter()
+            .find(|it| it.item_id == id && matches!(it.kind, WidgetKind::Slider))
+        else {
+            return;
+        };
+        let value = sensitivity_value(larp_hle::settings::get_setting_choice(spec.key));
+        let notify: NotifyFloatFn = std::mem::transmute(st.base + st.meta.notify_float);
+        for (offset, number, property) in [
+            (0x68, value, PROP_VALUE),
+            (0x78, value - SLIDER_MIN, PROP_STEP_INDEX),
+            (0x7C, SLIDER_MAX - SLIDER_MIN, PROP_MAX_STEP_INDEX),
+        ] {
+            let field = (addr + offset) as *mut f32;
+            notify(field, number, ctx, property);
+            field.write(number);
+        }
+    }
+}
+
+unsafe extern "C" fn on_custom_slider(inner: *mut c_void) {
+    if inner.is_null() {
+        return;
+    }
+    let Some(st) = STATE.get() else {
+        return;
+    };
+    // SAFETY: native float inner object is item+0x60; Value is inner+0x08.
+    unsafe {
+        let addr = inner as usize - 0x60;
+        let id = ((addr + 0x2C) as *const u32).read_unaligned();
+        let Some(spec) = st
+            .items
+            .iter()
+            .find(|it| it.item_id == id && matches!(it.kind, WidgetKind::Slider))
+        else {
+            return;
+        };
+        let value = ((addr + 0x68) as *const f32).read_unaligned();
+        if let Some(choice) = sensitivity_choice(value) {
+            let _ = larp_hle::settings::set_setting_choice(spec.key, choice);
+        }
+        let sync: PostSettingsSyncFn = std::mem::transmute(st.base + st.meta.post_settings_sync);
+        sync(std::ptr::null_mut());
+    }
+}
+
+/// Initialize only the float widget fields, all within the checked 0x80-byte slot.
+unsafe fn initialize_slider(addr: usize, meta: &DisplayMenu, value: f32) {
+    unsafe {
+        (addr as *mut usize).write(std::ptr::addr_of!(CUSTOM_FLOAT_MAIN_VT) as usize);
+        ((addr + 0x34) as *mut u32).write(meta.slider_type_hash);
+        ((addr + 0x58) as *mut u32).write(FLOAT_FORMAT_HASH);
+        ((addr + 0x60) as *mut usize).write(std::ptr::addr_of!(CUSTOM_FLOAT_INNER_VT) as usize);
+        for (offset, number) in [
+            (0x68, value),
+            (0x6C, SLIDER_MIN),
+            (0x70, SLIDER_MAX),
+            (0x74, SLIDER_STEP),
+            (0x78, value - SLIDER_MIN),
+            (0x7C, SLIDER_MAX - SLIDER_MIN),
+        ] {
+            ((addr + offset) as *mut f32).write(number);
         }
     }
 }
@@ -533,6 +706,17 @@ unsafe fn init_custom_vtables(base: usize, meta: &DisplayMenu) {
 
         CUSTOM_INT_INNER_VT[0] = src_i_inner.add(0).read();
         CUSTOM_INT_INNER_VT[1] = on_custom_stepper as *const () as usize;
+
+        let main = (base + meta.vt_float_main) as *const usize;
+        let inner = (base + meta.vt_float_inner) as *const usize;
+        for i in 0..10 {
+            CUSTOM_FLOAT_MAIN_VT[i] = main.add(i).read();
+        }
+        CUSTOM_FLOAT_MAIN_VT[7] = custom_noop_init as *const () as usize;
+        CUSTOM_FLOAT_MAIN_VT[8] = custom_always_visible as *const () as usize;
+        CUSTOM_FLOAT_MAIN_VT[9] = custom_sync_slider as *const () as usize;
+        CUSTOM_FLOAT_INNER_VT[0] = inner.add(0).read();
+        CUSTOM_FLOAT_INNER_VT[1] = on_custom_slider as *const () as usize;
     }
 }
 
@@ -640,14 +824,16 @@ unsafe fn build_item(base: usize, meta: &DisplayMenu, spec: &ItemSpec) -> Option
                 ((addr + 0x6C) as *mut u8).write(0);
                 ((addr + 0x6D) as *mut u8).write(1);
             }
-            WidgetKind::Stepper => {
-                let max_v = larp_hle::settings::setting_choice_count(spec.key)
-                    .map(|c| (c.saturating_sub(1)) as i32)
-                    .unwrap_or(spec.max_choice)
-                    .max(1);
-                let cur = larp_hle::settings::get_setting_choice(spec.key)
-                    .unwrap_or(0)
-                    .min(max_v as usize) as i32;
+            WidgetKind::Slider => {
+                initialize_slider(
+                    addr,
+                    meta,
+                    sensitivity_value(larp_hle::settings::get_setting_choice(spec.key)),
+                );
+            }
+            WidgetKind::Stepper | WidgetKind::GyroMode => {
+                let max_v = spec.max_choice.max(1);
+                let cur = spec.selected_choice(larp_hle::settings::get_setting_choice) as i32;
                 spec.last_label_state.store(cur as u64, Ordering::Release);
                 ((addr + 0x00) as *mut usize)
                     .write(std::ptr::addr_of!(CUSTOM_INT_MAIN_VT) as usize);
@@ -755,17 +941,18 @@ unsafe extern "C" fn hook_load_category(list: *mut c_void, tab_id: *const u32) {
     let Some(st) = STATE.get() else { return };
     // SAFETY: `tab_id` is non-null, passed by the title's `LoadCategory` caller.
     let tid = unsafe { tab_id.read_unaligned() };
-    if tid != st.meta.display_tab_id {
+    if tid != st.meta.camera_tab_id && tid != st.meta.display_tab_id {
         return;
     }
 
     // SAFETY: we are on the UI thread immediately after the title finished
-    // populating `list` for the Display tab.
+    // populating `list` for the requested Settings tab.
     unsafe {
         init_custom_vtables(st.base, &st.meta);
         let find_or_create: FindOrCreateGroupFn =
             std::mem::transmute(st.base + st.meta.find_or_create_group);
-        let desc = [GROUP_HASH, 0u32];
+        let camera = tid == st.meta.camera_tab_id;
+        let desc = [if camera { GYRO_GROUP_HASH } else { GROUP_HASH }, 0u32];
         let grp = find_or_create(list, &desc);
         if grp.is_null() {
             return;
@@ -777,7 +964,7 @@ unsafe extern "C" fn hook_load_category(list: *mut c_void, tab_id: *const u32) {
         }
 
         let mut added = 0u32;
-        for spec in &st.items {
+        for spec in st.items.iter().filter(|spec| spec.camera == camera) {
             if try_append_built_item(st.base, &st.meta, grp, || {
                 build_item(st.base, &st.meta, spec)
             }) {
@@ -817,7 +1004,7 @@ mod tests {
         larp_core::i18n::set_language(Some("en"));
         let (texts, items) = build_catalog();
         larp_core::i18n::set_language(Some(prev));
-        assert_eq!(items.len(), DISPLAY_ENTRIES.len());
+        assert_eq!(items.len(), DISPLAY_ENTRIES.len() + GYRO_ENTRIES.len());
         assert!(texts.contains_key(&GROUP_HASH));
         for item in &items {
             let label = texts.get(&item.label_hash).expect("label registered");
@@ -835,6 +1022,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn gyro_controls_only_belong_to_camera_and_preserve_display_entries() {
+        let (_, items) = build_catalog();
+        let camera: Vec<_> = items.iter().filter(|item| item.camera).collect();
+        assert_eq!(camera.len(), 2);
+        assert_eq!(camera[0].key, "gyro_aim");
+        assert_eq!(camera[0].kind, WidgetKind::GyroMode);
+        assert_eq!(camera[1].key, "gyro_sensitivity");
+        assert_eq!(camera[1].kind, WidgetKind::Slider);
+        for entry in DISPLAY_ENTRIES {
+            assert!(
+                items
+                    .iter()
+                    .any(|item| !item.camera && item.key == entry.key)
+            );
+        }
+        let meta = larp_game::hooks::hooks(larp_game::KNOWN_BUILDS[0].blake3)
+            .unwrap()
+            .display_menu
+            .unwrap();
+        assert_eq!(meta.display_tab_id, 0x8CB1_18F1);
+        assert_eq!(meta.camera_tab_id, 0xB2A8_1841);
     }
 
     #[test]
@@ -862,7 +1073,7 @@ mod tests {
             .expect("known build has display_menu");
         assert!((5..=19).contains(&dm.load_category.entry.len()));
         assert!((5..=19).contains(&dm.text_lookup.entry.len()));
-        assert_ne!(dm.display_tab_id, 0);
+        assert_ne!(dm.camera_tab_id, 0);
         assert_ne!(dm.item_pool, 0);
     }
 
@@ -874,6 +1085,7 @@ mod tests {
         let mut seen_item_ids = HashSet::new();
 
         assert!(seen_text_hashes.insert(GROUP_HASH));
+        assert!(seen_text_hashes.insert(GYRO_GROUP_HASH));
         for item in &items {
             assert!((SYNTH_HASH_BASE..SYNTH_HASH_END).contains(&item.label_hash));
             assert!((SYNTH_HASH_BASE..SYNTH_HASH_END).contains(&item.alt_label_hash));
@@ -1236,5 +1448,80 @@ mod tests {
         assert_eq!(backing[3], sentinel);
         assert_eq!(pool.free_head, 1);
         assert_eq!(pool.count, 1);
+    }
+    #[test]
+    fn gyro_selector_has_exactly_off_aiming_always_and_preserves_saved_mode() {
+        let _guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = larp_core::i18n::language();
+        larp_core::i18n::set_language(Some("en"));
+        let (_, items) = build_catalog();
+        larp_core::i18n::set_language(Some(previous));
+        assert_eq!(items.iter().filter(|item| item.camera).count(), 2);
+        let mode = items.iter().find(|it| it.key == "gyro_aim").unwrap();
+        assert_eq!(mode.max_choice, 2);
+        assert_eq!(
+            mode.value_labels
+                .iter()
+                .map(|s| s.to_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "Gyro aiming: Off",
+                "Gyro aiming: Aiming",
+                "Gyro aiming: Always"
+            ]
+        );
+        assert_eq!(mode.selected_choice(|_| None), 0);
+        assert_eq!(
+            mode.selected_choice(|key| if key == "gyro_aim" { Some(1) } else { Some(2) }),
+            0
+        );
+        assert_eq!(
+            mode.selected_choice(|key| if key == "gyro_aim" { Some(2) } else { Some(1) }),
+            1
+        );
+        assert_eq!(mode.selected_choice(|_| Some(2)), 2);
+    }
+
+    #[test]
+    fn sensitivity_slider_round_trips_quarter_steps_and_rejects_nonfinite_values() {
+        assert_eq!(sensitivity_value(None), 2.0);
+        assert_eq!(sensitivity_value(Some(0)), 2.0);
+        for i in 1..=20 {
+            let value = i as f32 * 0.25;
+            assert_eq!(sensitivity_choice(value), Some(i));
+            assert_eq!(sensitivity_value(Some(i)), value);
+        }
+        assert_eq!(sensitivity_choice(-1.0), Some(1));
+        assert_eq!(sensitivity_choice(99.0), Some(20));
+        assert_eq!(sensitivity_choice(2.12), Some(8));
+        assert_eq!(sensitivity_choice(f32::NAN), None);
+        assert_eq!(sensitivity_choice(f32::INFINITY), None);
+    }
+
+    #[test]
+    fn sensitivity_uses_native_float_slider_layout_and_preserves_slot_canary() {
+        let (_, items) = build_catalog();
+        let spec = items
+            .iter()
+            .find(|it| it.key == "gyro_sensitivity")
+            .unwrap();
+        assert!(matches!(spec.kind, WidgetKind::Slider));
+        assert!(spec.value_labels.is_empty());
+        let meta = larp_game::hooks::hooks(larp_game::KNOWN_BUILDS[0].blake3)
+            .unwrap()
+            .display_menu
+            .unwrap();
+        let mut slot = [0xA5A5_A5A5_A5A5_A5A5u64; 18];
+        let addr = slot.as_mut_ptr() as usize;
+        unsafe {
+            initialize_slider(addr, &meta, 2.0);
+            assert_eq!(((addr + 0x34) as *const u32).read(), 0x80F3_187A);
+            assert_eq!(((addr + 0x58) as *const u32).read(), FLOAT_FORMAT_HASH);
+            assert_eq!(((addr + 0x68) as *const f32).read(), 2.0);
+            assert_eq!(((addr + 0x6C) as *const f32).read(), 0.25);
+            assert_eq!(((addr + 0x70) as *const f32).read(), 5.0);
+            assert_eq!(((addr + 0x74) as *const f32).read(), 0.25);
+        }
+        assert_eq!(slot[16..], [0xA5A5_A5A5_A5A5_A5A5u64; 2]);
     }
 }

@@ -60,8 +60,10 @@ pub enum Target {
     /// SDL3 gyroscope aiming while an aiming reticle / aiming state is active
     /// (`larp_hle::gyro`): 0 off, 1 on.
     GyroAim,
+    /// Activation while aiming (0, default) or throughout gameplay (1).
+    GyroMode,
     /// Gyroscope aiming sensitivity multiplier (`larp_hle::gyro`): 0.25 to 5.0
-    /// from `LARP_GYRO_SENS`; the ini and menu take the listed choices (0.5 to 5.0).
+    /// from `LARP_GYRO_SENS`; the ini and menu take quarter steps (0.25 to 5.0).
     GyroSensitivity,
     /// Force Free Aim (disable console auto-aim / lock-on) while gyro aiming
     /// is enabled (`larp_hle::gyro` + `larp_hle::settings`): 0 off, 1 on.
@@ -96,6 +98,7 @@ impl Target {
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
             Target::GyroAim => Some("off"),
+            Target::GyroMode => Some("aiming"),
             Target::GyroSensitivity => Some("2.0"),
             Target::GyroFreeAim => Some("on"),
         }
@@ -119,6 +122,7 @@ impl Target {
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::GyroAim
+            | Target::GyroMode
             | Target::GyroSensitivity
             | Target::GyroFreeAim
             | Target::Language => false,
@@ -479,11 +483,21 @@ pub const SETTINGS: &[Setting] = &[
         key: "gyro_aim",
         page: Page::Picture,
         label: "Gyro aiming",
-        about: "Controller gyroscope aiming via SDL3 whenever an aiming reticle, scope, or aiming state is active on screen (DualSense, DualShock 4, Switch Pro, Steam Controller). Game build 1.0.2.1 only.",
+        about: "Motion aiming using native DualSense / DualShock 4 sensors or SDL3. Activation and sensitivity are configured separately. Game build 1.0.2.1 only.",
         target: Target::GyroAim,
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_GYRO_AIM"),
+    },
+    Setting {
+        key: "gyro_mode",
+        page: Page::Picture,
+        label: "Gyro activation",
+        about: "Aim only activates while aiming a weapon. Always on also lets you look around during gameplay. Menus, pause, maps, and radial wheels suspend gyro in either mode.",
+        target: Target::GyroMode,
+        choices: &[c("aiming", 0.0), c("always", 1.0)],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "gyro_sensitivity",
@@ -492,15 +506,25 @@ pub const SETTINGS: &[Setting] = &[
         about: "Gyroscope aim rotation multiplier (1.0 is natural 1:1, 2.0 is default). Scales automatically with scope zoom.",
         target: Target::GyroSensitivity,
         choices: &[
+            c("0.25", 0.25),
             c("0.5", 0.5),
             c("0.75", 0.75),
             c("1.0", 1.0),
             c("1.25", 1.25),
             c("1.5", 1.5),
+            c("1.75", 1.75),
             c("2.0", 2.0),
+            c("2.25", 2.25),
             c("2.5", 2.5),
+            c("2.75", 2.75),
             c("3.0", 3.0),
+            c("3.25", 3.25),
+            c("3.5", 3.5),
+            c("3.75", 3.75),
             c("4.0", 4.0),
+            c("4.25", 4.25),
+            c("4.5", 4.5),
+            c("4.75", 4.75),
             c("5.0", 5.0),
         ],
         when: When::Now,

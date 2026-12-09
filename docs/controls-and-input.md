@@ -142,3 +142,18 @@ Enhanced `larp.exe` loads `.dll` and `.asi` mods natively at startup — no `xin
    - **ViceHook plugins:** a mods folder with `ViceHook.dll` in it is a ViceHook plugin folder. ViceHook loads **every** `.asi` beside it itself (its plugins, such as ViceMenu or Kerosene), from a copy in `%TEMP%` so that Insert can reload them. ViceHook hooks `GetModuleFileName` so that each copy still reports its path in the mods folder, and a plugin finds the files beside its `.asi` there. If that hook cannot be enabled, ViceHook loads the plugins in place instead. So once ViceHook has loaded, larp leaves those `.asi` files to it instead of loading them a second time. If `ViceHook.dll` fails to load, larp loads them itself, as without ViceHook. To have a standalone `.asi` trainer loaded by larp alone, put it in another mods folder, such as `%LOCALAPPDATA%\larp\mods`.
 3. **Z-ROX Controller Hold (`LARP_TRAINER=1`):** When `LARP_TRAINER=1` is set, `larp.exe` maps the shared Z-ROX memory page (`0x5A52_4F58_0000`) so navigating the Z-ROX menu on a gamepad pauses D-Pad / A / B / LB / RB inputs in-game automatically.
 4. Set `$env:LARP_NO_MODS = '1'` if you want to temporarily boot with all mods disabled.
+
+## Gyro camera controls
+
+On the supported build, Settings -> Camera has a Gyro Aiming group with an
+Off / Aiming / Always selector and a separate 0.25-5.0 sensitivity slider.
+Gyro remains off by default. Aiming activates during supported on-foot or
+vehicle drive-by aiming; Always also works during ordinary gameplay. Pause,
+menus and unsupported cameras suppress motion in either mode.
+
+DualSense, DualSense Edge and DualShock 4 use calibrated native HID motion when
+available, retaining the native triggers, lightbar and haptics path. SDL3 is the
+fallback for other supported motion controllers. When launching through Steam,
+disable Steam Input for this entry to let native PlayStation HID remain visible.
+The native UI and F10 share settings.ini: gyro_aim enables input, gyro_mode is
+`aiming` or `always`, and gyro_sensitivity stores the slider value.

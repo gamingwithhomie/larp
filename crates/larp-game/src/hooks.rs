@@ -1296,6 +1296,8 @@ pub struct DisplayMenu {
     /// `CSettingsItem::NotifyInt(field_ptr, new_val, ctx, prop_hash)`: updates
     /// an integer/hash property and notifies Scaleform when its value changes.
     pub notify_int: usize,
+    /// Float counterpart of NotifyInt, with value in xmm1 (Windows x64 ABI).
+    pub notify_float: usize,
     /// Posts a `PAUSE_PAGE_SETTINGS` (`0x7241_7E17`) refresh event so the UI
     /// runs `Sync(this, ctx)` immediately after an option changes.
     pub post_settings_sync: usize,
@@ -1320,7 +1322,13 @@ pub struct DisplayMenu {
     /// Native integer stepper item main and inner vtables.
     pub vt_int_main: usize,
     pub vt_int_inner: usize,
-    /// Tab ID hash for `Settings -> Display`.
+    /// Native float slider item main/inner vtables.
+    pub vt_float_main: usize,
+    pub vt_float_inner: usize,
+    pub slider_type_hash: u32,
+    /// Tab ID hash for the native `Settings -> Camera` category.
+    pub camera_tab_id: u32,
+    /// Existing Display category.
     pub display_tab_id: u32,
     /// UI template hash (`+0x34`) for native boolean toggles.
     pub toggle_type_hash: u32,
@@ -1905,6 +1913,7 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
         find_or_create_group: 0x0239_E120,
         notify_int: 0x023A_38E0,
+        notify_float: 0x023A_3FA0,
         post_settings_sync: 0x023A_3420,
         count_visible_rows: 0x0239_E0A0,
         set_row_count: 0x0230_F020,
@@ -1918,6 +1927,10 @@ const HOOKS: &[Hooks] = &[Hooks {
         vt_toggle_inner: 0x061C_AED0,
         vt_int_main: 0x061C_ACA0,
         vt_int_inner: 0x061C_ACF0,
+        vt_float_main: 0x061C_AE20,
+        vt_float_inner: 0x061C_AE70,
+        slider_type_hash: 0x80F3_187A,
+        camera_tab_id: 0xB2A8_1841,
         display_tab_id: 0x8CB1_18F1,
         toggle_type_hash: 0x21FD_55A2,
     }),

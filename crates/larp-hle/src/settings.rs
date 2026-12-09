@@ -25,8 +25,8 @@ mod menu;
 mod share;
 
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
@@ -621,6 +621,11 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 _ => None,
             }
         }
+        Target::GyroMode => s
+            .choices
+            .iter()
+            .find(|c| c.text.eq_ignore_ascii_case(text.trim()))
+            .map(|c| c.value),
         Target::GyroSensitivity => {
             let trimmed = text.trim();
             s.choices
@@ -679,6 +684,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::GyroAim => crate::gyro::set_enabled(value == Some(1.0)),
+        Target::GyroMode => crate::gyro::set_always_on(value == Some(1.0)),
         Target::GyroSensitivity => crate::gyro::set_sensitivity(
             value.unwrap_or(f64::from(crate::gyro::DEFAULT_SENSITIVITY)) as f32,
         ),
@@ -708,6 +714,8 @@ pub fn display_choice(target: Target, text: &str) -> String {
         "high" => Some("menu.choice.high"),
         "ultra" => Some("menu.choice.ultra"),
         "native" => Some("menu.choice.native"),
+        "aiming" => Some("menu.choice.aiming"),
+        "always" => Some("menu.choice.always"),
         "ultra quality" => Some("menu.choice.ultra_quality"),
         "quality" => Some("menu.choice.quality"),
         "balanced" => Some("menu.choice.balanced"),
@@ -738,7 +746,8 @@ fn ours_status(target: Target) -> String {
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::GyroAim => crate::gyro::status(),
         Target::GyroFreeAim => crate::gyro::free_aim_status(),
-        Target::GyroSensitivity
+        Target::GyroMode
+        | Target::GyroSensitivity
         | Target::Language
         | Target::FirstPerson
         | Target::Field { .. }
@@ -898,6 +907,68 @@ static CONSOLE_FROM_COMMAND_LINE: AtomicBool = AtomicBool::new(false);
 /// not used).
 pub fn console_from_command_line(given: bool) {
     CONSOLE_FROM_COMMAND_LINE.store(given, Ordering::Relaxed);
+}
+
+/// Ordered persistence work kept off native menu callbacks.
+enum PendingSettingsSave {
+    Write(PathBuf, String),
+    Barrier(std::sync::mpsc::Sender<()>),
+    #[cfg(test)]
+    Pause(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>),
+}
+
+static SETTINGS_SAVE_QUEUE: OnceLock<std::sync::mpsc::Sender<PendingSettingsSave>> =
+    OnceLock::new();
+
+fn save_queue() -> &'static std::sync::mpsc::Sender<PendingSettingsSave> {
+    SETTINGS_SAVE_QUEUE.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if let Err(error) = std::thread::Builder::new().name("larp-settings-save".into()).spawn(move || {
+            while let Ok(work) = rx.recv() {
+                match work {
+                    PendingSettingsSave::Write(path, text) => {
+                        if let Err(error) = save(&path, &text) {
+                            tracing::warn!(%error, path = %path.display(), "settings: could not persist menu change");
+                        }
+                    }
+                    PendingSettingsSave::Barrier(done) => { let _ = done.send(()); }
+                    #[cfg(test)]
+                    PendingSettingsSave::Pause(entered, release) => {
+                        let _ = entered.send(());
+                        let _ = release.recv();
+                    }
+                }
+            }
+        }) {
+            tracing::warn!(%error, "settings: could not start persistence worker");
+        }
+        tx
+    })
+}
+
+fn save_menu_change(path: &Path, text: String) -> Result<(), &'static str> {
+    save_queue()
+        .send(PendingSettingsSave::Write(path.to_owned(), text))
+        .map_err(|_| "settings persistence worker unavailable")
+}
+
+/// Drain menu writes on normal shutdown, after rendering has stopped.
+pub fn flush_pending_saves() -> bool {
+    let Some(queue) = SETTINGS_SAVE_QUEUE.get() else {
+        return true;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let ok = queue.send(PendingSettingsSave::Barrier(tx)).is_ok()
+        && rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok();
+    if !ok {
+        tracing::warn!("settings: pending writes did not finish before shutdown");
+    }
+    ok
+}
+
+#[cfg(test)]
+fn flush_menu_saves() {
+    assert!(flush_pending_saves());
 }
 
 /// Writes the file's text, through a new file put in its place.
@@ -1072,6 +1143,11 @@ pub fn load(path: PathBuf) {
         applied: false,
         targeting,
     });
+    if let Some(s) = state().as_ref() {
+        for opt in &s.opts {
+            cache_native_choice(opt);
+        }
+    }
     larp_gpu::on_alt_enter(alt_enter_switched);
     #[cfg(windows)]
     {
@@ -1117,37 +1193,87 @@ pub fn setting_choice_count(key: &str) -> Option<usize> {
     Some(def.choices.len() + 1)
 }
 
-/// Current selected choice index for `key` (`0` = default, `1..=len` = explicit
-/// choice), or `None` if settings are not loaded or `key` is unknown.
+// Native callbacks can re-enter while a title settings update holds STATE.
+// Keep reads lock-free and defer contended writes to the existing input poll.
+const NO_NATIVE_CHANGE: usize = usize::MAX;
+static NATIVE_CHOICES: [std::sync::atomic::AtomicUsize; SETTINGS.len()] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; SETTINGS.len()];
+static NATIVE_PENDING: [std::sync::atomic::AtomicUsize; SETTINGS.len()] =
+    [const { std::sync::atomic::AtomicUsize::new(NO_NATIVE_CHANGE) }; SETTINGS.len()];
+static NATIVE_WRITABLE: [AtomicBool; SETTINGS.len()] =
+    [const { AtomicBool::new(true) }; SETTINGS.len()];
+static NATIVE_CHANGE_WAITING: AtomicBool = AtomicBool::new(false);
+
+fn cache_native_choice(opt: &Opt) {
+    let Some(i) = SETTINGS.iter().position(|d| d.key == opt.def.key) else {
+        return;
+    };
+    let choice = match &opt.env {
+        Some((_, value)) => opt
+            .def
+            .choices
+            .iter()
+            .position(|c| (c.value - *value).abs() < 1e-4)
+            .map(|i| i + 1)
+            .unwrap_or(0),
+        None => opt.wanted.map(|i| i + 1).unwrap_or(0),
+    };
+    NATIVE_CHOICES[i].store(choice, Ordering::Release);
+    NATIVE_WRITABLE[i].store(opt.env.is_none(), Ordering::Release);
+}
+
+/// Native UI snapshot: never acquire STATE from a title callback.
 pub fn get_setting_choice(key: &str) -> Option<usize> {
-    let guard = state();
-    let s = guard.as_ref()?;
-    let opt = s.opts.iter().find(|o| o.def.key == key)?;
-    Some(match opt.wanted {
-        None => 0,
-        Some(i) => i + 1,
+    let i = SETTINGS.iter().position(|d| d.key == key)?;
+    let pending = NATIVE_PENDING[i].load(Ordering::Acquire);
+    Some(if pending == NO_NATIVE_CHANGE {
+        NATIVE_CHOICES[i].load(Ordering::Acquire)
+    } else {
+        pending
     })
 }
 
-/// Applies and persists a choice index (`0` = default, `1..=len` = explicit
-/// choice) for `key` through the existing `settings.ini` persistence and live
-/// apply path. Returns `false` if `key` is unknown, settings are not loaded,
-/// or `idx` is out of range.
+/// Queue a validated native change, applying immediately if STATE is available.
+/// The widget can show its new value while a re-entrant title update finishes.
 pub fn set_setting_choice(key: &str, idx: usize) -> bool {
-    let mut guard = state();
-    let Some(s) = guard.as_mut() else {
+    let Some(i) = SETTINGS.iter().position(|d| d.key == key) else {
         return false;
     };
-    let Some(pos) = s.opts.iter().position(|o| o.def.key == key) else {
-        return false;
-    };
-    let max_idx = s.opts[pos].def.choices.len();
-    if idx > max_idx {
+    if idx > SETTINGS[i].choices.len() || !NATIVE_WRITABLE[i].load(Ordering::Acquire) {
         return false;
     }
-    let pick = if idx == 0 { None } else { Some(idx - 1) };
-    menu::change(s, pos, pick);
+    NATIVE_PENDING[i].store(idx, Ordering::Release);
+    NATIVE_CHANGE_WAITING.store(true, Ordering::Release);
+    apply_native_setting_changes();
     true
+}
+
+pub(crate) fn apply_native_setting_changes() {
+    if !NATIVE_CHANGE_WAITING.load(Ordering::Acquire) {
+        return;
+    }
+    let mut guard = match STATE.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    let Some(s) = guard.as_mut() else {
+        return;
+    };
+    NATIVE_CHANGE_WAITING.store(false, Ordering::Release);
+    for (i, pending) in NATIVE_PENDING.iter().enumerate() {
+        let idx = pending.swap(NO_NATIVE_CHANGE, Ordering::AcqRel);
+        if idx == NO_NATIVE_CHANGE {
+            continue;
+        }
+        let Some(pos) = s.opts.iter().position(|o| o.def.key == SETTINGS[i].key) else {
+            continue;
+        };
+        if s.opts[pos].env.is_none() && idx <= s.opts[pos].def.choices.len() {
+            menu::change(s, pos, if idx == 0 { None } else { Some(idx - 1) });
+        }
+        cache_native_choice(&s.opts[pos]);
+    }
 }
 
 /// Where the title keeps its world LOD scale, in the image
@@ -1359,6 +1485,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::GyroAim
+            | Target::GyroMode
             | Target::GyroSensitivity
             | Target::GyroFreeAim
             | Target::Language => None,
@@ -1408,6 +1535,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::GyroAim
+            | Target::GyroMode
             | Target::GyroSensitivity
             | Target::GyroFreeAim
             | Target::Language => {}
@@ -1862,6 +1990,7 @@ mod tests {
         assert_eq!(super::get_setting_choice("motion_blur"), Some(1));
 
         // Verify persisted on disk and reloads to the same value.
+        flush_menu_saves();
         let disk = std::fs::read_to_string(&path).expect("settings.ini written");
         let parsed = file::File::parse(&disk);
         let val = parsed
@@ -1873,6 +2002,7 @@ mod tests {
         // Reset back to default (0) and confirm persistence updates.
         assert!(super::set_setting_choice("motion_blur", 0));
         assert_eq!(super::get_setting_choice("motion_blur"), Some(0));
+        flush_menu_saves();
         let disk2 = std::fs::read_to_string(&path).expect("settings.ini rewritten");
         let parsed2 = file::File::parse(&disk2);
         let val2 = parsed2
@@ -2060,9 +2190,9 @@ mod tests {
         assert_eq!(parse(gyro_aim, "1"), Some(Some(1)));
         assert_eq!(parse(gyro_aim, "invalid"), None);
 
-        assert_eq!(parse(gyro_sens, "2.0"), Some(Some(5)));
-        assert_eq!(parse(gyro_sens, "0.5"), Some(Some(0)));
-        assert_eq!(parse(gyro_sens, "5.0"), Some(Some(9)));
+        assert_eq!(parse(gyro_sens, "2.0"), Some(Some(7)));
+        assert_eq!(parse(gyro_sens, "0.5"), Some(Some(1)));
+        assert_eq!(parse(gyro_sens, "5.0"), Some(Some(19)));
         assert_eq!(parse(gyro_sens, "default"), Some(None));
         assert_eq!(parse(gyro_sens, "99.0"), None);
 
@@ -2186,5 +2316,48 @@ mod tests {
         assert!(!file.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn menu_persistence_remains_responsive_with_a_blocked_writer() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        save_queue()
+            .send(PendingSettingsSave::Pause(entered_tx, release_rx))
+            .unwrap();
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("larp-save-responsiveness-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.ini");
+        let start = std::time::Instant::now();
+        save_menu_change(&path, "gyro_mode = always\n".to_owned()).unwrap();
+        let elapsed = start.elapsed();
+        // Releasing before assertions also prevents a failed test from blocking other save tests.
+        drop(release_tx);
+        flush_menu_saves();
+        assert!(elapsed < std::time::Duration::from_millis(400));
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "gyro_mode = always\n"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_callbacks_do_not_block_on_reentrant_state_lock() {
+        let _test_guard = STATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let index = SETTINGS.iter().position(|d| d.key == "gyro_mode").unwrap();
+        let held = state();
+        let start = std::time::Instant::now();
+        assert!(set_setting_choice("gyro_mode", 2));
+        assert_eq!(get_setting_choice("gyro_mode"), Some(2));
+        assert!(start.elapsed() < std::time::Duration::from_millis(400));
+        assert_eq!(NATIVE_PENDING[index].load(Ordering::Acquire), 2);
+        drop(held);
+        // This fixture has no running title; discard its queued change.
+        NATIVE_PENDING[index].store(NO_NATIVE_CHANGE, Ordering::Release);
+        NATIVE_CHANGE_WAITING.store(false, Ordering::Release);
     }
 }

@@ -125,7 +125,7 @@ enum ControlRow {
 /// Settings that belong with the controls in the classic menu (the new menu
 /// lists them under Controls -> Pad): not shown on the picture page.
 fn is_control_setting(target: Target) -> bool {
-    matches!(target, Target::GyroAim | Target::GyroSensitivity | Target::GyroFreeAim)
+    matches!(target, Target::GyroAim | Target::GyroMode | Target::GyroSensitivity | Target::GyroFreeAim)
 }
 
 fn control_rows(s: &State) -> Vec<ControlRow> {
@@ -906,8 +906,8 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     opt.wanted = to;
     let text = to.map_or("default", |i| def.choices[i].text);
     s.file.set(def.key, text, def.page);
-    let saved = match save(&s.path, &s.file.text()) {
-        Ok(()) => format!("written to {}", s.path.display()),
+    let saved = match super::save_menu_change(&s.path, s.file.text()) {
+        Ok(()) => format!("queued for {}", s.path.display()),
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
     let opt = &mut s.opts[o];
@@ -934,6 +934,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         }
         When::Start(why) => format!("at the next start ({why})"),
     };
+    super::cache_native_choice(opt);
     println!(
         "settings       menu: {} {} -> {}, {when}; {saved}",
         def.key,
@@ -1608,7 +1609,7 @@ mod control_settings_tests {
         };
         let picture = on_page(&s, TAB_PICTURE);
         let controls = control_rows(&s);
-        for target in [Target::GyroAim, Target::GyroSensitivity, Target::GyroFreeAim] {
+        for target in [Target::GyroAim, Target::GyroMode, Target::GyroSensitivity, Target::GyroFreeAim] {
             let o = s.opts.iter().position(|o| o.def.target == target).expect("a gyro setting");
             assert!(!picture.contains(&o), "{target:?} on the picture page");
             assert!(

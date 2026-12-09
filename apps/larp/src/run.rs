@@ -187,6 +187,7 @@ pub fn run(
     impl Drop for PadReleaseGuard {
         fn drop(&mut self) {
             larp_hle::modules::gameinput::shutdown();
+            larp_hle::settings::flush_pending_saves();
         }
     }
     let _pad_release = PadReleaseGuard;

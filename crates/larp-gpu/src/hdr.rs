@@ -488,7 +488,14 @@ fn display_info_from_desc(desc: Option<DXGI_OUTPUT_DESC1>) -> Option<[f32; 3]> {
 }
 
 /// Host display HDR luminance `[min, max, max_full_frame]` in nits when
-/// `LARP_HDR=1` and the intended presentation monitor is in HDR mode.
+/// `LARP_HDR=1` and the presentation monitor at HDR-request time is in HDR
+/// mode.
+///
+/// Evaluated when the title queries `XDisplayTryEnableHdrMode`
+/// (`try_enable_hdr`); moving the window later does not automatically
+/// re-trigger title HDR negotiation, while [`apply_swap_chain`] keeps the swap
+/// chain color space aligned with the title's submitted base-plane encoding
+/// (`plane_hdr10`).
 pub fn display_info() -> Option<[f32; 3]> {
     if !hdr_enabled() {
         return None;

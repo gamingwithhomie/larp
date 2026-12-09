@@ -30,7 +30,9 @@ pub const DUMPS_MARK: &str = "larp-dumps.txt";
 
 /// The title's `T:` folder, `<cache>\<id>\temp`, created.
 pub fn scratch_dir(cfg: &larp_core::Config, title_id: u32) -> Result<PathBuf> {
-    cfg.cache_subdir(&format!("{title_id:08X}/temp"))
+    // The platform's own separator, so the path it says in `play.log` reads
+    // `cache\7952987A\temp`, not `cache\7952987A/temp`.
+    cfg.cache_subdir(&format!("{title_id:08X}{}temp", std::path::MAIN_SEPARATOR))
 }
 
 /// The folder for this run's logs: `logs` beside the data folder, created.
@@ -326,6 +328,8 @@ mod tests {
         };
         let temp = scratch_dir(&cfg, 0x7952_987A).unwrap();
         assert_eq!(temp, root.join("cache").join("7952987A").join("temp"));
+        // As written in `play.log`: one kind of separator.
+        assert_eq!(temp.display().to_string(), root.join("cache").join("7952987A").join("temp").display().to_string());
         assert!(temp.is_dir());
         assert!(!root.join("data").exists());
         assert_eq!(cfg.logs_dir(), root.join("logs"));

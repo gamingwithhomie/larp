@@ -2,7 +2,7 @@
 //! the default.
 
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 
@@ -41,7 +41,13 @@ impl Config {
 }
 
 fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
-    let dir = root.join(sub);
+    let relative = Path::new(sub);
+    anyhow::ensure!(
+        !relative.as_os_str().is_empty()
+            && relative.components().all(|c| matches!(c, Component::Normal(_))),
+        "subdirectory must be a non-empty relative path without traversal: {sub:?}"
+    );
+    let dir = root.join(relative);
     ensure_outside_repo(&dir)?;
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     Ok(dir)
@@ -231,6 +237,20 @@ mod tests {
         let file = root.join("a-file");
         std::fs::write(&file, b"").expect("the scratch file");
         assert!(cache_dir_at(&file.join("pipelines")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_subdirectory_cannot_escape_its_configured_root() {
+        let root = scratch("subdir-containment");
+        let name = format!("{}-outside", root.file_name().unwrap().to_string_lossy());
+        let outside = root.with_file_name(&name);
+        assert!(subdir(&root, &format!("../{name}")).is_err());
+        assert!(!outside.exists());
+
+        let absolute = root.join("absolute-target");
+        assert!(subdir(&root, absolute.to_str().unwrap()).is_err());
+        assert!(!absolute.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

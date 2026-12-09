@@ -666,12 +666,10 @@ unsafe fn build_item(base: usize, meta: &DisplayMenu, spec: &ItemSpec) -> Option
     Some(ptr as *mut c_void)
 }
 
-unsafe fn append_item_to_group(
-    base: usize,
-    meta: &DisplayMenu,
-    group: *mut c_void,
-    item: *mut c_void,
-) -> bool {
+/// Ensures `group` has a valid backing array with room for at least one more
+/// item, growing it if needed. Called *before* allocating from the title's
+/// `CSettingsItem` pool so a refused/failed grow never leaks a pool slot.
+unsafe fn reserve_group_slot(base: usize, meta: &DisplayMenu, group: *mut c_void) -> bool {
     // SAFETY: `group` is a valid `CSettingsGroup` returned by `FindOrCreateGroup`.
     unsafe {
         let g = group as usize;
@@ -682,9 +680,56 @@ unsafe fn append_item_to_group(
             let grow_fn: GrowItemArrayFn = std::mem::transmute(base + meta.grow_item_array);
             grow_fn(group, count + grow);
         }
-        // Re-read capacity, count, and array pointer after growing: if the grow
-        // left no room (or no array), refuse without writing out of bounds or
-        // incrementing count.
+        let cap = (g as *const u32).read_unaligned();
+        let count = ((g + 4) as *const u32).read_unaligned();
+        let items_arr = ((g + 8) as *const usize).read_unaligned();
+        count < cap && items_arr != 0
+    }
+}
+
+#[cfg(test)]
+unsafe fn append_item_to_group(
+    base: usize,
+    meta: &DisplayMenu,
+    group: *mut c_void,
+    item: *mut c_void,
+) -> bool {
+    // SAFETY: `group` is a valid `CSettingsGroup` returned by `FindOrCreateGroup`.
+    unsafe {
+        if !reserve_group_slot(base, meta, group) {
+            return false;
+        }
+        let g = group as usize;
+        let cap = (g as *const u32).read_unaligned();
+        let count = ((g + 4) as *const u32).read_unaligned();
+        let items_arr = ((g + 8) as *const usize).read_unaligned();
+        if count >= cap || items_arr == 0 {
+            return false;
+        }
+        ((items_arr + (count as usize) * 8) as *mut *mut c_void).write_unaligned(item);
+        ((g + 4) as *mut u32).write_unaligned(count + 1);
+        true
+    }
+}
+
+/// Reserves a slot in `group` before invoking `build` so a failed/refused
+/// group grow never consumes a slot from the title's `CSettingsItem` pool.
+unsafe fn try_append_built_item(
+    base: usize,
+    meta: &DisplayMenu,
+    group: *mut c_void,
+    build: impl FnOnce() -> Option<*mut c_void>,
+) -> bool {
+    // SAFETY: `group` is a valid `CSettingsGroup`; `reserve_group_slot` verifies
+    // capacity and array pointer before `build` allocates any pool slot.
+    unsafe {
+        if !reserve_group_slot(base, meta, group) {
+            return false;
+        }
+        let Some(item) = build() else {
+            return false;
+        };
+        let g = group as usize;
         let cap = (g as *const u32).read_unaligned();
         let count = ((g + 4) as *const u32).read_unaligned();
         let items_arr = ((g + 8) as *const usize).read_unaligned();
@@ -733,10 +778,10 @@ unsafe extern "C" fn hook_load_category(list: *mut c_void, tab_id: *const u32) {
 
         let mut added = 0u32;
         for spec in &st.items {
-            if let Some(item) = build_item(st.base, &st.meta, spec) {
-                if append_item_to_group(st.base, &st.meta, grp, item) {
-                    added += 1;
-                }
+            if try_append_built_item(st.base, &st.meta, grp, || {
+                build_item(st.base, &st.meta, spec)
+            }) {
+                added += 1;
             }
         }
         if added > 0 {
@@ -1123,5 +1168,73 @@ mod tests {
         };
         assert!(!ok);
         assert_eq!(group.count, 0);
+    }
+
+    #[test]
+    fn refused_group_grow_does_not_consume_pool_slot() {
+        #[repr(C)]
+        struct FakePool {
+            storage: usize,
+            elem_size: u32,
+            capacity: u32,
+            count: u32,
+            _pad0: u32,
+            tracker: usize,
+            free_head: usize,
+            next_arr: usize,
+            used_flag: u32,
+            _pad1: u32,
+        }
+
+        let mut storage = [0xAAu8; 0x100 * 2];
+        let mut next_arr = [1u32, POOL_EMPTY_HEAD];
+        let mut pool = FakePool {
+            storage: storage.as_mut_ptr() as usize,
+            elem_size: 0x100,
+            capacity: 2,
+            count: 0,
+            _pad0: 0,
+            tracker: 0,
+            free_head: 0,
+            next_arr: next_arr.as_mut_ptr() as usize,
+            used_flag: 0x8000_0000,
+            _pad1: 0,
+        };
+
+        let sentinel = 0xDEAD_BEEFusize as *mut c_void;
+        let mut backing = [std::ptr::null_mut(), std::ptr::null_mut(), sentinel, sentinel];
+        let mut group = FakeGroup {
+            cap: 2,
+            count: 2,
+            items_arr: backing.as_mut_ptr() as usize,
+        };
+
+        // 1. When grow is refused, try_append_built_item returns false and MUST NOT
+        //    consume any slot from the pool (free_head and count stay untouched).
+        let meta_refused = meta_with_grow(grow_refused);
+        let ok = unsafe {
+            try_append_built_item(0, &meta_refused, (&raw mut group) as *mut c_void, || {
+                pool_alloc_from_header((&raw mut pool) as usize, None).map(|p| p as *mut c_void)
+            })
+        };
+        assert!(!ok);
+        assert_eq!((group.cap, group.count), (2, 2));
+        assert_eq!(backing[2], sentinel);
+        assert_eq!(pool.free_head, 0);
+        assert_eq!(pool.count, 0);
+
+        // 2. When grow succeeds, one pool slot is allocated and appended inside bounds.
+        let meta_ok = meta_with_grow(grow_expand_by_one);
+        let ok2 = unsafe {
+            try_append_built_item(0, &meta_ok, (&raw mut group) as *mut c_void, || {
+                pool_alloc_from_header((&raw mut pool) as usize, None).map(|p| p as *mut c_void)
+            })
+        };
+        assert!(ok2);
+        assert_eq!((group.cap, group.count), (3, 3));
+        assert_eq!(backing[2], storage.as_mut_ptr() as *mut c_void);
+        assert_eq!(backing[3], sentinel);
+        assert_eq!(pool.free_head, 1);
+        assert_eq!(pool.count, 1);
     }
 }

@@ -53,6 +53,7 @@ const FACTORY: Guid = Guid::new(
 );
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
@@ -61,9 +62,9 @@ const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
 /// (`execute_guarded`, `landed_guarded`): the worker fails it with this
 /// rather than dying and leaving its lane's staging held, its status
 /// unwritten and `close_lane` waiting on its `running` set forever.
-/// `E_INVALIDARG`, the failure this file already reports for a request
-/// it cannot copy.
-const WORKER_PANICKED: HRESULT = E_INVALIDARG;
+/// `E_FAIL`: the panic is a fault on our side, not something wrong with
+/// the title's request, so it is not reported as `E_INVALIDARG`.
+const WORKER_PANICKED: HRESULT = E_FAIL;
 
 type Out = *mut *mut c_void;
 

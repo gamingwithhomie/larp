@@ -137,6 +137,25 @@ pub fn language() -> &'static str {
     current_catalog().tag
 }
 
+/// Every bundled catalog that does not carry `key`, by tag. This is an exact
+/// lookup in each catalog on its own: no fallback, so a key that only English
+/// has is reported for every other language. Meant for locale-parity tests
+/// (`lookup` cannot show this: it resolves the one active locale and falls
+/// back to English).
+pub fn catalogs_missing(key: &str) -> Vec<&'static str> {
+    missed_in(CATALOGS, key)
+}
+
+fn missed_in(catalogs: &[Catalog], key: &str) -> Vec<&'static str> {
+    // Deliberately `Catalog::message`, not `lookup_in`: that one falls back to
+    // English, which is the exact behaviour that hides a missing translation.
+    catalogs
+        .iter()
+        .filter(|locale| locale.message(key).is_none())
+        .map(|locale| locale.tag)
+        .collect()
+}
+
 pub fn lookup(key: &str) -> Option<&'static str> {
     lookup_in(current_catalog(), key)
 }
@@ -322,5 +341,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A catalog that lacks a key must be reported by tag: otherwise a
+    /// per-locale coverage check could pass while a non-English catalog
+    /// silently falls back to English. `it` stands in for a locale added on
+    /// `main` after a branch was cut.
+    #[test]
+    fn a_catalog_missing_a_key_is_reported_by_tag() {
+        const FULL: &[(&str, &str)] =
+            &[("setting.volumetrics_quality.about", "Qualità degli effetti volumetrici.")];
+        const EMPTY: &[(&str, &str)] = &[];
+        let catalogs = [
+            Catalog { tag: "en", name: "English", aliases: &[], messages: FULL },
+            Catalog { tag: "it", name: "Italiano", aliases: &[], messages: EMPTY },
+            Catalog { tag: "de", name: "Deutsch", aliases: &[], messages: FULL },
+        ];
+
+        assert_eq!(missed_in(&catalogs, "setting.volumetrics_quality.about"), vec!["it"]);
+        assert_eq!(
+            missed_in(&catalogs, "setting.volumetrics_quality.label"),
+            vec!["en", "it", "de"]
+        );
     }
 }

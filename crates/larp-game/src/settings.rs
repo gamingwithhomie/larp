@@ -671,17 +671,25 @@ mod renamed_tests {
     /// `setting.<key>.label` / `setting.<key>.about` and fall back to the
     /// hard-coded English in `SETTINGS` when the catalog has no such key. A
     /// missing key is therefore invisible on `en`, but leaves that row in
-    /// English in every other language, so both have to be in the catalogs.
+    /// English in every other language, so both keys have to be in *every*
+    /// catalog. `i18n::lookup` cannot show that (it resolves the one active
+    /// locale and falls back to English), so this uses the exact per-catalog
+    /// check and names the locales that are short.
     #[test]
     fn every_option_has_a_catalogued_label_and_about() {
+        let mut missing = Vec::new();
         for s in SETTINGS.iter() {
-            for (suffix, english) in [("label", s.label), ("about", s.about)] {
+            for suffix in ["label", "about"] {
                 let key = format!("setting.{}.{suffix}", s.key);
-                assert!(
-                    larp_core::i18n::lookup(&key).is_some(),
-                    "no locale carries {key:?}; the row falls back to English {english:?}"
-                );
+                for tag in larp_core::i18n::catalogs_missing(&key) {
+                    missing.push(format!("{tag}: {key}"));
+                }
             }
         }
+        assert!(
+            missing.is_empty(),
+            "{} setting label/about keys are missing from a catalog (exact per-catalog lookup; the row falls back to English there): {missing:#?}",
+            missing.len()
+        );
     }
 }

@@ -642,6 +642,122 @@ kill "$alive" 2>/dev/null
 command rm -f "$WORK/runtime"/larp-xset-idle*
 set +m
 
+# --- screensaver-inhibit.py itself --------------------------------------------
+# The real helper under the real python3, with a stand-in `gi` package that
+# records the D-Bus calls in $HLOG/dbus instead of reaching a session bus.
+
+PY="$(command -v python3 2>/dev/null || true)"
+if [[ -z "$PY" ]]; then
+  echo "skip: screensaver-inhibit.py (no python3 here)"
+else
+  FAKE_GI="$WORK/fake-gi"
+  mkdir -p "$FAKE_GI/gi"
+  : > "$FAKE_GI/gi/__init__.py"
+  cat > "$FAKE_GI/gi/repository.py" <<'PYEOF'
+import os
+
+def _log(line):
+    with open(os.path.join(os.environ["HLOG"], "dbus"), "a") as f:
+        f.write(line + "\n")
+
+class GLib:
+    class Error(Exception):
+        message = "The name org.freedesktop.ScreenSaver was not provided by any .service files"
+    class Variant:
+        def __init__(self, _sig, value):
+            self.value = value
+        def unpack(self):
+            return self.value
+    class VariantType:
+        def __init__(self, _sig):
+            pass
+
+class _Bus:
+    def call_sync(self, _name, _path, _iface, method, params, *_rest):
+        _log(f"{method} {params.value}")
+        if method == "Inhibit" and os.environ.get("NO_SERVICE"):
+            raise GLib.Error()
+        return GLib.Variant("(u)", (42,))
+
+class Gio:
+    class BusType:
+        SESSION = 0
+    class DBusCallFlags:
+        NONE = 0
+    @staticmethod
+    def bus_get_sync(_type, _cancellable):
+        return _Bus()
+PYEOF
+  # The command: records its PID, and on SIGTERM either ends ("honour") or
+  # keeps running ("ignore"); "exit <n>" ends at once.
+  cat > "$WORK/held.sh" <<'SHEOF'
+#!/bin/sh
+echo $$ > "$HLOG/child.pid"
+case "$1" in
+  honour) trap 'touch "$HLOG/child.term"; exit 143' TERM ;;
+  ignore) trap 'touch "$HLOG/child.term"' TERM ;;
+  exit) exit "$2" ;;
+esac
+while :; do sleep 0.1; done
+SHEOF
+  chmod +x "$WORK/held.sh"
+
+  # helper_bg <name> [env...] -- <held.sh args...> : starts the helper, sets $HPID.
+  helper_bg() {
+    local name="$1"; shift
+    local envs=()
+    while [[ "$1" != "--" ]]; do envs+=("$1"); shift; done
+    shift
+    HLOG="$WORK/helper-$name"
+    mkdir -p "$HLOG"
+    env -i PATH="$PATH" PYTHONPATH="$FAKE_GI" HLOG="$HLOG" "${envs[@]}" \
+      "$PY" "$LINUX_SRC/screensaver-inhibit.py" "larp is running" "$WORK/held.sh" "$@" \
+      >"$HLOG/out" 2>"$HLOG/err" &
+    HPID=$!
+  }
+  dbus_calls() { tr '\n' '|' < "$HLOG/dbus" 2>/dev/null; }
+  child_ran() { [[ -e "$HLOG/child.pid" ]] && echo yes || echo no; }
+  child_alive() { kill -0 "$(cat "$HLOG/child.pid")" 2>/dev/null && echo alive || echo gone; }
+  term_seen() { [[ -e "$HLOG/child.term" ]] && echo yes || echo no; }
+  HELD="Inhibit ('larp', 'larp is running')|UnInhibit (42,)|"
+
+  helper_bg exit -- exit 6
+  wait "$HPID"
+  assert_eq "helper: returns the command's status, inhibitor held and released" \
+    "6|$HELD" "$?|$(dbus_calls)"
+
+  helper_bg no-service NO_SERVICE=1 -- exit 0
+  wait "$HPID"
+  assert_eq "helper, no ScreenSaver service: exits 1 without starting the command" \
+    "1|no|Inhibit ('larp', 'larp is running')|" "$?|$(child_ran)|$(dbus_calls)"
+
+  helper_bg honour -- honour
+  wait_for "$HLOG/child.pid"
+  kill -TERM "$HPID"
+  wait "$HPID"
+  assert_eq "helper, SIGTERM: the command gets SIGTERM and ends, inhibitor released, 128+15 returned" \
+    "143|yes|gone|$HELD" "$?|$(term_seen)|$(child_alive)|$(dbus_calls)"
+
+  # A command that ignores SIGTERM must not keep the helper, and with it the
+  # inhibitor, alive: it is killed 2 s later.
+  for sig in TERM HUP INT; do
+    helper_bg "ignore-$sig" -- ignore
+    wait_for "$HLOG/child.pid"
+    started_ns=$(date +%s%N)
+    kill "-$sig" "$HPID"
+    wait "$HPID"
+    rc=$?
+    took_ms=$(( ($(date +%s%N) - started_ns) / 1000000 ))
+    assert_eq "helper, SIG$sig, command ignores SIGTERM: it is killed, inhibitor released, 128+signal returned" \
+      "$(( 128 + $(kill -l "$sig") ))|yes|gone|$HELD" "$rc|$(term_seen)|$(child_alive)|$(dbus_calls)"
+    if (( took_ms >= 1500 && took_ms < 4000 )); then
+      printf 'ok: helper, SIG%s: the command was given its 2 s (%s ms)\n' "$sig" "$took_ms"
+    else
+      fail "helper, SIG$sig: took $took_ms ms (expected 2 s grace, under 4 s)"
+    fi
+  done
+fi
+
 if [[ "$FAILED" -ne 0 ]]; then
   printf '\ninhibit-idle: FAILED\n' >&2
   exit 1

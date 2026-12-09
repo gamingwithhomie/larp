@@ -11,13 +11,15 @@
 # `busctl call` would lose it at once. Exits with the command's status, with 1
 # before starting the command when PyGObject, the session bus or the
 # ScreenSaver service is missing, and with 128 + the signal on SIGTERM, SIGINT
-# or SIGHUP (the command is then ended too).
+# or SIGHUP. On such a signal the command gets SIGTERM, and SIGKILL if it is
+# still running 2 s later, before the inhibitor is released.
 import signal
 import subprocess
 import sys
 
 NAME = "org.freedesktop.ScreenSaver"
 PATH = "/org/freedesktop/ScreenSaver"
+SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
 
 
 def main():
@@ -42,12 +44,23 @@ def main():
     def stop(signum, _frame):
         raise SystemExit(128 + signum)
 
-    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    for s in SIGNALS:
         signal.signal(s, stop)
+    child = None
     try:
-        # subprocess.call kills the command if a signal ends the wait.
-        return subprocess.call(command)
+        child = subprocess.Popen(command)
+        return child.wait()
     finally:
+        # Another signal must not cut the cleanup short.
+        for s in SIGNALS:
+            signal.signal(s, signal.SIG_IGN)
+        if child is not None and child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
         try:
             bus.call_sync(NAME, PATH, NAME, "UnInhibit", GLib.Variant("(u)", (cookie,)),
                           None, Gio.DBusCallFlags.NONE, 1000, None)

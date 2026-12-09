@@ -16,6 +16,10 @@
 //! - **a warning** when a minute's wait for the card is several times the
 //!   best minute's ([`COLLAPSE_TIMES`]), with what changed since the last
 //!   minute that was still near the best: the step that came with the fall;
+//! - **the first abrupt collapse**: up to twelve one-second samples before
+//!   the trigger and ten after it, with the memory account at the trigger.
+//!   This preserves the order of the frame-rate and GPU-wait changes that
+//!   a minute average cannot show.
 //! - **a scene break's summary**: a break is a stretch with next to no
 //!   draws (a load, a full-screen menu, a cut to black: [`BREAK_DRAWS`])
 //!   between two stretches of the world. Once the world has run again for
@@ -25,9 +29,10 @@
 //!   a break by this test; the minute's lines cover it.
 //!
 //! The figures are read only when a line needs them ([`Watch::feed`]'s
-//! `figures`), so a second with no line costs a few float operations.
+//! `figures`). The short window retains only the existing numeric samples.
 //! `LARP_SESSION_WATCH=0` (or `off`, `false`, `no`) writes none.
 
+use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
 
 /// Draws a frame from which a sample counts as the world.
@@ -53,6 +58,67 @@ const COLLAPSE_LEAST_MS: f64 = 20.0;
 const NEAR_TIMES: f64 = 2.0;
 /// Changes under this many MB are left out of a list of changes.
 const SAID_FROM_MB: i64 = 8;
+
+const WINDOW_BEFORE: usize = 12;
+const WINDOW_AFTER: usize = 10;
+const WINDOW_GPU_MS: f64 = 50.0;
+
+#[derive(Default)]
+struct CollapseWindow {
+    recent: VecDeque<(f64, Sample)>,
+    slow: u8,
+    captured: bool,
+    after: usize,
+}
+
+impl CollapseWindow {
+    fn feed(
+        &mut self,
+        now: f64,
+        s: Sample,
+        figures: &mut dyn FnMut() -> Vec<Figure>,
+        lines: &mut Vec<Line>,
+    ) {
+        if self.captured {
+            if self.after != 0 {
+                self.after -= 1;
+                lines.push(Self::row("after", now, s));
+            }
+            return;
+        }
+        // The nominal sampling interval is a second. Don't mistake a
+        // single long gap (suspend, loading, lost focus) for adjacent samples.
+        if s.secs > 4.0 {
+            self.recent.clear();
+            self.slow = 0;
+            return;
+        }
+        let slow = s.draws >= WORLD_DRAWS && s.fps < 10.0 && s.gpu_ms >= WINDOW_GPU_MS;
+        self.slow = if slow { self.slow + 1 } else { 0 };
+        if self.slow >= 2 && self.recent.iter().any(|(_, r)| r.draws >= WORLD_DRAWS && r.fps >= 15.0) {
+            self.captured = true;
+            self.after = WINDOW_AFTER;
+            lines.extend(self.recent.drain(..).map(|(t, r)| Self::row("before", t, r)));
+            lines.push(Self::row("trigger", now, s));
+            lines.push(Line::Info(format!("session watch collapse window: trigger memory, MB and counts: {}", all(None, &figures()))));
+        } else {
+            // Two recent slow samples are enough to qualify. Saturate
+            // the streak even in sessions that started out slow.
+            self.slow = self.slow.min(2);
+            if self.recent.len() == WINDOW_BEFORE {
+                self.recent.pop_front();
+            }
+            self.recent.push_back((now, s));
+        }
+    }
+
+    fn row(phase: &str, elapsed: f64, s: Sample) -> Line {
+        Line::Info(format!(
+            "session watch collapse window: {phase} t={elapsed:.2}s interval={:.2}s fps={:.2} gpu_wait_ms={:.2} draws_per_frame={:.0}",
+            s.secs, s.fps, s.gpu_ms, s.draws,
+        ))
+    }
+}
 
 /// One figure of the account.
 #[derive(Debug, Clone, PartialEq)]
@@ -162,6 +228,7 @@ pub(crate) struct Watch {
     /// Whether the last compared minute was a collapsed one (the warning is
     /// written when one begins, not every minute of it).
     collapsed: bool,
+    window: CollapseWindow,
     /// The last world samples, newest last.
     recent: Vec<Sample>,
     /// Samples under [`BREAK_DRAWS`] in a row, their seconds, and the
@@ -225,6 +292,7 @@ impl Watch {
     ) -> Vec<Line> {
         let mut lines = Vec::new();
         self.now += s.secs;
+        self.window.feed(self.now, s, figures, &mut lines);
         if s.draws >= WORLD_DRAWS {
             self.world(s, figures, &mut lines);
         } else if s.draws < BREAK_DRAWS && self.world_seen {
@@ -540,7 +608,10 @@ mod tests {
             1
         );
         // The fall (issue #3789's figures: 0.8-5 ms to 90-128 ms).
-        let lines = run(&mut w, 60, s(5.0, 110.0, 8000.0), (6850, 3720), &mut reads);
+        let lines: Vec<_> = run(&mut w, 60, s(5.0, 110.0, 8000.0), (6850, 3720), &mut reads)
+            .into_iter()
+            .filter(|line| !matches!(line, Line::Info(text) if text.starts_with("session watch collapse window:")))
+            .collect();
         let [Line::Info(_), Line::Warn(l)] = &lines[..] else {
             panic!("{lines:?}")
         };
@@ -571,6 +642,40 @@ mod tests {
             lines.iter().any(|l| matches!(l, Line::Warn(_))),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn abrupt_collapse_keeps_bounded_history_and_tail_without_waiting_a_minute() {
+        let (mut w, mut reads) = (Watch::default(), 0);
+        assert!(run(&mut w, 15, s(24.0, 1.0, 8000.0), (6000, 3000), &mut reads).is_empty());
+        assert!(run(&mut w, 1, s(6.05, 98.91, 8000.0), (6850, 3720), &mut reads).is_empty());
+        let lines = run(&mut w, 1, s(2.94, 257.91, 8600.0), (6900, 3800), &mut reads);
+        assert_eq!(lines.len(), WINDOW_BEFORE + 2);
+        assert!(matches!(&lines[0], Line::Info(t) if t.contains("before t=5.00s")));
+        assert!(matches!(&lines[WINDOW_BEFORE - 1], Line::Info(t) if t.contains("fps=6.05")));
+        assert!(matches!(&lines[WINDOW_BEFORE], Line::Info(t) if t.contains("trigger t=17.00s") && t.contains("gpu_wait_ms=257.91")));
+        assert!(matches!(&lines[WINDOW_BEFORE + 1], Line::Info(t) if t.contains("in use 6900")));
+        assert_eq!(reads, 1);
+        let tail = run(&mut w, 16, s(3.1, 238.0, 8000.0), (6900, 3800), &mut reads);
+        assert_eq!(tail.len(), WINDOW_AFTER);
+        assert!(tail.iter().all(|l| matches!(l, Line::Info(t) if t.contains("window: after"))));
+        assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn menu_and_long_sampling_gap_cannot_complete_a_collapse_streak() {
+        let mut w = CollapseWindow::default();
+        let mut lines = Vec::new();
+        let mut figures = || panic!("must not query memory");
+        let fast = s(24.0, 2.0, 8000.0);
+        let slow = s(5.0, 120.0, 8000.0);
+        for (i, sample) in [
+            fast, slow, s(3.0, 100.0, 100.0), slow,
+            Sample { secs: 8.0, ..slow }, slow, slow,
+        ].into_iter().enumerate() {
+            w.feed(i as f64, sample, &mut figures, &mut lines);
+        }
+        assert!(lines.is_empty());
     }
 
     #[test]

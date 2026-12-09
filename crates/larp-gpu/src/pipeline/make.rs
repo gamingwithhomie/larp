@@ -469,6 +469,30 @@ fn refresh_drawn_commit_guard() {
                 floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
                 "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
             );
+            // Process enumeration can open thousands of handles, so keep it
+            // off the title's frame path. This runs only on the first guard trip.
+            if let Err(error) = std::thread::Builder::new()
+                .name("larp-commit-top".to_owned())
+                .spawn(|| {
+                    let processes = crate::host::top_process_commit(5);
+                    if processes.is_empty() {
+                        tracing::warn!(
+                            "top process private-commit enumeration returned no accessible processes"
+                        );
+                    }
+                    for process in processes {
+                        tracing::warn!(
+                            pid = process.pid,
+                            process = %process.name,
+                            private_mib = process.private_bytes >> 20,
+                            working_set_mib = process.working_set_bytes >> 20,
+                            "top process private commit at low system commit headroom"
+                        );
+                    }
+                })
+            {
+                tracing::warn!(%error, "could not start top-process commit diagnostic");
+            }
         }
     }
 }

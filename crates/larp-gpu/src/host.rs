@@ -2375,6 +2375,172 @@ pub(crate) fn private_resident() -> u64 {
     c.pagefile as u64
 }
 
+/// A process's private commit and resident working set at the instant of a
+/// low-system-commit warning. Kernel and driver commit are not represented.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProcessCommitSample {
+    pid: u32,
+    private_bytes: u64,
+    working_set_bytes: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct ProcessCommit {
+    pub(crate) pid: u32,
+    pub(crate) name: String,
+    pub(crate) private_bytes: u64,
+    pub(crate) working_set_bytes: u64,
+}
+
+fn sort_process_commit_samples(samples: &mut Vec<ProcessCommitSample>, limit: usize) {
+    samples.sort_unstable_by(|a, b| b.private_bytes.cmp(&a.private_bytes));
+    samples.truncate(limit);
+}
+
+/// Lists the processes with the largest private commit. Called only once when
+/// the system-commit guard trips, never from the frame or allocation hot path.
+/// Process names are basenames only; inaccessible or exiting processes are skipped.
+pub(crate) fn top_process_commit(limit: usize) -> Vec<ProcessCommit> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::ProcessStatus::{
+        K32EnumProcesses, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    };
+
+    let limit = limit.min(8);
+    if limit == 0 {
+        return Vec::new();
+    }
+
+    // K32EnumProcesses reports the required byte count. Grow only if the PID
+    // array filled, with a hard bound for diagnostic work.
+    let mut pids = vec![0u32; 1024];
+    let count = loop {
+        let mut needed = 0u32;
+        let capacity = (pids.len() * size_of::<u32>()) as u32;
+        // SAFETY: pids has capacity bytes and needed is a writable u32.
+        if unsafe { K32EnumProcesses(pids.as_mut_ptr(), capacity, &mut needed) } == 0 {
+            return Vec::new();
+        }
+        let count = (needed as usize / size_of::<u32>()).min(pids.len());
+        if needed < capacity || pids.len() >= 16_384 {
+            break count;
+        }
+        pids.resize(pids.len() * 2, 0);
+    };
+
+    let mut samples = Vec::with_capacity(count);
+    for pid in pids.into_iter().take(count).filter(|pid| *pid != 0) {
+        // PROCESS_QUERY_LIMITED_INFORMATION is sufficient for the counters
+        // and image name; protected processes simply get skipped.
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            continue;
+        }
+
+        // SAFETY: the structure is zeroed and cb advertises its full size.
+        let mut counters: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+        counters.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let measured = unsafe {
+            K32GetProcessMemoryInfo(
+                process,
+                (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+                counters.cb,
+            )
+        } != 0;
+        // SAFETY: process is a handle returned by OpenProcess.
+        unsafe { CloseHandle(process) };
+
+        if measured {
+            samples.push(ProcessCommitSample {
+                pid,
+                private_bytes: counters.PrivateUsage as u64,
+                working_set_bytes: counters.WorkingSetSize as u64,
+            });
+        }
+    }
+
+    sort_process_commit_samples(&mut samples, limit);
+    samples
+        .into_iter()
+        .map(|sample| {
+            let process = unsafe {
+                OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, sample.pid)
+            };
+            let name = if process.is_null() {
+                format!("pid:{}", sample.pid)
+            } else {
+                let mut image = [0u16; 512];
+                let mut length = image.len() as u32;
+                // SAFETY: image is writable for length UTF-16 code units.
+                let found = unsafe {
+                    QueryFullProcessImageNameW(process, 0, image.as_mut_ptr(), &mut length)
+                } != 0;
+                // SAFETY: process is a handle returned by OpenProcess.
+                unsafe { CloseHandle(process) };
+                if found {
+                    std::path::Path::new(&String::from_utf16_lossy(&image[..length as usize]))
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("unknown")
+                        .to_owned()
+                } else {
+                    format!("pid:{}", sample.pid)
+                }
+            };
+            ProcessCommit {
+                pid: sample.pid,
+                name,
+                private_bytes: sample.private_bytes,
+                working_set_bytes: sample.working_set_bytes,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod top_process_commit_tests {
+    use super::{ProcessCommitSample, sort_process_commit_samples};
+
+    #[test]
+    fn sorts_by_private_commit_and_keeps_only_the_requested_top_n() {
+        let mut samples = vec![
+            ProcessCommitSample { pid: 10, private_bytes: 100, working_set_bytes: 40 },
+            ProcessCommitSample { pid: 20, private_bytes: 900, working_set_bytes: 80 },
+            ProcessCommitSample { pid: 30, private_bytes: 500, working_set_bytes: 60 },
+            ProcessCommitSample { pid: 40, private_bytes: 200, working_set_bytes: 20 },
+        ];
+
+        sort_process_commit_samples(&mut samples, 2);
+
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].pid, 20);
+        assert_eq!(samples[1].pid, 30);
+    }
+
+    #[test]
+    fn zero_limit_returns_no_processes() {
+        let mut samples = vec![
+            ProcessCommitSample { pid: 10, private_bytes: 100, working_set_bytes: 40 },
+        ];
+
+        sort_process_commit_samples(&mut samples, 0);
+
+        assert!(samples.is_empty());
+    }
+
+    #[test]
+    fn windows_enumeration_is_bounded_and_reads_processes() {
+        let processes = super::top_process_commit(3);
+        assert!(!processes.is_empty(), "the current process should be queryable");
+        assert!(processes.len() <= 3);
+        assert!(processes.iter().all(|process| {
+            process.pid != 0 && !process.name.is_empty() && process.private_bytes > 0
+        }));
+    }
+}
 /// What the runtime does when the host GPU fails for good: report it like a
 /// crash and end the run. The console has no such state, and carrying on
 /// draws nothing at seconds per frame.

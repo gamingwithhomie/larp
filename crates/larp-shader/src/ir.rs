@@ -21,7 +21,7 @@ use crate::gfx10::{self, Fields, Flow, Instruction, Operand};
 /// One register dword. Scalar codes as in [`Operand::Scalar`]: 0-105 SGPRs,
 /// 106/107 VCC, 108-123 trap temporaries, 124 M0, 126/127 EXEC. Codes from
 /// [`PARKED`] up are scalars the compiler parked in VGPR lanes (`unspill`):
-/// no machine instruction names them.
+/// they name no machine register.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Reg {
     S(u8),
@@ -33,8 +33,9 @@ pub const VCC: u8 = 106;
 pub const M0: u8 = 124;
 pub const EXEC: u8 = 126;
 /// The first scalar code past the machine's (0-127): see [`Reg`]. Only
-/// scalar ALU moves (`Fields::Sop`) may carry it and the codes above it;
-/// elsewhere the IR refuses them.
+/// scalar ALU instructions (`Fields::Sop`, where `build` writes parked codes
+/// into moves) may carry it and the codes above it; elsewhere the IR refuses
+/// them.
 pub const PARKED: u8 = 128;
 
 /// An SSA value: the content of one register dword (SCC: one bit).
@@ -2251,10 +2252,10 @@ fn effects(
     };
     let mask = |code: u8| (0..lanes).map(move |i| Reg::S(code + i));
     let (mut r, mut w) = (Vec::new(), Vec::new());
-    // Parked scalars (`unspill`) become scalar ALU moves.
-    let parked = matches!(fields, Fields::Sop { .. });
+    // `build` writes parked codes only into the scalar ALU moves `unspill` makes.
+    let allow_parked = matches!(fields, Fields::Sop { .. });
     let regs = |op: &Operand, out: &mut Vec<Reg>| {
-        add_regs(op, lanes, parked, out).map_err(|_| ShaderError::Isa {
+        add_regs(op, lanes, allow_parked, out).map_err(|_| ShaderError::Isa {
             offset: inst.offset,
             reason: "register range out of bounds",
         })
@@ -2575,8 +2576,8 @@ fn atomic_result(data: &Operand, name: &str) -> Operand {
 
 /// Appends the register dwords an operand names; reading `vccz`, `execz`,
 /// `scc` or `lds_direct` reads the register behind it. Scalar codes from
-/// [`PARKED`] up name parked scalars only where `parked` allows them.
-fn add_regs(op: &Operand, lanes: u8, parked: bool, out: &mut Vec<Reg>) -> Result<(), ()> {
+/// [`PARKED`] up name parked scalars only where `allow_parked` says so.
+fn add_regs(op: &Operand, lanes: u8, allow_parked: bool, out: &mut Vec<Reg>) -> Result<(), ()> {
     match *op {
         Operand::Scalar { code, .. } if code == gfx10::NULL => {}
         Operand::Scalar { code, dwords } => {
@@ -2587,7 +2588,7 @@ fn add_regs(op: &Operand, lanes: u8, parked: bool, out: &mut Vec<Reg>) -> Result
             // no register.
             let limit = match code {
                 ..PARKED => 128,
-                _ if parked => 256,
+                _ if allow_parked => 256,
                 _ => return Err(()),
             };
             if end > limit {

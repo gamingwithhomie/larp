@@ -182,7 +182,7 @@ If your issue isn't solved above, bundle your logs with the following steps. The
 
 The `.bat` launchers from `docs/launchers` run `zip-logs` by themselves when the game ends with a code other than `0`, and print the zip's path before the window closes.
 
-**What the zip holds:** every `*.log` and `*.txt` in `logs\` and `bin\logs\`, `options.ini`, `BUILD.txt`, `controls.ini`, each title's `crashes.log` and `settings.ini`, and the text files beside the compiled pipelines (`static-samplers.txt`, `quad-pipelines.txt`, `drawn-pipelines.txt`, under `cache/pipelines/` in the zip). Compiled pipelines, saves and Aftermath dumps are not included.
+**What the zip holds:** every `*.log` and `*.txt` in `logs\` and `bin\logs\` (with `crashes.log` and `stalls.log`), the logs folder beside a custom `LARP_DATA_DIR` and `logs` in the cache, `options.ini`, `BUILD.txt`, `controls.ini`, each title's `settings.ini`, the `crashes.log` an older larp left in `data\`, and the text files beside the compiled pipelines (`static-samplers.txt`, `quad-pipelines.txt`, `drawn-pipelines.txt`, under `cache/pipelines/` in the zip). Compiled pipelines, saves, crash dumps (`logs\dumps\`) and Aftermath dumps are not included.
 
 ### What the first lines of `play.log` say
 

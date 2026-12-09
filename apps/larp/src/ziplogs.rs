@@ -591,11 +591,22 @@ fn pipeline_dirs(explicit: Option<&str>, cache: Option<&Path>, root: &Path) -> V
 /// `logs` beside larp (`play.log`; with the launcher also `crashes.log` and
 /// `stalls.log`), `bin\logs`, and the logs folder larp uses (`configured`,
 /// `larp_core::Config::logs_dir`, beside its data folder) as `larp-logs`
-/// when that is another. Only files at the top: never `logs\dumps`.
-fn log_dirs(configured: Option<PathBuf>, root: &Path, bin_dir: &Path) -> Vec<(&'static str, PathBuf)> {
+/// when that is another, and `logs` in the cache (`cache_logs`), where a run
+/// writes them when that folder cannot be made (`crate::scratch::logs_dir`),
+/// as `cache-logs`. Only files at the top: never `logs\dumps`.
+fn log_dirs(
+    configured: Option<PathBuf>,
+    cache_logs: Option<PathBuf>,
+    root: &Path,
+    bin_dir: &Path,
+) -> Vec<(&'static str, PathBuf)> {
     let mut dirs = vec![("logs", root.join("logs")), ("bin/logs", bin_dir.join("logs"))];
-    if let Some(dir) = configured.filter(|d| *d != root.join("logs") && *d != bin_dir.join("logs")) {
-        dirs.push(("larp-logs", dir));
+    for (name, dir) in [("larp-logs", configured), ("cache-logs", cache_logs)] {
+        if let Some(dir) = dir
+            && !dirs.iter().any(|(_, d)| *d == dir)
+        {
+            dirs.push((name, dir));
+        }
     }
     dirs
 }
@@ -661,7 +672,15 @@ pub fn run() -> Result<()> {
 
     let config = larp_core::Config::load().ok();
     let mut entries = Vec::new();
-    add_logs(&mut entries, &log_dirs(config.as_ref().map(larp_core::Config::logs_dir), root, bin_dir));
+    add_logs(
+        &mut entries,
+        &log_dirs(
+            config.as_ref().map(larp_core::Config::logs_dir),
+            config.as_ref().map(|c| c.cache_dir.join("logs")),
+            root,
+            bin_dir,
+        ),
+    );
     let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
 
     // 2. options.ini & controls.ini, and the package's build note
@@ -961,7 +980,7 @@ mod encoding_tests {
             std::fs::write(dir.join("logs/play.log"), data).unwrap();
         }
         let mut entries = Vec::new();
-        super::add_logs(&mut entries, &super::log_dirs(None, &root, &bin));
+        super::add_logs(&mut entries, &super::log_dirs(None, None, &root, &bin));
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(
             entries,
@@ -1116,12 +1135,19 @@ mod place_tests {
         let root = Path::new("L:/Larp");
         let bin = root.join("bin");
         let beside = vec![("logs", root.join("logs")), ("bin/logs", bin.join("logs"))];
-        assert_eq!(log_dirs(Some(root.join("logs")), root, &bin), beside);
-        assert_eq!(log_dirs(None, root, &bin), beside);
+        assert_eq!(log_dirs(Some(root.join("logs")), None, root, &bin), beside);
+        assert_eq!(log_dirs(None, None, root, &bin), beside);
         let user = PathBuf::from("U:/AppData/Local/larp/logs");
         let mut with_user = beside.clone();
         with_user.push(("larp-logs", user.clone()));
-        assert_eq!(log_dirs(Some(user), root, &bin), with_user);
+        assert_eq!(log_dirs(Some(user.clone()), None, root, &bin), with_user);
+        // A run that could not make its logs folder wrote them in the cache.
+        let cache_logs = root.join("cache").join("logs");
+        let mut with_cache = with_user.clone();
+        with_cache.push(("cache-logs", cache_logs.clone()));
+        assert_eq!(log_dirs(Some(user.clone()), Some(cache_logs), root, &bin), with_cache);
+        // One folder named twice is taken once.
+        assert_eq!(log_dirs(Some(user.clone()), Some(user), root, &bin), with_user);
     }
 
     /// The crash logs are found where this larp writes them (`logs\`) and
@@ -1146,7 +1172,7 @@ mod place_tests {
             std::fs::write(path, text).unwrap();
         }
         let mut entries = Vec::new();
-        add_logs(&mut entries, &log_dirs(Some(user_logs), &root, &bin));
+        add_logs(&mut entries, &log_dirs(Some(user_logs), None, &root, &bin));
         add_data_files(&mut entries, &data_dirs(Some(data.clone()), true, &root));
         let mut names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
         names.sort_unstable();
@@ -1188,7 +1214,7 @@ mod contents_tests {
             std::fs::write(logs.join(name), name).unwrap();
         }
         let mut entries = Vec::new();
-        add_logs(&mut entries, &log_dirs(None, &root, &root.join("bin")));
+        add_logs(&mut entries, &log_dirs(None, None, &root, &root.join("bin")));
         std::fs::remove_dir_all(&root).unwrap();
         let mut names: Vec<_> = entries.into_iter().map(|(name, _)| name).collect();
         names.sort();

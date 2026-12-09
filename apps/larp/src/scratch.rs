@@ -6,7 +6,12 @@
 //!
 //! Older larp put all of them in `data\`: [`tidy`] moves what it left there,
 //! once, and sweeps the dumps the title's crash handler wrote into `T:`
-//! since the last start.
+//! since the last start. Every `*.dmp` in `T:` counts as a crash dump: `T:`
+//! is scratch, so nothing the title keeps is lost by moving one.
+//!
+//! The logs folder is derived from `LARP_DATA_DIR` (beside it), so it is not
+//! always larp's own: old dumps are removed from `logs\dumps` only when larp
+//! made that folder, which it marks with [`DUMPS_MARK`].
 
 use std::ffi::OsStr;
 use std::fs;
@@ -18,6 +23,10 @@ use anyhow::Result;
 
 /// How many crash dumps `logs\dumps` keeps, the newest.
 pub const KEEP_DUMPS: usize = 3;
+
+/// The file larp puts in `logs\dumps` when it makes the folder. Without it
+/// the folder is someone else's, and no dump in it is removed.
+pub const DUMPS_MARK: &str = "larp-dumps.txt";
 
 /// The title's `T:` folder, `<cache>\<id>\temp`, created.
 pub fn scratch_dir(cfg: &larp_core::Config, title_id: u32) -> Result<PathBuf> {
@@ -99,8 +108,21 @@ fn collect_dumps(from: &Path, dumps: &Path, keep: usize) -> Vec<String> {
     said
 }
 
+/// Makes `dumps` with [`DUMPS_MARK`] in it, or leaves a folder that is
+/// already there as it is.
+fn make_dumps_dir(dumps: &Path) -> io::Result<()> {
+    if dumps.is_dir() {
+        return Ok(());
+    }
+    fs::create_dir_all(dumps)?;
+    fs::write(
+        dumps.join(DUMPS_MARK),
+        format!("Crash dumps moved here by larp from the title's T: drive. larp keeps the newest {KEEP_DUMPS}.\r\n"),
+    )
+}
+
 fn move_dump(src: &Path, dumps: &Path) -> String {
-    let moved = fs::create_dir_all(dumps).and_then(|()| {
+    let moved = make_dumps_dir(dumps).and_then(|()| {
         let dst = free_name(dumps, src.file_name().unwrap_or(OsStr::new("crash.dmp")));
         move_file(src, &dst).map(|()| dst)
     });
@@ -111,8 +133,11 @@ fn move_dump(src: &Path, dumps: &Path) -> String {
 }
 
 /// Removes all but the newest `keep` dumps in `dumps` (by time written,
-/// then name).
+/// then name), when larp made the folder ([`DUMPS_MARK`]).
 fn keep_newest_dumps(dumps: &Path, keep: usize) -> Vec<String> {
+    if !dumps.join(DUMPS_MARK).is_file() {
+        return Vec::new();
+    }
     let Ok(rd) = fs::read_dir(dumps) else { return Vec::new() };
     let mut found: Vec<(SystemTime, PathBuf)> = rd
         .flatten()
@@ -144,8 +169,11 @@ fn move_log(old: &Path, new: &Path) -> io::Result<Option<String>> {
         let mut both = fs::read(old)?;
         both.extend(fs::read(new)?);
         let tmp = new.with_extension("log.tmp");
-        fs::write(&tmp, &both)?;
-        fs::rename(&tmp, new)?;
+        // Whatever fails, `old` stays and no half-written `tmp` is left.
+        if let Err(e) = fs::write(&tmp, &both).and_then(|()| fs::rename(&tmp, new)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
         fs::remove_file(old)?;
         Ok(Some(format!("{} added to the start of {}", old.display(), new.display())))
     } else {
@@ -202,12 +230,19 @@ fn free_name(dir: &Path, name: &OsStr) -> PathBuf {
 }
 
 /// Renames, else copies and removes (the cache and the logs may be on
-/// another drive than the data).
+/// another drive than the data). When the copy fails, `src` is left as it
+/// was and a partial copy at `dst` is removed (only one this call made).
 fn move_file(src: &Path, dst: &Path) -> io::Result<()> {
     if fs::rename(src, dst).is_ok() {
         return Ok(());
     }
-    fs::copy(src, dst)?;
+    let was_there = dst.exists();
+    if let Err(e) = fs::copy(src, dst) {
+        if !was_there {
+            let _ = fs::remove_file(dst);
+        }
+        return Err(e);
+    }
     fs::remove_file(src)
 }
 
@@ -302,16 +337,34 @@ mod tests {
     fn the_newest_three_dumps_are_kept() {
         let root = scratch("rotate");
         let (temp, dumps) = (root.join("temp"), root.join("logs").join("dumps"));
-        write_aged(&dumps.join("a.dmp"), 400);
-        write_aged(&dumps.join("b.dmp"), 300);
+        write_aged(&temp.join("a.dmp"), 400);
+        write_aged(&temp.join("b.dmp"), 300);
+        collect_dumps(&temp, &dumps, KEEP_DUMPS);
         write_aged(&temp.join("c.dmp"), 200);
         write_aged(&temp.join("sub").join("d.dmp"), 100);
         write(&temp.join("keep.bin"), "scratch");
         let said = collect_dumps(&temp, &dumps, KEEP_DUMPS);
-        assert_eq!(names(&dumps), ["b.dmp", "c.dmp", "d.dmp"]);
+        assert_eq!(names(&dumps), ["b.dmp", "c.dmp", "d.dmp", DUMPS_MARK]);
         assert_eq!(names(&temp), ["keep.bin", "sub"]);
         assert_eq!(said.iter().filter(|l| l.contains("moved to")).count(), 2, "{said:?}");
         assert!(said.iter().any(|l| l.contains("a.dmp") && l.contains("removed")), "{said:?}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A `logs\dumps` larp did not make (no [`DUMPS_MARK`]; the logs folder
+    /// is beside a `LARP_DATA_DIR` the user chose): dumps are moved in, and
+    /// none there is removed.
+    #[test]
+    fn dumps_in_a_folder_larp_did_not_make_are_never_removed() {
+        let root = scratch("notours");
+        let (temp, dumps) = (root.join("temp"), root.join("logs").join("dumps"));
+        for (name, age) in [("w.dmp", 500), ("x.dmp", 400), ("y.dmp", 300), ("z.dmp", 200)] {
+            write_aged(&dumps.join(name), age);
+        }
+        write_aged(&temp.join("new.dmp"), 100);
+        let said = collect_dumps(&temp, &dumps, KEEP_DUMPS);
+        assert_eq!(names(&dumps), ["new.dmp", "w.dmp", "x.dmp", "y.dmp", "z.dmp"], "{said:?}");
+        assert!(said.iter().all(|l| !l.contains("removed")), "{said:?}");
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -345,7 +398,7 @@ mod tests {
         let said = tidy(&data, &title, &temp, &logs);
         assert!(!title.join("temp").exists(), "{said:?}");
         assert_eq!(fs::read_to_string(temp.join("x").join("work.bin")).unwrap(), "scratch");
-        assert_eq!(names(&logs.join("dumps")), ["a.dmp"]);
+        assert_eq!(names(&logs.join("dumps")), ["a.dmp", DUMPS_MARK]);
         assert_eq!(fs::read_to_string(logs.join("crashes.log")).unwrap(), "old crash\n");
         assert_eq!(fs::read_to_string(logs.join("stalls.log")).unwrap(), "old stall\n");
         assert_eq!(names(&title), ["storage"]);
@@ -444,6 +497,67 @@ mod tests {
         let said = tidy(&root, &title, &temp, &root.join("logs"));
         assert_eq!(fs::read_to_string(temp.join("work.bin")).unwrap(), "scratch", "{said:?}");
         assert!(said.is_empty(), "{said:?}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A `logs\dumps` that cannot be made: the dump stays in `T:`, whole, for
+    /// the next start.
+    #[test]
+    fn a_dump_that_cannot_be_moved_stays_where_it_was() {
+        let root = scratch("dumpstays");
+        let (temp, dumps) = (root.join("temp"), root.join("logs").join("dumps"));
+        write(&temp.join("a.dmp"), "dump");
+        // A file where the folder would go: creating it fails on every system.
+        write(&dumps, "not a folder");
+        let said = collect_dumps(&temp, &dumps, KEEP_DUMPS);
+        assert!(said.iter().any(|l| l.contains("could not move crash dump")), "{said:?}");
+        assert_eq!(fs::read_to_string(temp.join("a.dmp")).unwrap(), "dump");
+        assert_eq!(fs::read_to_string(&dumps).unwrap(), "not a folder");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// When neither a rename nor a copy can make `dst`, `src` is kept as it
+    /// was and what was at `dst` before is not touched.
+    #[test]
+    fn a_failed_move_keeps_the_source_and_what_was_there() {
+        let root = scratch("failedmove");
+        let src = root.join("a.dmp");
+        write(&src, "dump");
+        // A folder in the way: rename and copy onto it both fail.
+        let dst = root.join("in-the-way");
+        write(&dst.join("kept.txt"), "kept");
+        assert!(move_file(&src, &dst).is_err());
+        assert_eq!(fs::read_to_string(&src).unwrap(), "dump");
+        assert_eq!(fs::read_to_string(dst.join("kept.txt")).unwrap(), "kept");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The new log cannot be replaced (read-only): the old log stays in
+    /// `data\`, the new one is unchanged, and no half-written `.tmp` is
+    /// left beside it.
+    #[cfg(windows)]
+    #[test]
+    fn a_log_that_cannot_be_written_keeps_the_old_one() {
+        let root = scratch("readonlylog");
+        let data = root.join("data");
+        let title = data.join("7952987A");
+        let logs = root.join("logs");
+        write(&title.join("crashes.log"), "old crash\n");
+        let new = logs.join("crashes.log");
+        write(&new, "new crash\n");
+        let mut perms = fs::metadata(&new).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&new, perms.clone()).unwrap();
+
+        let said = tidy(&data, &title, &root.join("temp"), &logs);
+        assert!(said.iter().any(|l| l.contains("could not move") && l.contains("crashes.log")), "{said:?}");
+        assert_eq!(fs::read_to_string(title.join("crashes.log")).unwrap(), "old crash\n");
+        assert_eq!(fs::read_to_string(&new).unwrap(), "new crash\n");
+        assert_eq!(names(&logs), ["crashes.log"], "{said:?}");
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        fs::set_permissions(&new, perms).unwrap();
         fs::remove_dir_all(&root).unwrap();
     }
 

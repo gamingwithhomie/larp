@@ -363,6 +363,8 @@ fn shoulder(
 enum KeyPicture {
     /// A hollow arrow pointing up, as printed on the key.
     Shift,
+    /// The space bar's sign, ␣: a flat bracket open at the top.
+    Space,
     /// A mouse, the pressed button filled.
     Mouse(MouseButton),
 }
@@ -377,6 +379,7 @@ enum MouseButton {
 fn key_picture(label: &str) -> Option<KeyPicture> {
     Some(match label {
         "Shift" => KeyPicture::Shift,
+        "Space" => KeyPicture::Space,
         "LMB" => KeyPicture::Mouse(MouseButton::Left),
         "RMB" => KeyPicture::Mouse(MouseButton::Right),
         "MMB" => KeyPicture::Mouse(MouseButton::Middle),
@@ -468,6 +471,10 @@ const SHIFT_ARROW: [Twips; 7] = [
     [0.0, 0.52],
 ];
 const SHIFT_STROKE: f64 = 0.12;
+/// The space sign: its width over its height, and its stroke as a share
+/// of its height.
+const SPACE_ASPECT: f64 = 2.4;
+const SPACE_STROKE: f64 = 0.3;
 /// The mouse: its width as a share of its height, its outline's and its
 /// dividers' stroke and where the buttons end, as shares of its height.
 const MOUSE_WIDTH: f64 = 0.66;
@@ -524,6 +531,25 @@ fn picture(picture: KeyPicture, room: [f64; 4]) -> Vec<Contour<Twips>> {
                 .collect();
             let hole = inset_polygon(&outline, SHIFT_STROKE * h);
             vec![polygon(&outline, true), polygon(&hole, false)]
+        }
+        KeyPicture::Space => {
+            let ([x, y], [w, h]) = fitted(room, SPACE_ASPECT);
+            let (left, right, top, bottom) = (x - w / 2.0, x + w / 2.0, y - h / 2.0, y + h / 2.0);
+            let stroke = SPACE_STROKE * h;
+            // One shape: the bar and its two upright ends.
+            vec![polygon(
+                &[
+                    [left, top],
+                    [left + stroke, top],
+                    [left + stroke, bottom - stroke],
+                    [right - stroke, bottom - stroke],
+                    [right - stroke, top],
+                    [right, top],
+                    [right, bottom],
+                    [left, bottom],
+                ],
+                true,
+            )]
         }
         KeyPicture::Mouse(button) => {
             let ([x, y], [w, h]) = fitted(room, MOUSE_WIDTH);
@@ -901,6 +927,7 @@ mod tests {
             key(&["LMB"]),
             Key::Picture(KeyPicture::Mouse(MouseButton::Left))
         );
+        assert_eq!(key(&["Space"]), Key::Picture(KeyPicture::Space));
         assert_eq!(key(&["E"]), Key::Rows(vec!["E".into()]));
         assert_eq!(key(&["Shift", "E"]), Key::Rows(vec!["ShiftE".into()]));
     }

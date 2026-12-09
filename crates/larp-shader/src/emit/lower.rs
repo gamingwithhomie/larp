@@ -61,6 +61,8 @@ pub(crate) struct Lowered {
     pub dxil: Vec<u8>,
     #[cfg(all(test, windows))]
     pub(super) typed_buffer_accesses: Vec<(String, [i64; 2], Option<i64>)>,
+    #[cfg(test)]
+    pub(super) lds_and_barrier_ops: Vec<super::bitcode::LdsBarrierOp>,
     /// For tests: each user-data `cbufferLoadLegacy` of the lowered IR, before clean-up, as
     /// (constant row, the value added to it if any; see `bitcode::Module::cbuffer_rows`).
     #[cfg(test)]
@@ -2326,6 +2328,8 @@ thread_local! {
 
 /// Whether the host GPU is NVIDIA's; see [`set_host_nvidia`].
 static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether the active host adapter is Intel (`VendorId == 0x8086`).
+static HOST_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(test)]
 thread_local! {
@@ -2335,6 +2339,8 @@ thread_local! {
     /// For tests on this thread: whether the host is NVIDIA's for [`user_zero_wanted`], whatever
     /// [`set_host_nvidia`] said (the stage still decides, as on a real host).
     pub(super) static TEST_HOST_NVIDIA: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: whether the host is Intel, whatever `set_host_intel` said.
+    pub(super) static TEST_HOST_INTEL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether the host GPU is NVIDIA's: its graphics stages add the host's zero to their
@@ -2347,6 +2353,20 @@ pub fn set_host_nvidia(nvidia: bool) {
 /// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
 pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Sets whether the active host adapter is Intel (`VendorId == 0x8086`).
+pub fn set_host_intel(intel: bool) {
+    HOST_INTEL.store(intel, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the active host adapter is Intel (`VendorId == 0x8086`).
+pub fn host_is_intel() -> bool {
+    #[cfg(test)]
+    if let Some(intel) = TEST_HOST_INTEL.get() {
+        return intel;
+    }
+    HOST_INTEL.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
@@ -3918,6 +3938,8 @@ impl<'a> Lower<'a> {
             .map(|(name, props, mask)| (name.to_owned(), props, mask))
             .collect();
         #[cfg(test)]
+        let lds_and_barrier_ops = self.s.m.lds_and_barrier_ops();
+        #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
@@ -3926,6 +3948,8 @@ impl<'a> Lower<'a> {
         Ok(Lowered {
             #[cfg(all(test, windows))]
             typed_buffer_accesses,
+            #[cfg(test)]
+            lds_and_barrier_ops,
             #[cfg(test)]
             user_rows,
             wave_size,
@@ -7648,13 +7672,19 @@ impl<'a> Lower<'a> {
             && matches!(inst.fields, Fields::Ds { .. })
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
             && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]);
+        let intel_tgsm_fence = super::host_is_intel()
+            && !self.split_lds
+            && self.s.lds_dwords > 0
+            && matches!(inst.fields, Fields::Ds { .. })
+            && !(name.starts_with("ds_swizzle") || name.contains("permute"))
+            && !name.starts_with("ds_read");
         if lds_barrier {
             // (not before a read where no write lies since they met, `lds_left_out`)
             let left = self.lds_left.reads.contains(&(b, i));
             self.lds_counts[usize::from(left)] += 1;
             lds_barrier = !left;
         }
-        if live.is_none() || lds_barrier {
+        if live.is_none() || lds_barrier || intel_tgsm_fence {
             self.close_span();
         }
         if lds_barrier {
@@ -7726,7 +7756,18 @@ impl<'a> Lower<'a> {
             Fields::Image { .. } => self.image(inst, b, i),
             Fields::Buffer { .. } => self.buffer(inst, b, i),
             Fields::Exp { .. } => self.export(b, i),
-            Fields::Ds { .. } => self.ds(inst, b, i),
+            Fields::Ds { .. } => {
+                let res = self.ds(inst, b, i);
+                if res.is_ok() && intel_tgsm_fence {
+                    // Intel Xe2 executes a 32-lane wave across SIMD16 phases with asynchronous
+                    // SLM. A TGSM-only fence (mode 8, no threadgroup sync) after LDS writes and
+                    // atomics makes their data visible to later lanes without risking deadlock.
+                    let mode = self.s.m.i32(8);
+                    let void = self.s.t.void;
+                    self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                }
+                res
+            },
             Fields::Flat { .. } if name.starts_with("global_") => self.flat(inst, b, i),
             Fields::Flat { .. } => Err("flat memory"),
         };
@@ -16464,6 +16505,71 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    #[test]
+    fn intel_single_wave_lds_emits_tgsm_barrier() {
+        use super::super::bitcode::LdsBarrierOp;
+
+        let words: &[u32] = &[
+            vop1(0x001, 0, 128),
+            vop1(0x001, 1, 129),
+            0xD834_0000,
+            0x0000_0100,
+            0xD8D8_0000,
+            0x0200_0000,
+            S_ENDPGM,
+        ];
+        let make_cs = |wave64: bool, threads: [u32; 3]| NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 15,
+                threads,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let lower_for = |native: &NativeProgram, intel: bool| {
+            let previous = super::TEST_HOST_INTEL.replace(Some(intel));
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource::track");
+            let stage_io = io::raise(&p, native).expect("io::raise");
+            let lowered = super::lower(&super::Parts {
+                native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            })
+            .expect("lower");
+            super::TEST_HOST_INTEL.set(previous);
+            lowered.lds_and_barrier_ops
+        };
+
+        let single_wave = make_cs(false, [4, 8, 1]);
+        assert_eq!(
+            lower_for(&single_wave, true),
+            vec![
+                LdsBarrierOp::LdsStore,
+                LdsBarrierOp::Barrier(8),
+                LdsBarrierOp::LdsLoad,
+            ],
+            "Intel single-wave LDS writes need a TGSM-only fence before later reads"
+        );
+        assert_eq!(
+            lower_for(&single_wave, false),
+            vec![LdsBarrierOp::LdsStore, LdsBarrierOp::LdsLoad],
+            "non-Intel hosts must keep the original LDS lowering"
+        );
     }
 }
 

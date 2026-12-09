@@ -85,6 +85,13 @@ struct Layout {
     pointers: Vec<u32>,
 }
 
+/// Where a PE32+ optional header keeps `NumberOfRvaAndSizes`, and where its
+/// data directories start.
+const RVA_COUNT: usize = 108;
+const DIRECTORIES: usize = 112;
+/// The data directories [`layout`] reads: up to 5, the base relocations.
+const DIRECTORIES_READ: usize = 6;
+
 /// # Safety
 /// `base` is a mapped PE32+ image.
 unsafe fn layout(base: usize) -> Option<Layout> {
@@ -128,9 +135,20 @@ unsafe fn layout(base: usize) -> Option<Layout> {
             (p.checked_add(4)? <= image_end).then(|| (p as *const u32).read_unaligned())
         };
         let sections = u16_at(pe + 6)? as usize;
-        let first = optional.checked_add(u16_at(pe + 20)? as usize)?;
+        // Directories 3 (exceptions) and 5 (base relocations) are read
+        // below. The optional header must be long enough to hold them and
+        // must count them, or those reads land in the section table. An
+        // image without them is refused, not read as having none: a move
+        // is only checked against the functions and pointers they list.
+        let optional_size = u16_at(pe + 20)? as usize;
+        if optional_size < DIRECTORIES + 8 * DIRECTORIES_READ
+            || (u32_at(optional.checked_add(RVA_COUNT)?)? as usize) < DIRECTORIES_READ
+        {
+            return None;
+        }
+        let first = optional.checked_add(optional_size)?;
         let directory = |i: usize| -> Option<(u32, u32)> {
-            let at = optional.checked_add(112)?.checked_add(8 * i)?;
+            let at = optional.checked_add(DIRECTORIES)?.checked_add(8 * i)?;
             Some((u32_at(at)?, u32_at(at.checked_add(4)?)?))
         };
         let mut code = Vec::new();
@@ -490,22 +508,9 @@ mod tests {
         let dir_rva = reloc_rva + 8;
         let size = dir_rva + 8;
         let mut bytes = vec![0u8; size as usize];
-        // DOS header: MZ, and the PE offset at 0x3C.
-        bytes[0] = b'M';
-        bytes[1] = b'Z';
-        let pe = 0x80usize;
-        bytes[0x3C..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
-        // PE signature and file header: PE32+ magic, one section, optional
-        // header of 112 bytes (no data directories past the 16).
-        bytes[pe..pe + 4].copy_from_slice(b"PE\0\0");
-        bytes[pe + 4..pe + 6].copy_from_slice(&0x8664u16.to_le_bytes()); // machine
-        bytes[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes()); // sections
-        bytes[pe + 20..pe + 22].copy_from_slice(&112u16.to_le_bytes()); // optional size
-        let optional = pe + 24;
-        bytes[optional..optional + 2].copy_from_slice(&0x20Bu16.to_le_bytes()); // magic
-        bytes[optional + 56..optional + 60].copy_from_slice(&size.to_le_bytes()); // SizeOfImage
+        let optional = headers(&mut bytes, size);
         // Data directory 5 (base relocations): RVA and size, at the end.
-        let d = optional + 112 + 8 * 5;
+        let d = optional + DIRECTORIES + 8 * 5;
         bytes[d..d + 4].copy_from_slice(&reloc_rva.to_le_bytes());
         bytes[d + 4..d + 8].copy_from_slice(&8u32.to_le_bytes());
         // The relocation block: page 0, size 4096 — past the directory.
@@ -539,17 +544,8 @@ mod tests {
         // names page 0x2000, so the phantom entry the unbounded walk
         // collects at the directory's end points into the moved range.
         let mut bytes = vec![0u8; 0x3000];
-        bytes[0] = b'M';
-        bytes[1] = b'Z';
-        let pe = 0x80usize;
-        bytes[0x3C..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
-        bytes[pe..pe + 4].copy_from_slice(b"PE\0\0");
-        bytes[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes()); // sections
-        bytes[pe + 20..pe + 22].copy_from_slice(&112u16.to_le_bytes()); // optional size
-        let optional = pe + 24;
-        bytes[optional..optional + 2].copy_from_slice(&0x20Bu16.to_le_bytes()); // magic
-        bytes[optional + 56..optional + 60].copy_from_slice(&0x3000u32.to_le_bytes()); // SizeOfImage
-        let d = optional + 112 + 8 * 5;
+        let optional = headers(&mut bytes, 0x3000);
+        let d = optional + DIRECTORIES + 8 * 5;
         bytes[d..d + 4].copy_from_slice(&0x1000u32.to_le_bytes()); // reloc RVA
         bytes[d + 4..d + 8].copy_from_slice(&8u32.to_le_bytes()); // directory size
         bytes[0x1000..0x1004].copy_from_slice(&0x2000u32.to_le_bytes()); // block page
@@ -577,22 +573,91 @@ mod tests {
         assert!(result.is_ok(), "spurious rejection: {result:?}");
     }
 
-    /// The header fields every fixture below shares: MZ, PE32+ magic, one
-    /// section, an optional header of 112 bytes, and `SizeOfImage` equal
-    /// to the buffer length (the mapped length the walk bounds itself
-    /// by). Returns the optional header offset.
+    /// What a linker writes for a PE32+ optional header: 16 data
+    /// directories, 240 bytes in all.
+    const OPTIONAL_SIZE: u16 = (DIRECTORIES + 8 * 16) as u16;
+
+    /// The header fields every fixture shares: MZ, PE32+ magic, one
+    /// section, a full optional header (16 directories, all empty), and
+    /// `SizeOfImage` (the mapped length the walk bounds itself by).
+    /// Returns the optional header offset; the section table starts
+    /// [`OPTIONAL_SIZE`] bytes after it.
     fn headers(bytes: &mut [u8], size_of_image: u32) -> usize {
         bytes[0] = b'M';
         bytes[1] = b'Z';
         let pe = 0x80usize;
         bytes[0x3C..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
         bytes[pe..pe + 4].copy_from_slice(b"PE\0\0");
+        bytes[pe + 4..pe + 6].copy_from_slice(&0x8664u16.to_le_bytes()); // machine
         bytes[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes()); // sections
-        bytes[pe + 20..pe + 22].copy_from_slice(&112u16.to_le_bytes()); // optional size
+        bytes[pe + 20..pe + 22].copy_from_slice(&OPTIONAL_SIZE.to_le_bytes());
         let optional = pe + 24;
         bytes[optional..optional + 2].copy_from_slice(&0x20Bu16.to_le_bytes()); // magic
         bytes[optional + 56..optional + 60].copy_from_slice(&size_of_image.to_le_bytes());
+        bytes[optional + RVA_COUNT..optional + RVA_COUNT + 4].copy_from_slice(&16u32.to_le_bytes());
         optional
+    }
+
+    #[test]
+    fn full_optional_header_with_empty_directories_gives_an_empty_layout() {
+        let mut bytes = vec![0u8; 0x2000];
+        let _ = headers(&mut bytes, 0x2000);
+        let base = bytes.as_ptr() as usize;
+        // SAFETY: the buffer holds the image above, of the stated length.
+        let layout = unsafe { layout(base) }.expect("well-formed headers");
+        assert!(layout.code.is_empty() && layout.functions.is_empty());
+        assert!(layout.pointers.is_empty());
+    }
+
+    #[test]
+    fn optional_header_holding_the_read_directories_is_enough() {
+        // Six directories (through base relocations), counted and held.
+        let mut bytes = vec![0u8; 0x2000];
+        let optional = headers(&mut bytes, 0x2000);
+        let size = (DIRECTORIES + 8 * DIRECTORIES_READ) as u16;
+        bytes[0x80 + 20..0x80 + 22].copy_from_slice(&size.to_le_bytes());
+        bytes[optional + RVA_COUNT..optional + RVA_COUNT + 4].copy_from_slice(&6u32.to_le_bytes());
+        let base = bytes.as_ptr() as usize;
+        // SAFETY: the buffer holds the image above, of the stated length.
+        assert!(unsafe { layout(base) }.is_some());
+    }
+
+    #[test]
+    fn truncated_optional_header_rejects_the_layout() {
+        // An optional header too short to hold directory 5 puts the
+        // relocation directory read in the section table. 112 is no
+        // directories at all; 152 stops one entry short.
+        for size in [0u16, 112, 152, (DIRECTORIES + 8 * DIRECTORIES_READ) as u16 - 1] {
+            let mut bytes = vec![0u8; 0x2000];
+            let optional = headers(&mut bytes, 0x2000);
+            bytes[0x80 + 20..0x80 + 22].copy_from_slice(&size.to_le_bytes());
+            // Section-table bytes that would read as a relocation
+            // directory pointing at a DIR64 entry, were they trusted.
+            let d = optional + DIRECTORIES + 8 * 5;
+            bytes[d..d + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+            bytes[d + 4..d + 8].copy_from_slice(&10u32.to_le_bytes());
+            bytes[0x1000..0x1004].copy_from_slice(&0x1000u32.to_le_bytes());
+            bytes[0x1004..0x1008].copy_from_slice(&10u32.to_le_bytes());
+            bytes[0x1008..0x100A].copy_from_slice(&0xA000u16.to_le_bytes());
+            let base = bytes.as_ptr() as usize;
+            // SAFETY: the buffer holds the image above, of the stated length.
+            assert!(unsafe { layout(base) }.is_none(), "optional size {size} accepted");
+        }
+    }
+
+    #[test]
+    fn too_few_data_directories_rejects_the_layout() {
+        // The header has room for all 16, but says it holds fewer than 6:
+        // directory 5 is not there to read.
+        for count in [0u32, 3, 5] {
+            let mut bytes = vec![0u8; 0x2000];
+            let optional = headers(&mut bytes, 0x2000);
+            bytes[optional + RVA_COUNT..optional + RVA_COUNT + 4]
+                .copy_from_slice(&count.to_le_bytes());
+            let base = bytes.as_ptr() as usize;
+            // SAFETY: the buffer holds the image above, of the stated length.
+            assert!(unsafe { layout(base) }.is_none(), "{count} directories accepted");
+        }
     }
 
     #[test]
@@ -603,7 +668,7 @@ mod tests {
         // search reports the headers error instead of crashing.
         let mut bytes = vec![0u8; 0x2000];
         let optional = headers(&mut bytes, 0x2000);
-        let d = optional + 112 + 8 * 3;
+        let d = optional + DIRECTORIES + 8 * 3;
         bytes[d..d + 4].copy_from_slice(&0x1000u32.to_le_bytes());
         bytes[d + 4..d + 8].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes());
         let base = bytes.as_ptr() as usize;
@@ -617,7 +682,7 @@ mod tests {
     fn layout_rejects_a_relocation_directory_past_the_image() {
         let mut bytes = vec![0u8; 0x2000];
         let optional = headers(&mut bytes, 0x2000);
-        let d = optional + 112 + 8 * 5;
+        let d = optional + DIRECTORIES + 8 * 5;
         bytes[d..d + 4].copy_from_slice(&0x1000u32.to_le_bytes());
         bytes[d + 4..d + 8].copy_from_slice(&0x4000u32.to_le_bytes());
         let base = bytes.as_ptr() as usize;
@@ -632,7 +697,7 @@ mod tests {
         for (va, size) in [(0xFFFF_F000u32, 0x2000u32), (0x1000, 0x5000)] {
             let mut bytes = vec![0u8; 0x2000];
             let optional = headers(&mut bytes, 0x2000);
-            let first = optional + 112;
+            let first = optional + usize::from(OPTIONAL_SIZE);
             bytes[first + 8..first + 12].copy_from_slice(&size.to_le_bytes()); // VirtualSize
             bytes[first + 12..first + 16].copy_from_slice(&va.to_le_bytes()); // VirtualAddress
             bytes[first + 36..first + 40].copy_from_slice(&0x2000_0000u32.to_le_bytes()); // executable
@@ -662,7 +727,7 @@ mod tests {
         // is silently left unrelocated.
         let mut bytes = vec![0u8; 0x2000];
         let optional = headers(&mut bytes, 0x2000);
-        let d = optional + 112 + 8 * 5;
+        let d = optional + DIRECTORIES + 8 * 5;
         bytes[d..d + 4].copy_from_slice(&0x1000u32.to_le_bytes());
         bytes[d + 4..d + 8].copy_from_slice(&10u32.to_le_bytes());
         bytes[0x1000..0x1004].copy_from_slice(&0x1000u32.to_le_bytes()); // page RVA
@@ -677,7 +742,7 @@ mod tests {
     fn exception_entries_past_the_image_are_dropped_valid_ones_kept() {
         let mut bytes = vec![0u8; 0x2000];
         let optional = headers(&mut bytes, 0x2000);
-        let d = optional + 112 + 8 * 3;
+        let d = optional + DIRECTORIES + 8 * 3;
         bytes[d..d + 4].copy_from_slice(&0x1000u32.to_le_bytes());
         bytes[d + 4..d + 8].copy_from_slice(&24u32.to_le_bytes());
         // Entry 0: inside the image. Entry 1: end past SizeOfImage.

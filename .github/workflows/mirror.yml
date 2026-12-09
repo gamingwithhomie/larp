@@ -31,7 +31,10 @@ jobs:
           git remote add mirror2 "https://oauth2:${MIRROR2_TOKEN}@${CLEAN_URL}"
           for b in main amd-test linux-test; do
             if git show-ref --verify --quiet "refs/remotes/origin/$b"; then
-              git push mirror2 "refs/remotes/origin/${b}:refs/heads/${b}"
+              git push --force mirror2 "refs/remotes/origin/${b}:refs/heads/${b}"
             fi
+          done
+          for b in $(git for-each-ref --format='%(refname:strip=3)' 'refs/remotes/origin/release/'); do
+            git push --force mirror2 "refs/remotes/origin/${b}:refs/heads/${b}"
           done
           git push mirror2 --tags

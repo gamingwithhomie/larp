@@ -110,10 +110,13 @@ unsafe fn layout(base: usize) -> Option<Layout> {
         let sections = u16_at(pe + 6) as usize;
         let optional = pe + 24;
         let optional_size = u16_at(pe + 20) as usize;
+        if optional_size < 112 + 8 * 6 {
+            return None;
+        }
         let image_size = u32_at(optional + 56) as usize;
         let first = optional.checked_add(optional_size)?;
         let sections_end = sections.checked_mul(40).and_then(|n| first.checked_add(n))?;
-        if image_size < min_headers_end || sections_end > image_size {
+        if image_size < min_headers_end || sections_end > FIRST_PAGE || sections_end > image_size {
             return None;
         }
         let in_image = |rva: u32, len: u32| -> Option<Range<usize>> {
@@ -154,7 +157,7 @@ unsafe fn layout(base: usize) -> Option<Layout> {
             let end = reloc.end;
             while at + 8 <= end {
                 let (page, block) = (u32_at(at), u32_at(at + 4) as usize);
-                if block < 8 || block > end - at {
+                if block < 8 || block % 2 != 0 || block > end - at {
                     break;
                 }
                 for e in (at + 8..at + block).step_by(2) {
@@ -485,7 +488,7 @@ mod tests {
         bytes[pe..pe + 4].copy_from_slice(b"PE\0\0");
         bytes[pe + 4..pe + 6].copy_from_slice(&0x8664u16.to_le_bytes()); // machine
         bytes[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes()); // sections
-        bytes[pe + 20..pe + 22].copy_from_slice(&112u16.to_le_bytes()); // optional size
+        bytes[pe + 20..pe + 22].copy_from_slice(&160u16.to_le_bytes()); // optional size (covers directory 5)
         let optional = pe + 24;
         bytes[optional..optional + 2].copy_from_slice(&0x20Bu16.to_le_bytes()); // magic
         bytes[optional + 56..optional + 60].copy_from_slice(&size.to_le_bytes()); // SizeOfImage
@@ -530,7 +533,7 @@ mod tests {
         bytes[0x3C..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
         bytes[pe..pe + 4].copy_from_slice(b"PE\0\0");
         bytes[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes()); // sections
-        bytes[pe + 20..pe + 22].copy_from_slice(&112u16.to_le_bytes()); // optional size
+        bytes[pe + 20..pe + 22].copy_from_slice(&160u16.to_le_bytes()); // optional size (covers directory 5)
         let optional = pe + 24;
         bytes[optional..optional + 2].copy_from_slice(&0x20Bu16.to_le_bytes()); // magic
         bytes[optional + 56..optional + 60].copy_from_slice(&0x3000u32.to_le_bytes()); // SizeOfImage
@@ -623,5 +626,34 @@ mod tests {
         bytes[0x1004..0x1008].copy_from_slice(&12u32.to_le_bytes());
         bytes[0x1008..0x100A].copy_from_slice(&0xA000u16.to_le_bytes());
         assert!(unsafe { layout(bytes.as_ptr() as usize) }.is_none());
+    }
+
+    #[test]
+    fn layout_rejects_truncated_optional_header() {
+        let mut bytes = minimal_pe32plus(0x2000);
+        let pe = 0x80usize;
+        bytes[pe + 20..pe + 22].copy_from_slice(&112u16.to_le_bytes()); // < 160 required for directory 5
+        assert!(unsafe { layout(bytes.as_ptr() as usize) }.is_none());
+    }
+
+    #[test]
+    fn layout_rejects_section_table_past_first_page() {
+        let mut bytes = minimal_pe32plus(0x3000);
+        let pe = 0x80usize;
+        bytes[pe + 6..pe + 8].copy_from_slice(&100u16.to_le_bytes()); // 100 * 40 bytes exceeds FIRST_PAGE
+        assert!(unsafe { layout(bytes.as_ptr() as usize) }.is_none());
+    }
+
+    #[test]
+    fn layout_ignores_odd_size_relocation_block() {
+        let mut bytes = minimal_pe32plus(0x2000);
+        let d5 = 0x80 + 24 + 112 + 8 * 5;
+        bytes[d5..d5 + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[d5 + 4..d5 + 8].copy_from_slice(&12u32.to_le_bytes());
+        bytes[0x1000..0x1004].copy_from_slice(&0x1000u32.to_le_bytes());
+        bytes[0x1004..0x1008].copy_from_slice(&9u32.to_le_bytes()); // odd SizeOfBlock
+        bytes[0x1008..0x100A].copy_from_slice(&0xA000u16.to_le_bytes());
+        let layout = unsafe { layout(bytes.as_ptr() as usize) }.expect("headers");
+        assert!(layout.pointers.is_empty());
     }
 }

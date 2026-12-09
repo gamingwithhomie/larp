@@ -222,14 +222,40 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
     S_OK
 }
 /// Moves the fence to `value` and sets the events that waited for it.
+///
+/// Queue completion and deferred queue signals use this. The value never
+/// regresses: two title queues may signal out of order (6 from one, then 5
+/// from another), so the stored value only ever advances to the greater of
+/// the two and waiters fire against that effective value, not the caller's.
 pub(crate) fn set(this: This, value: u64) {
+    publish(this, value, true);
+}
+
+/// The title's direct CPU `ID3D12Fence::Signal`. D3D12 lets that call set
+/// a lower value, so this path keeps the store semantics instead of the
+/// queue-completion maximum.
+pub(crate) fn signal_cpu(this: This, value: u64) {
+    publish(this, value, false);
+}
+
+/// Publishes `value` and fires waiters against the value that actually
+/// landed. `monotonic` selects `fetch_max` for queue completions and a
+/// plain store for the title's CPU signal. `fetch_max` takes `AcqRel`: it
+/// keeps the release publish the old store had for the `Acquire` loads in
+/// `completed`/`value`/`set_event_on_completion` while also acquiring.
+fn publish(this: This, value: u64, monotonic: bool) {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-    fence.value.store(value, Ordering::Release);
+    let effective = if monotonic {
+        fence.value.fetch_max(value, Ordering::AcqRel).max(value)
+    } else {
+        fence.value.store(value, Ordering::Release);
+        value
+    };
     wake_address((&raw const fence.value).cast());
-    crate::framewaits::reached(this as usize, value);
+    crate::framewaits::reached(this as usize, effective);
     waiters.retain(|&(wanted, event)| {
-        let reached = wanted <= value;
+        let reached = wanted <= effective;
         if reached {
             set_event(event);
             #[cfg(feature = "diagnostics")]
@@ -241,7 +267,7 @@ pub(crate) fn set(this: This, value: u64) {
     fence.changed.notify_all();
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
-    set(this, value);
+    signal_cpu(this, value);
     // A queue may have waited for it: what it held runs now.
     crate::queue::release_held(false, crate::queue::Releaser::Fence);
     S_OK
@@ -480,5 +506,49 @@ mod tests {
             CloseHandle(ev_already);
             CloseHandle(ev_later);
         }
+    }
+
+    #[test]
+    fn set_never_regresses_and_fires_waiter_exactly_once() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+        let f = TestFence::new(0);
+        // Auto-reset, so each firing can be consumed by one wait.
+        // SAFETY: creating an unnamed auto-reset Win32 event.
+        let ev = unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) };
+        assert!(!ev.is_null());
+
+        assert_eq!(set_event_on_completion(f.ptr(), 6, ev), S_OK);
+        assert_eq!(unsafe { WaitForSingleObject(ev, 0) }, WAIT_TIMEOUT);
+
+        set(f.ptr(), 6);
+        assert_eq!(unsafe { WaitForSingleObject(ev, 1000) }, WAIT_OBJECT_0);
+        assert_eq!(completed(f.ptr()), 6);
+        assert_eq!(value(f.ptr()), 6);
+
+        // A later, smaller signal (another title queue signalling behind
+        // the first) must not move the fence back or fire the waiter again.
+        set(f.ptr(), 5);
+        assert_eq!(completed(f.ptr()), 6);
+        assert_eq!(value(f.ptr()), 6);
+        assert_eq!(unsafe { WaitForSingleObject(ev, 0) }, WAIT_TIMEOUT);
+
+        unsafe {
+            CloseHandle(ev);
+        }
+    }
+
+    #[test]
+    fn cpu_signal_keeps_its_lower_value() {
+        let f = TestFence::new(0);
+        set(f.ptr(), 6);
+        assert_eq!(value(f.ptr()), 6);
+
+        // D3D12's CPU Signal is a store, not a max: a title may set a
+        // lower value, and the compat layer must not clamp it.
+        signal_cpu(f.ptr(), 5);
+        assert_eq!(completed(f.ptr()), 5);
+        assert_eq!(value(f.ptr()), 5);
     }
 }

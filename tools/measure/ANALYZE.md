@@ -29,3 +29,17 @@ column the duration is the sum of the frame gaps. Exit code and `status`:
 
 Usernames, absolute paths, hostnames, e-mails and IPs are stripped from the report; version fields and
 hashes are kept. Metrics are observations, not gates. Tests: `python -m unittest discover -s tools/measure/tests -v`.
+
+# analyze_gpu_pressure.py: a timeline from play.log
+
+analyze_gpu_pressure.py reads runtime telemetry lines in a title play.log: host frame timing and GPU
+busy time, local/shared adapter-memory budgets, process private/resident memory, streaming refusals, pipeline
+waits, and frame-generation samples. It prints a compact summary by default or emits the full correlated
+timeline with --format json (schema: larp-gpu-pressure-log@1).
+
+Example:
+    python tools\measure\analyze_gpu_pressure.py path\to\play.log
+    python tools\measure\analyze_gpu_pressure.py path\to\play.log --format json > pressure.json
+
+This complements analyze.py: the latter validates a PresentMon measurement run; this parser extracts the
+title's own runtime counters. The samples show what happened in the same time window, not what caused it.

@@ -380,12 +380,6 @@ pub fn title_ending() -> bool {
     ENDING.load(Ordering::Acquire)
 }
 
-/// Whether `hwnd` is top-level, including an owned top-level window.
-fn is_top_level_window(hwnd: HWND) -> bool {
-    // SAFETY: `hwnd` is a valid window handle; `GetAncestor` only reads its ancestry.
-    !hwnd.is_null() && unsafe { wm::GetAncestor(hwnd, wm::GA_ROOT) == hwnd }
-}
-
 /// Whether `message` is a direct close or a masked system close command.
 fn is_close_request(message: u32, wparam: WPARAM) -> bool {
     message == wm::WM_CLOSE

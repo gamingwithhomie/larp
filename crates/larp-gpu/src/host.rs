@@ -17211,13 +17211,6 @@ impl Host {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));
         }
-        // The first plane is copied where it has the picture's size and no
-        // exposure adjustment is active; otherwise it is drawn through `planes`.
-        // HDR: an HDR10 back buffer of ours is drawn into, never copied into.
-        let whole = own == (width, height)
-            && !crate::planes::exposure_active()
-            && !crate::planes::hdr()
-            && crate::planes::aspect_viewport([width, height]).is_none();
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
@@ -17265,6 +17258,16 @@ impl Host {
         // HDR: the window's format, which under HDR of ours is
         // HDR10 whatever the title's picture is.
         let out = crate::planes::out_format(format);
+        // Decided once the window's format is known: the first present makes
+        // the swap chain, and HDR is switched on as it is made.
+        let whole = copied_whole(
+            own,
+            (width, height),
+            format,
+            out,
+            crate::planes::exposure_active(),
+            crate::planes::aspect_viewport([width, height]).is_some(),
+        );
         if (p.width, p.height, p.format) != (width, height, out) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
@@ -17711,6 +17714,29 @@ impl HdrChain for SwapChainSteps<'_> {
         // SAFETY: our swap chain.
         unsafe { self.swap_chain.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) }
     }
+}
+
+/// Whether the title's first plane, of size `own` and format `format`, is
+/// copied whole into a back buffer of size `size` and format `out`: only where
+/// both match and nothing reshapes the picture (an exposure adjustment, a
+/// letterbox). Otherwise it is drawn through `crate::planes`; an HDR10 back
+/// buffer of ours (`out` HDR10, the picture not) is always drawn into.
+fn copied_whole(own: (u32, u32), size: (u32, u32), format: DXGI_FORMAT, out: DXGI_FORMAT, exposure: bool, letterboxed: bool) -> bool {
+    own == size && format == out && !exposure && !letterboxed
+}
+
+#[cfg(test)]
+#[test]
+fn a_picture_is_never_copied_whole_into_an_hdr10_back_buffer() {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM};
+    let (sdr, hdr10) = (DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM);
+    let size = (3440, 1440);
+    assert!(copied_whole(size, size, sdr, sdr, false, false));
+    // The first present's case: the swap chain was just made HDR10.
+    assert!(!copied_whole(size, size, sdr, hdr10, false, false));
+    assert!(!copied_whole((1920, 1080), size, sdr, sdr, false, false));
+    assert!(!copied_whole(size, size, sdr, sdr, true, false));
+    assert!(!copied_whole(size, size, sdr, sdr, false, true));
 }
 
 /// HDR from an SDR base: makes `swap_chain`'s buffers HDR10

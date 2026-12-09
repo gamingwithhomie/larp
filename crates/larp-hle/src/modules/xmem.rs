@@ -2156,6 +2156,30 @@ mod tests {
         assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), freed);
     }
 
+    /// A forged-but-plausible header changes nothing: the words below the
+    /// pointer are the title's to alter, so a free must still take the
+    /// layout recorded at allocation. The altered pair below (a larger
+    /// size at a wider alignment) is what a header-trusting free would
+    /// have deallocated at the wrong base, counting out bytes the block
+    /// never had.
+    #[test]
+    fn a_forged_header_does_not_change_the_free() {
+        let before = HEAP_BYTES.load(Ordering::Relaxed);
+        let block = XMemAllocDefault(1000, 0);
+        assert!(!block.is_null());
+        // SAFETY: the header words sit in the block's own alignment
+        // padding, just below the pointer handed out (see
+        // `XMemAllocDefault`).
+        unsafe {
+            (block as *mut u8)
+                .sub(HEADER)
+                .cast::<[usize; 2]>()
+                .write([2048, 32]);
+        }
+        XMemFreeDefault(block, 0);
+        assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), before);
+    }
+
     /// A reservation of `PAGES` placeholder pages cut at `cuts` (pages from
     /// its start), with the placeholders `known` (start and length in
     /// pages) believed, and a view mapped in place of the placeholder that

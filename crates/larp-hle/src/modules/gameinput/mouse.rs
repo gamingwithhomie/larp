@@ -189,7 +189,7 @@ fn uncaptured_mouse_moved(lparam: isize) -> bool {
     let previous_y = ((previous >> 16) as u16) as i16;
     let dx = i32::from(x) - i32::from(previous_x);
     let dy = i32::from(y) - i32::from(previous_y);
-    if dx * dx + dy * dy >= 4 {
+    if dx.unsigned_abs().saturating_add(dy.unsigned_abs()) >= 4 {
         UNCAPTURED_MOUSE_XY.store(packed, Ordering::Relaxed);
         true
     } else {
@@ -5411,8 +5411,11 @@ mod tests {
         assert!(!mouse_captured());
         assert!(pad_last_active());
 
-        // Two client pixels of actual motion clear pad ownership and recapture.
+        // Sub-threshold movement keeps pad ownership; four client-pixel counts recapture.
         assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 2));
+        assert!(!mouse_captured());
+        assert!(pad_last_active());
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 4));
         assert!(mouse_captured());
         assert!(!pad_last_active());
     }

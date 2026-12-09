@@ -84,6 +84,14 @@ fn records(kind: u32) -> bool {
 /// Bytes of `XMemAllocDefault` blocks not freed yet (outside 32-bit
 /// memory, which is a reservation above).
 static HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// The layout of every live `XMemAllocDefault` block, by the user pointer
+/// handed out: the trusted record a free is checked against (the header
+/// below the pointer is the title's to corrupt and proves nothing).
+static REGISTRY: std::sync::OnceLock<Mutex<HashMap<usize, Layout>>> = std::sync::OnceLock::new();
+
+fn registry() -> &'static Mutex<HashMap<usize, Layout>> {
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
 /// Bytes of physical pages allocated and not freed yet.
 static PHYSICAL_BYTES: AtomicUsize = AtomicUsize::new(0);
 
@@ -668,25 +676,15 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     HEAP_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
-    unsafe {
+    let user = unsafe {
         let user = block.add(layout.align());
         user.sub(HEADER)
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
-        user.cast()
-    }
-}
-
-/// The layout a block header may name on free: what [`layout`] could have
-/// stored for it — an alignment of 16 to 2^31 (a power of two, at least the
-/// header) and a size at least that alignment (the block holds the header
-/// region plus the caller's bytes) that forms a valid [`Layout`]. Anything
-/// else is a corrupted header, or a pointer that is no block of ours.
-fn free_layout(size: usize, align: usize) -> Option<Layout> {
-    if align < HEADER || align > (1usize << 31) || !align.is_power_of_two() || size < align {
-        return None;
-    }
-    Layout::from_size_align(size, align).ok()
+        user
+    };
+    registry().lock().unwrap_or_else(|e| e.into_inner()).insert(user as usize, layout);
+    user.cast()
 }
 
 /// Frees what [`XMemAllocDefault`] returned, given the same attributes.
@@ -707,18 +705,23 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             return;
         }
         let user = address.cast::<u8>();
-        let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
-        let Some(layout) = free_layout(size, align) else {
-            // The header is the title's to corrupt: freeing on a layout it
-            // does not name would be undefined behaviour in the host heap,
-            // so the block is leaked instead.
+        // The header below the pointer is the title's to corrupt and proves
+        // nothing (a plausible-looking altered pair would still select a
+        // wrong base): only the layout recorded at allocation, keyed by
+        // this exact pointer, may free the block. Anything else — an
+        // interior or foreign pointer, a double free — frees nothing.
+        let layout = registry().lock().unwrap_or_else(|e| e.into_inner()).remove(&(user as usize));
+        let Some(layout) = layout else {
             tracing::warn!(
-                "xmem: block header names size {size} and align {align}, which no allocation here has; the block is not freed"
+                "xmem: free of {:#x}, which is no live block of this allocator; nothing is freed",
+                user as usize
             );
             return;
         };
-        HEAP_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
-        dealloc(user.sub(align), layout);
+        let _ = HEAP_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            Some(n.saturating_sub(layout.size()))
+        });
+        dealloc(user.sub(layout.align()), layout);
     }
 }
 
@@ -2133,20 +2136,24 @@ mod tests {
         assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), before);
     }
 
-    /// A block header may only free the layout [`layout`] could have stored.
+    /// A free that names no live block frees nothing: not an interior
+    /// pointer, not a foreign one, not a double free.
     #[test]
-    fn free_layout_accepts_only_what_layout_stores() {
-        assert!(free_layout(1016, 16).is_some());
-        assert!(free_layout(16, 16).is_some());
-        assert!(free_layout(4096, 4096).is_some());
-        // No room for the header, a non-power-of-two or wild alignment, a
-        // size that cannot hold the header region, and absurd sizes.
-        assert!(free_layout(1016, 8).is_none());
-        assert!(free_layout(1016, 24).is_none());
-        assert!(free_layout(1016, 0).is_none());
-        assert!(free_layout(1016, 1usize << 32).is_none());
-        assert!(free_layout(8, 16).is_none());
-        assert!(free_layout(usize::MAX, 16).is_none());
+    fn a_free_that_names_no_live_block_frees_nothing() {
+        let before = HEAP_BYTES.load(Ordering::Relaxed);
+        let block = XMemAllocDefault(1000, 0);
+        assert!(!block.is_null());
+        let counted = HEAP_BYTES.load(Ordering::Relaxed);
+        assert!(counted >= before + 1000);
+        // Interior and foreign pointers free nothing (and read nothing).
+        XMemFreeDefault((block as *const u8).wrapping_add(8) as *mut _, 0);
+        XMemFreeDefault(0x1_0000usize as *mut _, 0);
+        assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), counted);
+        // The real free counts the block out; a second one does not again.
+        XMemFreeDefault(block, 0);
+        let freed = HEAP_BYTES.load(Ordering::Relaxed);
+        XMemFreeDefault(block, 0);
+        assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), freed);
     }
 
     /// A reservation of `PAGES` placeholder pages cut at `cuts` (pages from

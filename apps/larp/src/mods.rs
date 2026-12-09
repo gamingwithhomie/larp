@@ -398,6 +398,8 @@ pub fn load_mods() {
             let name = file_stem(&dll);
             tracing::info!(mod_name = %name, path = %dll.display(), "mod loaded");
             eprintln!("Mod {name} loaded ({}).", dll.display());
+            #[cfg(windows)]
+            larp_gpu::overlay::layered::take_over(&dll);
         }
         ModEvent::Failed(dll, code) => {
             let name = file_stem(&dll);

@@ -125,8 +125,9 @@ enum Outline {
     /// The direction pad: a wide cross, the arms to press filled (up,
     /// down, left, right).
     Pad([bool; 4]),
-    /// A thumbstick seen from above: a disc with a ring inside.
-    Stick,
+    /// A thumbstick: a disc with a ring inside (pressed in, or pushed any
+    /// way), else with the title's own marks for the ways to push it.
+    Stick(Mark),
     /// A wide shoulder button, its inner end taller.
     Bumper(Side),
     /// A tall trigger, its outer top corner rounded off.
@@ -194,8 +195,46 @@ fn outline(controls: &[PadControl], family: Family) -> Outline {
         _ if !controls.is_empty() && controls.iter().all(|c| PAD.contains(c)) => {
             Outline::Pad(PAD.map(|arm| controls.contains(&arm)))
         }
-        _ if !controls.is_empty() && controls.iter().all(stick) => Outline::Stick,
+        _ if !controls.is_empty() && controls.iter().all(stick) => {
+            Outline::Stick(stick_ways(controls).map_or(Mark::Ring, Mark::Arrows))
+        }
         _ => Outline::Disc,
+    }
+}
+
+/// What a stick's disc shows besides its letter, as the title's own
+/// pictures do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mark {
+    /// A ring inside: the stick pressed in, or pushed any way.
+    Ring,
+    /// A triangle on each side to push it to (up, down, left, right).
+    Arrows([bool; 4]),
+    /// An arrow around the letter: turn the stick, clockwise or not.
+    Turn { clockwise: bool },
+}
+
+/// The ways a stick's controls push it (up, down, left, right): `None`
+/// for none or all four.
+fn stick_ways(controls: &[PadControl]) -> Option<[bool; 4]> {
+    use PadControl as C;
+    let ways = [
+        [C::LeftStickUp, C::RightStickUp],
+        [C::LeftStickDown, C::RightStickDown],
+        [C::LeftStickLeft, C::RightStickLeft],
+        [C::LeftStickRight, C::RightStickRight],
+    ]
+    .map(|way| controls.iter().any(|c| way.contains(c)));
+    (ways.contains(&true) && ways.contains(&false)).then_some(ways)
+}
+
+/// The turning icons: a stick's letter with an arrow around it. Their
+/// controls are the stick's four ways, as for pushing it any way.
+fn turning(number: u32) -> Option<Mark> {
+    match number {
+        20 | 29 => Some(Mark::Turn { clockwise: true }),
+        58 | 59 => Some(Mark::Turn { clockwise: false }),
+        _ => None,
     }
 }
 
@@ -413,12 +452,26 @@ fn spread_place(control: PadControl) -> Option<[usize; 2]> {
     })
 }
 
+/// Whether `controls` take keys of their own: two or more directions, or
+/// one way of a stick. The game lays a stick's one way over its turning
+/// icon (hot-wiring: L and L pushed right, one on the other), so the one
+/// key has to sit where it sits among the four, the button where the
+/// four's button is.
+fn spread(controls: &[PadControl]) -> bool {
+    use PadControl as C;
+    match controls {
+        [C::Up | C::Down | C::Left | C::Right] => false,
+        [_] => true,
+        _ => controls.len() >= 2,
+    }
+}
+
 /// The key side for `controls`, `keys` their labels in the same order:
 /// two or more directions spread over keys of their own, else one cap.
 fn key_for(controls: &[PadControl], keys: &[&str]) -> Key {
     let places: Option<Vec<[usize; 2]>> = controls.iter().map(|&c| spread_place(c)).collect();
     match places {
-        Some(places) if places.len() >= 2 && places.len() == keys.len() => Key::Spread(
+        Some(places) if spread(controls) && places.len() == keys.len() => Key::Spread(
             places
                 .into_iter()
                 .zip(keys)
@@ -638,6 +691,71 @@ fn right_stick_key(control: PadControl) -> Option<&'static str> {
     })
 }
 
+/// The turning arrow's band: its middle and width as shares of the room
+/// inside the disc's edge, white left between it and the edge.
+const TURN_MIDDLE: f64 = 0.7;
+const TURN_STROKE: f64 = 0.15;
+/// A direction triangle: its depth and half width as shares of the room
+/// inside the disc's edge.
+const ARROW_DEPTH: f64 = 0.24;
+const ARROW_HALF: f64 = 0.24;
+
+/// A triangle inside the disc's edge (`room` from the middle) on each side
+/// to push the stick to, pointing out.
+fn stick_arrows(middle: Twips, room: f64, ways: [bool; 4]) -> Vec<Contour<Twips>> {
+    let [x, y] = middle;
+    let (tip, base, half) = (room * 0.92, room * (0.92 - ARROW_DEPTH), room * ARROW_HALF);
+    // Up, down, left, right: the way out, and across it.
+    let sides: [([f64; 2], [f64; 2]); 4] = [
+        ([0.0, -1.0], [1.0, 0.0]),
+        ([0.0, 1.0], [1.0, 0.0]),
+        ([-1.0, 0.0], [0.0, 1.0]),
+        ([1.0, 0.0], [0.0, 1.0]),
+    ];
+    ways.into_iter()
+        .zip(sides)
+        .filter(|(way, _)| *way)
+        .map(|(_, ([ox, oy], [ax, ay]))| {
+            polygon(
+                &[
+                    [x + ox * tip, y + oy * tip],
+                    [x + ox * base + ax * half, y + oy * base + ay * half],
+                    [x + ox * base - ax * half, y + oy * base - ay * half],
+                ],
+                true,
+            )
+        })
+        .collect()
+}
+
+/// An arrow around the letter, `radius` its band's middle: from the top,
+/// three quarters round, its head pointing on the way to turn.
+fn turn_arrow(middle: Twips, radius: f64, stroke: f64, clockwise: bool) -> Vec<Contour<Twips>> {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let [x, y] = middle;
+    // Screen angles, y down: clockwise grows the angle. Mirrored when not.
+    let turn = if clockwise { 1.0 } else { -1.0 };
+    let point = |angle: f64, from: f64| {
+        let angle = -FRAC_PI_2 + turn * angle;
+        [x + from * angle.cos(), y + from * angle.sin()]
+    };
+    let (outer, inner) = (radius + stroke / 2.0, radius - stroke / 2.0);
+    let (from, to) = (0.0, 1.45 * PI);
+    const STEPS: usize = 24;
+    let along = |i: usize| from + (to - from) * i as f64 / STEPS as f64;
+    let mut band: Vec<Twips> = (0..=STEPS).map(|i| point(along(i), outer)).collect();
+    band.extend((0..=STEPS).rev().map(|i| point(along(i), inner)));
+    // The head: wider than the band, its base on the band's end, its tip on
+    // along the way.
+    let wide = stroke * 1.5;
+    let head = [
+        point(to, radius + wide),
+        point(to + stroke * 2.2 / radius, radius),
+        point(to, radius - wide),
+    ];
+    vec![polygon(&band, true), polygon(&head, true)]
+}
+
 /// The key labels as rows: two rows of two keys for four, else one row.
 fn key_rows(keys: &[&str]) -> Vec<String> {
     if keys.len() == 4 {
@@ -671,21 +789,38 @@ fn icon(
     // The direction pad's cross shrinks with the disc.
     let pad_scale = disc_radius / DISC_RADIUS;
     match shape {
-        Outline::Disc | Outline::Stick => {
+        Outline::Disc | Outline::Stick(_) => {
             let middle = [at(disc_middle); 2];
             let radius = at(disc_radius);
             let disc = circle(middle, radius, true);
             black.extend(ring(disc.clone(), &circle(middle, radius - at(EDGE), true)));
             white.push(disc);
             let mut half = radius * DISC_LETTERING;
-            if shape == Outline::Stick {
-                let inner = radius * STICK_RING;
-                let stroke = at(EDGE) * STICK_STROKE;
-                black.extend(ring(
-                    circle(middle, inner, true),
-                    &circle(middle, inner - stroke, true),
-                ));
-                half = (inner - stroke) * 0.68;
+            let inner = radius * STICK_RING;
+            let stroke = at(EDGE) * STICK_STROKE;
+            match shape {
+                Outline::Stick(Mark::Ring) => {
+                    black.extend(ring(
+                        circle(middle, inner, true),
+                        &circle(middle, inner - stroke, true),
+                    ));
+                    half = (inner - stroke) * 0.68;
+                }
+                Outline::Stick(Mark::Arrows(ways)) => {
+                    black.extend(stick_arrows(middle, radius - at(EDGE), ways));
+                    half = (inner - stroke) * 0.62;
+                }
+                Outline::Stick(Mark::Turn { clockwise }) => {
+                    let room = radius - at(EDGE);
+                    black.extend(turn_arrow(
+                        middle,
+                        room * TURN_MIDDLE,
+                        room * TURN_STROKE,
+                        clockwise,
+                    ));
+                    half = room * (TURN_MIDDLE - TURN_STROKE / 2.0) * 0.7;
+                }
+                _ => {}
             }
             let room = [
                 middle[0] - half,
@@ -896,7 +1031,7 @@ pub(crate) fn combined(
         let Some(controls) = controls(*number) else {
             continue;
         };
-        let shape = outline(controls, family);
+        let shape = turning(*number).map_or_else(|| outline(controls, family), Outline::Stick);
         // A drawn button (View, the direction pad) needs no name.
         let found = button_names(controls, family)
             .iter()
@@ -1138,6 +1273,42 @@ mod tests {
         );
         // One direction, or anything not a direction, stays one cap.
         assert_eq!(key_for(&[C::Up], &["\u{2191}"]), rows("\u{2191}"));
+        // A stick's disc marks its ways as the title does: a triangle each
+        // way, an arrow round it for the turning icons, else its ring.
+        use super::{Mark, Outline, outline, stick_ways, turning};
+        assert_eq!(
+            stick_ways(&[C::LeftStickRight]),
+            Some([false, false, false, true])
+        );
+        assert_eq!(
+            stick_ways(&[C::RightStickUp, C::RightStickDown]),
+            Some([true, true, false, false])
+        );
+        assert_eq!(stick_ways(&[C::LeftStick]), None);
+        assert_eq!(
+            outline(&[C::RightStickDown], Family::Xbox),
+            Outline::Stick(Mark::Arrows([false, true, false, false]))
+        );
+        let four = [
+            C::LeftStickUp,
+            C::LeftStickLeft,
+            C::LeftStickDown,
+            C::LeftStickRight,
+        ];
+        assert_eq!(outline(&four, Family::Xbox), Outline::Stick(Mark::Ring));
+        assert_eq!(turning(20), Some(Mark::Turn { clockwise: true }));
+        assert_eq!(turning(59), Some(Mark::Turn { clockwise: false }));
+        assert_eq!(turning(17), None);
+        // One way of a stick sits where it sits among the four: the game
+        // lays it over the stick's turning icon.
+        assert_eq!(
+            key_for(&[C::LeftStickRight], &["D"]),
+            Key::Spread(vec![([2, 1], rows("D"))])
+        );
+        assert_eq!(
+            key_for(&[C::RightStickLeft], &["J"]),
+            Key::Spread(vec![([0, 1], rows("J"))])
+        );
         assert_eq!(key_for(&[C::A], &["E"]), rows("E"));
     }
 

@@ -17548,21 +17548,25 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
-            {
+            let shown = {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                presented(self.present_swap_chain(&p.swap_chain));
+                let shown = presented(self.present_swap_chain(&p.swap_chain));
                 if streamline {
                     crate::slfg::after_present();
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
+                shown
+            };
+            // A frame the swap chain did not take is not counted.
+            if shown {
+                p.meter.frame(p.hwnd);
             }
-            p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -17825,13 +17829,15 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
     }
 }
 
-/// The result of a swap chain's Present: one other than plain success is
+/// The result of a swap chain's Present, and whether it took the picture
+/// (plain success): only such a present is counted (the overlay's
+/// presents, the caller's meter). One other than plain success is
 /// said once for each result, since a swap chain that shows nothing says
 /// why only there.
-pub(crate) fn presented(result: windows::core::HRESULT) {
-    crate::overlay::perf::presented();
+pub(crate) fn presented(result: windows::core::HRESULT) -> bool {
     if result.0 == 0 {
-        return;
+        crate::overlay::perf::presented();
+        return true;
     }
     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -17842,6 +17848,27 @@ pub(crate) fn presented(result: windows::core::HRESULT) {
             message = %result.message(),
             "swap chain: Present did not plainly succeed (said once per result)"
         );
+    }
+    false
+}
+
+#[cfg(test)]
+mod present_count_tests {
+    use super::presented;
+    use windows::core::HRESULT;
+
+    #[test]
+    fn only_a_present_the_swap_chain_took_is_counted() {
+        // DXGI_STATUS_OCCLUDED (a success code that showed nothing) and
+        // DXGI_ERROR_DEVICE_REMOVED.
+        for failed in [HRESULT(0x087A_0001), HRESULT(0x887A_0005_u32 as i32)] {
+            let before = crate::overlay::perf::presents();
+            assert!(!presented(failed));
+            assert_eq!(crate::overlay::perf::presents(), before);
+        }
+        let before = crate::overlay::perf::presents();
+        assert!(presented(HRESULT(0)));
+        assert!(crate::overlay::perf::presents() > before);
     }
 }
 

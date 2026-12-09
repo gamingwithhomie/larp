@@ -841,14 +841,19 @@ mod tests {
 
     #[test]
     fn an_answer_is_forgotten_after_its_uses() {
-        let mut answers = Answers::EMPTY;
-        answers.put(0x1_000, true);
-        for _ in 0..ANSWER_USES {
-            assert_eq!(answers.get(0x1_000), Some(true));
+        // Both answers are cached, so both must decay: a stale "unreadable"
+        // keeps the emulator off a page that has since become readable.
+        for readable in [true, false] {
+            let mut answers = Answers::EMPTY;
+            answers.put(0x1_000, readable);
+            for _ in 0..ANSWER_USES {
+                assert_eq!(answers.get(0x1_000), Some(readable));
+            }
+            // Spent: the caller asks Windows again instead of trusting it,
+            // and the fresh answer it stores is the one given from then on.
+            assert_eq!(answers.get(0x1_000), None);
+            answers.put(0x1_000, !readable);
+            assert_eq!(answers.get(0x1_000), Some(!readable));
         }
-        // Spent: the caller asks Windows again instead of trusting it.
-        assert_eq!(answers.get(0x1_000), None);
-        answers.put(0x1_000, false);
-        assert_eq!(answers.get(0x1_000), Some(false));
     }
 }

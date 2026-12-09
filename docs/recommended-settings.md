@@ -27,7 +27,7 @@ Only options you can see in F10 and `settings.ini` are proposed. Everything outs
 
 ## The table
 
-The one finding that shapes it: **the game runs at about 20 to 30 frames a second on every card**, from an RTX 2070 to an RTX 4090, and the processor is the limit. Upscaler mode and output size barely move the frame rate (4 independent reports), so they are chosen for picture quality and card memory, not speed.
+The table is built from player reports, not from one universal bottleneck: `larp recommend` reads static hardware facts (card family, memory, threads, RAM, display) and measures no frame rate. Where players reported that upscaler mode barely changes the frame rate (4 reports, 12-16 GB cards), mode and output size are chosen for picture quality and card memory rather than speed.
 
 Confidence: **high** = 6 or more independent reports or larp's own measurements; **medium** = 3 to 5; **low** = 1 or 2, or carried over from the neighbouring class.
 

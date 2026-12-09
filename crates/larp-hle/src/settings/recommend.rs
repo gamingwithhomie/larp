@@ -261,8 +261,8 @@ pub fn propose(hw: &Hardware, heap: Option<Option<u32>>) -> Proposal {
         } else if wide {
             lines.push(line(Settings, "resolution", "2560x1440", Always, "recommend.why.resolution_1440", "settings-by-spec: 7 reports (RTX 3080, 4070, 4070 Super, 4070 Ti, 4070 Ti Super, RX 6700, RX 9060 XT 16 GB)"));
         }
-        // The upscaler's mode: it barely moves the frame rate (the processor
-        // is the limit), so it follows the card's memory.
+        // The upscaler's mode: it follows the card's memory tier (balanced on
+        // 8 GB, quality above); the reasons make no measured frame-rate claim.
         match tier {
             Tier::Gb8 => lines.push(line(Settings, "upscaler_mode", "balanced", Always, "recommend.why.mode_balanced", "settings-by-spec: pinned RTX 4060 preset with 6 confirmations, 4 more reports on RTX 3060 Ti/3070")),
             Tier::Gb12 | Tier::Gb16 => lines.push(line(Settings, "upscaler_mode", "quality", Always, "recommend.why.mode_quality", "settings-by-spec: 8 reports (RTX 3080, 4070 family, 4090, RX 6700/6700 XT); 4 reports that the mode does not change the frame rate")),
@@ -1010,24 +1010,75 @@ mod tests {
         assert!(again.is_empty(), "{again:?}");
     }
 
-    /// The reasons name what players report, never this PC's measured limit:
-    /// `propose` reads no frame rate, so it cannot know whether this machine
-    /// is processor- or card-limited (#4899: GPU at 100% under a "processor
-    /// is the limit" reason; #4930: frame generation sold at a stated rate).
+    /// The reasons never state this PC's measured limit or a universal frame
+    /// rate, and never attribute a claim to players beyond the evidence cited
+    /// beside the line in `propose` (#4899, #4930; reviews 6267940749 and
+    /// 6268300715). Every locale carries the same corrected text.
     #[test]
     fn reasons_do_not_assert_this_pcs_bottleneck_or_rate() {
         let t = larp_core::i18n::text;
-        for key in ["recommend.why.mode_quality", "recommend.why.mode_balanced", "recommend.advice.cpu"] {
+        // The claims the first revision made without measuring anything.
+        let universal = ["processor is the limit", "on any card", "25 to 30", "50 to 60", "15 to 25"];
+        // Keys whose cited evidence holds no report of the claim: balanced
+        // cites reports of using the mode, the thread advice cites none.
+        let no_player_attribution = ["recommend.why.mode_balanced", "recommend.advice.cpu"];
+        let keys = ["recommend.why.mode_quality", "recommend.why.mode_balanced", "recommend.why.fg_2x", "recommend.advice.cpu"];
+        for key in keys {
             let s = t(key);
-            assert!(s.contains("Players report"), "{key}: {s}");
-        }
-        for key in ["recommend.why.mode_quality", "recommend.why.mode_balanced", "recommend.why.fg_2x", "recommend.advice.cpu"] {
-            let s = t(key);
-            for banned in ["processor is the limit", "on any card", "25 to 30", "50 to 60", "15 to 25"] {
+            for banned in universal {
                 assert!(!s.contains(banned), "{key}: still claims {banned:?}: {s}");
             }
+            if no_player_attribution.contains(&key) {
+                assert!(
+                    !s.contains("Players report"),
+                    "{key}: unsupported player attribution: {s}"
+                );
+            }
         }
-        assert!(t("recommend.why.fg_2x").contains("ghosting"), "fg reason warns on ghosting");
+        // The quality line's 4 reports that the mode does not change the frame
+        // rate do support its attribution; keep it while it stays.
+        assert!(
+            t("recommend.why.mode_quality").contains("Players report"),
+            "quality attribution is supported by 4 reports"
+        );
+        assert!(
+            t("recommend.why.fg_2x").contains("ghosting"),
+            "fg reason warns on ghosting"
+        );
+
+        // The same in every locale file, not only English. larp-core's build
+        // parses all of them as JSON before this test can compile.
+        let locales = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../locales");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(&locales).expect("locales directory") {
+            let path = entry.expect("locale entry").path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("locale file");
+            for key in keys {
+                let line = text
+                    .lines()
+                    .find(|l| l.trim_start().starts_with(&format!("\"{key}\":")))
+                    .unwrap_or_else(|| panic!("{}: missing {key}", path.display()));
+                for banned in universal {
+                    assert!(
+                        !line.contains(banned),
+                        "{}: {key} still claims {banned:?}",
+                        path.display()
+                    );
+                }
+                if no_player_attribution.contains(&key) {
+                    assert!(
+                        !line.contains("Players report"),
+                        "{}: {key} unsupported player attribution",
+                        path.display()
+                    );
+                }
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 11, "expected all 11 locale files");
     }
 
     fn state_in(dir: &Path) -> State {

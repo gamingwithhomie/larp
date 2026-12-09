@@ -578,6 +578,15 @@ fn resolve_lightbar(
     }
 }
 
+/// Whether the poll loop owes the pad a report for the light bar alone:
+/// the colour to show differs from the one last sent, including having
+/// stopped showing one (`Untouched` after a colour was sent), where one
+/// report without the light bar control hands the bar back. No change —
+/// a pad that starts in `Untouched`, say — owes nothing.
+fn lightbar_report_due(want: Option<[u8; 3]>, sent: Option<[u8; 3]>) -> bool {
+    want != sent
+}
+
 /// The light bar to show: live F10 override when chosen, else `LARP_DS_LIGHTBAR`,
 /// else the title's live PS5 light bar colour.
 pub(super) fn lightbar() -> Option<[u8; 3]> {
@@ -1218,8 +1227,8 @@ mod host {
 
     use super::{
         CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
-        clear_effects, dongle_empty, effect_off, enabled, lightbar, mac, parse, raw_clicks,
-        release_report, resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
+        clear_effects, dongle_empty, effect_off, enabled, lightbar, lightbar_report_due, mac, parse,
+        raw_clicks, release_report, resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
         sync_active_hooks, triggers,
     };
 
@@ -1758,7 +1767,7 @@ mod host {
             }
             let wanted_triggers = triggers();
             let lightbar = lightbar();
-            let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
+            let need_lightbar = lightbar_report_due(lightbar, sent_lightbar);
             if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
                 && reports.output > 0
                 && !wrote.is_null()
@@ -2681,6 +2690,19 @@ mod tests {
             resolve_lightbar(None, LightbarChoice::Color([1, 2, 3]), Some([4, 5, 6])),
             Some([1, 2, 3])
         );
+    }
+
+    #[test]
+    fn only_a_lightbar_change_owes_a_report() {
+        // Starting with no colour to show (Untouched, or a title asking for
+        // none): nothing is owed.
+        assert!(!lightbar_report_due(None, None));
+        // Handing the bar back after a colour was sent owes one report
+        // without the light bar control.
+        assert!(lightbar_report_due(None, Some([1, 2, 3])));
+        assert!(lightbar_report_due(Some([1, 2, 3]), None));
+        assert!(lightbar_report_due(Some([4, 5, 6]), Some([1, 2, 3])));
+        assert!(!lightbar_report_due(Some([1, 2, 3]), Some([1, 2, 3])));
     }
 
     static STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

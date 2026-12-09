@@ -448,6 +448,10 @@ const SPREAD_ROWS: [f64; 2] = [
 /// A spread key's corner radius, edge and lettering inset against the one
 /// big cap's.
 const SPREAD_SCALE: f64 = 0.64;
+/// A pair of keys (up and down, or left and right) fills the room the
+/// four would: each key this big, the pair down the right side or along
+/// the bottom.
+const PAIR_KEY: f64 = (SPREAD_RIGHT - SPREAD_LEFT - SPREAD_GAP) / 2.0;
 /// The button's disc above spread keys: its middle and radius.
 const SPREAD_DISC_MIDDLE: f64 = 0.205;
 const SPREAD_DISC_RADIUS: f64 = 0.19;
@@ -747,12 +751,13 @@ fn icon(
 
     match key {
         Key::Spread(keys) => {
-            for ([column, row], one) in keys {
-                let (left, top) = (SPREAD_COLUMNS[*column], SPREAD_ROWS[*row]);
-                let area = [left, top, left + SPREAD_KEY, top + SPREAD_KEY].map(at);
+            let places: Vec<[usize; 2]> = keys.iter().map(|(place, _)| *place).collect();
+            for (place, one) in keys {
+                let ([left, top], size) = spread_spot(&places, *place);
+                let area = [left, top, left + size, top + size].map(at);
                 key_cap(
                     area,
-                    at(1.0) * SPREAD_SCALE,
+                    at(1.0) * SPREAD_SCALE * size / SPREAD_KEY,
                     one,
                     glyphs,
                     &mut white,
@@ -766,6 +771,26 @@ fn icon(
         }
     }
     Some((white, black))
+}
+
+/// Where a spread key goes, as shares of the cell: its top-left corner and
+/// its side. Two keys in one column or one row are a pair and bigger.
+fn spread_spot(places: &[[usize; 2]], [column, row]: [usize; 2]) -> ([f64; 2], f64) {
+    let step = PAIR_KEY + SPREAD_GAP;
+    match places {
+        [[a, _], [b, _]] if a == b => (
+            [SPREAD_RIGHT - PAIR_KEY, SPREAD_LEFT + step * row as f64],
+            PAIR_KEY,
+        ),
+        [[_, a], [_, b]] if a == b => (
+            [
+                SPREAD_LEFT + step * (column / 2) as f64,
+                SPREAD_RIGHT - PAIR_KEY,
+            ],
+            PAIR_KEY,
+        ),
+        _ => ([SPREAD_COLUMNS[column], SPREAD_ROWS[row]], SPREAD_KEY),
+    }
 }
 
 /// One key cap in `area` (left, top, right, bottom, in twips): white, its
@@ -1098,20 +1123,30 @@ mod tests {
     fn spread_keys_stay_in_the_cell_and_clear_of_the_button() {
         use super::{
             PAD_HALF, PAD_REACH, SPREAD_COLUMNS, SPREAD_DISC_MIDDLE, SPREAD_DISC_RADIUS,
-            SPREAD_KEY, SPREAD_ROWS,
+            SPREAD_KEY, SPREAD_ROWS, spread_spot,
         };
         let (middle, radius) = (SPREAD_DISC_MIDDLE, SPREAD_DISC_RADIUS);
         assert!(middle - radius >= 0.0);
         let reach = PAD_REACH * radius / DISC_RADIUS;
         let half = PAD_HALF * radius / DISC_RADIUS;
         assert!(middle - reach >= 0.0);
-        for (column, row) in [(1, 0), (0, 1), (1, 1), (2, 1)] {
-            let (left, top) = (SPREAD_COLUMNS[column], SPREAD_ROWS[row]);
+        let four = [[1, 0], [0, 1], [1, 1], [2, 1]];
+        let up_down = [[1, 0], [1, 1]];
+        let left_right = [[0, 1], [2, 1]];
+        let spots = [&four[..], &up_down, &left_right]
+            .into_iter()
+            .flat_map(|places| places.iter().map(|&place| spread_spot(places, place)));
+        let spots: Vec<_> = spots.collect();
+        // The pairs' keys are bigger and do not overlap each other.
+        assert!(spots[4].1 > SPREAD_KEY && spots[5].0[1] > spots[4].0[1] + spots[4].1);
+        assert!(spots[7].0[0] > spots[6].0[0] + spots[6].1);
+        assert_eq!(spots[0].0, [SPREAD_COLUMNS[1], SPREAD_ROWS[0]]);
+        for ([left, top], size) in spots {
             assert!(left >= 0.0 && top >= 0.0);
-            assert!(left + SPREAD_KEY <= 1.0 && top + SPREAD_KEY <= 1.0);
+            assert!(left + size <= 1.0 && top + size <= 1.0);
             // The key's nearest corner is outside the disc and the cross.
             let (dx, dy) = ((left - middle).max(0.0), (top - middle).max(0.0));
-            assert!(dx.hypot(dy) > radius, "{column} {row}");
+            assert!(dx.hypot(dy) > radius, "{left} {top}");
             assert!(left > middle + half || top > middle + reach);
         }
     }

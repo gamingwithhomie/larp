@@ -46,7 +46,9 @@
 //! the last of the frame's pictures is shown, and every picture shown is
 //! drawn over the window with those copies blended over it: the generated
 //! ones carry the interface of the frame they lead up to, and no interface
-//! goes through the generation.
+//! goes through the generation. What of a single such plane moved with the
+//! camera since the frame before is shown over each generated picture where
+//! it is at that picture's time ([`crate::interface_motion`]).
 //!
 //! A count asked for is taken at the title's next present ([`switch`]),
 //! the one point where nothing of ours is between two of its frames but
@@ -1167,6 +1169,12 @@ struct Pictures {
     kept: ID3D12Resource,
     generated: Vec<ID3D12Resource>,
     over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
+    /// Where one plane lies over it and is carried to the generated
+    /// pictures' times ([`crate::interface_motion`]): a texture for each of
+    /// those pictures, at rest as `over`'s; and whether the frame they were
+    /// last generated for wrote them.
+    between: Vec<ID3D12Resource>,
+    carried: AtomicBool,
     made_for: (u32, u32, i32),
     /// Width, height and format of each of the title's planes over it.
     over_for: Vec<(u64, u32, i32)>,
@@ -1297,6 +1305,10 @@ struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     anchor: Option<(u64, Instant)>,
+    /// The title's presents taken so far, and what carries the plane over
+    /// its picture to the generated pictures' times.
+    presents: u64,
+    interface: Option<Arc<crate::interface_motion::Context>>,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1334,6 +1346,8 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
+            presents: 0,
+            interface: None,
         })
     }
 
@@ -1438,6 +1452,11 @@ impl Presenting {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
         };
+        // The plane over a generated picture, at that picture's time.
+        let between = match shown {
+            Shown::Generated(i) if pictures.carried.load(Relaxed) => pictures.between.get(i),
+            _ => None,
+        };
         // SAFETY: our swap chain.
         let back = unsafe {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
@@ -1474,7 +1493,11 @@ impl Presenting {
                         crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
                     }
                     for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                        let (plane, viewed) = match between {
+                            Some(carried) => (carried, crate::interface_motion::FORMAT),
+                            None => (plane, *viewed),
+                        };
+                        crate::planes::record(host, list, &back, size, format, plane, viewed, true);
                     }
                 }
                 if crate::overlay::shown() {
@@ -1551,6 +1574,21 @@ impl Presenting {
         };
         let kept = texture(&desc, PICTURE_REST)?;
         let generated = (0..count).map(|_| texture(&desc, PICTURE_REST)).collect::<Option<Vec<_>>>()?;
+        // Without them the plane is laid over the generated pictures as
+        // it is. A plane of another shape than the picture is not drawn
+        // over all of it (`crate::planes`), and the camera's motion is
+        // not its own.
+        let between = match (over, over_descs.as_slice()) {
+            ([plane], [desc])
+                if crate::interface_motion::wanted()
+                    && desc.Width * u64::from(size[1]) == u64::from(desc.Height) * u64::from(size[0]) =>
+            {
+                crate::interface_motion::target_desc(desc, plane.1)
+                    .and_then(|desc| (0..count).map(|_| texture(&desc, OVER_REST)).collect::<Option<Vec<_>>>())
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
         // As the title's, less what only its own use needs: a copy is
         // written by copies and read by the draw.
         let over = over_descs
@@ -1562,11 +1600,41 @@ impl Presenting {
                 Some((texture(&desc, OVER_REST)?, plane.1))
             })
             .collect::<Option<Vec<_>>>()?;
-        let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
+        let carried = AtomicBool::new(false);
+        let made = Arc::new(Pictures { kept, generated, over, between, carried, made_for: key, over_for });
         if let Some(old) = self.pictures.replace(made.clone()) {
             self.retire(Box::new(old));
         }
         Some(made)
+    }
+
+    /// What carries the plane over `pictures` to its generated ones' times,
+    /// where they have the textures for it: made at the first such frame,
+    /// and again for a plane of another size or format.
+    fn interface_for(&mut self, host: &Host, pictures: &Pictures) -> Option<Arc<crate::interface_motion::Context>> {
+        if pictures.between.is_empty() || !crate::interface_motion::wanted() {
+            if let Some(old) = self.interface.take() {
+                self.retire(Box::new(old));
+            }
+            return None;
+        }
+        let (plane, viewed) = pictures.over.first()?;
+        if let Some(context) = self.interface.as_ref().filter(|context| context.fits(plane, *viewed)) {
+            return Some(context.clone());
+        }
+        match crate::interface_motion::Context::make(&host.device, plane, *viewed) {
+            Ok(made) => {
+                let made = Arc::new(made);
+                if let Some(old) = self.interface.replace(made.clone()) {
+                    self.retire(Box::new(old));
+                }
+                Some(made)
+            }
+            Err(why) => {
+                crate::interface_motion::give_up(&why);
+                None
+            }
+        }
     }
 }
 
@@ -2127,6 +2195,7 @@ pub(crate) fn present(
     // What still waits is shown in the window as it was when it was made.
     p.catch_up(host);
     p.window = (window, format);
+    p.presents += 1;
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
@@ -2204,6 +2273,11 @@ pub(crate) fn present(
     };
     let reset = p.anew || inputs.reset || p.earlier.is_none();
     let earlier = p.earlier.unwrap_or(view);
+    let interface = p.interface_for(host, &pictures);
+    let present = p.presents;
+    // Whether this frame's list wrote the plane at the generated pictures'
+    // times.
+    let mut carried = false;
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let mut made = None;
     // Why the generation failed, if it did.
@@ -2355,12 +2429,27 @@ pub(crate) fn present(
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     )]);
                 }
+                if let (Some(context), Some((plane, _))) = (&interface, pictures.over.first()) {
+                    // After a reset the frame before is not the one the
+                    // plane was copied at last, and after a failure no
+                    // generated picture is shown.
+                    let camera = (!reset && failure.is_none()).then(|| crate::interface_motion::Camera {
+                        clip_to_earlier: view.clip_to_clip_of(&earlier),
+                        depth: [view.to_clip[2][2], view.to_clip[3][2]],
+                        travel: (0..3).map(|i| (view.to_world[3][i] - earlier.to_world[3][i]).powi(2)).sum::<f64>().sqrt(),
+                    });
+                    match context.carry(list, plane, &pictures.between, OVER_REST, camera.as_ref(), present) {
+                        Ok(done) => carried = done,
+                        Err(why) => crate::interface_motion::give_up(&why),
+                    }
+                }
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
+    pictures.carried.store(carried, Relaxed);
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), interface)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {

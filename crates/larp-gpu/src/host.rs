@@ -18415,7 +18415,7 @@ extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if handle_presenter_window_proc(hwnd.0, message, wparam.0, lparam.0) {
-        return LRESULT(0);
+        return LRESULT(if message == WM_SETCURSOR { 1 } else { 0 });
     }
     // SAFETY: the default handling for our window.
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
@@ -18730,7 +18730,7 @@ mod presenter_window_proc_tests {
 
     use super::{
         HWND, LPARAM, LRESULT, SC_KEYMENU, SC_RESTORE, SHOWN_IN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-        WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WPARAM, WindowMessageHandler,
+        WM_SETCURSOR, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WPARAM, WindowMessageHandler,
         dispatch_presenter_message, handle_presenter_window_proc, on_presenter_message,
         window_proc,
     };
@@ -18743,7 +18743,7 @@ mod presenter_window_proc_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((hwnd as usize, message, wparam, lparam));
-        message == WM_LBUTTONDOWN
+        matches!(message, WM_LBUTTONDOWN | WM_SETCURSOR)
     }
 
     struct RestoreGuard {
@@ -18779,11 +18779,16 @@ mod presenter_window_proc_tests {
         // Install handler and verify previous was None.
         assert!(on_presenter_message(Some(test_handler)).is_none());
 
-        // Consumed message returns true / LRESULT(0) without touching DefWindowProcW.
+        // Consumed message returns true / LRESULT(0) without touching DefWindowProcW,
+        // except WM_SETCURSOR which returns TRUE (1) per Win32 convention.
         assert!(dispatch_presenter_message(fake_hwnd, WM_LBUTTONDOWN, 0x11, 0x22));
         assert_eq!(
             window_proc(HWND(fake_hwnd), WM_LBUTTONDOWN, WPARAM(0x33), LPARAM(0x44)),
             LRESULT(0)
+        );
+        assert_eq!(
+            window_proc(HWND(fake_hwnd), WM_SETCURSOR, WPARAM(0x55), LPARAM(1)),
+            LRESULT(1)
         );
 
         // Unconsumed message passes through (returns false).
@@ -18794,6 +18799,7 @@ mod presenter_window_proc_tests {
             vec![
                 (0x5050, WM_LBUTTONDOWN, 0x11, 0x22),
                 (0x5050, WM_LBUTTONDOWN, 0x33, 0x44),
+                (0x5050, WM_SETCURSOR, 0x55, 1),
                 (0x5050, WM_MOUSEMOVE, 0x55, 0x66),
             ]
         );

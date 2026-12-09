@@ -320,63 +320,108 @@ pub fn set_by_menu(var: &'static str) {
     SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).push(var);
 }
 
-/// A start option set to its value `to` and kept.
-pub(super) fn set(s: &mut State, i: usize, to: usize) {
-    let o = &STARTS[i];
+fn apply_live_start(o: &Start, to: usize, log: bool) {
     let value = o.values[to].0;
     if o.key == "panel_shown" {
-        // At once and not kept: the panel at the start is `perf_overlay`'s.
         larp_gpu::overlay::perf::set_size(larp_gpu::overlay::perf::Size::of(to as u32));
-        println!("settings       menu: panel_shown -> {}", name(o.values[to].1));
+        if log {
+            println!("settings       menu: panel_shown -> {}", name(o.values[to].1));
+        }
         return;
     }
-    match o.store {
-        Store::Menu => menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value)),
-        Store::Controls => {
-            if let Err(e) = set_controls_value(o.key, value) {
-                println!("settings       menu: controls.ini not written ({e})");
-            }
-        }
-    }
     if o.key.starts_with("panel_") {
-        // At once: the panels read it at their next painting.
         larp_gpu::overlay::panels::set(o.key, value);
-        println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+        if log {
+            println!("settings       menu: {} -> {}", o.key, name(o.values[to].1));
+        }
         return;
     }
     if o.key == "display_mode" {
-        // Also at once, as Alt+Enter does.
         let now = larp_gpu::set_borderless(value == "borderless");
-        println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
+        if log {
+            println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
+        }
         return;
     }
     if o.key == "ds_trigger_strength" {
         crate::modules::gameinput::set_dualsense_trigger_intensity(value);
-        println!("settings       menu: ds_trigger_strength -> {}", name(o.values[to].1));
+        if log {
+            println!("settings       menu: ds_trigger_strength -> {}", name(o.values[to].1));
+        }
         return;
     }
     if o.key == "ds_lightbar" {
         crate::modules::gameinput::set_dualsense_lightbar((value != "dynamic").then_some(value));
-        println!("settings       menu: ds_lightbar -> {}", name(o.values[to].1));
+        if log {
+            println!("settings       menu: ds_lightbar -> {}", name(o.values[to].1));
+        }
         return;
     }
     if o.key == "ds_haptics" {
         let now = crate::modules::gameinput::set_dualsense_haptics(value);
-        println!(
-            "settings       menu: ds_haptics -> {}{}",
-            name(o.values[to].1),
-            if now { "" } else { " at the next start" }
-        );
+        if log {
+            println!(
+                "settings       menu: ds_haptics -> {}{}",
+                name(o.values[to].1),
+                if now { "" } else { " at the next start" }
+            );
+        }
         return;
     }
     if o.key == "haptics_gain" {
         if let Ok(db) = value.parse::<f32>() {
             crate::modules::gameinput::set_dualsense_haptics_gain_db(db);
         }
-        println!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
+        if log {
+            println!("settings       menu: haptics_gain -> {}", name(o.values[to].1));
+        }
         return;
     }
-    println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
+    if log {
+        println!("settings       menu: {} at the next start -> {}", o.key, name(o.values[to].1));
+    }
+}
+
+/// A start option set to its value `to` and kept.
+pub(super) fn set(s: &mut State, i: usize, to: usize) {
+    let o = &STARTS[i];
+    let value = o.values[to].0;
+    if o.key != "panel_shown" {
+        match o.store {
+            Store::Menu => menu::set_value(s, o.key, (to != default_of(o) && !value.is_empty()).then_some(value)),
+            Store::Controls => {
+                if let Err(e) = set_controls_value(o.key, value) {
+                    println!("settings       menu: controls.ini not written ({e})");
+                }
+            }
+        }
+    }
+    apply_live_start(o, to, true);
+}
+
+/// Restores all user configuration files (`settings.ini`, `menu_style.ini`,
+/// and `controls.ini`) to first-install defaults without touching `cache/` or
+/// game save storage.
+pub(super) fn factory_reset(s: &mut State) {
+    factory_reset_with(s, true);
+}
+
+fn factory_reset_with(s: &mut State, reset_controls: bool) {
+    menu::reset_all_opts(s);
+    for (i, o) in STARTS.iter().enumerate() {
+        if o.key == "graphics_preset" || fixed(i) {
+            continue;
+        }
+        if matches!(o.store, Store::Menu) || o.key.starts_with("panel_") {
+            apply_live_start(o, default_of(o), false);
+        }
+    }
+    menu::clear_values(s);
+    if reset_controls && let Err(e) = crate::modules::gameinput::mouse::reset_defaults() {
+        println!("settings       menu: controls.ini not reset ({e})");
+    }
+    menu::reset_nav(s);
+    println!("settings       menu: factory reset complete (config only; cache and saves untouched)");
 }
 
 /// Alt+Enter switched the window (`larp_gpu::on_alt_enter`): the display
@@ -747,5 +792,63 @@ mod tests {
                 seen.push(v);
             }
         }
+    }
+
+    #[test]
+    fn factory_reset_clears_settings_and_menu_style_without_touching_cache_or_saves() {
+        let dir = std::env::temp_dir().join(format!("larp-factory-reset-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data_dir = dir.join("data").join("7952987A");
+        let storage_dir = data_dir.join("storage");
+        let cache_dir = dir.join("cache");
+        std::fs::create_dir_all(&storage_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let save_file = storage_dir.join("slot0.bin");
+        let cache_file = cache_dir.join("pso.bin");
+        std::fs::write(&save_file, b"SAVE_DATA_KEEP").unwrap();
+        std::fs::write(&cache_file, b"SHADER_CACHE_KEEP").unwrap();
+
+        let settings_path = data_dir.join("settings.ini");
+        std::fs::write(&settings_path, "[picture]\nframe_generation = 2x\n[untested]\nshadow_soft_shadows = low\n").unwrap();
+        std::fs::write(data_dir.join("menu_style.ini"), "console = series-s\nstyle = new\nmfg_unlocker = 1\n").unwrap();
+
+        let mut opts = Vec::new();
+        for def in larp_game::settings::SETTINGS {
+            let wanted = match def.key {
+                "frame_generation" => def.choices.iter().position(|c| c.text == "2x"),
+                "shadow_soft_shadows" => def.choices.iter().position(|c| c.text == "low"),
+                _ => None,
+            };
+            opts.push(super::super::Opt {
+                def,
+                wanted,
+                running: wanted,
+                queued: None,
+                title: None,
+                env: None,
+            });
+        }
+        let mut s = State {
+            path: settings_path.clone(),
+            file: super::super::file::File::parse(&std::fs::read_to_string(&settings_path).unwrap()),
+            opts,
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+
+        factory_reset_with(&mut s, false);
+
+        assert!(s.opts.iter().all(|o| o.wanted.is_none()));
+        let new_settings = std::fs::read_to_string(&settings_path).unwrap();
+        assert!(new_settings.contains("frame_generation = default"), "{new_settings}");
+        assert!(new_settings.contains("shadow_soft_shadows = default"), "{new_settings}");
+        assert_eq!(std::fs::read_to_string(data_dir.join("menu_style.ini")).unwrap(), "");
+        assert_eq!(std::fs::read(&save_file).unwrap(), b"SAVE_DATA_KEEP");
+        assert_eq!(std::fs::read(&cache_file).unwrap(), b"SHADER_CACHE_KEEP");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4,7 +4,7 @@
 //! by its number. Pieces are cut from arenas of [`ARENA`] bytes, and an arena
 //! is cut from again once nothing waits in it and the highest submission
 //! that took a piece of it has finished. A piece of more than
-//! [`ARENA_PIECE_MOST`] bytes is an upload buffer of its own, which the
+//! the user's arena piece limit is an upload buffer of its own, which the
 //! caller retires once its copy is on a queue.
 //!
 //! Each user keeps its own [`Staging`] behind its own lock (the buffer
@@ -82,6 +82,7 @@ pub(crate) struct Staging {
     arenas: Vec<Option<Arena>>,
     /// The arena pieces are cut from now.
     current: Option<usize>,
+    arena_piece_limit: u64,
     /// The name its arenas are given on the host.
     name: &'static str,
     /// Told of every upload buffer made: whether an arena, and its bytes.
@@ -97,17 +98,23 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging { arenas: Vec::new(), current: None, arena_piece_limit: ARENA_PIECE_MOST, name, made }
+    }
+
+    /// Let a recurring large upload use and reuse a whole arena.
+    pub(crate) const fn with_full_arena_pieces(mut self) -> Self {
+        self.arena_piece_limit = ARENA;
+        self
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
-    /// over [`ARENA_PIECE_MOST`]. Makes nothing: where that takes upload
+    /// over the user's arena piece limit. Makes nothing: where that takes upload
     /// memory not yet made, what is wanted, which the caller makes with its
     /// lock let go and cuts from with [`Staging::cut_with`].
     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
         let (name, made) = (self.name, self.made);
         let want = |own| Want { len, own, name, made };
-        if len > ARENA_PIECE_MOST {
+        if len > self.arena_piece_limit {
             return Err(want(true));
         }
         let piece = len.max(1).next_multiple_of(16);
@@ -141,7 +148,7 @@ impl Staging {
             }
             return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
         }
-        if len > ARENA_PIECE_MOST {
+        if len > self.arena_piece_limit {
             return Err(made);
         }
         let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
@@ -228,14 +235,26 @@ impl Want {
     /// call may wait). `None` if the host made no upload buffer.
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
-        let bytes = if self.own { self.len } else { ARENA };
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
-        if !self.own {
+        let mut own = self.own;
+        let mut bytes = if own { self.len } else { ARENA };
+        let pool = crate::hostmem::Pool::Upload;
+        let (buffer, data) = match host.upload_buffer(pool, bytes) {
+            Some(buffer) => buffer,
+            None if !own && self.len > ARENA_PIECE_MOST => {
+                // A large piece may fit in its own buffer when there is
+                // no room for another whole arena.
+                own = true;
+                bytes = self.len;
+                host.upload_buffer(pool, bytes)?
+            }
+            None => return None,
+        };
+        if !own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());
         }
-        (self.made)(!self.own, bytes);
-        Some(Made { buffer, data, own: self.own, len: bytes })
+        (self.made)(!own, bytes);
+        Some(Made { buffer, data, own, len: bytes })
     }
 }
 
@@ -250,6 +269,17 @@ pub(crate) struct Made {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_arena_pieces_preserve_the_default_cutoff_for_other_users() {
+        let mut regular = Staging::new("ordinary uploads", |_, _| {});
+        let mut heap = Staging::new("fed heap uploads", |_, _| {}).with_full_arena_pieces();
+        let len = 12 << 20;
+        assert!(regular.cut(len).err().unwrap().own);
+        assert!(!heap.cut(len).err().unwrap().own);
+        assert!(!heap.cut(ARENA).err().unwrap().own);
+        assert!(heap.cut(ARENA + 1).err().unwrap().own);
+    }
 
     #[test]
     fn a_spare_waits_for_every_piece_and_its_last_submission() {

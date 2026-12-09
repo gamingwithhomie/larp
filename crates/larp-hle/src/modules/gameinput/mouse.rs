@@ -3797,9 +3797,20 @@ const RADIAL_WHEEL_DEADZONE: f32 = 0.20;
 const RADIAL_WHEEL_STICK_MIN: f32 = 0.35;
 
 static RADIAL_WHEEL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static RADIAL_WHEEL_GEN: AtomicU64 = AtomicU64::new(0);
 static RADIAL_WHEEL: Mutex<Option<(f32, f32)>> = Mutex::new(None);
 
-fn poll_radial_wheel(active: bool, dx: f32, dy: f32) -> (Option<(f32, f32)>, bool) {
+fn poll_radial_wheel(active: bool, clear_gen: u64, dx: f32, dy: f32) -> (Option<(f32, f32)>, bool) {
+    poll_radial_wheel_with_hook(active, clear_gen, dx, dy, || {})
+}
+
+fn poll_radial_wheel_with_hook(
+    active: bool,
+    clear_gen: u64,
+    dx: f32,
+    dy: f32,
+    before_lock: impl FnOnce(),
+) -> (Option<(f32, f32)>, bool) {
     if !active && !RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire) {
         return (None, false);
     }
@@ -3808,18 +3819,26 @@ fn poll_radial_wheel(active: bool, dx: f32, dy: f32) -> (Option<(f32, f32)>, boo
     } else {
         RADIAL_WHEEL_BASE_COUNTS
     };
+    before_lock();
     let mut w = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
+    if active && RADIAL_WHEEL_GEN.load(Ordering::Acquire) != clear_gen {
+        // A concurrent `clear_radial_wheel()` ran after the caller snapshotted
+        // `active = true`; refuse to resurrect the selector from stale state.
+        return (None, false);
+    }
     let (stick, just_closed) = advance_radial_wheel(&mut w, active, dx, dy, range);
     RADIAL_WHEEL_ACTIVE.store(w.is_some(), Ordering::Release);
     (stick, just_closed)
 }
 
 fn clear_radial_wheel() {
-    // Always acquire `RADIAL_WHEEL` before clearing: `discard_motion()` can run
-    // on `WndProc` concurrently with `poll_radial_wheel()` on the input polling
-    // thread, so checking `RADIAL_WHEEL_ACTIVE` unlocked could race with an
-    // in-flight activation about to publish `Some`.
+    // Always acquire `RADIAL_WHEEL` before clearing and bump `RADIAL_WHEEL_GEN`
+    // while holding the lock: `discard_motion()` can run on `WndProc`
+    // concurrently with `poll_radial_wheel()` on the input polling thread, so
+    // both in-flight activations and polls carrying a pre-clear `active = true`
+    // snapshot are serialized and cannot resurrect `Some`/true after a clear.
     let mut w = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
+    RADIAL_WHEEL_GEN.fetch_add(1, Ordering::AcqRel);
     *w = None;
     RADIAL_WHEEL_ACTIVE.store(false, Ordering::Release);
 }
@@ -4070,6 +4089,11 @@ fn is_armed_aiming(on_foot: bool, wheel_open: bool, unarmed: Option<bool>, left_
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
 
+    // Snapshot the clear generation before reading `CAPTURED` / `wheel_open`:
+    // `clear_radial_wheel()` bumps `RADIAL_WHEEL_GEN` after `CAPTURED` drops on
+    // capture loss / F10 transitions, so a stale `wheel_active = true` snapshot
+    // cannot resurrect the selector after a concurrent clear.
+    let wheel_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
     let direct_active = crate::mousehook::active();
     let captured = CAPTURED.load(Ordering::Relaxed);
     let map_open = crate::mapmouse::is_map_active();
@@ -4207,7 +4231,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         flight_mouse,
         rs_mouse_held,
     );
-    let (wheel_stick, wheel_just_closed) = poll_radial_wheel(wheel_active, dx, dy);
+    let (wheel_stick, wheel_just_closed) = poll_radial_wheel(wheel_active, wheel_gen, dx, dy);
     if wheel_just_closed {
         crate::mousehook::clear_motion();
         let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
@@ -7178,33 +7202,79 @@ mod tests {
         assert!(!radial_wheel_selector_active(true, true, true, false, false, false, false));
     }
 
+    static RADIAL_WHEEL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn radial_wheel_inactive_fast_path_skips_mutex_and_clears_once_on_close() {
+        let _test_guard = RADIAL_WHEEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_radial_wheel();
         assert!(!RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
 
         // Hold the mutex on this thread: if the inactive fast path attempted to
         // lock `RADIAL_WHEEL`, this call would deadlock.
+        let clear_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
         {
             let _held = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
-            assert_eq!(poll_radial_wheel(false, 12.0, -8.0), (None, false));
+            assert_eq!(poll_radial_wheel(false, clear_gen, 12.0, -8.0), (None, false));
         }
 
-        // Activating acquires the mutex and sets the active flag.
-        let (stick, closed) = poll_radial_wheel(true, 100.0, 0.0);
+        // Activating with a current generation acquires the mutex and sets the active flag.
+        let (stick, closed) = poll_radial_wheel(true, clear_gen, 100.0, 0.0);
         assert!(stick.is_some());
         assert!(!closed);
         assert!(RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
 
         // First inactive poll clears state once, reports `just_closed`, and resets the flag.
-        assert_eq!(poll_radial_wheel(false, 0.0, 0.0), (None, true));
+        assert_eq!(poll_radial_wheel(false, clear_gen, 0.0, 0.0), (None, true));
         assert!(!RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
 
         // Subsequent inactive polls stay lock-free again.
         {
             let _held = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
-            assert_eq!(poll_radial_wheel(false, 0.0, 0.0), (None, false));
+            assert_eq!(poll_radial_wheel(false, clear_gen, 0.0, 0.0), (None, false));
         }
+    }
+
+    #[test]
+    fn radial_wheel_concurrent_clear_prevents_stale_poll_resurrection() {
+        use std::sync::{Arc, Barrier};
+
+        let _test_guard = RADIAL_WHEEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_radial_wheel();
+        let stale_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
+
+        let paused_before_lock = Arc::new(Barrier::new(2));
+        let cleared = Arc::new(Barrier::new(2));
+        let paused_worker = Arc::clone(&paused_before_lock);
+        let cleared_worker = Arc::clone(&cleared);
+
+        let worker = std::thread::spawn(move || {
+            poll_radial_wheel_with_hook(true, stale_gen, 120.0, 0.0, || {
+                // Simulate `mnk_pad` having snapshotted `active = true` and `stale_gen`,
+                // then pausing before acquiring `RADIAL_WHEEL`.
+                paused_worker.wait();
+                cleared_worker.wait();
+            })
+        });
+
+        // Wait until the poller has passed the fast path and is paused before locking,
+        // then run a concurrent `clear_radial_wheel()` from another thread.
+        paused_before_lock.wait();
+        clear_radial_wheel();
+        cleared.wait();
+
+        let (stick, just_closed) = worker.join().expect("poller thread panicked");
+        assert_eq!((stick, just_closed), (None, false));
+        assert!(!RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
+        assert!(RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+
+        // A subsequent poll with the post-clear generation still activates normally.
+        let fresh_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
+        let (stick, closed) = poll_radial_wheel(true, fresh_gen, 120.0, 0.0);
+        assert!(stick.is_some());
+        assert!(!closed);
+        assert!(RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
+        clear_radial_wheel();
     }
 
     #[test]
@@ -7213,6 +7283,7 @@ mod tests {
         use std::hint::black_box;
         use std::time::Instant;
 
+        let _test_guard = RADIAL_WHEEL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_radial_wheel();
         const ITERS: u64 = 10_000_000;
 
@@ -7234,7 +7305,13 @@ mod tests {
         let t1 = Instant::now();
         let mut acc_after = 0usize;
         for _ in 0..ITERS {
-            let (stick, closed) = poll_radial_wheel(black_box(false), black_box(0.0), black_box(0.0));
+            let clear_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
+            let (stick, closed) = poll_radial_wheel(
+                black_box(false),
+                black_box(clear_gen),
+                black_box(0.0),
+                black_box(0.0),
+            );
             acc_after += usize::from(stick.is_some()) + usize::from(closed);
         }
         let after_ns = t1.elapsed().as_nanos() as f64 / ITERS as f64;

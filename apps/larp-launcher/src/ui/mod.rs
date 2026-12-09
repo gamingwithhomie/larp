@@ -130,6 +130,7 @@ impl LauncherApp {
         let settings_doc = SettingsIniDoc::load_or_default(&settings_files[0].path);
         let saved_settings_values = snapshot_settings_values(&settings_doc);
         let launch_controller = LaunchController::new();
+        launch_controller.start_external_watcher(paths.clone());
         let launch_snapshot = launch_controller.snapshot();
         let profile = load_profile_pref(&paths.root);
         let mut app = Self {
@@ -377,6 +378,7 @@ impl LauncherApp {
             || self.folder_pick_busy || self.tool_busy.is_some() || self.updates_fetching || self.updates_installing || self.updates_version_checking;
         if active { ctx.request_repaint_after(Duration::from_millis(90)); }
         else if self.toast.is_some() { ctx.request_repaint_after(Duration::from_millis(250)); }
+        else { ctx.request_repaint_after(Duration::from_secs(2)); }
     }
 
     fn show_top_header(&mut self, ctx: &egui::Context) {

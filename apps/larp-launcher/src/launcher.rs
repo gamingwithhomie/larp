@@ -2,7 +2,8 @@
 
 use std::{
     collections::VecDeque, fs::File, io::{BufRead, BufReader, Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf}, process::{Command, Stdio}, sync::{Arc, Mutex, MutexGuard}, time::{Duration, Instant},
+    path::{Path, PathBuf}, process::{Command, Stdio},
+    sync::{Arc, Mutex, MutexGuard, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant},
 };
 use anyhow::{Context, Result, anyhow, bail};
 use crate::paths::{LarpPaths, decode_text};
@@ -104,7 +105,38 @@ impl LaunchState {
     }
 }
 
-pub struct LaunchController { state: Arc<Mutex<LaunchState>> }
+pub fn parse_tasklist_csv_pid(output: &str) -> Option<u32> {
+    for line in output.lines().map(str::trim) {
+        let mut parts = line.split("\",\"");
+        let Some(name) = parts.next().map(|s| s.trim_start_matches('"')) else { continue; };
+        let Some(pid_str) = parts.next().map(|s| s.trim_end_matches('"')) else { continue; };
+        if name.eq_ignore_ascii_case("larp.exe") && let Ok(pid) = pid_str.parse::<u32>() { return Some(pid); }
+    }
+    None
+}
+
+fn find_running_larp_pid() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        let out = Command::new("tasklist").args(["/FI", "IMAGENAME eq larp.exe", "/FO", "CSV", "/NH"]).creation_flags(CREATE_NO_WINDOW).output().ok()?;
+        parse_tasklist_csv_pid(&decode_text(&out.stdout))
+    }
+    #[cfg(not(windows))]
+    {
+        let out = Command::new("pgrep").args(["-x", "larp"]).output().ok()?;
+        decode_text(&out.stdout).lines().next()?.trim().parse::<u32>().ok()
+    }
+}
+
+fn estimate_external_start(play_log: &Path) -> Instant {
+    let age = std::fs::metadata(play_log).ok()
+        .and_then(|m| m.created().or_else(|_| m.modified()).ok())
+        .and_then(|t| t.elapsed().ok())
+        .unwrap_or_default();
+    Instant::now().checked_sub(age).unwrap_or_else(Instant::now)
+}
+
+pub struct LaunchController { state: Arc<Mutex<LaunchState>>, watcher_started: AtomicBool }
 impl Default for LaunchController { fn default() -> Self { Self::new() } }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -242,7 +274,50 @@ fn drain_log_lines(path: &Path, offset: &mut u64, partial: &mut String, state: &
 }
 
 impl LaunchController {
-    pub fn new() -> Self { Self { state: Arc::new(Mutex::new(LaunchState::new())) } }
+    pub fn new() -> Self { Self { state: Arc::new(Mutex::new(LaunchState::new())), watcher_started: AtomicBool::new(false) } }
+
+    pub fn start_external_watcher(&self, paths: LarpPaths) {
+        if self.watcher_started.swap(true, Ordering::AcqRel) { return; }
+        let state = Arc::clone(&self.state);
+        let _ = std::thread::Builder::new().name("larp-ext-watcher".into()).spawn(move || {
+            let (play_log, err_log) = (paths.logs_dir.join("play.log"), paths.logs_dir.join("play.log.err"));
+            loop {
+                if !lock(&state).running && let Some(pid) = find_running_larp_pid() {
+                    let attached = {
+                        let mut g = lock(&state);
+                        if g.running { false } else {
+                            g.running = true; g.phase = LaunchPhase::Running; g.child_pid = Some(pid);
+                            g.stop_requested = false; g.started_at = Some(estimate_external_start(&play_log));
+                            g.finished_elapsed = 0.0; g.status_line = "Game running".to_owned(); g.last_error = None;
+                            for l in read_log_tail(&err_log, 10).lines() { g.push_line(l.to_owned()); }
+                            true
+                        }
+                    };
+                    if attached {
+                        let mut log_offset = std::fs::metadata(&play_log).map_or(0, |m| m.len());
+                        let mut err_offset = std::fs::metadata(&err_log).map_or(0, |m| m.len());
+                        let (mut partial, mut err_partial) = (String::new(), String::new());
+                        loop {
+                            drain_log_lines(&play_log, &mut log_offset, &mut partial, &state, false);
+                            drain_log_lines(&err_log, &mut err_offset, &mut err_partial, &state, false);
+                            if find_running_larp_pid().is_none() || lock(&state).child_pid != Some(pid) { break; }
+                            std::thread::sleep(Duration::from_millis(500));
+                        }
+                        drain_log_lines(&play_log, &mut log_offset, &mut partial, &state, true);
+                        drain_log_lines(&err_log, &mut err_offset, &mut err_partial, &state, true);
+                        let mut g = lock(&state);
+                        if g.child_pid == Some(pid) {
+                            g.finished_elapsed = g.started_at.map_or(0.0, |t| t.elapsed().as_secs_f32());
+                            g.running = false; g.child_pid = None;
+                            if g.stop_requested { g.stop_requested = false; g.phase = LaunchPhase::Idle; g.status_line = "Stopped by user.".into(); }
+                            else { g.phase = LaunchPhase::FinishedOk; g.status_line = "Session exited cleanly.".into(); }
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(3));
+            }
+        });
+    }
 
     pub fn snapshot(&self) -> LaunchSnapshot {
         let g = lock(&self.state);
@@ -545,5 +620,13 @@ mod tests {
         st.push_line("INFO larp_gpu::host: 59.8 fps, 16.7 ms/frame, 120 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; the card about 42% busy".into());
         assert_eq!(st.phase, LaunchPhase::Running);
         assert_eq!(st.status_line, "59.8 fps · 16.7 ms · GPU 42%");
+    }
+
+    #[test]
+    fn parses_tasklist_csv_pid_output() {
+        assert_eq!(parse_tasklist_csv_pid("\"larp.exe\",\"12345\",\"Console\",\"1\",\"1,234 K\"\r\n"), Some(12345));
+        assert_eq!(parse_tasklist_csv_pid("INFO: No tasks are running which match the specified criteria.\r\n"), None);
+        assert_eq!(parse_tasklist_csv_pid("\"notepad.exe\",\"999\",\"Console\",\"1\",\"500 K\"\n"), None);
+        assert_eq!(parse_tasklist_csv_pid(""), None);
     }
 }

@@ -3815,9 +3815,10 @@ fn poll_radial_wheel(active: bool, dx: f32, dy: f32) -> (Option<(f32, f32)>, boo
 }
 
 fn clear_radial_wheel() {
-    if !RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire) {
-        return;
-    }
+    // Always acquire `RADIAL_WHEEL` before clearing: `discard_motion()` can run
+    // on `WndProc` concurrently with `poll_radial_wheel()` on the input polling
+    // thread, so checking `RADIAL_WHEEL_ACTIVE` unlocked could race with an
+    // in-flight activation about to publish `Some`.
     let mut w = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
     *w = None;
     RADIAL_WHEEL_ACTIVE.store(false, Ordering::Release);
@@ -7187,7 +7188,6 @@ mod tests {
         {
             let _held = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
             assert_eq!(poll_radial_wheel(false, 12.0, -8.0), (None, false));
-            clear_radial_wheel();
         }
 
         // Activating acquires the mutex and sets the active flag.

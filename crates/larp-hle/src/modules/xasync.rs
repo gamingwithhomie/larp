@@ -790,6 +790,8 @@ struct Call {
     provider: Provider,
     context: usize,
     identity: usize,
+    /// The block it runs on, for work queued for it ([`XAsyncSchedule`]).
+    block: usize,
     state: Mutex<CallState>,
     finished: Condvar,
 }
@@ -849,6 +851,7 @@ pub fn XAsyncBegin(
         provider,
         context: context as usize,
         identity: identity as usize,
+        block: block as usize,
         state: Mutex::default(),
         finished: Condvar::new(),
     });
@@ -870,29 +873,50 @@ pub fn XAsyncBegin(
     S_OK
 }
 
-/// Queues the provider's `DoWork` on the block's work port.
+/// Queues the provider's `DoWork` on the block's work port, for the call
+/// on the block now. The work holds that call, not the block: a call that
+/// ends first (canceled, or completed from elsewhere) leaves its work
+/// queued, and a new call on the same block must not get its `DoWork` run
+/// or be completed by it (a canceled queue's work completes with
+/// `E_ABORT`).
 pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
-    extern "system" fn work(block: *mut c_void, canceled: bool) {
-        let block = block.cast::<AsyncBlock>();
-        let Some(call) = call(block) else { return };
+    extern "system" fn work(context: *mut c_void, canceled: bool) {
+        // SAFETY: a reference from `Arc::into_raw` below, taken back once:
+        // a task runs once.
+        let scheduled = unsafe { Arc::from_raw(context.cast_const().cast::<Call>()) };
+        let block = scheduled.block as *mut AsyncBlock;
+        let current = call(block).is_some_and(|call| Arc::ptr_eq(&call, &scheduled));
+        if !current || lock(&scheduled.state).completing {
+            return;
+        }
         let hr = if canceled {
             E_ABORT
         } else {
-            call.provider(OP_DO_WORK, block, 0, std::ptr::null_mut())
+            scheduled.provider(OP_DO_WORK, block, 0, std::ptr::null_mut())
         };
         if hr != E_PENDING {
-            XAsyncComplete(block, hr, 0);
+            complete_call(scheduled, block, hr, 0);
         }
     }
-    if block.is_null() || call(block).is_none() {
+    if block.is_null() {
         return E_INVALIDARG;
     }
+    let Some(call) = call(block) else {
+        return E_INVALIDARG;
+    };
     // SAFETY: a block in flight is valid.
     let handle = unsafe { (*block).queue };
-    match queue(handle) {
-        Some(queue) => queue.submit(WORK, delay_ms, Task::new(block.cast(), work)),
-        None => E_INVALIDARG,
+    let Some(queue) = queue(handle) else {
+        return E_INVALIDARG;
+    };
+    let context = Arc::into_raw(call);
+    let hr = queue.submit(WORK, delay_ms, Task::new(context.cast_mut().cast(), work));
+    if hr != S_OK {
+        // Refused before it was queued, so the task never runs.
+        // SAFETY: the reference from `into_raw` above, still ours.
+        drop(unsafe { Arc::from_raw(context) });
     }
+    hr
 }
 
 /// Records the result (the first one wins), wakes waiters and queues the
@@ -2323,6 +2347,162 @@ mod tests {
             completer.join().unwrap();
             assert_eq!(hr, terminal, "round {round}: wait=true must never return E_PENDING");
         }
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn work_queued_by_a_canceled_call_is_not_run_for_the_next_call_on_its_block() {
+        use std::sync::atomic::AtomicU32;
+        static FIRST_WORK: AtomicU32 = AtomicU32::new(0);
+        static SECOND_WORK: AtomicU32 = AtomicU32::new(0);
+        // Schedules its work at begin; cancel does nothing of its own.
+        extern "system" fn first(op: u32, data: *const ProviderData) -> HRESULT {
+            // SAFETY: the runtime passes valid provider data.
+            let data = unsafe { &*data };
+            match op {
+                OP_BEGIN => XAsyncSchedule(data.block, 0),
+                OP_DO_WORK => {
+                    FIRST_WORK.fetch_add(1, Ordering::SeqCst);
+                    S_OK
+                }
+                _ => S_OK,
+            }
+        }
+        // Completes later, from elsewhere; it never schedules work.
+        extern "system" fn second(op: u32, _: *const ProviderData) -> HRESULT {
+            if op == OP_DO_WORK {
+                SECOND_WORK.fetch_add(1, Ordering::SeqCst);
+            }
+            S_OK
+        }
+
+        for terminate in [false, true] {
+            FIRST_WORK.store(0, Ordering::SeqCst);
+            SECOND_WORK.store(0, Ordering::SeqCst);
+            let q = manual_queue();
+            let mut block = Box::new(AsyncBlock {
+                queue: q,
+                context: std::ptr::null_mut(),
+                callback: None,
+                internal: [0; 4],
+            });
+            let block: *mut AsyncBlock = &mut *block;
+            assert_eq!(
+                XAsyncBegin(
+                    block,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    Some(first)
+                ),
+                S_OK
+            );
+            XAsyncCancel(block);
+            assert_eq!(XAsyncGetStatus(block, false), E_ABORT);
+
+            // The block is reused while the canceled call's work is queued.
+            assert_eq!(
+                XAsyncBegin(
+                    block,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    Some(second)
+                ),
+                S_OK
+            );
+            if terminate {
+                // The queued work runs canceled; it must not abort the new call.
+                assert_eq!(
+                    XTaskQueueTerminate(q, true, std::ptr::null_mut(), None),
+                    S_OK
+                );
+            } else {
+                assert!(
+                    XTaskQueueDispatch(q, WORK, 0),
+                    "the stale work is dispatched"
+                );
+            }
+            assert_eq!(
+                FIRST_WORK.load(Ordering::SeqCst),
+                0,
+                "terminate={terminate}"
+            );
+            assert_eq!(
+                SECOND_WORK.load(Ordering::SeqCst),
+                0,
+                "terminate={terminate}"
+            );
+            assert_eq!(
+                XAsyncGetStatus(block, false),
+                E_PENDING,
+                "terminate={terminate}"
+            );
+
+            XAsyncComplete(block, S_OK, 0);
+            assert_eq!(XAsyncGetStatus(block, false), S_OK);
+            XTaskQueueCloseHandle(q);
+            // SAFETY: from `Box` above; nothing refers to the block now.
+            drop(unsafe { Box::from_raw(block) });
+        }
+    }
+
+    #[test]
+    fn scheduled_work_runs_once_for_its_own_call_and_a_refused_schedule_is_not_run() {
+        use std::sync::atomic::AtomicU32;
+        static WORK_RUNS: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+            // SAFETY: the runtime passes valid provider data.
+            let data = unsafe { &*data };
+            match op {
+                OP_BEGIN => XAsyncSchedule(data.block, 0),
+                OP_DO_WORK => {
+                    WORK_RUNS.fetch_add(1, Ordering::SeqCst);
+                    XAsyncComplete(data.block, S_OK, 0);
+                    S_OK
+                }
+                _ => S_OK,
+            }
+        }
+        let q = manual_queue();
+        let mut block = AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        assert_eq!(
+            XAsyncBegin(
+                &mut block,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                Some(provider)
+            ),
+            S_OK
+        );
+        assert_eq!(XAsyncGetStatus(&mut block, false), E_PENDING);
+        assert!(XTaskQueueDispatch(q, WORK, 0));
+        assert_eq!(WORK_RUNS.load(Ordering::SeqCst), 1);
+        assert_eq!(XAsyncGetStatus(&mut block, false), S_OK);
+
+        // A schedule on a terminated queue is refused, and its call fails.
+        assert_eq!(
+            XTaskQueueTerminate(q, true, std::ptr::null_mut(), None),
+            S_OK
+        );
+        assert_eq!(
+            XAsyncBegin(
+                &mut block,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                Some(provider)
+            ),
+            S_OK
+        );
+        assert_eq!(XAsyncGetStatus(&mut block, false), E_ABORT);
+        assert_eq!(WORK_RUNS.load(Ordering::SeqCst), 1);
         XTaskQueueCloseHandle(q);
     }
 }

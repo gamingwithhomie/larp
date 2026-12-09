@@ -4228,10 +4228,13 @@ pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { 
 
 /// Preserves at least 256 MiB of DXGI VRAM budget headroom before allocating
 /// transient `GPU_UPLOAD` scratch chunks so list scratch traffic falls back to
-/// PC upload memory instead of evicting streamed textures during VRAM spikes.
+/// PC upload memory instead of evicting streamed textures during VRAM spikes
+/// or when the DXGI video-memory budget query is unavailable.
 fn scratch_card_headroom_fits(video_memory: Option<[u64; 4]>, size: u64) -> bool {
     const HEADROOM: u64 = 256 << 20;
-    video_memory.is_none_or(|[budget, used, ..]| budget == 0 || used.saturating_add(size) <= budget.saturating_sub(HEADROOM))
+    video_memory.is_some_and(|[budget, used, ..]| {
+        budget > 0 && used.saturating_add(size) <= budget.saturating_sub(HEADROOM)
+    })
 }
 
 /// A buffer of `size` bytes for scratch memory: in the card's memory
@@ -19663,14 +19666,17 @@ mod fault_address_tests {
 mod scratch_card_headroom_tests {
     use super::scratch_card_headroom_fits;
 
-    #[test]
+   #[test]
     fn preserves_256_mib_headroom_before_card_mapped_scratch() {
-        let mib = |m: u64| m << 20;
-        assert!(scratch_card_headroom_fits(None, mib(4)));
-        assert!(scratch_card_headroom_fits(Some([0, 0, 0, 0]), mib(4)));
-        assert!(scratch_card_headroom_fits(Some([mib(10_879), mib(10_170), 0, 0]), mib(4)));
-        assert!(scratch_card_headroom_fits(Some([mib(10_879), mib(10_619), 0, 0]), mib(4)));
-        assert!(!scratch_card_headroom_fits(Some([mib(10_879), mib(10_620), 0, 0]), mib(4)));
-        assert!(!scratch_card_headroom_fits(Some([mib(10_879), mib(10_879), 0, 0]), mib(1)));
+        const MIB: u64 = 1 << 20;
+        let budget = 8192 * MIB;
+
+        // Fits with >= 256 MiB remaining.
+        assert!(scratch_card_headroom_fits(Some([budget, 7900 * MIB, 0, 0]), 36 * MIB));
+        // Would leave < 256 MiB remaining -> fall back to PC upload memory.
+        assert!(!scratch_card_headroom_fits(Some([budget, 7901 * MIB, 0, 0]), 36 * MIB));
+        // Unavailable or zero DXGI budget fails closed to PC upload memory.
+        assert!(!scratch_card_headroom_fits(None, 36 * MIB));
+        assert!(!scratch_card_headroom_fits(Some([0, 0, 0, 0]), 36 * MIB));
     }
 }

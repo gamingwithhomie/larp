@@ -10,8 +10,10 @@ $env:LARP_FAULT = "fence-hang@submit"
 ```
 
 A plain release build has no `faults` module: `LARP_FAULT` is inert there and
-nothing extra is compiled. An unset, empty, or unknown value is inert in a
-diagnostics build too (an unknown value writes one warning).
+nothing extra is compiled. An unset or empty value is inert in a diagnostics
+build too. An unknown value — an unknown kind, or a target the kind has no
+hook for (see the Contracts table) — is inert as well, but writes one
+warning, so a typo'd target cannot look like a successful run with no fault.
 
 ## Syntax
 
@@ -20,8 +22,10 @@ LARP_FAULT = <kind>[@<target>]
 ```
 
 * `<kind>` is one of the names below (case-insensitive; `_` is read as `-`).
-* `<target>` narrows the hook. It is matched case-insensitively and exactly,
-  and `@*` is the same as no target.
+* `<target>` narrows the hook to one of that kind's Targets below. It is
+  matched case-insensitively and exactly, and `@*` is the same as no target.
+  A target the kind has no hook for is rejected (one warning, nothing
+  injected), never silently accepted.
 * A fault fires **once per process**. Every hook is inert afterwards, so a run
   produces **exactly one line beginning `larp-fault: `**. The existing path may
   still write its own diagnostics (for example the placed-buffer fallback
@@ -99,10 +103,12 @@ The contract is tested in `larp-gpu` with the `diagnostics` feature:
 cargo test -p larp-gpu --features diagnostics
 ```
 
-* `faults::tests` parses every kind and target, checks the unique codes
-  `70..=74`, proves the line is exactly one line, proves one-shot firing and
-  that the detail is not built (and the following work does not run) when the
-  fault is unset, and exercises the real descriptor hook once.
+* `faults::tests` parses every kind and target, rejects unknown and
+  foreign-kind targets (e.g. the typo `alloc-oom@host-hepa`), checks the
+  unique codes `70..=74`, proves the line is exactly one line, proves
+  one-shot firing and that the detail is not built (and the following work
+  does not run) when the fault is unset, and exercises the real descriptor
+  hook once.
 * `resource::fault_tests` calls the real committed-memory path and proves
   `alloc-oom@resource` returns `E_OUTOFMEMORY` without allocating, and that
   another target is left alone.
@@ -117,9 +123,9 @@ test process.
 
 ## Adding a fault
 
-1. Add a `Kind` variant, its `name()`, and a code (the next number) in
-   `crates/larp-gpu/src/faults.rs`; update `Kind::ALL`, the parse match and the
-   docs table.
+1. Add a `Kind` variant, its `name()` and `targets()`, and a code (the next
+   number) in `crates/larp-gpu/src/faults.rs`; update `Kind::ALL`, the parse
+   match and the docs table.
 2. Put `crate::faults::hit(...)` at the existing failure path, **before** the
    work it replaces. Terminal faults call `crate::host::fault_exit`; recoverable
    ones call `crate::faults::trip(...)` (which reports the one line) and return

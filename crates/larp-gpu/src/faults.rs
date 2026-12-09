@@ -1,9 +1,11 @@
 //! Diagnostics-only fault injection (`LARP_FAULT`).
 //!
 //! A fault is armed by `LARP_FAULT=<kind>[@<target>]` in a `diagnostics`
-//! build. Unset, empty or unknown: nothing is injected. The fault fires at
-//! the next matching hook and every hook is inert afterwards, so a run
-//! produces **exactly one** `larp-fault:` line.
+//! build. Unset or empty: nothing is injected. An unknown kind, or a target
+//! the kind has no hook for, is inert too — with one warning from [`spec`] —
+//! so a typo'd target cannot look like a successful run with no fault. The
+//! fault fires at the next matching hook and every hook is inert afterwards,
+//! so a run produces **exactly one** `larp-fault:` line.
 //!
 //! The kinds, their hooks, targets, and the code each reports are listed in
 //! `docs/diagnostics-faults.md`; the codes here are that document's contract.
@@ -13,9 +15,10 @@
 //! a refused descriptor run), with no further work of that operation.
 //!
 //! A target matches case-insensitively and only when the spec names one;
-//! `@*` is the same as no target. Targets are stable hook names (`submit`,
-//! `land`, `relay`, `readback`, `heap`, `resource`, `host-heap`, `dynamic`,
-//! and a blob's `compute`/`graphics`/`mesh`).
+//! `@*` is the same as no target. Each kind's targets are its
+//! [`Kind::targets`] list — the stable hook names (`submit`, `land`,
+//! `relay`, `readback`, `heap`, `resource`, `host-heap`, `dynamic`, and a
+//! blob's `compute`/`graphics`/`mesh`); any other target is rejected.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -78,6 +81,20 @@ impl Kind {
         }
     }
 
+    /// The stable target names a fault of this kind can be armed at: the
+    /// finite set in `docs/diagnostics-faults.md`. No target (or `@*`) means
+    /// every target listed here; any other target can never fire, so
+    /// [`Spec::parse`] rejects it.
+    pub fn targets(self) -> &'static [&'static str] {
+        match self {
+            Kind::DeviceRemoval => &["submit", "land"],
+            Kind::AllocationOom => &["heap", "resource", "host-heap"],
+            Kind::CorruptWarmBlob => &["compute", "graphics", "mesh"],
+            Kind::FenceHang => &["submit", "relay", "readback"],
+            Kind::DescriptorExhaustion => &["dynamic"],
+        }
+    }
+
     /// The kind named `name` (case-insensitively, `_` as `-`).
     pub fn parse(name: &str) -> Option<Self> {
         let name = name.trim().to_ascii_lowercase().replace('_', "-");
@@ -94,7 +111,10 @@ pub struct Spec {
 }
 
 impl Spec {
-    /// Parses `<kind>[@<target>]`; `None` when empty or not a known kind.
+    /// Parses `<kind>[@<target>]`; `None` when empty, not a known kind, or
+    /// naming a target the kind has no hook for ([`Kind::targets`]). The
+    /// last case is rejected rather than accepted inertly, so [`spec`]
+    /// warns about it like any other unknown value.
     pub fn parse(raw: &str) -> Option<Self> {
         let raw = raw.trim();
         if raw.is_empty() {
@@ -108,6 +128,12 @@ impl Spec {
         let target = target
             .filter(|target| !target.is_empty() && *target != "*")
             .map(str::to_ascii_lowercase);
+        if target
+            .as_deref()
+            .is_some_and(|target| !kind.targets().contains(&target))
+        {
+            return None;
+        }
         Some(Self { kind, target })
     }
 
@@ -168,13 +194,15 @@ static SPEC: OnceLock<Option<Spec>> = OnceLock::new();
 /// A fault fires once per run: the one line and the one failure.
 static FIRED: AtomicBool = AtomicBool::new(false);
 
-/// The armed spec, read from `LARP_FAULT` once. `None` when unset or unknown.
+/// The armed spec, read from `LARP_FAULT` once. `None` when unset, empty,
+/// an unknown kind, or a target the kind has no hook for; a non-empty
+/// unknown value warns once here.
 pub fn spec() -> Option<&'static Spec> {
     SPEC.get_or_init(|| match std::env::var(ENV) {
         Ok(raw) => {
             let spec = Spec::parse(&raw);
             if spec.is_none() && !raw.trim().is_empty() {
-                tracing::warn!(value = %raw, "LARP_FAULT: not a known fault, nothing is injected");
+                tracing::warn!(value = %raw, "LARP_FAULT: not a known fault or target, nothing is injected");
             }
             spec
         }
@@ -312,6 +340,34 @@ mod tests {
 
         // Whitespace around the target is not part of it.
         assert!(Spec::parse("fence-hang@ submit ").unwrap().matches(Kind::FenceHang, "submit"));
+    }
+
+    #[test]
+    fn targets_are_validated_against_the_kind() {
+        // A typo'd target can never match a hook: reject it (so `spec()`
+        // warns) instead of silently accepting a spec that cannot fire.
+        assert_eq!(Spec::parse("alloc-oom@host-hepa"), None);
+        for kind in Kind::ALL {
+            for target in kind.targets() {
+                let spec = Spec::parse(&format!("{}@{target}", kind.name())).unwrap();
+                assert_eq!(spec.target(), Some(*target), "{}", kind.name());
+                assert!(spec.matches(kind, target), "{}", kind.name());
+            }
+            // A target with no hook for this kind — including another
+            // kind's target, where the two do not share one — is unknown.
+            for other in Kind::ALL {
+                for foreign in other.targets() {
+                    if !kind.targets().contains(foreign) {
+                        assert_eq!(
+                            Spec::parse(&format!("{}@{foreign}", kind.name())),
+                            None,
+                            "{}@{foreign}",
+                            kind.name()
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

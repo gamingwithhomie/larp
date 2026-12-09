@@ -279,6 +279,10 @@ fn bound_to() -> Option<usize> {
     *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
 }
 
+fn has_console_capacity(mask: u64) -> bool {
+    mask.count_ones() >= CONSOLE_PROCESSORS as u32
+}
+
 fn chosen() -> Option<usize> {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
@@ -293,6 +297,16 @@ fn chosen() -> Option<usize> {
     };
     // (Inside what the process was started with.)
     let wanted = better & allowed as u64;
+    // The title expects 14 logical processors across its seven two-way cores.
+    if wanted != 0 && !has_console_capacity(wanted) {
+        tracing::info!(
+            fastest = listed(wanted),
+            processors = wanted.count_ones(),
+            required = CONSOLE_PROCESSORS,
+            "thread placement: the fastest host core class has fewer processors than the console title needs; nothing is bound"
+        );
+        return None;
+    }
     if wanted == 0 || wanted == allowed as u64 {
         tracing::info!(
             processors = listed(allowed as u64),
@@ -548,7 +562,7 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, Mode, largest_cache_mask, parse_mode};
+    use super::{CONSOLE_PROCESSORS, Mode, has_console_capacity, largest_cache_mask, parse_mode};
     use std::ffi::OsStr;
 
     #[test]
@@ -568,6 +582,17 @@ mod tests {
         for value in ["", " ", "fre", "freely", "1"] {
             assert_eq!(mode(value), Mode::Fast, "{value:?}");
         }
+    }
+
+    #[test]
+    fn fast_mode_does_not_bind_when_the_fastest_class_has_fewer_than_console_processors() {
+        let six_performance_cores = (1u64 << 12) - 1;
+        let seven_performance_cores = (1u64 << 14) - 1;
+        let eight_performance_cores = (1u64 << 16) - 1;
+
+        assert!(!has_console_capacity(six_performance_cores));
+        assert!(has_console_capacity(seven_performance_cores));
+        assert!(has_console_capacity(eight_performance_cores));
     }
 
     #[test]

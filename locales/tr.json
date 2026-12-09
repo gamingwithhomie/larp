@@ -276,7 +276,7 @@
         "setting.first_person.label": "Birinci şahıs görünümü",
         "setting.frame_generation.about": "Oyun kareleri arasına eklenen kare sayısı: 1 ila 3 (2x–4x; FSR 1 kare üretir). DLSS veya FSR gerekir.",
         "setting.frame_generation.label": "Kare üretimi",
-        "setting.frame_generator.about": "Ara kare üreteci: NVIDIA DLSS veya AMD FSR. Her iki ölçekleyiciyle de çalışır.",
+        "setting.frame_generator.about": "Ara kare üreteci: NVIDIA DLSS veya AMD FSR. Her iki ölçekleyiciyle de çalışır. Skodar: Streamline üzerinden NVIDIA DLSS kare üretimi; kareleri Streamline kendisi gösterir ve zamanlar (RTX 40/50; Skodar'a geçiş ya da Skodar'dan çıkış bir sonraki açılışta geçerli olur).",
         "setting.frame_generator.label": "Kare üreteci",
         "setting.frame_rate.about": "Oyunun hedeflediği saniyedeki kare sayısı: kare aralığını ve saat adımını belirler.",
         "setting.frame_rate.label": "FPS sınırı",

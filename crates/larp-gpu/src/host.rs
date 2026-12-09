@@ -3151,6 +3151,9 @@ fn create() -> windows::core::Result<Host> {
         if crate::slfg::backend_streamline() {
             crate::slfg::init();
         }
+        // Skodar (`frame_generator = skodar`): our Streamline, loaded before
+        // the device; not chosen, nothing of it is loaded or run.
+        crate::skodar::init();
         tracing::info!(build = build_name(), "LarpCity (github.com/larpcity/larp): larp build {}", build_name());
         let native = !on_wine();
         // PIX can also launch this process with the GPU capturer already loaded.
@@ -3186,7 +3189,7 @@ fn create() -> windows::core::Result<Host> {
             .flatten();
         // With Streamline's frame generation the direct queue is made through
         // its device proxy (the native queue behind it is ours to submit on).
-        let queue: ID3D12CommandQueue = match crate::slfg::device_made(&device) {
+        let queue: ID3D12CommandQueue = match crate::skodar::device_made(&device).or_else(|| crate::slfg::device_made(&device)) {
             Some(queue) => queue,
             None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -14498,9 +14501,15 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 const BUFFERS: u32 = 2;
 
 /// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
-/// frame generation owns it (`crate::slfg::buffers`).
+/// frame generation owns it (`crate::slfg::buffers`, or one more with
+/// Skodar's, `crate::dlssfg::swap_chain_buffers`).
 fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    if crate::slfg::ready() { crate::slfg::buffers() } else { crate::dlssfg::swap_chain_buffers(BUFFERS) }
+}
+
+/// The swap chain's back buffers as they are made ([`buffers`]).
+pub(crate) fn swap_chain_buffer_count() -> u32 {
+    buffers()
 }
 
 /// Whether the swap chain was made to present without waiting for the
@@ -17426,6 +17435,8 @@ impl Host {
                 if streamline {
                     crate::slfg::after_present();
                 }
+                // Skodar: what Streamline's swap chain made of the present.
+                crate::skodar::presented();
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
@@ -17526,16 +17537,27 @@ impl Host {
             };
             // With Streamline's frame generation: through its factory proxy
             // and on its queue proxy, so the swap chain is its proxy.
-            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
+            // Skodar's (`crate::skodar`) where it loaded Streamline, else
+            // the Streamline backend's (`crate::slfg`): only one of them is in.
+            let skodar = crate::skodar::swap_chain_factory(&factory);
+            let by_skodar = skodar.is_some();
+            let proxied = skodar.or_else(|| crate::slfg::swap_chain_factory(&factory)).map(|(proxy, queue)| {
                 proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
             });
+            let made = |proxied: bool, error: Option<&windows::core::Error>| {
+                if by_skodar {
+                    crate::skodar::swap_chain_made(proxied, error);
+                } else {
+                    crate::slfg::swap_chain_made(proxied, error);
+                }
+            };
             let swap_chain = match proxied {
                 Some(Ok(swap_chain)) => {
-                    crate::slfg::swap_chain_made(true, None);
+                    made(true, None);
                     swap_chain
                 }
                 Some(Err(e)) => {
-                    crate::slfg::swap_chain_made(false, Some(&e));
+                    made(false, Some(&e));
                     factory
                         .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                         .cast::<IDXGISwapChain3>()?

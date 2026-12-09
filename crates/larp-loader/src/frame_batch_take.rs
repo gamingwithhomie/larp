@@ -18,14 +18,15 @@
 //! context, so two takes waiting at once cannot both have it. When no context
 //! comes back within [`WAIT_MOST`], the breakpoint goes on as it did.
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::ffi::c_void;
+use std::ptr::null_mut;
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{EXCEPTION_BREAKPOINT, NTSTATUS};
 use windows_sys::Win32::System::Diagnostics::Debug::{
     AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
-    EXCEPTION_POINTERS,
+    EXCEPTION_POINTERS, PVECTORED_EXCEPTION_HANDLER,
 };
 
 /// How long a take that found the pool empty waits for a context. In play
@@ -52,6 +53,14 @@ pub struct EmptyTake {
 impl EmptyTake {
     /// Whether a breakpoint at `at` with these registers is the empty
     /// pool's: the head's index in `eax`, `rsi` still the test's.
+    ///
+    /// The title compares all of `eax` with the empty index; this, and
+    /// [`EmptyTake::free`], look only at the index bits (`free_index`). That
+    /// is looser on purpose and cannot go wrong: at the `int3` the title's
+    /// own `je` has already proved the equality (and `rsi` rules out the
+    /// take's other jump there), and while waiting a misread can only cost a
+    /// wait, never a wrong take, because the take resumes at its own test and
+    /// the title's `lock cmpxchg` decides which take gets a context.
     fn is_empty_take(&self, at: usize, rax: u64, rsi: u64) -> bool {
         // Reported at the int3 or just past it.
         (at == self.breaks || at == self.breaks + 1)
@@ -63,7 +72,9 @@ impl EmptyTake {
     ///
     /// # Safety
     /// `pool` is a readable pointer to the pool, or to 0, and a non-null
-    /// pool is readable at `free_head` (an aligned u64).
+    /// pool is readable at `free_head` (an aligned u64). The pointer is read
+    /// anew on every call, so a pool the title made again would be followed;
+    /// the title makes it once and keeps it.
     unsafe fn free(&self) -> bool {
         // SAFETY: as the contract; the title changes the head with `lock
         // cmpxchg`, so it is read as an atomic.
@@ -93,7 +104,10 @@ fn wait_for_free(free: impl Fn() -> bool, most: Duration) -> (Duration, bool) {
     }
 }
 
-static TAKE: OnceLock<EmptyTake> = OnceLock::new();
+/// The take the handler acts for: set before the handler is registered (so
+/// the handler never sees half an install), and taken back when the
+/// registration fails, so that a later install can try again. Null: none.
+static TAKE: AtomicPtr<EmptyTake> = AtomicPtr::new(null_mut());
 /// Takes sent back so far, and the longest wait (µs).
 static CAUGHT: AtomicU64 = AtomicU64::new(0);
 static LONGEST_US: AtomicU64 = AtomicU64::new(0);
@@ -108,9 +122,13 @@ unsafe extern "system" fn on_break(info: *mut EXCEPTION_POINTERS) -> i32 {
     // SAFETY: the system passes the exception being dispatched and the
     // context of the thread that raised it.
     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
-    let Some(take) = TAKE.get() else {
+    let take = TAKE.load(Ordering::Acquire);
+    if take.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
-    };
+    }
+    // SAFETY: a take stored in TAKE is never freed while a handler is
+    // registered (`install_with` frees it only when the registration failed).
+    let take = unsafe { &*take };
     if record.ExceptionCode != EXCEPTION_BREAKPOINT as NTSTATUS
         || !take.is_empty_take(record.ExceptionAddress as usize, context.Rax, context.Rsi)
     {
@@ -144,22 +162,57 @@ unsafe extern "system" fn on_break(info: *mut EXCEPTION_POINTERS) -> i32 {
     EXCEPTION_CONTINUE_EXECUTION
 }
 
-/// Puts the handler in, once; false when it already was.
+/// What [`install`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Install {
+    /// The handler is registered.
+    Done,
+    /// A handler was registered before; nothing changed.
+    AlreadyInstalled,
+    /// The system did not register the handler: the take still breaks on an
+    /// empty pool. A later install may try again.
+    RegistrationFailed,
+}
+
+/// Puts the handler in, once.
 ///
 /// # Safety
 /// `take` is for the mapped image: `pool` its pointer to the pool, which
 /// once made stays committed, `breaks` the take's `int3` and `retest` its
 /// test of the head, from which to the `int3` only `rcx` and `rax` change.
-pub unsafe fn install(take: EmptyTake) -> bool {
-    if TAKE.set(take).is_err() {
-        return false;
+pub unsafe fn install(take: EmptyTake) -> Install {
+    install_with(take, |handler| {
+        // Ahead of the crash report's handler, which reports this breakpoint
+        // as a first-chance exception.
+        // SAFETY: the handler reads the record and the pool, and changes the
+        // context only of the one breakpoint it knows.
+        unsafe { AddVectoredExceptionHandler(1, handler) }
+    })
+}
+
+/// [`install`] with the registration passed in: `register` registers the
+/// handler it is given and returns the system's cookie, null on failure.
+fn install_with(
+    take: EmptyTake,
+    register: impl FnOnce(PVECTORED_EXCEPTION_HANDLER) -> *mut c_void,
+) -> Install {
+    let fresh = Box::into_raw(Box::new(take));
+    if TAKE
+        .compare_exchange(null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        // SAFETY: ours, never stored.
+        drop(unsafe { Box::from_raw(fresh) });
+        return Install::AlreadyInstalled;
     }
-    // Ahead of the crash report's handler, which reports this breakpoint
-    // as a first-chance exception.
-    // SAFETY: the handler reads the record and the pool, and changes the
-    // context only of the one breakpoint it knows.
-    unsafe { AddVectoredExceptionHandler(1, Some(on_break)) };
-    true
+    if register(Some(on_break)).is_null() {
+        // No handler was registered, so nothing can be reading it.
+        TAKE.store(null_mut(), Ordering::Release);
+        // SAFETY: ours, and no longer stored.
+        drop(unsafe { Box::from_raw(fresh) });
+        return Install::RegistrationFailed;
+    }
+    Install::Done
 }
 
 #[cfg(test)]
@@ -258,6 +311,98 @@ mod tests {
         assert!(
             waited >= most && waited < most + Duration::from_secs(1),
             "{waited:?}"
+        );
+    }
+
+    /// `on_break` with a fabricated exception: what it returns and the `rip`
+    /// it leaves.
+    fn break_with(code: NTSTATUS, at: usize, rax: u64, rsi: u64) -> (i32, u64) {
+        use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_RECORD};
+        // SAFETY: plain data; zero is a valid value for every field used.
+        let (mut record, mut context): (EXCEPTION_RECORD, CONTEXT) =
+            unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+        record.ExceptionCode = code;
+        record.ExceptionAddress = at as *mut c_void;
+        context.Rax = rax;
+        context.Rsi = rsi;
+        context.Rip = at as u64;
+        let mut info = EXCEPTION_POINTERS {
+            ExceptionRecord: &mut record,
+            ContextRecord: &mut context,
+        };
+        // SAFETY: the record and context live across the call.
+        let returned = unsafe { on_break(&mut info) };
+        (returned, context.Rip)
+    }
+
+    /// The registration and the handler, in one test: both use the one
+    /// global the handler reads.
+    #[test]
+    fn a_failed_registration_installs_nothing_and_the_handler_resumes_only_the_empty_take() {
+        // A pool whose free list holds context 2, and the image's pointer to it.
+        let pool: &'static mut [u64; 8] = Box::leak(Box::new([0; 8]));
+        pool[4] = 0x7_0000_0000 | 0x2;
+        let pointer: &'static usize = Box::leak(Box::new(pool.as_ptr() as usize));
+        let t = take(pointer as *const usize as usize);
+        let empty = 0x513B_0000_0000 | 0x1_FFFE;
+        let bp = EXCEPTION_BREAKPOINT as NTSTATUS;
+
+        // The system refuses: not installed, the handler does nothing, and a
+        // later install may try again.
+        assert_eq!(install_with(t, |_| null_mut()), Install::RegistrationFailed);
+        assert!(
+            TAKE.load(Ordering::Acquire).is_null(),
+            "a failed registration keeps no take"
+        );
+        assert_eq!(
+            break_with(bp, AT, empty, EMPTY_RSI),
+            (EXCEPTION_CONTINUE_SEARCH, AT as u64)
+        );
+
+        let mut registered = None;
+        assert_eq!(
+            install_with(t, |handler| {
+                registered = handler;
+                std::ptr::dangling_mut::<c_void>()
+            }),
+            Install::Done
+        );
+        assert!(
+            registered.is_some(),
+            "the handler itself is what is registered"
+        );
+        assert_eq!(
+            install_with(t, |_| std::ptr::dangling_mut::<c_void>()),
+            Install::AlreadyInstalled
+        );
+
+        // Anything but the empty take: the search goes on, rip unchanged.
+        let other = windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION as NTSTATUS;
+        assert_eq!(
+            break_with(other, AT, empty, EMPTY_RSI),
+            (EXCEPTION_CONTINUE_SEARCH, AT as u64)
+        );
+        assert_eq!(
+            break_with(bp, AT + 2, empty, EMPTY_RSI),
+            (EXCEPTION_CONTINUE_SEARCH, (AT + 2) as u64)
+        );
+        assert_eq!(
+            break_with(bp, AT, 0x513B_0000_0002, EMPTY_RSI),
+            (EXCEPTION_CONTINUE_SEARCH, AT as u64)
+        );
+        assert_eq!(
+            break_with(bp, AT, empty, 0),
+            (EXCEPTION_CONTINUE_SEARCH, AT as u64)
+        );
+
+        // The empty take with a context free again: resumed at its test.
+        assert_eq!(
+            break_with(bp, AT, empty, EMPTY_RSI),
+            (EXCEPTION_CONTINUE_EXECUTION, t.retest as u64)
+        );
+        assert_eq!(
+            break_with(bp, AT + 1, empty, EMPTY_RSI),
+            (EXCEPTION_CONTINUE_EXECUTION, t.retest as u64)
         );
     }
 

@@ -695,11 +695,17 @@ pub fn frame_batch_take(blake3_hex: &str, base: usize) {
     // SAFETY: the bytes just compared are the take's test of the head (rcx
     // and rax only) and the int3 it jumps to; `pool` is the image's pointer
     // to the pool, which once made stays committed.
-    if unsafe { larp_loader::frame_batch_take::install(take) } {
-        tracing::info!(
+    use larp_loader::frame_batch_take::Install;
+    match unsafe { larp_loader::frame_batch_take::install(take) } {
+        Install::Done => tracing::info!(
             site = format_args!("{:#x}", t.breaks),
             "hook: a frame batch take that finds the pool empty waits for a context and tests again (#2989)"
-        );
+        ),
+        Install::AlreadyInstalled => tracing::debug!("hook: frame batch take already in place"),
+        Install::RegistrationFailed => tracing::warn!(
+            "hook: frame batch take at title+{:#x} not placed: the system did not register the exception handler; {WITHOUT}",
+            t.breaks
+        ),
     }
 }
 

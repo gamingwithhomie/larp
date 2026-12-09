@@ -43,6 +43,9 @@ jobs:
       - name: Test PR guardrail cache classification
         run: node --test .github/tests/pr-guardrails-cache.test.cjs
 
+      - name: Test release checksum generator
+        run: python3 -B tools/tests/test_release_checksums.py
+
       - name: Validate locales JSON files
         run: |
           if [ -d locales ]; then

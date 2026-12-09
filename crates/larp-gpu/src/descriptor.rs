@@ -74,8 +74,21 @@ struct HostCell<T> {
 // `pending` lock and has just observed the cell not ready; it is read only
 // after an Acquire load of `ready` saw `true`, which happens-after the
 // Release store that published the written value. A published value is
-// never written again.
-unsafe impl<T> Sync for HostCell<T> {}
+// never written again. The `T: Sync + Send` bound is load-bearing: `get`
+// hands shared `&T` references to concurrent readers after publication, so
+// an arbitrary non-`Sync` payload must not make the cell `Sync` (the
+// `+ Send` keeps the bound `UnsafeCell<T>` supplies for moving the value in).
+unsafe impl<T: Sync + Send> Sync for HostCell<T> {}
+
+// Pin the bound to the one payload the cell is used with: if `HostHeap`
+// ever stops being `Sync + Send`, this stops compiling instead of silently
+// sharing a heap that concurrent `&HostHeap` readers cannot soundly hold.
+const _: fn() = assert_host_cell_sync_for_host_heap;
+
+fn assert_host_cell_sync_for_host_heap() {
+    fn require_sync_send<T: Sync + Send>() {}
+    require_sync_send::<HostCell<host::HostHeap>>();
+}
 
 impl<T> Default for HostCell<T> {
     fn default() -> Self {

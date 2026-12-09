@@ -37,6 +37,10 @@
 //!   writable view of memory its read-only views lie in (one of the whole
 //!   graphics heap, where its constants are).
 //!
+//! - [`DOM_LOADS`]: a raw-buffer SRV load (`ResourceProperties` kind `11`)
+//!   reuses an identical dominating load when every path between them stays in
+//!   the same write- and barrier-free memory region.
+//!
 //! Which passes run is `emit::shader_opt()` (`LARP_SHADER_OPT`), part of
 //! the translation and so of the shader cache's key.
 
@@ -66,8 +70,11 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// Reuse dominated cross-block raw-buffer SRV loads within a write- and
+/// barrier-free memory region.
+pub const DOM_LOADS: u32 = 256;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -457,10 +464,10 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD) != 0)
+        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS | DEAD) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DOM_LOADS) != 0 {
             let effects = effects.as_deref().expect("effects computed");
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
@@ -1051,14 +1058,101 @@ impl Module {
         binding().unwrap_or(false)
     }
 
-    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
-    /// dominator tree. Returns whether anything changed.
+    /// A block inherits its predecessors' last memory definition only when
+    /// they all agree. An unvisited back edge starts a new region at the
+    /// header, and any write (including a barrier or atomic) on a branch
+    /// cuts reuse through the join. Block and instruction IDs use disjoint
+    /// ranges (`0..n` vs `n..`).
+    fn memory_regions(&self, tree: &Tree, effects: &[Effect]) -> Vec<usize> {
+        let n = self.blocks.len();
+        let mut entry: Vec<_> = (0..n).collect();
+        let mut exit = vec![None; n];
+        for &b in &tree.order {
+            if let Some((&p, rest)) = tree.preds[b].split_first()
+                && let Some(region) = exit[p]
+                && rest.iter().all(|&p| exit[p] == Some(region))
+            {
+                entry[b] = region;
+            }
+            exit[b] = Some(
+                self.blocks[b]
+                    .body
+                    .iter()
+                    .rev()
+                    .find(|&&i| self.class(effects, i) == Effect::Writes)
+                    .map_or(entry[b], |&i| n + i as usize),
+            );
+        }
+        entry
+    }
+
+    /// For a raw-buffer SRV `dx.op.rawBufferLoad.*` (`ResourceProperties` kind
+    /// `11`), returns `(func, args)` for region-scoped dominated load reuse.
+    fn raw_srv_load(&self, i: u32) -> Option<(u32, &[V])> {
+        let Op::Call(f, args) = &self.insts[i as usize].op else {
+            return None;
+        };
+        if !self.funcs[*f as usize]
+            .name
+            .starts_with("dx.op.rawBufferLoad.")
+        {
+            return None;
+        }
+        let V::Inst(handle) = *args.get(1)? else {
+            return None;
+        };
+        let Op::Call(annotate, a) = &self.insts[handle as usize].op else {
+            return None;
+        };
+        if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
+            return None;
+        }
+        let V::Const(props) = *a.get(2)? else {
+            return None;
+        };
+        let Const::Aggregate(words) = &self.consts[props as usize].1 else {
+            return None;
+        };
+        // RawBuffer SRV, no UAV/coherent/ROV flags.
+        (self.int_k(V::Const(*words.first()?)) == Some((32, 11)))
+            .then_some((*f, args.as_slice()))
+    }
+
+    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`], [`FIXED`] and [`DOM_LOADS`]:
+    /// one walk over the dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32, effects: &[Effect]) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
         let tree = self.dominator_tree();
         let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        struct DomLoadKey {
+            region: usize,
+            func: u32,
+            len: u8,
+            args: [V; 6],
+        }
+        struct DomState {
+            regions: Vec<usize>,
+            reads: FxHashMap<DomLoadKey, V>,
+            undo: Vec<DomLoadKey>,
+            marks: Vec<usize>,
+        }
+        // When `FIXED` already covers every buffer read (no buffer stores in the
+        // shader), dominated raw SRV loads are already reused via `known`.
+        let mut dom = (passes & DOM_LOADS != 0
+            && !fixed.as_ref().is_some_and(|(every, _)| *every)
+            && self
+                .funcs
+                .iter()
+                .any(|f| f.name.starts_with("dx.op.rawBufferLoad.")))
+        .then(|| DomState {
+            regions: self.memory_regions(&tree, effects),
+            reads: FxHashMap::default(),
+            undo: Vec::new(),
+            marks: Vec::new(),
+        });
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -1118,6 +1212,13 @@ impl Module {
                     for (hash, idx) in known_undo.drain(known_mark..) {
                         known.remove(hash, idx);
                     }
+                    if let Some(ref mut ds) = dom
+                        && let Some(dom_mark) = ds.marks.pop()
+                    {
+                        for k in ds.undo.drain(dom_mark..) {
+                            ds.reads.remove(&k);
+                        }
+                    }
                     for idx in facts.bits_undo.drain(bits_mark..) {
                         facts.bits[idx as usize] = 0;
                     }
@@ -1130,6 +1231,12 @@ impl Module {
             let known_mark = known_undo.len();
             let bits_mark = facts.bits_undo.len();
             let cmp_mark = facts.compares_undo.len();
+            let mut region = if let Some(ref mut ds) = dom {
+                ds.marks.push(ds.undo.len());
+                ds.regions[b]
+            } else {
+                0
+            };
             // Reached from one block alone, by one side of its branch: the
             // condition is that side's, here and in every block below.
             if passes & FACTS != 0
@@ -1224,6 +1331,26 @@ impl Module {
                         Lookup::Inserted(hash) => known_undo.push((hash, i)),
                         Lookup::Unkeyable => {}
                     }
+                } else if let Some(ref mut ds) = dom
+                    && class == Effect::Reads
+                    && let Some((f, args)) = self.raw_srv_load(i)
+                    && args.len() <= 6
+                {
+                    let mut packed = [V::Const(0); 6];
+                    packed[..args.len()].copy_from_slice(args);
+                    let key = DomLoadKey {
+                        region,
+                        func: f,
+                        len: args.len() as u8,
+                        args: packed,
+                    };
+                    if let Some(&first) = ds.reads.get(&key) {
+                        repl[i as usize] = Some(first);
+                        changed = true;
+                        continue;
+                    }
+                    ds.reads.insert(key, V::Inst(i));
+                    ds.undo.push(key);
                 }
                 // Reads of memory, and wave operations (the same lanes run
                 // the whole block): the block's own earlier one.
@@ -1236,6 +1363,7 @@ impl Module {
                     continue;
                 }
                 if class == Effect::Writes {
+                    region = self.blocks.len() + i as usize;
                     read.clear();
                 }
                 kept.push(i);
@@ -3222,7 +3350,7 @@ mod tests {
 
     #[test]
     fn optimise_single_pass_flags_do_not_panic() {
-        for flag in [DEAD, FOLD, FIRST, 0] {
+        for flag in [DEAD, FOLD, FIRST, DOM_LOADS, 0] {
             let mut m = build_random_module(7);
             m.optimise(flag);
             m.write();
@@ -3810,5 +3938,64 @@ mod tests {
             consts_before,
             "failed select-bitcast fold must not leak first-arm f32 constant"
         );
+    }
+
+    #[test]
+    fn raw_srv_reuse_requires_dominance_and_an_unbroken_memory_region() {
+        for (uav, write, back_edge, different_offset, same) in [
+            (false, false, false, false, true),
+            (false, true, false, false, false),
+            (false, false, true, false, false),
+            (true, false, false, false, false),
+            (false, false, false, true, false),
+        ] {
+            let Kit { mut m, b, reads, writes, .. } = kit();
+            let k0 = m.i32(0);
+            let k1 = m.i32(1);
+            let x = m.call(b, reads, vec![k0, k0]);
+            let y = m.call(b, reads, vec![k1, k0]);
+            let c = m.cmp(b, pred::EQ, x, y);
+            let then = m.new_block();
+            let other = m.new_block();
+            let join = m.new_block();
+            m.terminate(b, Term::CondBr(c, then, other));
+            m.terminate(then, Term::Br(join));
+            m.terminate(other, Term::Br(join));
+            m.terminate(join, Term::Ret);
+
+            let i32t = m.int(32);
+            let props = m.named_struct("dx.types.ResourceProperties", vec![i32t, i32t]);
+            let ty = m.func_ty(i32t, vec![i32t, i32t, props]);
+            let annotate = m.function("dx.op.annotateHandle", ty, Some(Attr::ReadNone), false);
+            let ty = m.func_ty(i32t, vec![i32t, i32t, i32t]);
+            let load = m.function("dx.op.rawBufferLoad.i32", ty, Some(Attr::ReadOnly), false);
+            let (op, zero) = (m.i32(216), m.i32(0));
+            let kind = m.i32(if uav { 0x100b } else { 11 });
+            let desc = m.aggregate(props, &[kind, zero]);
+            let h = m.call(b, annotate, vec![op, x, desc]);
+            let op = m.i32(139);
+            let first = m.call(b, load, vec![op, h, x]);
+            if write {
+                m.call(other, writes, vec![x, y]);
+            }
+            if back_edge {
+                let tail = m.new_block();
+                m.terminate(join, Term::CondBr(c, then, tail));
+                m.terminate(tail, Term::Ret);
+                // The next iteration observes this store before reaching join.
+                m.call(then, writes, vec![y, x]);
+            }
+            let second = m.call(
+                join,
+                load,
+                vec![op, h, if different_offset { y } else { x }],
+            );
+            m.call(join, writes, vec![first, second]);
+            m.optimise(DOM_LOADS);
+            assert_eq!(
+                stores(&m, join),
+                [vec![first, if same { first } else { second }]]
+            );
+        }
     }
 }

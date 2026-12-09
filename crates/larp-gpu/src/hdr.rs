@@ -2,10 +2,14 @@
 //! via `IDXGIOutput6::GetDesc1` for `XDisplayTryEnableHdrMode` and configures
 //! the swap chain color space (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
 //!
+//! No HDR10 static metadata is sent: the title supplies no mastering-display or
+//! content-light values, and the host display's capabilities are not a
+//! substitute for them.
+//!
 //! Ported from Darner (`host/hdr.rs`, GPL-3.0-or-later).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
@@ -36,7 +40,8 @@ fn asked_on(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::asked_on;
+    use super::{asked_on, install_paper_white, parse_paper_white};
+    use std::sync::atomic::AtomicU32;
 
     #[test]
     fn hdr_is_asked_for_by_1_with_spaces_around_it() {
@@ -48,6 +53,34 @@ mod tests {
             assert!(!asked_on(v), "{v:?} does not");
         }
     }
+
+    #[test]
+    fn paper_white_falls_back_to_203_when_unset_or_unparseable() {
+        assert_eq!(parse_paper_white(None), 203.0);
+        assert_eq!(parse_paper_white(Some("abc")), 203.0);
+        assert_eq!(parse_paper_white(Some("NaN")), 203.0);
+        assert_eq!(parse_paper_white(Some("203")), 203.0);
+    }
+
+    #[test]
+    fn paper_white_is_clamped_to_80_1000() {
+        assert_eq!(parse_paper_white(Some("50")), 80.0);
+        assert_eq!(parse_paper_white(Some("2000")), 1000.0);
+        assert_eq!(parse_paper_white(Some("120")), 120.0);
+    }
+
+    #[test]
+    fn the_first_initializer_installs_and_later_ones_do_not_overwrite() {
+        // An unset slot takes the environment/default value once.
+        let slot = AtomicU32::new(0);
+        assert_eq!(install_paper_white(&slot, 203.0), 203.0);
+        assert_eq!(install_paper_white(&slot, 120.0), 203.0);
+
+        // A menu choice stored first is returned unchanged; the default
+        // cannot overwrite a live menu value.
+        let menu = AtomicU32::new(400.0_f32.to_bits());
+        assert_eq!(install_paper_white(&menu, 203.0), 400.0);
+    }
 }
 
 /// Whether the swap chain is currently presenting in HDR10 (PQ / BT.2020).
@@ -55,18 +88,60 @@ pub fn hdr_active() -> bool {
     HDR_ACTIVE.load(Ordering::Relaxed)
 }
 
-/// SDR UI paper white brightness in nits on an HDR10 output (`LARP_HDR_PAPER_WHITE`, 80..=500, default 150).
+/// The paper white in nits, as bits; 0 means "nothing set yet".
+static PAPER_WHITE: AtomicU32 = AtomicU32::new(0);
+
+fn asked_paper_white() -> f32 {
+    let raw = std::env::var("LARP_HDR_PAPER_WHITE")
+        .or_else(|_| std::env::var("DARNER_HDR_PAPER_WHITE"))
+        .ok();
+    parse_paper_white(raw.as_deref())
+}
+
+/// Parse a paper-white nits value: missing, unparsable or non-finite falls
+/// back to 203 nits (the BT.2408 reference), then clamps to 80..=1000.
+fn parse_paper_white(raw: Option<&str>) -> f32 {
+    raw.and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(203.0)
+        .clamp(80.0, 1000.0)
+}
+
+/// Install the environment/default paper white into an unset slot; a value
+/// the menu stored first is returned unchanged, so a live choice is never
+/// overwritten by a later first read.
+fn install_paper_white(slot: &AtomicU32, env_nits: f32) -> f32 {
+    let bits = env_nits.to_bits();
+    match slot.compare_exchange(0, bits, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => env_nits,
+        Err(stored) => f32::from_bits(stored),
+    }
+}
+
+/// SDR UI paper white brightness in nits on an HDR10 output
+/// (`LARP_HDR_PAPER_WHITE`, 80..=1000, default 203 as BT.2408 writes it).
+/// The F10 menu sets it live through [`ask_paper_white`].
 pub fn paper_white() -> f32 {
-    static NITS: OnceLock<f32> = OnceLock::new();
-    *NITS.get_or_init(|| {
-        std::env::var("LARP_HDR_PAPER_WHITE")
-            .or_else(|_| std::env::var("DARNER_HDR_PAPER_WHITE"))
-            .ok()
-            .and_then(|s| s.trim().parse::<f32>().ok())
-            .filter(|v| v.is_finite())
-            .unwrap_or(150.0)
-            .clamp(80.0, 500.0)
-    })
+    match PAPER_WHITE.load(Ordering::Relaxed) {
+        0 => install_paper_white(&PAPER_WHITE, asked_paper_white()),
+        bits => f32::from_bits(bits),
+    }
+}
+
+/// The menu's paper-white entry (`Target::HdrPaperWhite`): live, the plane
+/// compositor reads it every present.
+pub fn ask_paper_white(nits: f32) {
+    if nits.is_finite() {
+        PAPER_WHITE.store(nits.clamp(80.0, 1000.0).to_bits(), Ordering::Relaxed);
+    }
+}
+
+/// Whether the menu set a paper white; `None` when nothing did.
+pub fn paper_white_asked() -> Option<f32> {
+    match PAPER_WHITE.load(Ordering::Relaxed) {
+        0 => None,
+        bits => Some(f32::from_bits(bits)),
+    }
 }
 
 fn output_desc() -> Option<DXGI_OUTPUT_DESC1> {

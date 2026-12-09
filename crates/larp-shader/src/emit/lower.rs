@@ -16501,6 +16501,22 @@ mod int_image_load_tests {
     }
 
     #[test]
+    fn a_cvt_of_a_16_bit_integer_reads_an_inline_float_as_its_f32_bits() {
+        // The `v_cvt_f16_u16` / `v_cvt_f16_i16` branch reads its source through
+        // `half_int_src`, separately from the shared 16-bit arithmetic path
+        // above: an inline 1.0 is the f32's bits (0x3F800000, whose low half
+        // is 0), not the f16 1.0 (0x3C00) it used to convert.
+        const V_CVT_F16_U16: u16 = 0x050;
+        const V_CVT_F16_I16: u16 = 0x051;
+        const ONE: u16 = 242;
+        for op in [V_CVT_F16_U16, V_CVT_F16_I16] {
+            let ks = dxil_int_constants(&emit_image_load_cs(&[vop1(op, 0, ONE)]));
+            assert!(ks.contains(&0x3F80_0000), "op {op:#x}: {ks:x?}");
+            assert!(!ks.contains(&0x3C00), "op {op:#x}: {ks:x?}");
+        }
+    }
+
+    #[test]
     fn interp_p2_f16_clamp_and_omod_apply_before_the_rounding() {
         // clamp saturates the f32 sum before it is rounded to 16 bits (one
         // `dx.op.unary.f32` saturate call); omod scales it first (one `fmul` more).

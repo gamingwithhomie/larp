@@ -3005,6 +3005,7 @@ impl CarRadioHold {
         mb: u32,
         driving: bool,
         car_driver: bool,
+        direct_active: bool,
     ) -> DrivingButtons {
         if !driving || !car_driver || !any_bound_vk_held(keys, mb, &cfg.radio_vks) {
             *self = Self::Released;
@@ -3012,11 +3013,7 @@ impl CarRadioHold {
         }
         // The opener is physical input and can reach the game before the HUD
         // reports a wheel. A solo radio press keeps its route for the hold.
-        let selecting = cfg.buttons.iter().any(|&(vk, bit)| {
-            matches!(bit, LEFT_SHOULDER | RIGHT)
-                && !cfg.radio_vks.contains(&vk)
-                && bound_vk_held(keys, mb, vk)
-        });
+        let selecting = selection_opener_held(cfg, keys, mb, direct_active);
         if matches!(*self, Self::Released) {
             *self = if selecting { Self::Selection } else { Self::Radio };
         }
@@ -3029,9 +3026,60 @@ impl CarRadioHold {
     }
 }
 
-thread_local! {
-    static CAR_RADIO_HOLD: std::cell::Cell<CarRadioHold> =
-        const { std::cell::Cell::new(CarRadioHold::Released) };
+/// Shared by every thread that polls the pad, like the other edge state here.
+static CAR_RADIO_HOLD: Mutex<CarRadioHold> = Mutex::new(CarRadioHold::Released);
+
+fn is_lean_key(vk: u8) -> bool {
+    matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3)
+}
+
+/// Steering, pedals, lean, handbrake, horn and headlights keep their job at the
+/// wheel, so holding one of them does not mean a selection menu is opening.
+fn has_driving_role(cfg: &Bindings, vk: u8) -> bool {
+    cfg.move_up.contains(&vk)
+        || cfg.move_down.contains(&vk)
+        || cfg.move_left.contains(&vk)
+        || cfg.move_right.contains(&vk)
+        || is_lean_key(vk)
+        || (cfg.handbrake_vk != 0 && cfg.handbrake_vk == vk)
+        || cfg.horn_vks.contains(&vk)
+        || cfg.headlights_vks.contains(&vk)
+}
+
+/// Whether a held key or mouse button opens a selection menu (LB or D-pad
+/// Right). That includes an unclaimed Mouse4, which falls back to LB.
+fn selection_opener_held(cfg: &Bindings, keys: &[KeyState], mb: u32, direct_active: bool) -> bool {
+    cfg.buttons.iter().any(|&(vk, bit)| {
+        matches!(bit, LEFT_SHOULDER | RIGHT)
+            && !cfg.radio_vks.contains(&vk)
+            && !has_driving_role(cfg, vk)
+            && bound_vk_held(keys, mb, vk)
+    }) || (mb & MB_X1 != 0
+        && !claimed_mouse_button(cfg, 0x05, true, true, cfg.handbrake_vk != 0, direct_active))
+}
+
+/// A mouse button some binding owns, so the default side / middle button
+/// action does not also fire.
+fn claimed_mouse_button(
+    cfg: &Bindings,
+    vk: u8,
+    driving: bool,
+    radio_overrides_binding: bool,
+    handbrake_active: bool,
+    direct_active: bool,
+) -> bool {
+    cfg.buttons.iter().any(|&(k, _)| k == vk)
+        || cfg.focus_vks.contains(&vk)
+        || (handbrake_active && cfg.handbrake_vk == vk)
+        || (direct_active && cfg.right_stick_mouse_vk == vk)
+        || cfg.left_trigger_vk == vk
+        || cfg.right_trigger_vk == vk
+        || cfg.walk_vks.contains(&vk)
+        || cfg.left_drag_vks.contains(&vk)
+        || cfg.right_drag_vks.contains(&vk)
+        || (driving && (cfg.horn_vks.contains(&vk) || cfg.headlights_vks.contains(&vk)))
+        // A radio key sends nothing in a selection chord, so it does not claim the button there.
+        || (radio_overrides_binding && cfg.radio_vks.contains(&vk))
 }
 
 fn eval_buttons(
@@ -3048,7 +3096,7 @@ fn eval_buttons(
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
     // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
     // enables/disables Auto Drive as prompted on screen.
-    let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
+    let lean_key = is_lean_key;
     let handbrake_active = driving && !cinematic && cfg.handbrake_vk != 0;
     let mut buttons = cfg
         .buttons
@@ -3082,19 +3130,14 @@ fn eval_buttons(
     }
 
     let mouse_claimed = |vk: u8| {
-        cfg.buttons.iter().any(|&(k, _)| k == vk)
-            || cfg.focus_vks.contains(&vk)
-            || (handbrake_active && cfg.handbrake_vk == vk)
-            || (direct_active && cfg.right_stick_mouse_vk == vk)
-            || cfg.left_trigger_vk == vk
-            || cfg.right_trigger_vk == vk
-            || cfg.walk_vks.contains(&vk)
-            || cfg.left_drag_vks.contains(&vk)
-            || cfg.right_drag_vks.contains(&vk)
-            || (driving
-                && (cfg.horn_vks.contains(&vk)
-                    || cfg.radio_vks.contains(&vk)
-                    || cfg.headlights_vks.contains(&vk)))
+        claimed_mouse_button(
+            cfg,
+            vk,
+            driving,
+            radio_overrides_binding,
+            handbrake_active,
+            direct_active,
+        )
     };
     if mb & MB_MIDDLE != 0 && !mouse_claimed(0x04) {
         buttons |= RIGHT_STICK;
@@ -3347,12 +3390,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         (crate::vehicle::Seat::None, false)
     };
     let driving = keyboard_driving && seat == crate::vehicle::Seat::Driver;
-    let button_mode = CAR_RADIO_HOLD.with(|hold| {
-        let mut state = hold.get();
-        let mode = state.driving_buttons(&cfg, keys, mb, driving, car_driver);
-        hold.set(state);
-        mode
-    });
+    let button_mode = CAR_RADIO_HOLD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .driving_buttons(&cfg, keys, mb, driving, car_driver, direct_active);
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
@@ -3783,7 +3824,7 @@ mod tests {
         for (opener, bit) in [(0x09, LEFT_SHOULDER), (0x27, RIGHT)] {
             let mut hold = CarRadioHold::default();
             let mut poll = |keys: &[KeyState]| {
-                let mode = hold.driving_buttons(&cfg, keys, 0, true, true);
+                let mode = hold.driving_buttons(&cfg, keys, 0, true, true, false);
                 eval_buttons(&cfg, keys, 0, mode, false, false)
             };
 
@@ -3805,7 +3846,7 @@ mod tests {
             let keys = [ks(opener), ks(b'U')];
             let poll = |driving, car_driver| {
                 let mode =
-                    CarRadioHold::default().driving_buttons(&cfg, &keys, 0, driving, car_driver);
+                    CarRadioHold::default().driving_buttons(&cfg, &keys, 0, driving, car_driver, false);
                 eval_buttons(&cfg, &keys, 0, mode, false, false)
             };
             assert_eq!(poll(true, true), bit | RIGHT_SHOULDER);
@@ -3813,11 +3854,53 @@ mod tests {
             assert_eq!(poll(false, false), bit | RIGHT_SHOULDER);
         }
         let keys = [ks(b'J')];
-        let mode = CarRadioHold::default().driving_buttons(&cfg, &keys, MB_MIDDLE, true, true);
+        let mode = CarRadioHold::default().driving_buttons(&cfg, &keys, MB_MIDDLE, true, true, false);
         assert_eq!(
             eval_buttons(&cfg, &keys, MB_MIDDLE, mode, false, false),
             LEFT_SHOULDER | RIGHT_SHOULDER,
         );
+    }
+
+    /// One poll of a fresh hold, as the first frame of a chord sees it.
+    fn car_poll(cfg: &Bindings, keys: &[KeyState], mb: u32) -> u32 {
+        let mode = CarRadioHold::default().driving_buttons(cfg, keys, mb, true, true, false);
+        eval_buttons(cfg, keys, mb, mode, false, false)
+    }
+
+    #[test]
+    fn a_mouse_bound_radio_key_does_not_drop_input_in_a_selection_chord() {
+        let cfg = build_bindings(&parse_ini_text("weapon_wheel = J\nradio_wheel = Mouse5\n"));
+        // An opener plus the radio mouse button: LB goes through, and the button is not
+        // claimed, so it still gives its default RB instead of nothing.
+        assert_eq!(car_poll(&cfg, &[ks(b'J')], MB_X2), LEFT_SHOULDER | RIGHT_SHOULDER);
+        // Alone it is still the radio / vehicle menu.
+        assert_eq!(car_poll(&cfg, &[], MB_X2), LEFT);
+    }
+
+    #[test]
+    fn a_steering_key_is_not_a_selection_opener() {
+        let text = |move_right: &str| {
+            format!("radio_wheel = Q\ncover = Q\ndpad_right = Right\nmove_right = {move_right}\n")
+        };
+        // Right Arrow only opens a menu when it does not also steer.
+        let plain = build_bindings(&parse_ini_text(&text("D")));
+        assert_eq!(car_poll(&plain, &[ks(0x27), ks(b'Q')], 0), RIGHT | RIGHT_SHOULDER);
+        let steering = build_bindings(&parse_ini_text(&text("D, Right")));
+        assert_eq!(car_poll(&steering, &[ks(0x27), ks(b'Q')], 0), RIGHT | LEFT);
+    }
+
+    #[test]
+    fn an_unclaimed_mouse4_is_a_selection_opener() {
+        let cfg = build_bindings(&parse_ini_text("radio_wheel = Q\ncover = Q\nweapon_wheel = J\n"));
+        // Mouse4 falls back to LB, so Mouse4 + Q is the chord and Q keeps cover.
+        assert_eq!(car_poll(&cfg, &[ks(b'Q')], MB_X1), LEFT_SHOULDER | RIGHT_SHOULDER);
+        // Mouse4 as the radio key itself, or as a claimed button, is not an opener.
+        let radio = build_bindings(&parse_ini_text("radio_wheel = Mouse4\nweapon_wheel = J\n"));
+        assert_eq!(car_poll(&radio, &[], MB_X1), LEFT);
+        let claimed = build_bindings(&parse_ini_text(
+            "radio_wheel = Q\ncover = Q\nweapon_wheel = J\nhorn = Mouse4\n",
+        ));
+        assert_eq!(car_poll(&claimed, &[ks(b'Q')], MB_X1), LEFT | LEFT_STICK);
     }
 
     /// W / S drive only with keyboard_driving on (#2278); their help says so.

@@ -70,6 +70,9 @@ const MODEL_TYPE_MASK: u8 = 0x07;
 const MODEL_TYPE_VEHICLE: u8 = 5;
 const VEH_MODEL_TYPE_OFF: u64 = 0x1dc;
 const VEH_TYPE_AUTOMOBILE: u32 = 0;
+const VEH_TYPE_PLANE: u32 = 1;
+const VEH_TYPE_HELICOPTER: u32 = 5;
+const VEH_TYPE_BLIMP: u32 = 6;
 /// The peds' component table: stride (u32), map (*u16), pools.
 const PED_COMP_STRIDE: usize = 0x0abb_eecc;
 const PED_COMP_MAP: usize = 0x0abb_eed8;
@@ -398,7 +401,7 @@ pub(crate) fn seat_and_car_driver() -> (Seat, bool) {
 fn driver_seat_for_model(model: Option<u32>) -> (Seat, bool) {
     match model {
         Some(VEH_TYPE_AUTOMOBILE) => (Seat::Driver, true),
-        Some(1 | 5 | 6) => (Seat::AircraftPilot, false),
+        Some(VEH_TYPE_PLANE | VEH_TYPE_HELICOPTER | VEH_TYPE_BLIMP) => (Seat::AircraftPilot, false),
         _ => (Seat::Driver, false),
     }
 }

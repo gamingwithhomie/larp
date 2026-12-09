@@ -227,7 +227,7 @@
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::sync::mpsc;
 
@@ -1997,14 +1997,10 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     // function's doc): the snapshot's bytes are reserved against the
     // budget first, so one over-busy stretch falls back whole, and the
     // reserve is given back at every end of the job — its thread's, the
-    // send's failure, and the refusals below.
+    // send's failure, and the refusals below. The cap that judges the
+    // reserve is asked only where the detile could be deferred at all.
     let detile_possible = hosted.is_some() && !bytes.is_empty();
-    let cap = staged_cap();
-    let staged = detile_possible.then(|| STAGED.fetch_add(bytes.len(), Relaxed)).unwrap_or(0);
-    let defer = detile_possible && staged_fits(staged, bytes.len(), cap);
-    if detile_possible && !defer {
-        STAGED.fetch_sub(bytes.len(), Relaxed);
-    }
+    let defer = reserve_staged(&STAGED, detile_possible, bytes.len(), staged_cap);
     let land = defer.then(Land::fresh).map(Arc::new);
     let range = Range {
         kind: Kind::Whole,
@@ -2184,6 +2180,59 @@ const STAGED_BUDGET_MAX: usize = 256 << 20;
 /// cap's room detiles on the placing thread whole ([`staged_fits`]).
 const STAGED_BUDGET_SHARE: u64 = 8;
 
+/// How long one sample of [`staged_cap`] stands: about a frame. A world
+/// traversal hands out hundreds of loaded textures back to back, each
+/// paying a snapshot copy of its megabytes; at one sample an interval the
+/// burst costs the placing thread a handful of memory probes where it
+/// would pay two per texture. What a sample can miss is a change in the
+/// host's memory younger than the interval, and what that lets through is
+/// a reserve bounded by an eighth of what was free an interval ago — and
+/// held only while jobs are in flight.
+const STAGED_CAP_MS: u64 = 16;
+
+/// [`staged_cap`]'s sample.
+static STAGED_CAP: CapSample = CapSample::new();
+
+/// A cap's sample: the cap the probes measured, and when — kept for a
+/// short interval, the answer to every ask between two samples, on
+/// whichever thread asks. Without a lock: a reader takes the moment first
+/// (`Acquire`) and the cap after it, and the asking thread stores the cap
+/// before the moment (`Release`), so a moment a reader finds fresh comes
+/// with the cap measured for it. Two threads asking at a stale moment
+/// both probe and both publish, each what the host measured a moment
+/// apart.
+struct CapSample {
+    /// When the sample was taken, by [`crate::host::now_ms`]. 0: none yet.
+    /// The clock's own first millisecond is noted as its first, so a
+    /// sample taken in it is a sample like any other.
+    at: AtomicU64,
+    /// The cap the probes measured then: zero where they failed, and kept
+    /// as long as any sample — nothing stages on a measurement that
+    /// failed, nor for an interval after it.
+    cap: AtomicUsize,
+}
+
+impl CapSample {
+    const fn new() -> Self {
+        CapSample { at: AtomicU64::new(0), cap: AtomicUsize::new(0) }
+    }
+
+    /// The cap at `now` (milliseconds): the sample's while it is younger
+    /// than `keep` milliseconds, else `probe`'s answer, kept from `now`
+    /// for those that follow. A sample taken in the clock's first
+    /// millisecond is kept a millisecond longer.
+    fn cap_at(&self, now: u64, keep: u64, probe: impl FnOnce() -> usize) -> usize {
+        let at = self.at.load(Ordering::Acquire);
+        if at != 0 && now.saturating_sub(at) < keep {
+            return self.cap.load(Relaxed);
+        }
+        let cap = probe();
+        self.cap.store(cap, Relaxed);
+        self.at.store(now.max(1), Ordering::Release);
+        cap
+    }
+}
+
 /// The staged budget now: an eighth of the lesser of the host's available
 /// physical RAM and its commit headroom (`crate::host::
 /// available_physical_ram` and `crate::host::available_commit_headroom`;
@@ -2195,7 +2244,16 @@ const STAGED_BUDGET_SHARE: u64 = 8;
 /// reserved on a measurement that failed: where neither probe answered,
 /// the budget is zero — the detile stays on the placing thread, as on
 /// `main`.
+///
+/// The host is not asked per hand-out: both probes are one sample, taken
+/// at most once every [`STAGED_CAP_MS`] and kept in [`STAGED_CAP`] for
+/// every hand-out in between.
 fn staged_cap() -> usize {
+    STAGED_CAP.cap_at(crate::host::now_ms(), STAGED_CAP_MS, staged_cap_probe)
+}
+
+/// One sample of [`staged_cap`]: both probes, once.
+fn staged_cap_probe() -> usize {
     staged_cap_for(
         crate::host::available_physical_ram(),
         crate::host::available_commit_headroom(),
@@ -2222,6 +2280,28 @@ fn staged_cap_for(phys: Option<u64>, commit: Option<u64>) -> usize {
 /// over-budget reserve is the caller's.
 fn staged_fits(staged: usize, add: usize, cap: usize) -> bool {
     staged.saturating_add(add) <= cap
+}
+
+/// Whether a loaded texture's `bytes` take a staged snapshot ([`Job`]) out
+/// of `budget` ([`STAGED`]): never where `detile_possible` is false, and
+/// `cap` is not asked there either — a texture with no hosted shape or no
+/// bytes costs the placing thread no probe. Else the bytes are reserved
+/// against the budget first, so one over-busy stretch falls back whole,
+/// and the reserve is kept only where it fits the cap; a refused one is
+/// given back here, as at every other end of a job. The reservation is the
+/// budget's own, per texture, so the textures deferred between two samples
+/// of the cap cannot together exceed it.
+fn reserve_staged(budget: &AtomicUsize, detile_possible: bool, bytes: usize, cap: impl FnOnce() -> usize) -> bool {
+    if !detile_possible {
+        return false;
+    }
+    let cap = cap();
+    let staged = budget.fetch_add(bytes, Relaxed);
+    if staged_fits(staged, bytes, cap) {
+        return true;
+    }
+    budget.fetch_sub(bytes, Relaxed);
+    false
 }
 
 /// A loaded detile for the detile thread: everything [`detile`] needs, the
@@ -2435,10 +2515,11 @@ fn loaded_ops(handle: u64, upload: Option<Op>, base: *const u8, hosted: &Arc<Hos
 #[cfg(test)]
 mod loaded_detile_tests {
     use super::{
-        detile_failed, loading_for, publish_detiled, send_or_take, staged_cap, staged_cap_for, staged_fits, Land,
-        STAGED, STAGED_BUDGET_MAX,
+        detile_failed, loading_for, publish_detiled, reserve_staged, send_or_take, staged_cap, staged_cap_for,
+        staged_cap_probe, staged_fits, CapSample, Land, STAGED, STAGED_BUDGET_MAX, STAGED_CAP_MS,
     };
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -2771,6 +2852,183 @@ mod loaded_detile_tests {
     #[test]
     fn the_live_cap_never_passes_the_ceiling() {
         assert!(staged_cap() <= STAGED_BUDGET_MAX);
+    }
+
+    /// The cap is a sample, not a question per hand-out: a thousand
+    /// hand-outs within an interval pay one probe, the sample stands until
+    /// the interval is over — however the host's memory moved in between —
+    /// and a new one is taken at its end. A sample of zero, where both
+    /// probes failed, is kept as long as any other: nothing stages on a
+    /// measurement that failed, nor for an interval after it.
+    #[test]
+    fn the_cap_is_sampled_once_an_interval_and_kept() {
+        // What the probes answer: the memory the test says the host has.
+        struct Host {
+            probes: AtomicU64,
+            free: Cell<Option<u64>>,
+        }
+        let host = Host { probes: AtomicU64::new(0), free: Cell::new(Some(1024 << 20)) };
+        let probe = || {
+            host.probes.fetch_add(1, Relaxed);
+            staged_cap_for(host.free.get(), host.free.get())
+        };
+        let sample = CapSample::new();
+        let m = 1u64 << 20;
+        let start = 5_000;
+
+        // A thousand hand-outs in one interval, 1 GiB free: one sample.
+        for _ in 0..1_000 {
+            assert_eq!(sample.cap_at(start, STAGED_CAP_MS, probe) as u64, 128 * m);
+        }
+        assert_eq!(host.probes.load(Relaxed), 1, "one sample for the thousand");
+
+        // The host's memory goes while the sample stands. To the
+        // interval's last millisecond the cap is what was measured; the
+        // hand-out that finds the interval over takes a new sample.
+        host.free.set(Some(64 * m));
+        assert_eq!(sample.cap_at(start + STAGED_CAP_MS - 1, STAGED_CAP_MS, probe) as u64, 128 * m);
+        assert_eq!(host.probes.load(Relaxed), 1, "the sample stands to the interval's end");
+        assert_eq!(sample.cap_at(start + STAGED_CAP_MS, STAGED_CAP_MS, probe) as u64, 8 * m);
+        assert_eq!(host.probes.load(Relaxed), 2, "and a new one is taken at it");
+
+        // Both probes fail at the next sample: zero, kept for its interval
+        // though the host has memory again, and measured anew at its end.
+        host.free.set(None);
+        assert_eq!(sample.cap_at(start + 2 * STAGED_CAP_MS, STAGED_CAP_MS, probe), 0);
+        assert_eq!(host.probes.load(Relaxed), 3);
+        host.free.set(Some(8 << 30));
+        for ms in 1..STAGED_CAP_MS {
+            assert_eq!(sample.cap_at(start + 2 * STAGED_CAP_MS + ms, STAGED_CAP_MS, probe), 0);
+        }
+        assert_eq!(host.probes.load(Relaxed), 3, "a failed probe's zero is kept as any sample");
+        assert_eq!(
+            sample.cap_at(start + 3 * STAGED_CAP_MS, STAGED_CAP_MS, probe) as u64,
+            STAGED_BUDGET_MAX as u64,
+            "8 GiB free: the ceiling"
+        );
+        assert_eq!(host.probes.load(Relaxed), 4);
+
+        // The clock's first millisecond is a sample like any other: a
+        // fresh sample asked at 0 is not asked again at 0, and stands for
+        // its interval — a millisecond longer, the 0 being kept for none.
+        let first = CapSample::new();
+        assert_eq!(first.cap_at(0, STAGED_CAP_MS, probe) as u64, STAGED_BUDGET_MAX as u64);
+        assert_eq!(first.cap_at(0, STAGED_CAP_MS, probe) as u64, STAGED_BUDGET_MAX as u64);
+        assert_eq!(host.probes.load(Relaxed), 5, "one sample, twice asked in the clock's first millisecond");
+        assert_eq!(first.cap_at(STAGED_CAP_MS, STAGED_CAP_MS, probe) as u64, STAGED_BUDGET_MAX as u64);
+        assert_eq!(host.probes.load(Relaxed), 5, "kept an interval and a millisecond from the clock's 0");
+        assert_eq!(first.cap_at(STAGED_CAP_MS + 1, STAGED_CAP_MS, probe) as u64, STAGED_BUDGET_MAX as u64);
+        assert_eq!(host.probes.load(Relaxed), 6);
+    }
+
+    /// A texture that cannot be deferred — no hosted shape, or no bytes —
+    /// asks no cap and reserves nothing. One that can reserves its bytes
+    /// first and keeps the reserve where it fits the cap; one over the cap
+    /// is refused and its reserve given back whole, leaving the budget as
+    /// it was for the next texture.
+    #[test]
+    fn only_a_texture_that_can_defer_asks_the_cap_and_reserves() {
+        let budget = AtomicUsize::new(0);
+        let asked = AtomicU64::new(0);
+        let cap = || {
+            asked.fetch_add(1, Relaxed);
+            8192
+        };
+        assert!(!reserve_staged(&budget, false, 4096, cap), "no hosted shape or no bytes: the placing thread detiles");
+        assert_eq!(asked.load(Relaxed), 0, "and no cap is asked for it");
+        assert_eq!(budget.load(Relaxed), 0, "and nothing is reserved");
+
+        assert!(reserve_staged(&budget, true, 4096, cap), "within the cap: reserved");
+        assert!(reserve_staged(&budget, true, 4096, cap), "the second fills the cap");
+        assert_eq!(budget.load(Relaxed), 8192);
+        assert!(!reserve_staged(&budget, true, 1, cap), "a byte more does not fit");
+        assert_eq!(budget.load(Relaxed), 8192, "the refused reserve is given back whole");
+        assert_eq!(asked.load(Relaxed), 3, "the cap is asked once per texture that could defer");
+    }
+
+    /// The cap path as a traversal burst pays it, on this host's own probes
+    /// and clock: a thousand hand-outs asking both probes each — the
+    /// placing thread's cost before the sample was kept — against the same
+    /// thousand through the sample, each path two hundred rounds over and
+    /// each round timed whole (two clock readings a round, none inside
+    /// it). Each path's p50 and p95 per round, its mean per hand-out and
+    /// its probe count are printed (`--nocapture`). Held to, besides: the
+    /// sample is taken at most once an interval however long its rounds
+    /// were held, so it costs fewer probes than asking per hand-out.
+    #[test]
+    fn the_kept_sample_costs_less_than_asking_per_hand_out() {
+        const HAND_OUTS: u64 = 1_000;
+        const ROUNDS: u64 = 200;
+        let probes = AtomicU64::new(0);
+        let mut both_probes = || {
+            probes.fetch_add(2, Relaxed);
+            staged_cap_probe()
+        };
+        let sample = CapSample::new();
+        // A path over its thousand hand-outs: the round's wall time, and
+        // the probes it asked.
+        let round = |hand_out: &mut dyn FnMut() -> usize| {
+            let before = probes.load(Relaxed);
+            let begun = std::time::Instant::now();
+            for _ in 0..HAND_OUTS {
+                std::hint::black_box(hand_out());
+            }
+            (begun.elapsed().as_nanos() as u64, probes.load(Relaxed) - before)
+        };
+        let p50_and_p95 = |rounds: &mut Vec<u64>| {
+            rounds.sort_unstable();
+            (rounds[rounds.len() / 2], rounds[rounds.len() * 95 / 100])
+        };
+
+        // Asking per hand-out: both probes, every time.
+        let mut asking = Vec::with_capacity(ROUNDS as usize);
+        let begun = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            asking.push(round(&mut both_probes));
+        }
+        let asking_held = begun.elapsed();
+        let asking_probes: u64 = asking.iter().map(|r| r.1).sum();
+        assert_eq!(asking_probes, 2 * HAND_OUTS * ROUNDS, "both probes, each hand-out");
+        let mut asking_wall: Vec<u64> = asking.iter().map(|r| r.0).collect();
+
+        // Through the kept sample, on the real clock.
+        let mut sampled = Vec::with_capacity(ROUNDS as usize);
+        let begun = std::time::Instant::now();
+        for _ in 0..ROUNDS {
+            sampled.push(round(&mut || sample.cap_at(crate::host::now_ms(), STAGED_CAP_MS, both_probes)));
+        }
+        let held = begun.elapsed();
+        let sampled_probes: u64 = sampled.iter().map(|r| r.1).sum();
+        let mut sampled_wall: Vec<u64> = sampled.iter().map(|r| r.0).collect();
+        // The host's clock is whole milliseconds and the rounds' is not:
+        // an interval more is allowed for the two clocks' ends.
+        let intervals = (held.as_millis() as u64 + 2) / STAGED_CAP_MS;
+        assert!(
+            sampled_probes <= 2 * (intervals + 1),
+            "at most one sample an interval: {sampled_probes} probes over {} µs",
+            held.as_micros()
+        );
+        assert!(
+            sampled_probes < asking_probes,
+            "fewer probes than asking per hand-out: {sampled_probes} against {asking_probes}"
+        );
+        let (asking_p50, asking_p95) = p50_and_p95(&mut asking_wall);
+        let (sampled_p50, sampled_p95) = p50_and_p95(&mut sampled_wall);
+        let hand_outs = u128::from(HAND_OUTS * ROUNDS);
+        eprintln!(
+            "the cap path on this host, {ROUNDS} rounds of {HAND_OUTS} hand-outs, each round timed whole: \
+             asking both probes per hand-out: p50 {:.1} µs, p95 {:.1} µs a round, mean {:.0} ns a hand-out, \
+             {asking_probes} probes; through the kept sample: p50 {:.1} µs, p95 {:.1} µs a round, mean \
+             {:.0} ns a hand-out, {sampled_probes} probes (the rounds held {} µs, a sample at most every \
+             {STAGED_CAP_MS} ms)",
+            asking_p50 as f64 / 1e3,
+            asking_p95 as f64 / 1e3,
+            asking_held.as_nanos() as f64 / hand_outs as f64,
+            sampled_p50 as f64 / 1e3,
+            sampled_p95 as f64 / 1e3,
+            held.as_nanos() as f64 / hand_outs as f64,
+            held.as_micros(),
+        );
     }
 }
 

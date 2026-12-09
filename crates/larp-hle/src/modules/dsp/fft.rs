@@ -102,24 +102,27 @@ pub(super) fn fft_plan() -> &'static FftPlan {
     })
 }
 
-/// Packs `BLOCK_SIZE` real samples (followed by `BLOCK_SIZE` implicit zeros)
-/// into `z[j] = x[2j] + i * x[2j + 1]` in 10-bit bit-reversed order, with
-/// stage-0 (`half = 1`) butterflies pre-applied by duplicating each sample into
-/// its paired odd slot (`z[j + CFFT_HALF] == 0`).
+/// Packs the 2048 real samples `previous` then `input` (an overlap-save
+/// frame: the last block, then this one) into `z[j] = x[2j] + i * x[2j + 1]`
+/// in 10-bit bit-reversed order, with the stage-0 (`half = 1`) butterflies
+/// pre-applied: bit-reversed slots `2q` and `2q + 1` hold `z[j]` (from
+/// `previous`) and `z[j + CFFT_HALF]` (from `input`), `j` the 9-bit reversal
+/// of `q`, so the butterfly is their sum and difference.
 #[inline]
-pub(super) fn pack_zero_padded_input(
+pub(super) fn pack_input(
+    previous: &[f32; super::BLOCK_SIZE],
     input: &[f32; super::BLOCK_SIZE],
     dst: &mut Spectrum,
     plan: &FftPlan,
 ) {
     for q in 0..CFFT_HALF {
         let j = plan.bit_rev_9[q] as usize;
-        let even = input[2 * j];
-        let odd = input[2 * j + 1];
-        dst.re[2 * q] = even;
-        dst.re[2 * q + 1] = even;
-        dst.im[2 * q] = odd;
-        dst.im[2 * q + 1] = odd;
+        let (ar, ai) = (previous[2 * j], previous[2 * j + 1]);
+        let (br, bi) = (input[2 * j], input[2 * j + 1]);
+        dst.re[2 * q] = ar + br;
+        dst.re[2 * q + 1] = ar - br;
+        dst.im[2 * q] = ai + bi;
+        dst.im[2 * q + 1] = ai - bi;
     }
 }
 
@@ -225,11 +228,12 @@ pub(super) fn fft1024<const INVERSE: bool, const SKIP_STAGE0: bool>(
 }
 
 /// Unpacks a 1024-point complex DFT of `z[n] = x[2n] + i * x[2n + 1]` into bins
-/// `0..HALF_BINS` of the 2048-point real DFT (Nyquist is omitted, matching the
-/// title's IR partition format).
+/// `0..HALF_BINS` of the 2048-point real DFT, packed as the title's IR
+/// partitions are read: bin 0's imaginary slot holds the real Nyquist bin
+/// (`HALF_BINS`), as a real signal's DC has no imaginary part.
 pub(super) fn r2c_unpack(src: &Spectrum, dst: &mut Spectrum, plan: &FftPlan) {
     dst.re[0] = src.re[0] + src.im[0];
-    dst.im[0] = 0.0;
+    dst.im[0] = src.re[0] - src.im[0];
     dst.re[CFFT_HALF] = src.re[CFFT_HALF];
     dst.im[CFFT_HALF] = -src.im[CFFT_HALF];
     for k in 1..CFFT_HALF {
@@ -250,11 +254,14 @@ pub(super) fn r2c_unpack(src: &Spectrum, dst: &mut Spectrum, plan: &FftPlan) {
     }
 }
 
-/// Packs conjugate-symmetric bins `0..HALF_BINS` (with Nyquist zeroed) in-place
-/// into `2 * Z[k]` so an unnormalized 1024-point inverse FFT yields `2 * x[2n]`
-/// in `re` and `2 * x[2n + 1]` in `im`, matching `IFFT_SCALE = 2.0 / FFT_SIZE`.
+/// Packs conjugate-symmetric bins `0..HALF_BINS` (bin 0's imaginary slot the
+/// real Nyquist bin, as [`r2c_unpack`] leaves it) in-place into `2 * Z[k]` so
+/// an unnormalized 1024-point inverse FFT yields `2 * x[2n]` in `re` and
+/// `2 * x[2n + 1]` in `im`, matching `IFFT_SCALE = 2.0 / FFT_SIZE`.
 pub(super) fn c2r_pack(buf: &mut Spectrum, plan: &FftPlan) {
-    buf.im[0] = buf.re[0];
+    let (dc, nyquist) = (buf.re[0], buf.im[0]);
+    buf.re[0] = dc + nyquist;
+    buf.im[0] = dc - nyquist;
     buf.re[CFFT_HALF] *= 2.0;
     buf.im[CFFT_HALF] *= -2.0;
     for k in 1..CFFT_HALF {
@@ -304,22 +311,57 @@ mod tests {
             );
         }
 
-        // Verify `pack_zero_padded_input` + `SKIP_STAGE0 = true` equals explicit zero-padded stage 0.
+        // Verify `pack_input` + `SKIP_STAGE0 = true` equals the explicit
+        // two-block frame and stage 0.
+        let previous: [f32; super::super::BLOCK_SIZE] =
+            std::array::from_fn(|i| ((i * 29) as f32 * 0.017).cos());
         let samples: [f32; super::super::BLOCK_SIZE] =
             std::array::from_fn(|i| ((i * 23) as f32 * 0.013).sin());
         let mut fast = Box::new(Spectrum::ZERO);
-        pack_zero_padded_input(&samples, &mut fast, plan);
+        pack_input(&previous, &samples, &mut fast, plan);
         fft1024::<false, true>(&mut fast, plan);
 
         let mut full = Box::new(Spectrum::ZERO);
         for j in 0..CFFT_HALF {
-            full.re[j] = samples[2 * j];
-            full.im[j] = samples[2 * j + 1];
+            full.re[j] = previous[2 * j];
+            full.im[j] = previous[2 * j + 1];
+            full.re[CFFT_HALF + j] = samples[2 * j];
+            full.im[CFFT_HALF + j] = samples[2 * j + 1];
         }
         bit_reverse_swap(&mut full, plan);
         fft1024::<false, false>(&mut full, plan);
 
         assert_eq!(fast.re, full.re);
         assert_eq!(fast.im, full.im);
+    }
+
+    /// The packed real spectrum round-trips: `r2c_unpack` then `c2r_pack`
+    /// and the inverse give the 2048 samples back, the Nyquist component
+    /// (an alternating signal) included.
+    #[test]
+    fn packed_real_spectrum_round_trips_with_nyquist() {
+        let plan = fft_plan();
+        let previous: [f32; super::super::BLOCK_SIZE] =
+            std::array::from_fn(|i| if i % 2 == 0 { 0.75 } else { -0.75 });
+        let samples: [f32; super::super::BLOCK_SIZE] =
+            std::array::from_fn(|i| ((i * 7) as f32 * 0.021).sin() + if i % 2 == 0 { 0.5 } else { -0.5 });
+        let mut buf = Box::new(Spectrum::ZERO);
+        pack_input(&previous, &samples, &mut buf, plan);
+        fft1024::<false, true>(&mut buf, plan);
+        let mut spec = Box::new(Spectrum::ZERO);
+        r2c_unpack(&buf, &mut spec, plan);
+        c2r_pack(&mut spec, plan);
+        bit_reverse_swap(&mut spec, plan);
+        fft1024::<true, false>(&mut spec, plan);
+        for j in 0..CFFT_SIZE {
+            let (even, odd) = if j < CFFT_HALF {
+                (previous[2 * j], previous[2 * j + 1])
+            } else {
+                (samples[2 * (j - CFFT_HALF)], samples[2 * (j - CFFT_HALF) + 1])
+            };
+            // `IFFT_SCALE` is twice 1 / FFT_SIZE (the title's output scale).
+            let (re, im) = (spec.re[j] * IFFT_SCALE / 2.0, spec.im[j] * IFFT_SCALE / 2.0);
+            assert!((re - even).abs() < 1e-4 && (im - odd).abs() < 1e-4, "sample pair {j}: {re} {im}");
+        }
     }
 }

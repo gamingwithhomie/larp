@@ -1,9 +1,19 @@
 //! Partitioned overlap-save frequency-domain convolution for mono 1024-sample
 //! `chad.dll` reverb streams.
+//!
+//! The impulse response's layout is read, not documented: each 1024-frame
+//! partition is 2048 floats, bins 0 to 1023 of the 2048-point spectrum of
+//! that partition zero-padded, real and imaginary interleaved, with bin 0's
+//! imaginary slot holding the real Nyquist bin (a real partition's DC has no
+//! imaginary part; packed real spectra keep Nyquist there). Each block is
+//! transformed with the block before it (`[previous, input]`) and the second
+//! half of the inverse kept, which is the whole linear convolution of the
+//! stream with that response (overlap-save; checked against a direct FIR in
+//! the tests).
 
 use super::fft::{
     CFFT_HALF, FFT_SIZE, HALF_BINS, IFFT_SCALE, Spectrum, bit_reverse_swap, c2r_pack, fft_plan,
-    fft1024, pack_zero_padded_input, r2c_unpack,
+    fft1024, pack_input, r2c_unpack,
 };
 use super::{BLOCK_SIZE, CONVOLUTION, StreamDesc};
 
@@ -32,6 +42,8 @@ pub(super) struct ConvolutionState {
     ring: Vec<Spectrum>,
     ring_head: usize,
     fft_buf: Box<Spectrum>,
+    /// The last block processed: the first half of the next transform.
+    previous: Box<[f32; BLOCK_SIZE]>,
 }
 
 impl ConvolutionState {
@@ -77,6 +89,7 @@ impl ConvolutionState {
             ring: vec![Spectrum::ZERO; num_partitions],
             ring_head: 0,
             fft_buf: Box::new(Spectrum::ZERO),
+            previous: Box::new([0.0; BLOCK_SIZE]),
         })
     }
 
@@ -85,12 +98,16 @@ impl ConvolutionState {
         let output: &mut [f32; BLOCK_SIZE] = (&mut output[..BLOCK_SIZE]).try_into().unwrap();
 
         let plan = fft_plan();
-        pack_zero_padded_input(input, &mut self.fft_buf, plan);
+        pack_input(&self.previous, input, &mut self.fft_buf, plan);
+        self.previous.copy_from_slice(input);
         fft1024::<false, true>(&mut self.fft_buf, plan);
         r2c_unpack(&self.fft_buf, &mut self.ring[self.ring_head], plan);
 
         let n = self.num_partitions;
         let head = self.ring_head;
+        // Bin 0 holds two real bins (DC, and Nyquist in its imaginary
+        // slot): each is multiplied on its own, not as one complex bin.
+        let (mut dc, mut nyquist);
         {
             let x0 = &self.ring[head];
             let h0 = &self.ir_partitions[0];
@@ -98,6 +115,7 @@ impl ConvolutionState {
                 self.fft_buf.re[b] = x0.re[b] * h0.re[b] - x0.im[b] * h0.im[b];
                 self.fft_buf.im[b] = x0.re[b] * h0.im[b] + x0.im[b] * h0.re[b];
             }
+            (dc, nyquist) = (x0.re[0] * h0.re[0], x0.im[0] * h0.im[0]);
         }
         for k in 1..n {
             let x_part = &self.ring[ring_slot(head, n, k)];
@@ -106,7 +124,10 @@ impl ConvolutionState {
                 self.fft_buf.re[b] += x_part.re[b] * ir_part.re[b] - x_part.im[b] * ir_part.im[b];
                 self.fft_buf.im[b] += x_part.re[b] * ir_part.im[b] + x_part.im[b] * ir_part.re[b];
             }
+            dc += x_part.re[0] * ir_part.re[0];
+            nyquist += x_part.im[0] * ir_part.im[0];
         }
+        (self.fft_buf.re[0], self.fft_buf.im[0]) = (dc, nyquist);
         self.ring_head = ring_next(head, n);
 
         c2r_pack(&mut self.fft_buf, plan);
@@ -204,19 +225,102 @@ mod tests {
         conv.process(&impulse, &mut output, [1.0, 1.0]);
         assert!(output.iter().all(|&s| s.abs() < 1e-6));
 
-        conv.process(&zeros, &mut output, [1.0, 1.0]);
-        for (i, &sample) in output.iter().enumerate() {
-            let n = (BLOCK_SIZE + i) as f32;
-            let expected =
-                2.0 * (2.0 * std::f32::consts::PI * 4.0 * n / FFT_SIZE as f32).cos() * IFFT_SCALE;
-            assert!(
-                (sample - expected).abs() < 1e-5,
-                "delayed sample {i}: got {sample}, expected {expected}"
-            );
+        // The impulse is in two frames (its block's, and the next one's as
+        // the previous block), and bin 4 of both is 1: partition 1 gives the
+        // same output one and two blocks later, and nothing after.
+        for delay in [1, 2] {
+            conv.process(&zeros, &mut output, [1.0, 1.0]);
+            for (i, &sample) in output.iter().enumerate() {
+                let n = (BLOCK_SIZE + i) as f32;
+                let expected =
+                    2.0 * (2.0 * std::f32::consts::PI * 4.0 * n / FFT_SIZE as f32).cos() * IFFT_SCALE;
+                assert!(
+                    (sample - expected).abs() < 1e-5,
+                    "delayed by {delay}, sample {i}: got {sample}, expected {expected}"
+                );
+            }
         }
 
         conv.process(&zeros, &mut output, [1.0, 1.0]);
         assert!(output.iter().all(|&s| s.abs() < 1e-6));
+    }
+
+    /// The 2048-point spectra of `taps` cut into 1024-tap partitions, each
+    /// zero-padded, packed as the title's are read (bins 0 to 1023 real and
+    /// imaginary interleaved, bin 0's imaginary slot the Nyquist bin).
+    fn packed_partitions(taps: &[f64]) -> Vec<f32> {
+        let (cos, sin): (Vec<f64>, Vec<f64>) = (0..FFT_SIZE)
+            .map(|n| {
+                let a = -2.0 * std::f64::consts::PI * n as f64 / FFT_SIZE as f64;
+                (a.cos(), a.sin())
+            })
+            .unzip();
+        let parts = taps.len().div_ceil(BLOCK_SIZE);
+        let mut out = vec![0.0f32; parts * FFT_SIZE];
+        for (p, h) in taps.chunks(BLOCK_SIZE).enumerate() {
+            let part = &mut out[p * FFT_SIZE..(p + 1) * FFT_SIZE];
+            for k in 0..=HALF_BINS {
+                let (mut re, mut im) = (0.0f64, 0.0f64);
+                for (n, &x) in h.iter().enumerate() {
+                    let at = k * n % FFT_SIZE;
+                    re += x * cos[at];
+                    im += x * sin[at];
+                }
+                match k {
+                    0 => part[0] = re as f32,
+                    HALF_BINS => part[1] = re as f32,
+                    _ => (part[2 * k], part[2 * k + 1]) = (re as f32, im as f32),
+                }
+            }
+        }
+        out
+    }
+
+    /// Independent of the transforms: blocks streamed through the
+    /// convolution give the direct FIR convolution of the whole stream with
+    /// the taps (times the output scale, `IFFT_SCALE * FFT_SIZE`), across
+    /// partitions, through a tail of silent blocks, and with taps whose
+    /// spectra have a Nyquist part (an alternating component).
+    #[test]
+    fn streamed_blocks_match_a_direct_fir() {
+        let scale = f64::from(IFFT_SCALE) * FFT_SIZE as f64;
+        let mut rng = 0x0F1E_2D3C_4B5A_6978_u64;
+        for &len in &[1usize, 700, 1024, 2500] {
+            let taps: Vec<f64> = (0..len)
+                .map(|n| {
+                    let alternating = if n % 2 == 0 { 0.3 } else { -0.3 };
+                    (f64::from(next_rand_f32(&mut rng)) + alternating) / (len as f64).sqrt()
+                })
+                .collect();
+            let ir = packed_partitions(&taps);
+            let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+            let mut conv = ConvolutionState::from_desc(&desc).expect("convolution");
+            let blocks = taps.len().div_ceil(BLOCK_SIZE) + 4;
+            let mut stream: Vec<f32> = Vec::new();
+            let mut out = vec![0.0f32; BLOCK_SIZE];
+            for block in 0..blocks {
+                // Two silent blocks at the end: the tail drains.
+                let input: Vec<f32> = (0..BLOCK_SIZE)
+                    .map(|_| if block + 2 < blocks { next_rand_f32(&mut rng) } else { 0.0 })
+                    .collect();
+                stream.extend_from_slice(&input);
+                conv.process(&input, &mut out, [1.0, 1.0]);
+                let (mut max_err, mut peak) = (0.0f64, 0.0f64);
+                for (i, &got) in out.iter().enumerate() {
+                    let t = block * BLOCK_SIZE + i;
+                    let direct: f64 = (0..taps.len().min(t + 1))
+                        .map(|j| taps[j] * f64::from(stream[t - j]))
+                        .sum::<f64>()
+                        * scale;
+                    max_err = max_err.max((f64::from(got) - direct).abs());
+                    peak = peak.max(direct.abs());
+                }
+                assert!(
+                    max_err <= 1e-4 * peak.max(1.0),
+                    "{len} taps, block {block}: off by {max_err} (peak {peak})"
+                );
+            }
+        }
     }
 
     /// Upstream `origin/main` (`#1585`) split-SoA 2048-point radix-2 FFT and
@@ -351,13 +455,18 @@ mod tests {
         }
     }
 
+    /// Bins 0 to 1023 in `ir_*` and `ring_*`; bin 0 has no imaginary part
+    /// (left 0) and the Nyquist bins are apart (`*_nyquist`).
     struct ReferenceConvolution {
         ir_re: Vec<f32>,
         ir_im: Vec<f32>,
+        ir_nyquist: Vec<f32>,
         num_partitions: usize,
         ring_re: Vec<f32>,
         ring_im: Vec<f32>,
+        ring_nyquist: Vec<f32>,
         ring_head: usize,
+        previous: Vec<f32>,
         fft_re: Box<[f32; FFT_SIZE]>,
         fft_im: Box<[f32; FFT_SIZE]>,
     }
@@ -367,28 +476,34 @@ mod tests {
             let num_partitions = ir_slice.len() / FFT_SIZE;
             let mut ir_re = Vec::with_capacity(num_partitions * HALF_BINS);
             let mut ir_im = Vec::with_capacity(num_partitions * HALF_BINS);
+            let mut ir_nyquist = Vec::with_capacity(num_partitions);
             for p in 0..num_partitions {
                 let part = &ir_slice[p * FFT_SIZE..(p + 1) * FFT_SIZE];
                 for b in 0..HALF_BINS {
                     ir_re.push(part[2 * b]);
-                    ir_im.push(part[2 * b + 1]);
+                    ir_im.push(if b == 0 { 0.0 } else { part[2 * b + 1] });
                 }
+                ir_nyquist.push(part[1]);
             }
             Self {
                 ir_re,
                 ir_im,
+                ir_nyquist,
                 num_partitions,
                 ring_re: vec![0.0; num_partitions * HALF_BINS],
                 ring_im: vec![0.0; num_partitions * HALF_BINS],
+                ring_nyquist: vec![0.0; num_partitions],
                 ring_head: 0,
+                previous: vec![0.0; BLOCK_SIZE],
                 fft_re: Box::new([0.0; FFT_SIZE]),
                 fft_im: Box::new([0.0; FFT_SIZE]),
             }
         }
 
         fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-            self.fft_re[..BLOCK_SIZE].copy_from_slice(&input[..BLOCK_SIZE]);
-            self.fft_re[BLOCK_SIZE..].fill(0.0);
+            self.fft_re[..BLOCK_SIZE].copy_from_slice(&self.previous);
+            self.fft_re[BLOCK_SIZE..].copy_from_slice(&input[..BLOCK_SIZE]);
+            self.previous.copy_from_slice(&input[..BLOCK_SIZE]);
             self.fft_im.fill(0.0);
 
             ref_fft(&mut self.fft_re, &mut self.fft_im, false);
@@ -399,6 +514,11 @@ mod tests {
                 .copy_from_slice(&self.fft_re[..HALF_BINS]);
             self.ring_im[head_offset..head_offset + HALF_BINS]
                 .copy_from_slice(&self.fft_im[..HALF_BINS]);
+            self.ring_im[head_offset] = 0.0;
+            self.ring_nyquist[head] = self.fft_re[HALF_BINS];
+            let nyquist: f32 = (0..self.num_partitions)
+                .map(|k| self.ring_nyquist[ring_slot(head, self.num_partitions, k)] * self.ir_nyquist[k])
+                .sum();
 
             let split = head_offset + HALF_BINS;
             let (ring_re_first, ring_re_second) = self.ring_re.split_at(split);
@@ -431,7 +551,7 @@ mod tests {
 
             self.ring_head = ring_next(head, self.num_partitions);
 
-            self.fft_re[HALF_BINS] = 0.0;
+            self.fft_re[HALF_BINS] = nyquist;
             self.fft_im[HALF_BINS] = 0.0;
             for b in 1..HALF_BINS {
                 self.fft_re[FFT_SIZE - b] = self.fft_re[b];
@@ -583,6 +703,8 @@ mod tests {
 
         let mut ref_ring_re = vec![0.0f32; partitions * HALF_BINS];
         let mut ref_ring_im = vec![0.0f32; partitions * HALF_BINS];
+        let mut ref_ring_nyquist = vec![0.0f32; partitions];
+        let mut previous = vec![0.0f32; BLOCK_SIZE];
         for step in 0..5usize {
             let input: Vec<f32> = (0..BLOCK_SIZE)
                 .map(|i| (((step * BLOCK_SIZE + i) as f32) * 0.07).sin() * 0.5)
@@ -592,19 +714,22 @@ mod tests {
 
             let mut x_re = [0.0f32; FFT_SIZE];
             let mut x_im = [0.0f32; FFT_SIZE];
-            x_re[..BLOCK_SIZE].copy_from_slice(&input);
+            x_re[..BLOCK_SIZE].copy_from_slice(&previous);
+            x_re[BLOCK_SIZE..].copy_from_slice(&input);
+            previous.copy_from_slice(&input);
             ref_fft(&mut x_re, &mut x_im, false);
             let head = step % partitions;
             ref_ring_re[head * HALF_BINS..(head + 1) * HALF_BINS]
                 .copy_from_slice(&x_re[..HALF_BINS]);
             ref_ring_im[head * HALF_BINS..(head + 1) * HALF_BINS]
                 .copy_from_slice(&x_im[..HALF_BINS]);
+            ref_ring_nyquist[head] = x_re[HALF_BINS];
 
             x_re.fill(0.0);
             x_im.fill(0.0);
             for k in 0..partitions {
                 let slot = ring_slot(head, partitions, k);
-                for b in 0..HALF_BINS {
+                for b in 1..HALF_BINS {
                     let xr = ref_ring_re[slot * HALF_BINS + b];
                     let xi = ref_ring_im[slot * HALF_BINS + b];
                     let ir_re = ir[k * FFT_SIZE + 2 * b];
@@ -612,6 +737,10 @@ mod tests {
                     x_re[b] += xr * ir_re - xi * ir_im;
                     x_im[b] += xr * ir_im + xi * ir_re;
                 }
+                // DC and Nyquist: real bins (the Nyquist one in bin 0's
+                // imaginary slot of the response).
+                x_re[0] += ref_ring_re[slot * HALF_BINS] * ir[k * FFT_SIZE];
+                x_re[HALF_BINS] += ref_ring_nyquist[slot] * ir[k * FFT_SIZE + 1];
             }
             for b in 1..HALF_BINS {
                 x_re[FFT_SIZE - b] = x_re[b];
@@ -656,7 +785,10 @@ mod tests {
             ref_conv.process(&zeros, &mut ref_out, [0.5, 0.75]);
             conv.process(&nan_block, &mut out, [0.5, 0.75]);
 
-            for _ in 0..num_partitions {
+            // The block is in two transforms (its own, and the next one's
+            // as the previous block): gone from the history one block after
+            // its transforms leave the ring.
+            for _ in 0..=num_partitions {
                 for s in &mut clean {
                     *s = next_rand_f32(&mut rng);
                 }

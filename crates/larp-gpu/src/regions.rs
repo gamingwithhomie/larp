@@ -1198,20 +1198,20 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
     if title_placed && (kind, flags, protect) != POOL {
         return;
     }
-    let mut evicted_pools: Vec<(usize, usize)> = Vec::new();
+    let mut evicted_pools: Vec<(usize, usize, u64)> = Vec::new();
     {
         let mut owned = OWNED.write();
         let end = base.saturating_add(len);
         let mut changed = false;
         if (kind, flags, protect) == POOL {
-            POOL_PLACEMENTS.fetch_add(1, std::sync::atomic::Ordering::Release);
             let held = owned.map.range(..=base).next_back().is_some_and(|(_, v)| end <= v.0);
             if !held {
+                let old_placement = POOL_PLACEMENTS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 let gone: Vec<(usize, usize)> =
                     owned.map.iter().filter(|(_, v)| v.1 == Owner::Pool).map(|(&b, v)| (b, v.0)).collect();
                 for (b, e) in gone {
                     owned.map.remove(&b);
-                    evicted_pools.push((b, e));
+                    evicted_pools.push((b, e, old_placement));
                     tracing::debug!(
                         base = format_args!("{b:#x}"),
                         len = format_args!("{:#x}", e - b),
@@ -1227,6 +1227,7 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
                 );
             }
         } else if owned.pool_count > 0 {
+            let old_placement = POOL_PLACEMENTS.load(std::sync::atomic::Ordering::Acquire);
             let cut: Vec<(usize, usize)> =
                 meeting(&owned.map, base, end).filter(|r| r.2 == Owner::Pool).map(|r| (r.0, r.1)).collect();
             for (b, e) in cut {
@@ -1246,7 +1247,7 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
                 let cut_from = b.max(base);
                 let cut_to = e.min(end);
                 if cut_from < cut_to {
-                    evicted_pools.push((cut_from, cut_to));
+                    evicted_pools.push((cut_from, cut_to, old_placement));
                 }
                 changed = true;
             }
@@ -1256,9 +1257,9 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
             OWNED.fast.publish(&owned);
         }
     }
-    for (b, e) in evicted_pools {
-        crate::poolheap::evict_range(b, e);
-        crate::shadow::evict_pool_range(b, e);
+    for (b, e, evicted_placement) in evicted_pools {
+        crate::poolheap::evict_range(b, e, evicted_placement);
+        crate::shadow::evict_pool_range(b, e, evicted_placement);
     }
 }
 
@@ -2617,6 +2618,30 @@ mod tests {
         // Clean up global OWNED state.
         let mut owned = OWNED.write();
         owned.map.remove(&new_range.0);
+        owned.recompute_bounds();
+        OWNED.fast.publish(&owned);
+    }
+
+    #[test]
+    fn own_duplicate_pool_reservation_does_not_advance_placement_generation() {
+        let base = 0x9000_0000usize;
+        let len = 0x0010_0000usize;
+        let (kind, flags, protect) = POOL;
+
+        // First observation installs the pool and advances `POOL_PLACEMENTS` once.
+        own(base, len, kind, flags, protect, true);
+        let first = pool_range_and_placement(base + 0x1000).expect("pool must be registered");
+        assert_eq!(first.0, (base, base + len));
+
+        // Second observation of the exact same reservation takes the `held` path
+        // and must NOT advance `POOL_PLACEMENTS` or invalidate existing layouts.
+        own(base, len, kind, flags, protect, true);
+        let second = pool_range_and_placement(base + 0x1000).expect("pool must remain registered");
+        assert_eq!(second, first);
+
+        // Clean up global OWNED state.
+        let mut owned = OWNED.write();
+        owned.map.remove(&base);
         owned.recompute_bounds();
         OWNED.fast.publish(&owned);
     }

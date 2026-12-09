@@ -77,6 +77,8 @@ struct Member {
     object: usize,
     /// The end of its title memory.
     end: usize,
+    /// Pool placement generation when this member was registered.
+    placement: u64,
     /// Its host copy's description (a buffer's: its bytes on 64 KiB), and
     /// the formats a texture's host copy is made castable to
     /// (`crate::formatviews::casts_for`).
@@ -143,10 +145,13 @@ static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// the pool.
 /// `casts`: the formats a texture's host copy is made castable to.
 pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESOURCE_DESC, casts: Box<[u32]>) {
-    if crate::regions::pool_range_of(address).is_none() {
+    let Some((_, placement)) = crate::regions::pool_range_and_placement(address) else {
         return;
-    }
-    state().get_or_insert_with(State::default).members.insert(address, Member { object, end, desc, casts });
+    };
+    state()
+        .get_or_insert_with(State::default)
+        .members
+        .insert(address, Member { object, end, placement, desc, casts });
 }
 
 /// `object` at `address` ended.
@@ -158,22 +163,41 @@ pub(crate) fn gone(object: usize, address: usize) {
     }
 }
 
-/// An alias pool reservation `[from, to)` was given back (e.g. on renderer
-/// reset): drop its layouts and stale members immediately so old heaps are
-/// not held alive alongside the new pool.
-pub(crate) fn evict_range(from: usize, to: usize) {
-    let placement = crate::regions::pool_placements();
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return };
-    let had_any = s.layouts.iter().any(|l| l.range.1 > from && l.range.0 < to);
-    s.layouts.retain(|l| l.range.1 <= from || l.range.0 >= to);
-    s.refused.retain(|r| r.1 <= from || r.0 >= to);
-    let stale: Vec<usize> = s.members.range(from..to).map(|(&k, _)| k).collect();
+fn evict_state_range(s: &mut State, from: usize, to: usize, evicted_placement: u64) -> bool {
+    let had_any = s
+        .layouts
+        .iter()
+        .any(|l| l.range.1 > from && l.range.0 < to && l.placement <= evicted_placement);
+    s.layouts
+        .retain(|l| l.range.1 <= from || l.range.0 >= to || l.placement > evicted_placement);
+    s.refused
+        .retain(|r| r.1 <= from || r.0 >= to || r.2 > evicted_placement);
+    let stale: Vec<usize> = s
+        .members
+        .range(from..to)
+        .filter(|(_, m)| m.placement <= evicted_placement)
+        .map(|(&k, _)| k)
+        .collect();
     for k in stale {
         s.members.remove(&k);
     }
-    if had_any && placement > 0 {
-        STALE_BEFORE.fetch_max(placement, Relaxed);
+    had_any
+}
+
+/// An alias pool reservation `[from, to)` of generation `evicted_placement`
+/// was given back (e.g. on renderer reset): drop only layouts, refused entries,
+/// and members belonging to `<= evicted_placement` so old heaps are not held
+/// alive while a concurrent newer pool reusing the same virtual address is
+/// never evicted.
+pub(crate) fn evict_range(from: usize, to: usize, evicted_placement: u64) {
+    if evicted_placement == 0 {
+        return;
+    }
+    let mut g = state();
+    let Some(s) = g.as_mut() else { return };
+    let had_any = evict_state_range(s, from, to, evicted_placement);
+    if had_any {
+        STALE_BEFORE.fetch_max(evicted_placement.saturating_add(1), Relaxed);
     }
 }
 
@@ -590,4 +614,67 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+#[cfg(test)]
+mod evict_tests {
+    use super::{Layout, Member, State, evict_state_range};
+    use std::collections::HashMap;
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC;
+
+    #[test]
+    fn evict_range_preserves_newer_generation_at_reused_address() {
+        let range = (0x5000_0000usize, 0x5010_0000usize);
+        let mut s = State::default();
+
+        // Generation 1 layout, refused entry, and member at `range`.
+        s.layouts.push(Layout {
+            range,
+            placement: 1,
+            heaps: Vec::new(),
+            places: HashMap::new(),
+        });
+        s.refused.push((range.0, range.1, 1));
+        s.members.insert(
+            range.0 + 0x1000,
+            Member {
+                object: 11,
+                end: range.0 + 0x2000,
+                placement: 1,
+                desc: D3D12_RESOURCE_DESC::default(),
+                casts: Box::new([]),
+            },
+        );
+
+        // Concurrent new pool (generation 2) reuses the exact same virtual address
+        // before generation 1's delayed `evict_range` acquires `STATE`.
+        s.layouts.push(Layout {
+            range,
+            placement: 2,
+            heaps: Vec::new(),
+            places: HashMap::new(),
+        });
+        s.refused.push((range.0, range.1, 2));
+        s.members.insert(
+            range.0 + 0x3000,
+            Member {
+                object: 22,
+                end: range.0 + 0x4000,
+                placement: 2,
+                desc: D3D12_RESOURCE_DESC::default(),
+                casts: Box::new([]),
+            },
+        );
+
+        // Delayed eviction for generation 1 runs AFTER generation 2 was installed.
+        let had_any = evict_state_range(&mut s, range.0, range.1, 1);
+        assert!(had_any);
+
+        // Generation 1 entries are gone; generation 2 entries at the same VA survive.
+        assert_eq!(s.layouts.len(), 1);
+        assert_eq!(s.layouts[0].placement, 2);
+        assert_eq!(s.refused, vec![(range.0, range.1, 2)]);
+        assert!(!s.members.contains_key(&(range.0 + 0x1000)));
+        assert_eq!(s.members.get(&(range.0 + 0x3000)).map(|m| (m.object, m.placement)), Some((22, 2)));
+    }
 }

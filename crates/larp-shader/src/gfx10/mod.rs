@@ -18,6 +18,9 @@ mod fields;
 mod opcodes;
 mod sp3;
 
+#[cfg(test)]
+pub(crate) mod test_encoder;
+
 pub use fields::{Cache, Dpp, Fields, NULL, Operand, Sdwa, Valu};
 
 use crate::ShaderError;

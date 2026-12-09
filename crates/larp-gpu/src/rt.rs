@@ -554,6 +554,28 @@ fn make_empty(host: &'static crate::host::Host, device: &ID3D12Device5) -> Optio
 /// A device-local buffer that shaders may write, starting in `state`; `what` it is for, as
 /// `crate::host::note_buffer` logs it. Counted as ray tracing's (`crate::hostmem`): every
 /// caller is.
+#[inline]
+fn committed_rt_buffer_priority(flags: u32) -> Option<crate::residency::Priority> {
+    const ALLOW_UNORDERED_ACCESS: u32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32;
+    (flags & ALLOW_UNORDERED_ACCESS != 0).then_some(crate::residency::Priority::Elevated)
+}
+
+#[cfg(test)]
+mod committed_rt_buffer_priority_tests {
+    use super::{D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, committed_rt_buffer_priority};
+    use crate::residency::Priority;
+
+    #[test]
+    fn only_shader_writable_rt_buffers_get_elevated_priority() {
+        assert_eq!(committed_rt_buffer_priority(0), None);
+        assert_eq!(committed_rt_buffer_priority(0x8), None);
+        assert_eq!(
+            committed_rt_buffer_priority(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32),
+            Some(Priority::Elevated)
+        );
+    }
+}
+
 #[track_caller]
 fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
     let host = host()?;
@@ -593,6 +615,11 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     match r {
         Ok(()) => made.inspect(|b| {
             crate::hostmem::committed(crate::hostmem::Pool::RayTracing, &heap, b);
+            // The placed path is tagged through its heap; the committed UAV fallback
+            // must receive a resource-level tier too.
+            if let Some(priority) = committed_rt_buffer_priority(desc.Flags.0 as u32) {
+                crate::residency::set_resource(&host.device, b, priority);
+            }
             crate::host::note_buffer(what, b, size);
         }),
         Err(e) => {

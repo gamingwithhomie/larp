@@ -258,4 +258,12 @@
     // this program's group grid, one host wave's tiles of one list, differing from frame to
     // frame. Under vkd3d-proton the same form lost none.
     (0x1aa2_47ed_3653_b616, Rule::LocalWaves),
+    // CS_RayBudgeting_Cull_RayBinning (the reflection ray budget's cull, between
+    // CS_RayBudgeting_Accumulate c7d7a6283fad3cd6 and its fill). In `STRIPPED_GONE`, it has
+    // group memory (no lane pairs), and with no entry here no 32-lane form took it: the
+    // translation kept `WaveSize=64`, which vkd3d-proton on NVIDIA refuses (`host pipeline:
+    // refused error=Invalid parameter (0x80070057)` every run, `DROPPED refused` every frame in
+    // a capture). Without the cull, reflections on glass and water showed on scattered 4 x 4
+    // tiles (#4658). Wave-wide it translates with `WaveSize=32` and the pipeline is made.
+    (0x03e3_e267_83a5_799b, Rule::WaveWide),
 ]

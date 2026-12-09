@@ -490,6 +490,9 @@
     "status.taken_next_start": "Применится при следующем запуске.",
     "status.texture_drop_inactive": "не действует: выбор уровня текстур игры не совпал в этом билде",
     "status.upscaler_missing": "{0} не найден: {1}.",
-    "status.waits_frame_reset": "Ожидает сброса кадра игрой."
+    "status.waits_frame_reset": "Ожидает сброса кадра игрой.",
+    "setting.dlss_preset.label": "DLSS model preset",
+    "setting.dlss_preset.about": "Which NGX model DLSS Super Resolution runs. Auto follows NVIDIA's recommendation: K at DLAA, Quality, Balanced and Ultra Quality, M at Performance and Ultra Performance. K and J are first-generation transformer models; M and L are DLSS 4.5 second-generation transformer models. The default asks M. Takes effect at the next start.",
+    "menu.default.dlss_model": "Default (M)"
   }
 }

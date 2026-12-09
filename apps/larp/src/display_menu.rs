@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_void};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use larp_game::hooks::DisplayMenu;
 use larp_game::settings::{SETTINGS, Setting};
@@ -72,8 +72,13 @@ struct ItemSpec {
     kind: WidgetKind,
     item_id: u32,
     label_hash: u32,
+    /// Alternate synthetic GXT2 hash resolving identically to `label_hash`;
+    /// flipping `+0x1C` between the two via `notify_int` forces Scaleform to
+    /// re-query `CTextDatabase::Lookup` and redraw the row label live.
+    alt_label_hash: u32,
     desc_hash: u32,
     max_choice: i32,
+    last_label_state: AtomicU64,
     /// Pre-formatted `"<Label>: <Value>"` strings indexed by choice (`0` = Default).
     /// Non-empty for `WidgetKind::Stepper`; looked up dynamically in `hook_text_lookup`.
     value_labels: Vec<CString>,
@@ -104,6 +109,14 @@ type SetRowCountFn = unsafe extern "C" fn(*mut c_void, u32);
 type SetObservableCountFn = unsafe extern "C" fn(*mut c_void, u32, u8);
 type GrowItemArrayFn = unsafe extern "C" fn(*mut c_void, u32);
 type PoolRegisterAllocFn = unsafe extern "C" fn(*mut c_void, *mut c_void);
+type NotifyIntFn = unsafe extern "C" fn(*mut i32, i32, *mut c_void, u32);
+type PostSettingsSyncFn = unsafe extern "C" fn(*mut c_void);
+
+/// Scaleform / UI data-model property hashes for `CSettingsItem::NotifyInt`.
+const PROP_LABEL_HASH: u32 = 0xACEC_22BE;
+const PROP_VALUE: u32 = 0xF4E5_3011;
+const PROP_STEP_INDEX: u32 = 0x3DBC_F2F4;
+const PROP_MAX_STEP_INDEX: u32 = 0x3790_F4F2;
 
 /// Minimum byte size of a `CSettingsItem` pool slot required by `build_item`
 /// (writes up through `+0x7C..+0x80` for stepper items).
@@ -203,6 +216,7 @@ fn build_catalog() -> (HashMap<u32, CString>, Vec<ItemSpec>) {
         };
         let label = localized_label(def);
         let label_hash = alloc_text(&label);
+        let alt_label_hash = alloc_text(&label);
         let desc = format_description(def, entry.kind);
         let desc_hash = alloc_text(&desc);
         let value_labels = match entry.kind {
@@ -227,8 +241,10 @@ fn build_catalog() -> (HashMap<u32, CString>, Vec<ItemSpec>) {
             kind: entry.kind,
             item_id: SYNTH_HASH_BASE + 0x1000 + idx as u32,
             label_hash,
+            alt_label_hash,
             desc_hash,
             max_choice: def.choices.len() as i32,
+            last_label_state: AtomicU64::new(u64::MAX),
             value_labels,
         });
     }
@@ -324,7 +340,10 @@ fn lookup_synthetic_text(
     if !(SYNTH_HASH_BASE..SYNTH_HASH_END).contains(&hash) {
         return None;
     }
-    if let Some(spec) = items.iter().find(|it| it.label_hash == hash) {
+    if let Some(spec) = items
+        .iter()
+        .find(|it| it.label_hash == hash || it.alt_label_hash == hash)
+    {
         if !spec.value_labels.is_empty() {
             let idx = choice_for_key(spec.key)
                 .unwrap_or(0)
@@ -389,6 +408,49 @@ unsafe extern "C" fn custom_always_visible(this: *mut c_void) -> u8 {
 
 unsafe extern "C" fn custom_noop_sync(_this: *mut c_void, _ctx: *mut c_void) {}
 
+/// Live `Sync(this, ctx)` handler for `WidgetKind::Stepper` items: notifies
+/// Scaleform of `Value` (`+0x68`), `Index` (`+0x78` = `cur - min`), `MaxIndex`
+/// (`+0x7C` = `max - min`), and flips `+0x1C` (`label_hash`) whenever the active
+/// choice changes so both the `N / M` counter and `"<Label>: <Value>"` update live.
+unsafe extern "C" fn custom_sync_stepper(this: *mut c_void, ctx: *mut c_void) {
+    if this.is_null() {
+        return;
+    }
+    let Some(st) = STATE.get() else { return };
+    // SAFETY: `this` is a valid synthesized `CSettingsItem` stepper slot.
+    unsafe {
+        let addr = this as usize;
+        let item_id = ((addr + 0x58) as *const u32).read_unaligned();
+        let Some(spec) = st.items.iter().find(|it| it.item_id == item_id) else {
+            return;
+        };
+        let min_v = ((addr + 0x6C) as *const i32).read_unaligned();
+        let max_v = ((addr + 0x70) as *const i32).read_unaligned().max(min_v);
+        let cur = larp_hle::settings::get_setting_choice(spec.key)
+            .map(|v| (v as i32).clamp(min_v, max_v))
+            .unwrap_or_else(|| ((addr + 0x68) as *const i32).read_unaligned().clamp(min_v, max_v));
+        let idx = (cur - min_v).max(0);
+        let max_idx = (max_v - min_v).max(0);
+
+        let notify_int: NotifyIntFn = std::mem::transmute(st.base + st.meta.notify_int);
+        notify_int((addr + 0x68) as *mut i32, cur, ctx, PROP_VALUE);
+        notify_int((addr + 0x78) as *mut i32, idx, ctx, PROP_STEP_INDEX);
+        notify_int((addr + 0x7C) as *mut i32, max_idx, ctx, PROP_MAX_STEP_INDEX);
+
+        let state_key = cur as u64;
+        let prev = spec.last_label_state.swap(state_key, Ordering::AcqRel);
+        if prev != u64::MAX && prev != state_key {
+            let cur_hash = ((addr + 0x1C) as *const u32).read_unaligned();
+            let next_hash = if cur_hash == spec.label_hash {
+                spec.alt_label_hash
+            } else {
+                spec.label_hash
+            };
+            notify_int((addr + 0x1C) as *mut i32, next_hash as i32, ctx, PROP_LABEL_HASH);
+        }
+    }
+}
+
 unsafe extern "C" fn on_custom_toggle(inner: *mut c_void) {
     if inner.is_null() {
         return;
@@ -425,7 +487,18 @@ unsafe extern "C" fn on_custom_stepper(inner: *mut c_void) {
     };
     if val >= 0 {
         if let Some(spec) = st.items.iter().find(|it| it.item_id == item_id) {
-            let _ = larp_hle::settings::set_setting_choice(spec.key, val as usize);
+            let max_idx = larp_hle::settings::setting_choice_count(spec.key)
+                .map(|c| c.saturating_sub(1))
+                .unwrap_or(spec.max_choice.max(0) as usize);
+            let clamped = (val as usize).min(max_idx);
+            let _ = larp_hle::settings::set_setting_choice(spec.key, clamped);
+            // SAFETY: called on the UI thread, same as native `INT_ON_CHANGE`;
+            // dispatches `PAUSE_PAGE_SETTINGS` sync so `N / M` and label update immediately.
+            unsafe {
+                let post_sync: PostSettingsSyncFn =
+                    std::mem::transmute(st.base + st.meta.post_settings_sync);
+                post_sync(std::ptr::null_mut());
+            }
         }
     }
 }
@@ -456,7 +529,7 @@ unsafe fn init_custom_vtables(base: usize, meta: &DisplayMenu) {
         }
         CUSTOM_INT_MAIN_VT[7] = custom_noop_init as *const () as usize;
         CUSTOM_INT_MAIN_VT[8] = custom_always_visible as *const () as usize;
-        CUSTOM_INT_MAIN_VT[9] = custom_noop_sync as *const () as usize;
+        CUSTOM_INT_MAIN_VT[9] = custom_sync_stepper as *const () as usize;
 
         CUSTOM_INT_INNER_VT[0] = src_i_inner.add(0).read();
         CUSTOM_INT_INNER_VT[1] = on_custom_stepper as *const () as usize;
@@ -575,6 +648,7 @@ unsafe fn build_item(base: usize, meta: &DisplayMenu, spec: &ItemSpec) -> Option
                 let cur = larp_hle::settings::get_setting_choice(spec.key)
                     .unwrap_or(0)
                     .min(max_v as usize) as i32;
+                spec.last_label_state.store(cur as u64, Ordering::Release);
                 ((addr + 0x00) as *mut usize)
                     .write(std::ptr::addr_of!(CUSTOM_INT_MAIN_VT) as usize);
                 ((addr + 0x34) as *mut u32).write(0);
@@ -757,11 +831,17 @@ mod tests {
         assert!(seen_text_hashes.insert(GROUP_HASH));
         for item in &items {
             assert!((SYNTH_HASH_BASE..SYNTH_HASH_END).contains(&item.label_hash));
+            assert!((SYNTH_HASH_BASE..SYNTH_HASH_END).contains(&item.alt_label_hash));
             assert!((SYNTH_HASH_BASE..SYNTH_HASH_END).contains(&item.desc_hash));
             assert!(item.item_id >= SYNTH_HASH_BASE);
             assert!(
                 seen_text_hashes.insert(item.label_hash),
                 "duplicate label_hash for {}",
+                item.key
+            );
+            assert!(
+                seen_text_hashes.insert(item.alt_label_hash),
+                "duplicate alt_label_hash for {}",
                 item.key
             );
             assert!(

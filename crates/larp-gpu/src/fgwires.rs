@@ -25,8 +25,8 @@
 //! Streamline's (`crate::slfg`) makes and shows its frames inside its present and hands none back: it is given the
 //! depth, from a list of ours sent before that present ([`Apart`]), and its wires are not redrawn.
 //!
-//! `LARP_FG_WIRES`: `0` turns both off (frame generation is given what it was before), `depth` leaves the redraw
-//! out.
+//! `LARP_FG_WIRES` (off unless set): `1` turns both on, `depth` the depth only. Off, nothing of this module is made
+//! or recorded and frame generation is given what it was before.
 //!
 //! The shaders are compiled by `D3DCompile` when the first context is made, as `crate::mvfg`'s; a failure there
 //! makes no context, said once, and frame generation goes on without this.
@@ -87,24 +87,25 @@ pub(crate) enum Wanted {
     Both,
 }
 
-/// `LARP_FG_WIRES`'s value as what is wanted: everything unless it says otherwise.
-fn wanted_of(value: Option<&str>) -> Wanted {
-    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-        Some("0" | "off" | "false" | "no") => Wanted::Nothing,
+/// `LARP_FG_WIRES`'s value as what is wanted: nothing unless it asks for it (a value it does not know is warned
+/// of and asks for nothing).
+fn wanted_of(value: Option<&std::ffi::OsStr>) -> Wanted {
+    const WORDS: [&str; 9] = ["0", "off", "false", "no", "1", "on", "true", "yes", "depth"];
+    match larp_core::switch::word_in("LARP_FG_WIRES", value, &WORDS) {
+        Some("1" | "on" | "true" | "yes") => Wanted::Both,
         Some("depth") => Wanted::Depth,
-        _ => Wanted::Both,
+        _ => Wanted::Nothing,
     }
 }
 
 pub(crate) fn wanted() -> Wanted {
     static WANTED: OnceLock<Wanted> = OnceLock::new();
     *WANTED.get_or_init(|| {
-        let value = std::env::var("LARP_FG_WIRES").ok();
-        let wanted = wanted_of(value.as_deref());
+        let wanted = wanted_of(std::env::var_os("LARP_FG_WIRES").as_deref());
         match wanted {
-            Wanted::Nothing => tracing::info!("frame generation: wire meshes left as they are (LARP_FG_WIRES=0)"),
+            Wanted::Nothing => {}
             Wanted::Depth => tracing::info!("frame generation: wire meshes taken out of its depth, not redrawn (LARP_FG_WIRES=depth)"),
-            Wanted::Both => {}
+            Wanted::Both => tracing::info!("frame generation: wire meshes taken out of its depth and redrawn on NGX (LARP_FG_WIRES=1)"),
         }
         wanted
     })
@@ -660,14 +661,15 @@ impl Apart {
     /// Records the depth passes of the frame `g` on a list of ours and sends it with `run` (the list, our fence and
     /// the value to signal behind the list, on the queue the frame generation reads on). The context whose
     /// [`Context::depth`] the frame generation is then given, to be kept as long as it may read that; none where
-    /// this is switched off or failed (said once): it is given the copy as before.
+    /// this failed (said once): it is given the copy as before. The caller asks only where [`wanted`] is not
+    /// [`Wanted::Nothing`].
     pub(crate) fn depth_for(
         &mut self,
         device: &ID3D12Device,
         g: &Guides,
         run: impl FnOnce(&ID3D12GraphicsCommandList, &ID3D12Fence, u64) -> windows::core::Result<()>,
     ) -> Option<Arc<Context>> {
-        if self.refused || wanted() == Wanted::Nothing {
+        if self.refused {
             return None;
         }
         self.sent_for(device, g, run).map_err(|why| said_failed(&why)).ok()
@@ -747,15 +749,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn everything_is_wanted_unless_the_switch_says_otherwise() {
-        assert_eq!(wanted_of(None), Wanted::Both);
-        assert_eq!(wanted_of(Some("1")), Wanted::Both);
-        assert_eq!(wanted_of(Some("")), Wanted::Both);
-        assert_eq!(wanted_of(Some("depth")), Wanted::Depth);
-        assert_eq!(wanted_of(Some(" Depth ")), Wanted::Depth);
-        for off in ["0", "off", "false", "no", " OFF "] {
-            assert_eq!(wanted_of(Some(off)), Wanted::Nothing);
+    fn nothing_is_wanted_unless_the_switch_asks_for_it() {
+        let of = |v: &str| wanted_of(Some(std::ffi::OsStr::new(v)));
+        assert_eq!(wanted_of(None), Wanted::Nothing);
+        for off in ["", "0", "off", "false", "no", " OFF ", "2", "both"] {
+            assert_eq!(of(off), Wanted::Nothing, "{off:?}");
         }
+        for on in ["1", "on", "true", "yes", " On "] {
+            assert_eq!(of(on), Wanted::Both, "{on:?}");
+        }
+        assert_eq!(of("depth"), Wanted::Depth);
+        assert_eq!(of(" Depth "), Wanted::Depth);
     }
 
     #[test]

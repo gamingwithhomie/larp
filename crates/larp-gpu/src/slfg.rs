@@ -870,10 +870,12 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
-    // Frame generation is given a depth without the wires of the frame's
-    // meshes (`crate::fgwires`): written by a list of ours sent here, on the
-    // queue of the present, behind the lists that wrote the copy it reads.
-    let bare = inputs.as_ref().zip(crate::host::host_if_initialized()).and_then(|(f, host)| {
+    // With `LARP_FG_WIRES` on, frame generation is given a depth without the
+    // wires of the frame's meshes (`crate::fgwires`): written by a list of
+    // ours sent here, on the queue of the present, behind the lists that
+    // wrote the copy it reads.
+    let wires = crate::fgwires::wanted() != crate::fgwires::Wanted::Nothing;
+    let bare = inputs.as_ref().filter(|_| wires).zip(crate::host::host_if_initialized()).and_then(|(f, host)| {
         state.meshes.depth_for(&host.device, &f.guides(), |list, fence, value| host.run_own(list, fence, value))
     });
     let tagged = inputs.as_ref().is_some_and(|f| {

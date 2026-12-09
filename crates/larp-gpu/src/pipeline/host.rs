@@ -312,6 +312,7 @@ impl GraphicsState {
         )
     }
 
+
     fn depth1(&self) -> D3D12_DEPTH_STENCIL_DESC1 {
         let d = &self.depth;
         D3D12_DEPTH_STENCIL_DESC1 {
@@ -848,13 +849,14 @@ impl HostPipeline {
         } else {
             denied_stages(&visible)
         };
-        let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some(), deny) {
+        let (root, root_bytes) = match root_signature(host, &params, &samplers, compute.is_some(), deny) {
             Ok(root) => root,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host root signature: refused");
                 return None;
             }
         };
+        let mut root_blob = root_bytes.to_vec();
         // Only names the cached blobs from here on.
         root_blob.extend(places);
         let code = |i: usize| {
@@ -978,13 +980,33 @@ impl HostPipeline {
         // that completes each one from the three vertices the vertex
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
-        let mut rect_gs = None;
+        let mut rect_gs: Option<Arc<[u8]>> = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
-                Ok(gs) => rect_gs = Some(gs),
-                Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
+            let vertex = &stages[0].0;
+            let vs = vertex.translated()?;
+            let pixel = stages.get(1).and_then(|&(shader, _, quad)| Some((shader, translation(shader, quad)?)));
+            let replaced = vs.replaced || pixel.as_ref().is_some_and(|(_, translated)| translated.replaced);
+            let key = (vertex.full_hash, stages.get(1).map(|(shader, _, _)| shader.full_hash), quad);
+            let cached = (!replaced)
+                .then(|| rect_gs_cache().read().unwrap_or_else(|error| error.into_inner()).get(&key).cloned())
+                .flatten();
+            if let Some(cached) = cached {
+                rect_gs = Some(cached);
+            } else {
+                match larp_shader::emit::rect_list_gs(&vs.host.dxil, pixel.as_ref().map(|(_, t)| &t.host.dxil[..])) {
+                    Ok(gs) => {
+                        let gs: Arc<[u8]> = Arc::from(gs);
+                        if !replaced {
+                            remember_rect_gs(key, gs.clone());
+                        }
+                        rect_gs = Some(gs);
+                    }
+                    Err(e) => tracing::warn!(
+                        error = %e,
+                        ?shaders,
+                        "rectangle geometry stage: not made, the draws fall back"
+                    ),
+                }
             }
         }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
@@ -1021,7 +1043,7 @@ impl HostPipeline {
         };
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
-        let name = |gs: Option<&Vec<u8>>| match gs {
+        let name = |gs: Option<&Arc<[u8]>>| match gs {
             Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
             None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
         };
@@ -1531,7 +1553,122 @@ pub(crate) fn denied_stages(visible: &[D3D12_SHADER_VISIBILITY]) -> D3D12_ROOT_S
     deny
 }
 
+type RectGsKey = ([u8; 32], Option<[u8; 32]>, bool);
+type RectGsCache = RwLock<HashMap<RectGsKey, Arc<[u8]>>>;
+const RECT_GS_CACHE_LIMIT: usize = 4096;
+
+fn rect_gs_cache() -> &'static RectGsCache {
+    static CACHE: OnceLock<RectGsCache> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn remember_rect_gs(key: RectGsKey, shader: Arc<[u8]>) {
+    let mut cache = rect_gs_cache().write().unwrap_or_else(|error| error.into_inner());
+    insert_rect_gs(&mut cache, key, shader, RECT_GS_CACHE_LIMIT);
+}
+
+fn insert_rect_gs(cache: &mut HashMap<RectGsKey, Arc<[u8]>>, key: RectGsKey, shader: Arc<[u8]>, limit: usize) {
+    if cache.len() >= limit && !cache.contains_key(&key) {
+        cache.clear();
+    }
+    cache.insert(key, shader);
+}
+
 fn root_signature(
+    host: &crate::host::Host,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+    deny: D3D12_ROOT_SIGNATURE_FLAGS,
+) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
+    let key = encode_root_signature_key(params, samplers, compute, deny);
+    if let Some(cached) = host
+        .root_signatures
+        .read()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(cached);
+    }
+
+    // Serialize outside the lock. Concurrent first users can duplicate this
+    // small operation, but only the first signature is retained.
+    let (root, bytes) = serialize_root_signature(&host.device, params, samplers, compute, deny)?;
+    let candidate = (root, Arc::<[u8]>::from(bytes));
+    let mut cache = host.root_signatures.write().unwrap_or_else(|error| error.into_inner());
+    Ok(cache.entry(key).or_insert(candidate).clone())
+}
+
+fn encode_root_signature_key(
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+    deny: D3D12_ROOT_SIGNATURE_FLAGS,
+) -> Vec<u8> {
+    let mut key = Vec::with_capacity(13 + params.len() * 20 + samplers.len() * 52);
+    key.push(u8::from(compute));
+    key.extend_from_slice(&deny.0.to_le_bytes());
+    key.extend_from_slice(&(params.len() as u32).to_le_bytes());
+    key.extend_from_slice(&(samplers.len() as u32).to_le_bytes());
+    for parameter in params {
+        key.extend_from_slice(&parameter.ParameterType.0.to_le_bytes());
+        key.extend_from_slice(&parameter.ShaderVisibility.0.to_le_bytes());
+        // SAFETY: `ParameterType` selects the initialized union field and
+        // descriptor tables point to `NumDescriptorRanges` live entries.
+        unsafe {
+            match parameter.ParameterType {
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => {
+                    let constants = parameter.Anonymous.Constants;
+                    key.extend_from_slice(&constants.ShaderRegister.to_le_bytes());
+                    key.extend_from_slice(&constants.RegisterSpace.to_le_bytes());
+                    key.extend_from_slice(&constants.Num32BitValues.to_le_bytes());
+                }
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => {
+                    let table = parameter.Anonymous.DescriptorTable;
+                    key.extend_from_slice(&table.NumDescriptorRanges.to_le_bytes());
+                    let ranges = if table.NumDescriptorRanges == 0 || table.pDescriptorRanges.is_null() {
+                        &[]
+                    } else {
+                        std::slice::from_raw_parts(table.pDescriptorRanges, table.NumDescriptorRanges as usize)
+                    };
+                    for range in ranges {
+                        key.extend_from_slice(&range.RangeType.0.to_le_bytes());
+                        key.extend_from_slice(&range.NumDescriptors.to_le_bytes());
+                        key.extend_from_slice(&range.BaseShaderRegister.to_le_bytes());
+                        key.extend_from_slice(&range.RegisterSpace.to_le_bytes());
+                        key.extend_from_slice(&range.Flags.0.to_le_bytes());
+                        key.extend_from_slice(&range.OffsetInDescriptorsFromTableStart.to_le_bytes());
+                    }
+                }
+                _ => {
+                    let descriptor = parameter.Anonymous.Descriptor;
+                    key.extend_from_slice(&descriptor.ShaderRegister.to_le_bytes());
+                    key.extend_from_slice(&descriptor.RegisterSpace.to_le_bytes());
+                    key.extend_from_slice(&descriptor.Flags.0.to_le_bytes());
+                }
+            }
+        }
+    }
+    for sampler in samplers {
+        key.extend_from_slice(&sampler.Filter.0.to_le_bytes());
+        key.extend_from_slice(&sampler.AddressU.0.to_le_bytes());
+        key.extend_from_slice(&sampler.AddressV.0.to_le_bytes());
+        key.extend_from_slice(&sampler.AddressW.0.to_le_bytes());
+        key.extend_from_slice(&sampler.MipLODBias.to_bits().to_le_bytes());
+        key.extend_from_slice(&sampler.MaxAnisotropy.to_le_bytes());
+        key.extend_from_slice(&sampler.ComparisonFunc.0.to_le_bytes());
+        key.extend_from_slice(&sampler.BorderColor.0.to_le_bytes());
+        key.extend_from_slice(&sampler.MinLOD.to_bits().to_le_bytes());
+        key.extend_from_slice(&sampler.MaxLOD.to_bits().to_le_bytes());
+        key.extend_from_slice(&sampler.ShaderRegister.to_le_bytes());
+        key.extend_from_slice(&sampler.RegisterSpace.to_le_bytes());
+        key.extend_from_slice(&sampler.ShaderVisibility.0.to_le_bytes());
+    }
+    key
+}
+
+fn serialize_root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],

@@ -2,7 +2,10 @@ use std::cell::{Cell, RefCell};
 
 use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG};
 
-use super::{Fallback, GraphicsState, with_rect_fallback};
+use super::{
+    Fallback, GraphicsState, RectGsKey, encode_root_signature_key, insert_rect_gs, with_rect_fallback,
+};
+use windows::Win32::Graphics::Direct3D12::*;
 
 /// A state with one input element per record: `[semantic_index, format,
 /// input_slot, aligned_byte_offset, input_slot_class, instance_data_step_rate]`.
@@ -14,6 +17,192 @@ fn state_with(fields: &[[u32; 6]]) -> GraphicsState {
     let mut graphics = GraphicsState::default();
     graphics.set_input_layout(names, fields.iter().copied());
     graphics
+}
+
+#[test]
+fn root_signature_key_distinguishes_layout_fields_and_ignores_pointer_addresses() {
+    fn constants(reg: u32, space: u32, count: u32, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
+        D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: reg, RegisterSpace: space, Num32BitValues: count },
+            },
+            ShaderVisibility: visibility,
+        }
+    }
+    fn range() -> D3D12_DESCRIPTOR_RANGE1 {
+        D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 4,
+            BaseShaderRegister: 1,
+            RegisterSpace: 2,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+            OffsetInDescriptorsFromTableStart: 3,
+        }
+    }
+    fn table(ranges: &[D3D12_DESCRIPTOR_RANGE1]) -> D3D12_ROOT_PARAMETER1 {
+        D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                    NumDescriptorRanges: ranges.len() as u32,
+                    pDescriptorRanges: ranges.as_ptr(),
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        }
+    }
+    fn descriptor(
+        kind: D3D12_ROOT_PARAMETER_TYPE,
+        reg: u32,
+        space: u32,
+        flags: D3D12_ROOT_DESCRIPTOR_FLAGS,
+        visibility: D3D12_SHADER_VISIBILITY,
+    ) -> D3D12_ROOT_PARAMETER1 {
+        D3D12_ROOT_PARAMETER1 {
+            ParameterType: kind,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 { ShaderRegister: reg, RegisterSpace: space, Flags: flags },
+            },
+            ShaderVisibility: visibility,
+        }
+    }
+
+    let ranges = [range()];
+    let params = [constants(5, 6, 7, D3D12_SHADER_VISIBILITY_ALL), table(&ranges)];
+    let base = encode_root_signature_key(&params, &[], false);
+    assert_ne!(base, encode_root_signature_key(&params, &[], true));
+    let elsewhere = [range()];
+    let same_ranges_elsewhere = [constants(5, 6, 7, D3D12_SHADER_VISIBILITY_ALL), table(&elsewhere)];
+    assert_eq!(base, encode_root_signature_key(&same_ranges_elsewhere, &[], false));
+    for changed in [
+        [constants(8, 6, 7, D3D12_SHADER_VISIBILITY_ALL), table(&ranges)],
+        [constants(5, 9, 7, D3D12_SHADER_VISIBILITY_ALL), table(&ranges)],
+        [constants(5, 6, 10, D3D12_SHADER_VISIBILITY_ALL), table(&ranges)],
+        [constants(5, 6, 7, D3D12_SHADER_VISIBILITY_VERTEX), table(&ranges)],
+    ] {
+        assert_ne!(base, encode_root_signature_key(&changed, &[], false));
+    }
+    let base_table_visibility = [constants(5, 6, 7, D3D12_SHADER_VISIBILITY_ALL), D3D12_ROOT_PARAMETER1 {
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+        ..table(&ranges)
+    }];
+    let changed_table_visibility = [constants(5, 6, 7, D3D12_SHADER_VISIBILITY_ALL), D3D12_ROOT_PARAMETER1 {
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        ..table(&ranges)
+    }];
+    assert_ne!(
+        encode_root_signature_key(&base_table_visibility, &[], false),
+        encode_root_signature_key(&changed_table_visibility, &[], false),
+    );
+    for changed in [
+        D3D12_DESCRIPTOR_RANGE1 { RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV, ..range() },
+        D3D12_DESCRIPTOR_RANGE1 { NumDescriptors: 5, ..range() },
+        D3D12_DESCRIPTOR_RANGE1 { BaseShaderRegister: 2, ..range() },
+        D3D12_DESCRIPTOR_RANGE1 { RegisterSpace: 3, ..range() },
+        D3D12_DESCRIPTOR_RANGE1 { Flags: D3D12_DESCRIPTOR_RANGE_FLAG_NONE, ..range() },
+        D3D12_DESCRIPTOR_RANGE1 { OffsetInDescriptorsFromTableStart: 4, ..range() },
+    ] {
+        assert_ne!(base, encode_root_signature_key(&[params[0], table(&[changed])], &[], false));
+    }
+    assert_ne!(base, encode_root_signature_key(&[params[0], table(&[range(), range()])], &[], false));
+
+    let base_descriptor = descriptor(
+        D3D12_ROOT_PARAMETER_TYPE_CBV,
+        3,
+        4,
+        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+        D3D12_SHADER_VISIBILITY_PIXEL,
+    );
+    let descriptor_key = encode_root_signature_key(&[base_descriptor], &[], false);
+    for changed in [
+        descriptor(
+            D3D12_ROOT_PARAMETER_TYPE_SRV,
+            3,
+            4,
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+            D3D12_SHADER_VISIBILITY_PIXEL,
+        ),
+        descriptor(
+            D3D12_ROOT_PARAMETER_TYPE_CBV,
+            5,
+            4,
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+            D3D12_SHADER_VISIBILITY_PIXEL,
+        ),
+        descriptor(
+            D3D12_ROOT_PARAMETER_TYPE_CBV,
+            3,
+            6,
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+            D3D12_SHADER_VISIBILITY_PIXEL,
+        ),
+        descriptor(
+            D3D12_ROOT_PARAMETER_TYPE_CBV,
+            3,
+            4,
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC,
+            D3D12_SHADER_VISIBILITY_PIXEL,
+        ),
+        descriptor(
+            D3D12_ROOT_PARAMETER_TYPE_CBV,
+            3,
+            4,
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+            D3D12_SHADER_VISIBILITY_ALL,
+        ),
+    ] {
+        assert_ne!(descriptor_key, encode_root_signature_key(&[changed], &[], false));
+    }
+
+    let sampler = D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_WRAP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_MIRROR,
+        MipLODBias: 0.5,
+        MaxAnisotropy: 4,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_LESS,
+        BorderColor: D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK,
+        MinLOD: 1.0,
+        MaxLOD: 8.0,
+        ShaderRegister: 5,
+        RegisterSpace: 6,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+    };
+    let sampler_key = encode_root_signature_key(&[], &[sampler], false);
+    for changed in [
+        D3D12_STATIC_SAMPLER_DESC { Filter: D3D12_FILTER_MIN_MAG_MIP_POINT, ..sampler },
+        D3D12_STATIC_SAMPLER_DESC { AddressU: D3D12_TEXTURE_ADDRESS_MODE_BORDER, ..sampler },
+        D3D12_STATIC_SAMPLER_DESC { AddressV: D3D12_TEXTURE_ADDRESS_MODE_BORDER, ..sampler },
+        D3D12_STATIC_SAMPLER_DESC { AddressW: D3D12_TEXTURE_ADDRESS_MODE_BORDER, ..sampler },
+        D3D12_STATIC_SAMPLER_DESC { MipLODBias: -0.5, ..sampler },
+        D3D12_STATIC_SAMPLER_DESC { MaxAnisotropy: 8, ..sampler },
+        D3D12_STATIC_SAMPLER_DESC { ComparisonFunc: D3D12_COMPARISON_FUNC_GREATER, ..sampler },
+        D3D12_STATIC_SAMPLER_DESC { BorderColor: D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE, ..sampler },
+        D3D12_STATIC_SAMPLER_DESC { MinLOD: 2.0, ..sampler },
+        D3D12_STATIC_SAMPLER_DESC { MaxLOD: 9.0, ..sampler },
+        D3D12_STATIC_SAMPLER_DESC { ShaderRegister: 6, ..sampler },
+        D3D12_STATIC_SAMPLER_DESC { RegisterSpace: 7, ..sampler },
+        D3D12_STATIC_SAMPLER_DESC { ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL, ..sampler },
+    ] {
+        assert_ne!(sampler_key, encode_root_signature_key(&[], &[changed], false));
+    }
+}
+
+#[test]
+fn rectangle_geometry_cache_replaces_entries_and_stays_bounded() {
+    let key = |vertex: u8| ([vertex; 32], Some([9; 32]), false);
+    let mut cache = std::collections::HashMap::<RectGsKey, std::sync::Arc<[u8]>>::new();
+    insert_rect_gs(&mut cache, key(1), std::sync::Arc::from([1, 2]), 2);
+    insert_rect_gs(&mut cache, key(2), std::sync::Arc::from([3, 4]), 2);
+    insert_rect_gs(&mut cache, key(1), std::sync::Arc::from([5, 6]), 2);
+    assert_eq!(cache.len(), 2);
+    assert_eq!(&*cache[&key(1)], &[5, 6]);
+
+    insert_rect_gs(&mut cache, key(3), std::sync::Arc::from([7, 8]), 2);
+    assert_eq!(cache.len(), 1);
+    assert_eq!(&*cache[&key(3)], &[7, 8]);
 }
 
 const PER_VERTEX: u32 = 0;

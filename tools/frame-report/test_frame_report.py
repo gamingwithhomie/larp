@@ -111,6 +111,36 @@ class FrameTests(unittest.TestCase):
                     self.assertIn(message, result.stderr)
             self.assertEqual(list(Path(folder).iterdir()), [log])
 
+    def test_cli_attaches_structured_dred_memory_report(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            log = root / "run.log"
+            log.write_text(
+                "2026-01-01T00:00:01Z times between presents over 2 frames: median 10, 95th percentile 12, longest 15\n"
+                "100 fps, 10 ms/frame, 8 draws/frame; dropped per frame: 0\n",
+                encoding="utf-8",
+            )
+            crashes = root / "crashes.log"
+            crash_text = (
+                'page fault at 0x80005b0ef000 (read as 0xffff80005b0ef000: '
+                'the runtime gave the address without its sign-extended top 16 bits); '
+                'inside freed ["alias heap (type 25)"]\n'
+                'view heap 0x1006b5000+0x1e84800: 0x568c22800 past its end (slot 727012224)\n'
+            )
+            crashes.write_bytes(b"\xff\xfe" + crash_text.encode("utf-16-le"))
+            result = subprocess.run(
+                [sys.executable, frame_report.__file__, log,
+                 "2026-01-01T00:00:00Z", "2026-01-01T00:01:00Z", root / "out",
+                 "--crashes", crashes],
+                check=True, capture_output=True, text=True,
+            )
+            summary = json.loads(result.stdout)
+            self.assertEqual(summary["dred"]["page_faults"][0]["normalized_address"], "0xffff80005b0ef000")
+            self.assertEqual(len(summary["dred"]["freed_allocation_hits"]), 1)
+            self.assertEqual(summary["dred"]["descriptor_heap_overruns"][0]["slot"], 727012224)
+            self.assertFalse(summary["dred"]["host_paging_counters_present"])
+            self.assertFalse(summary["dred"]["host_commit_counters_present"])
+
     def test_card_memory_is_recorded_and_peak_usage_is_reported(self):
         lines = [
             "2026-01-01T00:00:00Z times between presents over 60 frames: median 16, 95th percentile 20, longest 24",

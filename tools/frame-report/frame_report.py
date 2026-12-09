@@ -7,6 +7,8 @@ from pathlib import Path
 import re
 import statistics
 
+import dred_report
+
 HOST = {
     "ms": r"fps, ([\d.]+) ms/frame",
     "prep": r"\(([\d.]+) ms preparing",
@@ -149,6 +151,7 @@ if __name__ == "__main__":
     parser.add_argument("start", help="inclusive ISO timestamp with Z or a numeric offset")
     parser.add_argument("end", help="exclusive ISO timestamp with Z or a numeric offset")
     parser.add_argument("output", type=Path)
+    parser.add_argument("--crashes", type=Path, help="optional crashes.log for structured DRED memory diagnostics")
     args = parser.parse_args()
     try:
         start, end = timestamp(args.start), timestamp(args.end)
@@ -161,6 +164,12 @@ if __name__ == "__main__":
     if not rows:
         parser.error("No complete windows in this UTC range")
     result = summarize(rows)
+    if args.crashes:
+        try:
+            with args.crashes.open(encoding=dred_report.log_encoding(args.crashes), errors="replace") as src:
+                result["dred"] = dred_report.summarize(src)
+        except OSError as exc:
+            parser.error(str(exc))
     csv_path = args.output.parent / (args.output.name + ".csv")
     json_path = args.output.parent / (args.output.name + ".json")
     if csv_path.exists() or json_path.exists():

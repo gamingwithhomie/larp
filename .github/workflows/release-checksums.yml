@@ -1,0 +1,50 @@
+name: Release checksums
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to regenerate SHA256SUMS.txt for
+        required: true
+        type: string
+
+concurrency:
+  group: release-checksums-${{ github.event.release.tag_name || github.event.inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  checksums:
+    name: Generate SHA-256 manifest
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download release assets and generate SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name || github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "$TAG" ]]; then
+            echo "::error::No release tag was supplied."
+            exit 1
+          fi
+
+          assets_dir="$RUNNER_TEMP/larp-release-assets"
+          rm -rf -- "$assets_dir"
+          mkdir -p "$assets_dir"
+
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir "$assets_dir" \
+            --clobber
+
+          python3 tools/generate_release_checksums.py "$assets_dir"
+
+          gh release upload "$TAG" "$assets_dir/SHA256SUMS.txt" \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber

@@ -740,6 +740,25 @@ fn hex_u64(v: u64) -> [u8; 16] {
     out
 }
 
+/// The BLAKE3 of every container the list stores: the shaders of earlier
+/// runs' creations (`crate::shader_warm`).
+pub(crate) fn listed_containers() -> HashSet<blake3::Hash> {
+    super::blobs::dir()
+        .map(|dir| listed_containers_in(&dir.join(SHADERS_FILE)))
+        .unwrap_or_default()
+}
+
+/// The file streamed record by record ([`stream_shaders`]), never read whole:
+/// the pass starts on low-RAM PCs, and the file grows with every run. A read
+/// error keeps the hashes read before it.
+fn listed_containers_in(path: &Path) -> HashSet<blake3::Hash> {
+    let mut out = HashSet::new();
+    let _ = stream_shaders(path, |full| {
+        out.insert(full);
+    });
+    out
+}
+
 /// The listed thread owns this index. Many recipes name the same shader: a
 /// repeat should neither hash its bytes again nor contend with live creations.
 pub(crate) struct ListedShaders<'a>(HashMap<u64, (blake3::Hash, &'a [u8], Option<Arc<Shader>>)>);
@@ -1104,6 +1123,10 @@ mod registration_tests;
 #[cfg(test)]
 #[path = "created/retry_tests.rs"]
 mod retry_tests;
+
+#[cfg(test)]
+#[path = "created/peak_tests.rs"]
+mod peak_tests;
 
 #[cfg(test)]
 mod tests {

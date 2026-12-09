@@ -76,7 +76,7 @@ pub mod descriptor;
 pub mod device;
 mod draw;
 mod perf_flags;
-mod threadcpu;
+pub mod threadcpu;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;

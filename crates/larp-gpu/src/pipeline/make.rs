@@ -3292,6 +3292,7 @@ mod tests {
         Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            full_hash: [0; 32],
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),

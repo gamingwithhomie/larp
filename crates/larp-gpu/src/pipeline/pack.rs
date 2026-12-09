@@ -36,10 +36,13 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use larp_shader::emit::{HostShader, StaticSampler, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, ResourceType, RootType, UsedResource};
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY,
     UnmapViewOfFile,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, INFINITE, ReleaseMutex, WaitForSingleObject,
 };
 
 use super::Translated;
@@ -107,21 +110,53 @@ pub(crate) fn translator_stamp() -> Option<[u8; 32]> {
     })
 }
 
-fn pack_switch(value: Option<&str>) -> bool {
-    !value
-        .map(str::trim)
-        .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+fn pack_enabled(on_wine: bool) -> bool {
+    !on_wine
 }
 
 fn pack_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = pack_switch(std::env::var("LARP_SHADER_PACK").ok().as_deref());
+        let on = pack_enabled(crate::host::on_wine());
         if !on {
-            tracing::info!("shader pack: off (LARP_SHADER_PACK=0), shader pack is disabled");
+            tracing::info!("shader pack: disabled under Wine until its file behavior is validated");
         }
         on
     })
+}
+
+struct PackFileLock(HANDLE);
+
+impl PackFileLock {
+    fn acquire(dir: &Path) -> std::io::Result<Self> {
+        let canonical_dir = std::fs::canonicalize(dir)?;
+        let digest = blake3::hash(canonical_dir.as_os_str().as_encoded_bytes()).to_hex();
+        let name = format!("Local\\larp-shader-pack-{digest}");
+        let name = name.encode_utf16().chain(std::iter::once(0)).collect::<Vec<_>>();
+        // SAFETY: the name is NUL-terminated and the returned handle is owned by this guard.
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `handle` is a valid mutex handle created above.
+        let waited = unsafe { WaitForSingleObject(handle, INFINITE) };
+        if waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED {
+            // SAFETY: `handle` is still owned here because acquisition failed.
+            unsafe { CloseHandle(handle) };
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(handle))
+    }
+}
+
+impl Drop for PackFileLock {
+    fn drop(&mut self) {
+        // SAFETY: this guard owns the mutex and successfully acquired it.
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
 }
 
 struct MappingHandle(HANDLE);
@@ -398,15 +433,23 @@ impl PackStore {
             return;
         }
 
+        let _interprocess_guard = match PackFileLock::acquire(dir) {
+            Ok(guard) => guard,
+            Err(e) => {
+                tracing::warn!(error = %e, dir = %dir.display(), "shader pack: cannot lock pack for publishing");
+                return;
+            }
+        };
+
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
         let target = dir.join(PACK_FILE);
         let tmp = dir.join(format!("{PACK_FILE}.{}.{seq}.tmp", std::process::id()));
 
-        let write_ok = {
-            let mapped = self.mapped.read().unwrap_or_else(|e| e.into_inner());
-            write_pack_file(&tmp, stamp, mapped.as_ref(), &snapshot)
-        };
+        // Refresh the file view after acquiring the cross-process lock. A long-lived
+        // mapping may predate another process's successful publication.
+        let latest = MappedPack::open(&target, stamp);
+        let write_ok = write_pack_file(&tmp, stamp, latest.as_ref(), &snapshot);
         if let Err(e) = write_ok {
             let _ = std::fs::remove_file(&tmp);
             tracing::warn!(error = %e, path = %tmp.display(), "shader pack: failed to write pack");
@@ -416,6 +459,7 @@ impl PackStore {
         let mut mapped = self.mapped.write().unwrap_or_else(|e| e.into_inner());
         // Drop this process's read-only view before renaming the target out of the way.
         *mapped = None;
+        drop(latest);
 
         let old = dir.join(format!("{PACK_FILE}.{}.{seq}.old", std::process::id()));
         let moved_old = match std::fs::rename(&target, &old) {
@@ -1188,23 +1232,115 @@ mod tests {
     }
 
     #[test]
-    fn pack_switch_off_disables_pack_and_writes_nothing() {
-        assert!(!pack_switch(Some("0")));
-        assert!(!pack_switch(Some(" 0 ")));
-        assert!(!pack_switch(Some("off")));
-        assert!(!pack_switch(Some("OFF")));
-        assert!(pack_switch(Some("1")));
-        assert!(pack_switch(None));
+    fn disabled_pack_writes_nothing_and_wine_is_gated() {
+        assert!(pack_enabled(false));
+        assert!(!pack_enabled(true));
 
         let scratch = Scratch::new();
         let stamp = [0x44; 32];
         let hash = *blake3::hash(b"disabled").as_bytes();
         let vs = sample_translated(HwStage::Vs, b"DXIL_DISABLED");
 
-        let disabled = PackStore::new(Some(scratch.0.clone()), Some(stamp), pack_switch(Some("0")));
+        let disabled = PackStore::new(Some(scratch.0.clone()), Some(stamp), false);
         disabled.put(hash, false, &vs);
         assert!(disabled.get(&hash, false).is_none());
         disabled.flush();
         assert!(!scratch.0.join(PACK_FILE).exists());
+    }
+
+    #[test]
+    fn overlapping_writers_across_processes_preserve_prior_entries() {
+        const CHILD_DIR: &str = "LARP_TEST_PACK_CHILD_DIR";
+        let stamp = [0x69; 32];
+        let hash_a1 = *blake3::hash(b"proc-a-1").as_bytes();
+        let hash_b = *blake3::hash(b"proc-b").as_bytes();
+        let hash_a2 = *blake3::hash(b"proc-a-2").as_bytes();
+        let shader_a1 = sample_translated(HwStage::Vs, b"DXIL_A1");
+        let shader_b = sample_translated(HwStage::Cs, b"DXIL_B");
+        let shader_a2 = sample_translated(HwStage::Ps, b"DXIL_A2");
+
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            let child = PackStore::new(Some(dir.into()), Some(stamp), true);
+            assert_translated_eq(&child.get(&hash_a1, false).expect("parent entry visible"), &shader_a1);
+            child.put(hash_b, false, &shader_b);
+            child.flush();
+            return;
+        }
+
+        let scratch = Scratch::new();
+        let open = || PackStore::new(Some(scratch.0.clone()), Some(stamp), true);
+
+        let writer = open();
+        writer.put(hash_a1, false, &shader_a1);
+        writer.flush();
+
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "pipeline::pack::tests::overlapping_writers_across_processes_preserve_prior_entries",
+            ])
+            .env(CHILD_DIR, &scratch.0)
+            .status()
+            .unwrap();
+        assert!(status.success(), "child writer exited with {status}");
+        assert_translated_eq(&open().get(&hash_b, false).expect("child published entry"), &shader_b);
+
+        // Keep `writer` open with its pre-child mapping, then publish a new key.
+        writer.put(hash_a2, true, &shader_a2);
+        writer.flush();
+        drop(writer);
+
+        let reader = open();
+        assert_translated_eq(&reader.get(&hash_a1, false).unwrap(), &shader_a1);
+        assert_translated_eq(&reader.get(&hash_b, false).unwrap(), &shader_b);
+        assert_translated_eq(&reader.get(&hash_a2, true).unwrap(), &shader_a2);
+    }
+
+    #[test]
+    fn concurrent_writers_preserve_all_entries() {
+        const WRITERS: usize = 4;
+        const KEYS_PER_WRITER: usize = 4;
+
+        let scratch = Scratch::new();
+        let stamp = [0x77; 32];
+        let barrier = std::sync::Barrier::new(WRITERS);
+
+        std::thread::scope(|s| {
+            for writer_idx in 0..WRITERS {
+                let dir = scratch.0.clone();
+                let barrier = &barrier;
+                s.spawn(move || {
+                    let store = PackStore::new(Some(dir), Some(stamp), true);
+                    barrier.wait();
+                    for key_idx in 0..KEYS_PER_WRITER {
+                        let tag = format!("writer-{writer_idx}-key-{key_idx}");
+                        let hash = *blake3::hash(tag.as_bytes()).as_bytes();
+                        let shader = sample_translated(HwStage::Cs, tag.as_bytes());
+                        store.put(hash, key_idx % 2 == 1, &shader);
+                        store.flush();
+                    }
+                });
+            }
+        });
+
+        let reader = PackStore::new(Some(scratch.0.clone()), Some(stamp), true);
+        for writer_idx in 0..WRITERS {
+            for key_idx in 0..KEYS_PER_WRITER {
+                let tag = format!("writer-{writer_idx}-key-{key_idx}");
+                let hash = *blake3::hash(tag.as_bytes()).as_bytes();
+                let expected = sample_translated(HwStage::Cs, tag.as_bytes());
+                let actual = reader
+                    .get(&hash, key_idx % 2 == 1)
+                    .unwrap_or_else(|| panic!("missing entry {tag}"));
+                assert_translated_eq(&actual, &expected);
+            }
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&scratch.0)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .filter(|name| name.as_os_str() != PACK_FILE)
+            .collect();
+        assert!(leftovers.is_empty(), "left behind: {leftovers:?}");
     }
 }

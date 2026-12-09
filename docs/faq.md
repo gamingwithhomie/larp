@@ -94,3 +94,9 @@ On foot, `controls.ini` bindings are independent, not context-sensitive override
 - **Defaults:** a direct `larp.exe` run uses `%LOCALAPPDATA%\larp\cache` for derived data and `%LOCALAPPDATA%\larp\data` for saves and settings; on Linux both default under `$XDG_CACHE_HOME/larp`, else `~/.cache/larp`. The packaged Windows launchers set them to `Larp\cache` and `Larp\data`.
 - **Moving them:** set `LARP_CACHE_DIR` and `LARP_DATA_DIR` in the environment that starts `larp.exe`, or launch `larp.exe` directly. The compiled pipeline cache can be moved separately with `LARP_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `data\<title id>\settings.ini`. `larp.exe config` prints the paths actually in use.
 - **What is safe:** `cache` is derived data and can be recreated; `data` holds saves and must be kept. Both must stay outside the larp source tree, which refuses game-derived output inside it.
+
+---
+
+### 13. Why does `larp.exe` connect to the internet (an Akamai address) with frame generation on?
+- That connection is the NVIDIA Streamline runtime's, not LarpCity's: larp has no HTTP client, update check, or telemetry of its own, and the title's own imports cannot reach out either (audited on [#4540](https://github.com/larpcity/larp/issues/4540)). With frame generation active, Streamline runs inside `larp.exe`, so its traffic shows the `larp.exe` process name and an Akamai CDN address; the reporter on #4540 confirmed it was Streamline, and their runs without frame generation made no connection.
+- To stop it: turn frame generation off in `F10 → Picture`, or block outbound traffic for `larp.exe` in Windows Firewall. Note the second can break frame generation itself — Streamline is a vendor runtime inside the process, and larp does not intercept its network stack to filter it selectively.

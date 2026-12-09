@@ -1021,7 +1021,7 @@ pub(crate) fn combined(
         key_labels(controls)
             .into_iter()
             .flatten()
-            .for_each(|key| ask(key));
+            .for_each(&mut ask);
     }
     let mut bodies: Vec<ShapeBody> = Vec::new();
     for (number, shapes) in &icons {

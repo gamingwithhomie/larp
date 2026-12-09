@@ -114,10 +114,8 @@ jobs:
 
       - name: Test the Python tools
         run: |
-          for dir in $(git ls-files 'tools/**/test_*.py' | xargs -r -n1 dirname | sort -u); do
-            echo "== $dir"
-            python3 -m unittest discover -s "$dir"
-          done
+          git ls-files -z 'tools/**/test_*.py' | xargs -0 -r dirname -z | sort -zu |
+            xargs -0 -r -n1 -t python3 -m unittest discover -s
 
   windows-build-test:
     name: Windows Build & Tests

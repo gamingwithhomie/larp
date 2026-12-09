@@ -777,6 +777,26 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
     kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
 }
 
+/// Test support: the record words a title's write of a placed view of
+/// `resource` with description `desc` at `address` leaves in its slot: the
+/// tag and the two words [`view`] reads, with the view's shape numbered as
+/// the title's writes number it. Panics if `address` does not fit the
+/// record's bits (placed memory lies below 1 TiB).
+#[cfg(test)]
+pub(crate) fn test_placed_record(unordered: bool, resource: &[u32; 14], desc: &[u32; 16], address: u64) -> [u32; 3] {
+    assert!(
+        address >> PLACED_ADDRESS_BITS == 0,
+        "a placed view's record holds its address in {PLACED_ADDRESS_BITS} bits"
+    );
+    let mut desc = *desc;
+    desc[10] = address as u32;
+    desc[11] = (address >> 32) as u32;
+    let (shape, address) = shape_of(unordered, resource, &desc);
+    let number = shape_number(shape).expect("the shapes' table has room for a test's shape");
+    let [i, generation] = placed_words(number, address);
+    [VIEW_TAG, i, generation]
+}
+
 /// The view of placed memory [`placed_words`] named, or of a mip handle
 /// [`mip_words`] named.
 fn placed_of(i: u32, generation: u32) -> Option<View> {

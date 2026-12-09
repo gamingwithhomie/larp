@@ -5212,7 +5212,6 @@ impl State {
                 }
                 addr
             }
-            View::Placed(_, _, desc) => u64::from(desc[10]) | (u64::from(desc[11]) << 32),
             _ => match crate::descriptor::host::buffer_range(&view) {
                 Some((addr, size)) if byte_offset + want <= size => addr,
                 _ => return Vec::new(),
@@ -8192,6 +8191,50 @@ mod tests {
         assert!(picks.contains_key(&kept), "another heap's picks must stay");
         drop(guard);
         forget_heap_at(kept);
+    }
+
+    /// A placed buffer view's byte range is proven before its words are
+    /// read: `byte_offset + count * 4` past `NumElements * element bytes`
+    /// is refused, as the constant-buffer arm already refuses a probe past
+    /// its size. (The arm that took the address out of the descriptor and
+    /// read `count * 4` bytes left the range unchecked.)
+    #[test]
+    fn probe_view_words_refuses_a_placed_view_past_its_size() {
+        #[repr(align(16))]
+        struct Record([u32; 4]);
+
+        // A placed buffer view of four 4-byte elements: 16 bytes, all of
+        // the memory the view reads.
+        let data = [0x1122_3344u32; 4];
+        let address = data.as_ptr() as u64;
+        let mut resource = [0u32; 14];
+        resource[0] = 1; // a buffer
+        let mut desc = [0u32; 16];
+        desc[1] = 1; // D3D12_SRV_DIMENSION_BUFFER
+        desc[6] = 4; // NumElements
+        desc[8] = 1; // D3D12_BUFFER_SRV_FLAG_RAW: 4 bytes an element
+
+        let mut record = Record([0; 4]);
+        record.0[..3].copy_from_slice(&crate::descriptor::test_placed_record(false, &resource, &desc, address));
+        let handle = record.0.as_ptr() as u64;
+        assert!(
+            matches!(
+                crate::descriptor::view(handle),
+                Some(crate::descriptor::View::Placed(false, r, _)) if r[0] == 1
+            ),
+            "the record names the placed buffer view the test probes"
+        );
+
+        let mut state = State::default();
+        state.compute = vec![Root::Table(handle)];
+        // 8 + 4 * 4 = 24 bytes from the view's start: past its 16 bytes.
+        assert!(
+            state.probe_view_words(true, 0, 0, 8, 4).is_empty(),
+            "a probe past the placed view's range reads nothing"
+        );
+        // The same probe inside the view reaches the title's words: it is
+        // the range that refuses the one past it, not the view's making.
+        assert_eq!(state.probe_view_words(true, 0, 0, 0, 1), vec![0x1122_3344]);
     }
 }
 

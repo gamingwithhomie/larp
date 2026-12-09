@@ -11,6 +11,7 @@ use larp_shader::gfx10;
 use larp_shader::ir::{self, PARKED, Reg};
 
 const S_ENDPGM: u32 = 0xBF81_0000;
+const S_MOV_B64: u32 = 4;
 const V_READFIRSTLANE_B32: u32 = 0x02;
 const V_CMP_EQ_U32: u32 = 0xC2;
 const V_READLANE_B32: u32 = 0x360;
@@ -53,6 +54,12 @@ fn cmp_eq(vdst: u32) -> [u32; 2] {
 /// 9, `src0` in bits 8:0.
 fn readfirstlane(vdst: u32) -> u32 {
     0x7E00_0000 | vdst << 17 | V_READFIRSTLANE_B32 << 9 | v(0)
+}
+
+/// SOP1 `s_mov_b64 s[<sdst>:...], s[0:1]`: `sdst` at bit 16, opcode at bit 8,
+/// `ssrc0` in bits 7:0.
+fn s_mov_b64(sdst: u32) -> u32 {
+    0xBE80_0000 | sdst << 16 | S_MOV_B64 << 8
 }
 
 /// SMEM `s_load_dword<x n> s[sdata:...], s[0:1], null`: opcode at bit 18,
@@ -175,6 +182,27 @@ fn wave64_compare_keeps_the_last_machine_codes_and_refuses_the_next() {
     let p = build(&cmp_eq(126), &["v_cmp_eq_u32 exec, v0, v2"], true).unwrap();
     assert!(scalars(&p).contains(&127));
     refused(build(&cmp_eq(127), &["v_cmp_eq_u32 exec_hi, v0, v2"], true));
+}
+
+#[test]
+fn scalar_alu_keeps_the_last_machine_codes_and_refuses_a_range_past_them() {
+    // Parked codes are allowed in scalar ALU instructions, but a machine
+    // operand there still ends within the machine's codes.
+    let listing = ["s_mov_b64 exec, s[0:1]"];
+    let p = build(&[s_mov_b64(126)], &listing, false).unwrap();
+    assert!(scalars(&p).contains(&127));
+    refused(build(
+        &[s_mov_b64(127)],
+        &["s_mov_b64 exec_hi, s[0:1]"],
+        false,
+    ));
+}
+
+#[test]
+fn scalar_alu_range_past_the_machines_codes_is_refused_beside_a_parked_lane() {
+    let words = [&[s_mov_b64(127)][..], &writelane(1, 0, 0)].concat();
+    let listing = ["s_mov_b64 exec_hi, s[0:1]", "v_writelane_b32 v1, s0, 0"];
+    refused(build(&words, &listing, false));
 }
 
 /// Loads that name every SGPR, VCC and trap temporary (s0-s111 holds VCC and

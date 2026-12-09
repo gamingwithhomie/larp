@@ -55,6 +55,7 @@ pub use larp_gpu::sharpen;
 pub use larp_gpu::slfg;
 pub use larp_gpu::console;
 pub use larp_gpu::copyback;
+pub use larp_gpu::perf_flags;
 pub use larp_gpu::descriptor::translate_as_host;
 pub use larp_gpu::reflex;
 pub use larp_gpu::{fence::wait_on_address, opt_fence_wait};

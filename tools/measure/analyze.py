@@ -794,6 +794,7 @@ def write_summary_md(path: Path, report: dict) -> None:
         "available_ram_bytes",
         "system_commit_limit_bytes",
         "system_commit_available_bytes",
+        "system_commit_used_bytes",
     )):
         lines += [
             "## System memory snapshot (at report generation)",

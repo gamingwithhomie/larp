@@ -199,7 +199,7 @@ Larp does not need a launcher. If you prefer a GUI, **[larp Launcher](https://gi
 
 1. Download [`larp-launcher.exe`](https://github.com/jonathansigg/larp-launcher/releases/latest/download/larp-launcher.exe) (portable, updates itself) and start it.
 2. On **Source**, pick a **Release** (checksum-checked) or **Branch** to build `github.com/larpcity/larp` locally; missing Git / Rust / MSVC Build Tools can be installed from there via winget. Extra branches (for example from forks) can be merged into the build.
-3. Point it to your game folder, choose **Series X** or **Series S** on **Start**, and press **PLAY**. It starts `larp.exe run … --execute` from the `Larp\bin\` package layout, so `LARP_SHADER_REPLACE`, `LARP_DLSS_PATH` and `LARP_FSR_PATH` need no manual setup.
+3. Point it to your game folder, choose **Series X** or **Series S** on **Start**, and press **PLAY**. It runs `larp.exe run "<game exe>" --execute` like the package's `series-x.cmd` / `series-s.cmd` (with `-skipToIIS` unless you want the intro) and sets `LARP_DLSS_PATH`, `LARP_FSR_PATH`, `LARP_CACHE_DIR` and `LARP_DATA_DIR` from the `Larp\` folder layout.
 
 It also edits `settings.ini` and `controls.ini` with larp's own defaults shown, backs up `data\<title>\saves` **and** `storage` together (zip, a folder, or your own Google Drive; see the save warning in section 4), manages `mods\` and VISE, reads `logs\play.log` for frame-time and pipeline hints, and can build a debug zip for bug reports here. It never ships or downloads game files.
 

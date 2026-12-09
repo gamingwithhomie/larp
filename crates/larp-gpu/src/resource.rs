@@ -4384,4 +4384,67 @@ mod fault_tests {
         let info = AllocationInfo { size: 4096, alignment: 64 * 1024 };
         assert!(Memory::for_resource(info, 1).is_ok());
     }
+
+    /// The injected failure reaches committed-resource creation as
+    /// `E_OUTOFMEMORY`: no resource object is handed out (the caller's out
+    /// pointer is untouched), and because the fault fires once, the next
+    /// small creation succeeds and can be released. Regression coverage for
+    /// #3876's allocation-failure contract; it does not identify the site of
+    /// the reported non-unwinding panic.
+    #[test]
+    fn committed_creation_returns_out_of_memory_and_then_succeeds() {
+        let _spec = crate::faults::test_spec(Some("alloc-oom@resource"));
+        let heap = HeapProperties {
+            kind: 1,
+            cpu_pages: 0,
+            pool: 0,
+            creation_nodes: 1,
+            visible_nodes: 1,
+        };
+        let desc = ResourceDesc {
+            dimension: BUFFER,
+            alignment: 0,
+            width: 4096,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0,
+        };
+        let sentinel: This = std::ptr::without_provenance(0x1000);
+        let mut out = sentinel;
+        assert_eq!(
+            create_committed(
+                std::ptr::null(),
+                &heap,
+                0,
+                &desc,
+                0,
+                std::ptr::null(),
+                &RESOURCE_IIDS[0],
+                &mut out,
+            ),
+            E_OUTOFMEMORY
+        );
+        assert!(std::ptr::eq(out, sentinel), "no resource object was handed out");
+        let mut out = std::ptr::null();
+        assert_eq!(
+            create_committed(
+                std::ptr::null(),
+                &heap,
+                0,
+                &desc,
+                0,
+                std::ptr::null(),
+                &RESOURCE_IIDS[0],
+                &mut out,
+            ),
+            S_OK
+        );
+        assert!(!out.is_null());
+        assert_eq!(resource_release(out), 0);
+    }
 }

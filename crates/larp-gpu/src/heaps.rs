@@ -477,3 +477,66 @@ pub(crate) fn counts() -> [u64; 5] {
         COUNT[3].load(Ordering::Relaxed),
     ]
 }
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod fault_tests {
+    use super::*;
+
+    /// `alloc-oom@host-heap` refuses the slab heap: no placed buffer is made
+    /// (the caller makes a committed one instead, as [`buffer`]'s contract
+    /// says), the refusal is remembered, and a later request is refused the
+    /// same way with the fault already spent. Regression coverage for
+    /// #3876's allocation-failure contract.
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn refused_slab_heap_falls_back_on_both_requests() {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: plain device creation on the default adapter.
+        unsafe {
+            D3D12CreateDevice(
+                None,
+                windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0,
+                &mut device,
+            )
+        }
+        .expect("D3D12CreateDevice failed");
+        let device = device.expect("D3D12 device missing");
+        const KIND: Kind = Kind::Shared;
+        // Start from no heaps and no refusal for this kind, whatever ran
+        // before in this process; the cleared heaps go outside the lock.
+        let cleared = {
+            let mut pools = pools();
+            let pool = &mut pools[KIND as usize];
+            pool.refused = false;
+            std::mem::take(&mut pool.heaps)
+        };
+        drop(cleared);
+        let _spec = crate::faults::test_spec(Some("alloc-oom@host-heap"));
+        assert!(
+            buffer(
+                &device,
+                KIND,
+                crate::hostmem::Pool::Copies,
+                4096,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                D3D12_RESOURCE_FLAG_NONE,
+            )
+            .is_none(),
+            "the armed fault leaves no placed buffer: the caller makes a committed one"
+        );
+        assert!(pools()[KIND as usize].refused, "the refusal is remembered");
+        assert!(
+            buffer(
+                &device,
+                KIND,
+                crate::hostmem::Pool::Copies,
+                4096,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                D3D12_RESOURCE_FLAG_NONE,
+            )
+            .is_none(),
+            "a later request is refused the same way"
+        );
+        pools()[KIND as usize].refused = false;
+    }
+}

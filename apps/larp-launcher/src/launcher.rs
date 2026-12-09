@@ -14,6 +14,42 @@ pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(|e| e.into_inner()) }
 
+pub fn format_elapsed(secs: impl Into<f64>) -> String {
+    let total = secs.into().max(0.0).floor() as u64;
+    let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60);
+    if h > 0 { format!("{h}h {m}m") } else if m > 0 { format!("{m}m {s}s") } else { format!("{s}s") }
+}
+
+fn format_thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) { out.push(','); }
+        out.push(ch);
+    }
+    out
+}
+
+fn parse_host_telemetry(line: &str) -> Option<(LaunchPhase, String)> {
+    let clean = strip_ansi_codes(line);
+    let (_, body) = clean.split_once("larp_gpu::host:")?;
+    let (before_fps, after_fps) = body.split_once(" fps")?;
+    let fps = before_fps.split_whitespace().last()?;
+    let ms = after_fps.split_once(" ms/frame").and_then(|(b, _)| b.split(|c: char| c == ',' || c.is_whitespace()).rfind(|t| !t.is_empty()));
+    let gpu = body.split_once("the card about ").and_then(|(_, r)| r.split_once("% busy")).map(|(g, _)| g.trim());
+    let pending: u64 = body.split_once(" being made)").and_then(|(b, _)| b.rsplit_once('(')).and_then(|(_, n)| n.trim().parse().ok()).unwrap_or(0);
+    let mut status = format!("{fps} fps");
+    if let Some(m) = ms { status.push_str(&format!(" · {m} ms")); }
+    if let Some(g) = gpu { status.push_str(&format!(" · GPU {g}%")); }
+    if pending > 0 {
+        let fmt_n = format_thousands(pending);
+        status.push_str(&format!(" · {fmt_n} pipelines building"));
+        Some((LaunchPhase::CompilingShaders(format!("{fmt_n} pipelines")), status))
+    } else {
+        Some((LaunchPhase::Running, status))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConsoleProfile { SeriesS, SeriesX }
 
@@ -52,8 +88,17 @@ impl LaunchState {
     fn push_line(&mut self, line: String) {
         let trimmed = line.trim();
         if trimmed.is_empty() { return; }
-        if let Some(next) = classify_phase_line(trimmed, &self.phase) { self.phase = next; }
-        self.status_line = trimmed.to_owned();
+        if let Some((phase, status)) = parse_host_telemetry(trimmed) {
+            self.phase = phase;
+            self.status_line = status;
+        } else {
+            if let Some(next) = classify_phase_line(trimmed, &self.phase) { self.phase = next; }
+            if trimmed.to_ascii_lowercase().contains("first settings apply") {
+                if !self.status_line.contains(" fps") { self.status_line = "Game running".to_owned(); }
+            } else if !self.status_line.contains(" fps") {
+                self.status_line = trimmed.to_owned();
+            }
+        }
         if self.recent_lines.len() >= 60 { self.recent_lines.pop_front(); }
         self.recent_lines.push_back(trimmed.to_owned());
     }
@@ -243,6 +288,7 @@ impl LaunchController {
         if plan.direct_log_capture { let _ = std::fs::create_dir_all(&paths.cache_dir); let _ = std::fs::create_dir_all(&paths.data_dir); }
         let (play_log_path, err_log_path) = (paths.logs_dir.join("play.log"), paths.logs_dir.join("play.log.err"));
         let initial_log_offset = if plan.direct_log_capture { 0 } else { std::fs::metadata(&play_log_path).map_or(0, |m| m.len()) };
+        let initial_err_offset = if plan.direct_log_capture { 0 } else { std::fs::metadata(&err_log_path).map_or(0, |m| m.len()) };
 
         let mut cmd = Command::new(&plan.program);
         cmd.args(&plan.args).current_dir(&plan.working_dir).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -264,9 +310,12 @@ impl LaunchController {
             let captured_stderr: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
             let stdout_h = stdout.and_then(|p| spawn_pipe_reader("larp-stdout", p, Arc::clone(&state), direct.then(|| File::create(&play_log_path).ok()).flatten(), None));
             let stderr_h = stderr.and_then(|p| spawn_pipe_reader("larp-stderr", p, Arc::clone(&state), direct.then(|| File::create(&err_log_path).ok()).flatten(), Some(Arc::clone(&captured_stderr))));
-            let (mut log_offset, mut partial) = (initial_log_offset, String::new());
+            let (mut log_offset, mut partial, mut err_offset, mut err_partial) = (initial_log_offset, String::new(), initial_err_offset, String::new());
             let exit_status = loop {
-                if !direct { drain_log_lines(&play_log_path, &mut log_offset, &mut partial, &state, false); }
+                if !direct {
+                    drain_log_lines(&play_log_path, &mut log_offset, &mut partial, &state, false);
+                    drain_log_lines(&err_log_path, &mut err_offset, &mut err_partial, &state, false);
+                }
                 match child.try_wait() {
                     Ok(Some(status)) => break Ok(status),
                     Ok(None) => std::thread::sleep(Duration::from_millis(120)),
@@ -275,7 +324,10 @@ impl LaunchController {
             };
             if let Some(h) = stdout_h { let _ = h.join(); }
             if let Some(h) = stderr_h { let _ = h.join(); }
-            if !direct { drain_log_lines(&play_log_path, &mut log_offset, &mut partial, &state, true); }
+            if !direct {
+                drain_log_lines(&play_log_path, &mut log_offset, &mut partial, &state, true);
+                drain_log_lines(&err_log_path, &mut err_offset, &mut err_partial, &state, true);
+            }
 
             let elapsed = started_at.elapsed().as_secs_f32();
             let mut g = lock(&state);
@@ -468,5 +520,30 @@ mod tests {
         std::fs::write(&log, (1..=50).map(|i| format!("line {i}\n")).collect::<String>()).unwrap();
         assert_eq!(read_log_tail(&log, 5), "line 46\nline 47\nline 48\nline 49\nline 50");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn format_elapsed_handles_seconds_minutes_and_hours() {
+        assert_eq!(format_elapsed(0.0_f32), "0s");
+        assert_eq!(format_elapsed(42.9_f64), "42s");
+        assert_eq!(format_elapsed(60.0), "1m 0s");
+        assert_eq!(format_elapsed(386.0), "6m 26s");
+        assert_eq!(format_elapsed(3600.0), "1h 0m");
+        assert_eq!(format_elapsed(4379.0), "1h 12m");
+    }
+
+    #[test]
+    fn parses_host_telemetry_fps_and_pending_pipelines() {
+        let mut st = LaunchState::new();
+        st.push_line("settings   the title's first settings apply: resolution=1920x1080".into());
+        assert_eq!((&st.phase, st.status_line.as_str()), (&LaunchPhase::Running, "Game running"));
+
+        st.push_line("INFO larp_gpu::host: 60.0 fps, 16.7 ms/frame (min 12.0), 11 draws/frame; dropped per frame: 0 without a host pipeline (52535 being made), 0 indirect executions; the card about 6% busy".into());
+        assert_eq!(st.phase, LaunchPhase::CompilingShaders("52,535 pipelines".into()));
+        assert_eq!(st.status_line, "60.0 fps · 16.7 ms · GPU 6% · 52,535 pipelines building");
+
+        st.push_line("INFO larp_gpu::host: 59.8 fps, 16.7 ms/frame, 120 draws/frame; dropped per frame: 0 without a host pipeline (0 being made), 0 indirect executions; the card about 42% busy".into());
+        assert_eq!(st.phase, LaunchPhase::Running);
+        assert_eq!(st.status_line, "59.8 fps · 16.7 ms · GPU 42%");
     }
 }

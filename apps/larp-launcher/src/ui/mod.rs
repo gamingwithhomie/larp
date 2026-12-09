@@ -434,7 +434,7 @@ impl LauncherApp {
         p.rect_filled(Rect::from_center_size(Pos2::new(rect.left() + 23.0, y), Vec2::splat(5.0)), CornerRadius::ZERO, phase_col);
         p.text(Pos2::new(rect.left() + 34.0, y), Align2::LEFT_CENTER, phase_lbl, FontId::new(11.0, FontFamily::Proportional), phase_col);
         p.text(Pos2::new(rect.center().x, y), Align2::CENTER_CENTER, truncate_middle(&self.launch_snapshot.status_line, 68), FontId::new(11.2, FontFamily::Monospace), theme::TEXT_MUTED);
-        p.text(Pos2::new(rect.right() - 20.0, y), Align2::RIGHT_CENTER, format!("{:.1}s", self.launch_snapshot.elapsed_secs), FontId::new(11.2, FontFamily::Monospace), theme::ACCENT_AMBER);
+        p.text(Pos2::new(rect.right() - 20.0, y), Align2::RIGHT_CENTER, launcher::format_elapsed(self.launch_snapshot.elapsed_secs), FontId::new(11.2, FontFamily::Monospace), theme::ACCENT_AMBER);
         p.line_segment([Pos2::new(rect.left(), rect.bottom()), Pos2::new(rect.right(), rect.bottom())], stroke(1.0, theme::BORDER));
     }
 
@@ -565,7 +565,7 @@ impl LauncherApp {
                                 LaunchPhase::Launching => "LAUNCHING", LaunchPhase::LoadingImage => "LOADING",
                                 LaunchPhase::CompilingShaders(_) => "COMPILING", LaunchPhase::Running => "RUNNING", _ => "ACTIVE",
                             };
-                            (lbl, Some(format!("{:.0}s elapsed", self.launch_snapshot.elapsed_secs)))
+                            (lbl, Some(format!("{} elapsed", launcher::format_elapsed(self.launch_snapshot.elapsed_secs))))
                         } else { ("PLAY", Some(self.profile.label().to_string())) };
 
                         let play_resp = theme::paint_play_button(ui, play_lbl, play_sub.as_deref(), running, valid_dir && !running, ctx.input(|i| i.time));

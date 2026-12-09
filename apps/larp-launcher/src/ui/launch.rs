@@ -354,7 +354,7 @@ fn show_vice_loading_screen(app: &LauncherApp, ui: &mut Ui, time_secs: f64) {
         (_, Some(frac)) if app.launch_snapshot.running => format!("{:.0}%", frac * 100.0),
         _ => String::new(),
     };
-    let elapsed_str = format_elapsed(app.launch_snapshot.elapsed_secs);
+    let elapsed_str = larp_launcher::launcher::format_elapsed(app.launch_snapshot.elapsed_secs);
     let tip_text = STARTUP_TIPS[((time_secs / 8.0) as usize) % STARTUP_TIPS.len()];
     let border = if app.launch_snapshot.running { theme::with_alpha(phase_accent, 155) } else { theme::BORDER };
 
@@ -411,11 +411,6 @@ fn vice_phase_heading(phase: &LaunchPhase) -> (&'static str, Color32) {
         LaunchPhase::FinishedOk => ("SESSION COMPLETE", theme::STATUS_OK),
         LaunchPhase::Failed => ("LAUNCH FAILED", theme::STATUS_ERR),
     }
-}
-
-fn format_elapsed(secs: f32) -> String {
-    let total = secs.max(0.0) as u64;
-    format!("{:02}:{:02}", total / 60, total % 60)
 }
 
 fn parse_progress_fraction(text: &str) -> Option<f32> {

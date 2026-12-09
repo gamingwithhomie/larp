@@ -171,6 +171,35 @@ fn normalize_title_dll_name(name: &str) -> Option<String> {
     Some(name.to_ascii_lowercase())
 }
 
+/// The file that `name` (from [`normalize_title_dll_name`]) names in the
+/// canonical title folder `title_dir`, or `None` if there is none.
+///
+/// `title_dir` was canonicalized once by the entry points. A file that
+/// resolves outside it (a symlink) is not a title DLL: it is skipped like
+/// a missing one instead of failing the whole load, so a staged or shared
+/// DLL library cannot keep the title from starting. A file deleted since
+/// the `is_file` check is missing the same way.
+fn title_dll_file(title_dir: &Path, name: &str) -> Result<Option<PathBuf>> {
+    let path = title_dir.join(name);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let canonical = match std::fs::canonicalize(&path) {
+        Ok(canonical) => canonical,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("resolving {}", path.display())),
+    };
+    if !canonical.starts_with(title_dir) {
+        tracing::warn!(
+            path = %path.display(),
+            title_dir = %title_dir.display(),
+            "title DLL resolves outside the title folder, skipped"
+        );
+        return Ok(None);
+    }
+    Ok(Some(path))
+}
+
 fn map_dll(
     name: &str,
     dirs: (&Path, &Path),
@@ -184,28 +213,9 @@ fn map_dll(
     if !seen.insert(name.clone()) || !wanted(&name) {
         return Ok(());
     }
-    let path = dirs.0.join(&name);
-    if !path.is_file() {
+    let Some(path) = title_dll_file(dirs.0, &name)? else {
         return Ok(());
-    }
-    // `dirs.0` was canonicalized once by the entry points. A file that
-    // resolves outside it (a symlink) is not a title DLL: skip it like a
-    // missing one instead of failing the whole load, so a staged or shared
-    // DLL library cannot keep the title from starting. A file deleted
-    // since the `is_file` check above is missing the same way.
-    let canonical = match std::fs::canonicalize(&path) {
-        Ok(canonical) => canonical,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).with_context(|| format!("resolving {}", path.display())),
     };
-    if !canonical.starts_with(dirs.0) {
-        tracing::warn!(
-            path = %path.display(),
-            title_dir = %dirs.0.display(),
-            "title DLL resolves outside the title folder, skipped"
-        );
-        return Ok(());
-    }
     let original = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
     let prepared = prepare(&original).with_context(|| format!("preparing {}", path.display()))?;
     let image = load(&prepared, dirs.1).with_context(|| format!("loading {}", path.display()))?;
@@ -605,7 +615,8 @@ unsafe fn write_slot(slot: *mut usize, rva: u32, value: usize) -> Result<(), Slo
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_title_dll_name;
+    use super::{canonical_title_dir, normalize_title_dll_name, title_dll_file};
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn accepts_flat_dll_names() {
@@ -666,5 +677,76 @@ mod tests {
         ] {
             assert_eq!(normalize_title_dll_name(name), None, "{name:?}");
         }
+    }
+
+    /// A fresh directory under the system temp folder, removed on drop.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("larp-title-dll-{label}-{}-{n}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A file symlink at `link` to `target`, or `None` where this account
+    /// may not make one (Windows without Developer Mode or elevation).
+    fn file_symlink(target: &Path, link: &Path) -> Option<()> {
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(target, link);
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(target, link);
+        match made {
+            Ok(()) => Some(()),
+            // ERROR_PRIVILEGE_NOT_HELD
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied
+                || e.raw_os_error() == Some(1314) =>
+            {
+                None
+            }
+            Err(e) => panic!("creating symlink {}: {e}", link.display()),
+        }
+    }
+
+    #[test]
+    fn title_dll_symlink_resolving_outside_the_folder_is_skipped() {
+        let base = TempDir::new("escape");
+        let title = base.0.join("title");
+        let outside = base.0.join("outside");
+        std::fs::create_dir_all(&title).expect("create title dir");
+        std::fs::create_dir_all(&outside).expect("create outside dir");
+        std::fs::write(title.join("own.dll"), b"MZ").expect("write own.dll");
+        std::fs::write(outside.join("evil.dll"), b"MZ").expect("write evil.dll");
+        // What the entry points hand to `map_dll`.
+        let title = canonical_title_dir(&title);
+
+        // A plain file in the folder is a title DLL.
+        let own = title_dll_file(&title, "own.dll").expect("own.dll");
+        assert_eq!(own, Some(title.join("own.dll")));
+        // A missing one is skipped without an error.
+        assert_eq!(title_dll_file(&title, "absent.dll").expect("absent.dll"), None);
+
+        if file_symlink(&outside.join("evil.dll"), &title.join("evil.dll")).is_none() {
+            eprintln!("skipping the symlink cases: this account cannot create symlinks");
+            return;
+        }
+        // A link in the folder whose target is outside it is skipped.
+        assert_eq!(title_dll_file(&title, "evil.dll").expect("evil.dll"), None);
+
+        // A link that stays inside the folder is still a title DLL.
+        file_symlink(&title.join("own.dll"), &title.join("alias.dll")).expect("inner link");
+        let alias = title_dll_file(&title, "alias.dll").expect("alias.dll");
+        assert_eq!(alias, Some(title.join("alias.dll")));
     }
 }

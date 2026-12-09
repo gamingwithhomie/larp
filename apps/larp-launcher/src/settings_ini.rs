@@ -91,9 +91,9 @@ fn categorize(section: &SettingSection, key: &str) -> SettingCategory {
         SettingSection::Other(_) => SettingCategory::Other,
         SettingSection::Picture => match k.as_str() {
             "upscaler" | "upscaler_mode" | "upscaler_sharpening" | "scaling_mode" | "taa" => SettingCategory::UpscalingSharpening,
-            "frame_generation" | "frame_generator" | "reflex" => SettingCategory::FrameGenLatency,
-            "first_person" | "texture_detail" | "nvapi_cvv" => SettingCategory::CameraHardware,
-            "language" | "resolution" | "frame_rate" | "sync_interval" | "gamma" | "exposure"
+            "frame_generation" | "frame_generator" | "reflex" | "antilag2" => SettingCategory::FrameGenLatency,
+            "first_person" | "texture_detail" | "nvapi_cvv" | "darner_mouse" => SettingCategory::CameraHardware,
+            "language" | "resolution" | "frame_rate" | "sync_interval" | "gamma" | "exposure" | "borderless"
             | "hud_placement" | "hud_scale" | "motion_blur" | "motion_blur_limit" | "motion_blur_scale" => SettingCategory::DisplayOutput,
             _ if ["upscal", "sharpen", "taa"].iter().any(|p| k.contains(p)) => SettingCategory::UpscalingSharpening,
             _ if ["frame_gen", "reflex", "latency"].iter().any(|p| k.contains(p)) => SettingCategory::FrameGenLatency,
@@ -213,7 +213,12 @@ fn fallback_from_registry(key: &str) -> Option<FallbackMeta> {
     if key.eq_ignore_ascii_case("keep_graphics_pipelines") {
         return Some(("Keep warmed graphics pipelines resident in system RAM".into(), "Enable only on PCs with 64 GB or more of installed system RAM and sufficient commit headroom.".into(), Some("Takes effect at the next start.".into()), Some("LARP_KEEP_GRAPHICS_PIPELINES".into()), ValueKind::Toggle));
     }
-    None
+    match key.to_ascii_lowercase().as_str() {
+        "darner_mouse" => Some(("Darner mouse".into(), "Use Darner raw mouse input handling.".into(), Some("Takes effect at once.".into()), None, ValueKind::Toggle)),
+        "antilag2" => Some(("AMD Anti-Lag 2".into(), "Enable AMD Radeon Anti-Lag 2 latency reduction on supported GPUs.".into(), Some("Takes effect at the next start.".into()), None, ValueKind::Toggle)),
+        "borderless" => Some(("Borderless fullscreen".into(), "Run the game window in borderless fullscreen mode.".into(), Some("Takes effect at the next start.".into()), None, ValueKind::Toggle)),
+        _ => None,
+    }
 }
 
 impl SettingsIniDoc {
@@ -402,5 +407,18 @@ pipeline_cache_dir = D:\\LarpCache ; fast nvme\n";
         assert!(reloaded.source_exists);
         assert_eq!(reloaded.settings.iter().find(|s| s.key == "resolution").unwrap().current_value, "2560x1440");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commentless_picture_toggle_keys_parse_as_toggles() {
+        let doc = SettingsIniDoc::parse("[picture]\ndarner_mouse = default\nantilag2 = default\nborderless = default\n", true);
+        for (key, cat) in [
+            ("darner_mouse", SettingCategory::CameraHardware),
+            ("antilag2", SettingCategory::FrameGenLatency),
+            ("borderless", SettingCategory::DisplayOutput),
+        ] {
+            let s = doc.settings.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("missing {key}"));
+            assert_eq!((&s.value_kind, s.category), (&ValueKind::Toggle, cat));
+        }
     }
 }

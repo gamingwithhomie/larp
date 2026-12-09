@@ -592,7 +592,12 @@ unsafe fn build_item(base: usize, meta: &DisplayMenu, spec: &ItemSpec) -> Option
     Some(ptr as *mut c_void)
 }
 
-unsafe fn append_item_to_group(base: usize, meta: &DisplayMenu, group: *mut c_void, item: *mut c_void) {
+unsafe fn append_item_to_group(
+    base: usize,
+    meta: &DisplayMenu,
+    group: *mut c_void,
+    item: *mut c_void,
+) -> bool {
     // SAFETY: `group` is a valid `CSettingsGroup` returned by `FindOrCreateGroup`.
     unsafe {
         let g = group as usize;
@@ -603,12 +608,18 @@ unsafe fn append_item_to_group(base: usize, meta: &DisplayMenu, group: *mut c_vo
             let grow_fn: GrowItemArrayFn = std::mem::transmute(base + meta.grow_item_array);
             grow_fn(group, count + grow);
         }
+        // Re-read capacity, count, and array pointer after growing: if the grow
+        // left no room (or no array), refuse without writing out of bounds or
+        // incrementing count.
+        let cap = (g as *const u32).read_unaligned();
         let count = ((g + 4) as *const u32).read_unaligned();
         let items_arr = ((g + 8) as *const usize).read_unaligned();
-        ((g + 4) as *mut u32).write_unaligned(count + 1);
-        if items_arr != 0 {
-            ((items_arr + (count as usize) * 8) as *mut *mut c_void).write_unaligned(item);
+        if count >= cap || items_arr == 0 {
+            return false;
         }
+        ((items_arr + (count as usize) * 8) as *mut *mut c_void).write_unaligned(item);
+        ((g + 4) as *mut u32).write_unaligned(count + 1);
+        true
     }
 }
 
@@ -640,12 +651,18 @@ unsafe extern "C" fn hook_load_category(list: *mut c_void, tab_id: *const u32) {
         if grp.is_null() {
             return;
         }
+        // Guard against duplicate injection if `LoadCategory` is ever re-entered
+        // on a group that already holds items.
+        if ((grp as usize + 4) as *const u32).read_unaligned() != 0 {
+            return;
+        }
 
         let mut added = 0u32;
         for spec in &st.items {
             if let Some(item) = build_item(st.base, &st.meta, spec) {
-                append_item_to_group(st.base, &st.meta, grp, item);
-                added += 1;
+                if append_item_to_group(st.base, &st.meta, grp, item) {
+                    added += 1;
+                }
             }
         }
         if added > 0 {
@@ -946,5 +963,85 @@ mod tests {
                 "NATIVE_GXT2_STRING"
             );
         }
+    }
+
+    #[repr(C)]
+    struct FakeGroup {
+        cap: u32,
+        count: u32,
+        items_arr: usize,
+    }
+
+    fn meta_with_grow(grow_fn: GrowItemArrayFn) -> DisplayMenu {
+        let build = larp_game::KNOWN_BUILDS[0].blake3;
+        let mut dm = larp_game::hooks::hooks(build)
+            .and_then(|h| h.display_menu)
+            .expect("known build has display_menu");
+        dm.grow_item_array = grow_fn as usize;
+        dm
+    }
+
+    unsafe extern "C" fn grow_refused(_group: *mut c_void, _new_cap: u32) {}
+
+    unsafe extern "C" fn grow_expand_by_one(group: *mut c_void, new_cap: u32) {
+        let g = unsafe { &mut *(group as *mut FakeGroup) };
+        if new_cap > g.cap && g.items_arr != 0 {
+            g.cap = new_cap.min(3);
+        }
+    }
+
+    #[test]
+    fn append_after_a_grow_writes_inside_the_array_and_counts_once() {
+        let sentinel = 0xDEAD_BEEFusize as *mut c_void;
+        let mut backing = [std::ptr::null_mut(), std::ptr::null_mut(), sentinel, sentinel];
+        let mut group = FakeGroup {
+            cap: 2,
+            count: 2,
+            items_arr: backing.as_mut_ptr() as usize,
+        };
+        let meta = meta_with_grow(grow_expand_by_one);
+        let item = 0x1234_5678usize as *mut c_void;
+        let ok = unsafe {
+            append_item_to_group(0, &meta, (&raw mut group) as *mut c_void, item)
+        };
+        assert!(ok);
+        assert_eq!((group.cap, group.count), (3, 3));
+        assert_eq!(backing[2], item);
+        assert_eq!(backing[3], sentinel);
+    }
+
+    #[test]
+    fn append_adds_nothing_when_the_grow_leaves_no_room() {
+        let sentinel = 0xDEAD_BEEFusize as *mut c_void;
+        let mut backing = [std::ptr::null_mut(), std::ptr::null_mut(), sentinel];
+        let mut group = FakeGroup {
+            cap: 2,
+            count: 2,
+            items_arr: backing.as_mut_ptr() as usize,
+        };
+        let meta = meta_with_grow(grow_refused);
+        let item = 0x1234_5678usize as *mut c_void;
+        let ok = unsafe {
+            append_item_to_group(0, &meta, (&raw mut group) as *mut c_void, item)
+        };
+        assert!(!ok);
+        assert_eq!((group.cap, group.count), (2, 2));
+        assert_eq!(backing[2], sentinel);
+    }
+
+    #[test]
+    fn append_adds_nothing_to_a_group_without_an_array() {
+        let mut group = FakeGroup {
+            cap: 0,
+            count: 0,
+            items_arr: 0,
+        };
+        let meta = meta_with_grow(grow_refused);
+        let item = 0x1234_5678usize as *mut c_void;
+        let ok = unsafe {
+            append_item_to_group(0, &meta, (&raw mut group) as *mut c_void, item)
+        };
+        assert!(!ok);
+        assert_eq!(group.count, 0);
     }
 }

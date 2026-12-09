@@ -395,6 +395,113 @@ fn mouse_move_picture() -> (Vec<Contour>, Vec<Contour>) {
     (mouse, arrows)
 }
 
+/// The item wheel's own icons (`LARP_WHEEL_ICONS=1`): the icon numbers its
+/// prompts are given instead of RB, LT and RT (the next panel, the previous
+/// and the next weapon of a slot), which take the scroll wheel, the cover
+/// key and the enter-vehicle key there (`LARP_ITEM_WHEEL_KEYS`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WheelIcons {
+    pub panel: u32,
+    pub prev: u32,
+    pub next: u32,
+}
+
+/// Icon numbers the title has twice (the same controls, drawn the same
+/// way), and the icon each spare one stands in for: with
+/// [`WHEEL_ICONS`] on, the title's own uses of a spare are shown with its
+/// twin, and the spare is the item wheel's.
+const WHEEL_SPARES: [(u32, u32); 3] = [(59, 26), (9, 8), (29, 26)];
+
+static WHEEL_WANTED: OnceLock<()> = OnceLock::new();
+/// Set once the icon movie has the wheel's icons drawn.
+static WHEEL_ICONS: OnceLock<WheelIcons> = OnceLock::new();
+
+/// Has the item wheel's prompts drawn with their own icons. Called before
+/// the hook is placed.
+pub fn use_wheel_icons() -> bool {
+    WHEEL_WANTED.set(()).is_ok()
+}
+
+/// Whether [`use_wheel_icons`] was called.
+pub fn wheel_icons_wanted() -> bool {
+    WHEEL_WANTED.get().is_some()
+}
+
+/// The item wheel's icon numbers, once the icon movie has them drawn.
+pub fn wheel_icons() -> Option<WheelIcons> {
+    WHEEL_ICONS.get().copied()
+}
+
+/// The icon a spare number stands in for, once the wheel's icons are drawn.
+pub fn stand_in(number: u32) -> Option<u32> {
+    WHEEL_ICONS.get()?;
+    WHEEL_SPARES.iter().find(|&&(spare, _)| spare == number).map(|&(_, twin)| twin)
+}
+
+/// The numbers the wheel's icons take: the first spare the mouse wheel, the
+/// next two the previous and next weapon.
+fn wheel_numbers() -> WheelIcons {
+    WheelIcons {
+        panel: WHEEL_SPARES[0].0,
+        prev: WHEEL_SPARES[1].0,
+        next: WHEEL_SPARES[2].0,
+    }
+}
+
+/// The key cap labels of the wheel's previous / next weapon keys: the cover
+/// key's (RB) and the enter-vehicle key's (Y), `E` first when it is bound.
+fn wheel_labels(bound: Option<&[(PadControl, Vec<u8>)]>) -> Option<(&'static str, &'static str)> {
+    let first_of = |control: PadControl, prefer: Option<u8>| {
+        let keys: Vec<u8> = bound?
+            .iter()
+            .filter(|(to, _)| *to == control)
+            .flat_map(|(_, keys)| keys.iter().copied())
+            .collect();
+        prefer
+            .filter(|key| keys.contains(key))
+            .and_then(key_label)
+            .or_else(|| keys.iter().find_map(|&key| key_label(key)))
+    };
+    Some((
+        first_of(PadControl::RightShoulder, None)?,
+        first_of(PadControl::Y, Some(b'E'))?,
+    ))
+}
+
+/// A mouse with its scroll wheel lit: the buttons drawn apart, and the
+/// wheel between them (outer contours clockwise). Gives the mouse, then the
+/// wheel.
+fn mouse_wheel_picture() -> (Vec<Contour>, Vec<Contour>) {
+    let point = |x, y| Point { x, y };
+    let curve = |cx, cy, x, y| Edge::Curve {
+        control: point(cx, cy),
+        to: point(x, y),
+    };
+    let mut mouse = mouse_picture();
+    // The buttons' inner edges move out, to leave the wheel room.
+    let (left_inner, right_inner) = (585, 695);
+    let widen = |contour: &Contour, from: i32, to: i32| {
+        contour.map(|p: Point| if p.x == from { point(to, p.y) } else { p })
+    };
+    mouse[0] = widen(&mouse[0], 620, left_inner);
+    mouse[1] = widen(&mouse[1], 660, right_inner);
+    let (left, right, top, bottom, r) = (605, 675, 330, 530, 35);
+    let wheel = Contour {
+        start: point(left + r, top),
+        edges: vec![
+            Edge::Line(point(right - r, top)),
+            curve(right, top, right, top + r),
+            Edge::Line(point(right, bottom - r)),
+            curve(right, bottom, right - r, bottom),
+            Edge::Line(point(left + r, bottom)),
+            curve(left, bottom, left, bottom - r),
+            Edge::Line(point(left, top + r)),
+            curve(left, top, left + r, top),
+        ],
+    };
+    (mouse, vec![wheel])
+}
+
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
     labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
 }
@@ -511,6 +618,19 @@ fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
         contours.extend(row.iter().map(|contour| contour.map(twips)));
     }
     Some(contours)
+}
+
+/// Every class name of `movie`, with its character id (`LARP_ICON_PROBE`'s
+/// list of the icon movie's classes).
+#[cfg_attr(not(windows), expect(dead_code, reason = "only the Windows hook logs it"))]
+pub(crate) fn class_list(movie: &[u8]) -> Option<String> {
+    let movie = Movie::parse(movie)?;
+    let names: Vec<String> = movie
+        .classes()?
+        .into_iter()
+        .map(|(id, name)| format!("{id}:{}", String::from_utf8_lossy(name)))
+        .collect();
+    Some(names.join(" "))
 }
 
 /// The icon number a class name ends in, after its last `_`.
@@ -653,11 +773,18 @@ pub(crate) fn key_caps(
     // The font is asked for each character once.
     let mut asked = HashSet::new();
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
+    // The item wheel's icons, when asked for and their keys have labels.
+    let wheel = WHEEL_WANTED
+        .get()
+        .and_then(|()| wheel_labels(BOUND_KEYS.get().map(Vec::as_slice)))
+        .map(|labels| (wheel_numbers(), labels));
+    let wheel_chars = wheel.iter().flat_map(|(_, (prev, next))| prev.chars().chain(next.chars()));
     for character in icons
         .iter()
         .filter_map(|&(number, _)| input_labels(controls(number)?))
         .flatten()
         .flat_map(str::chars)
+        .chain(wheel_chars)
     {
         if asked.insert(character)
             && let Some(found) = glyph(character)
@@ -666,6 +793,7 @@ pub(crate) fn key_caps(
         }
     }
     let mut bodies: Vec<ShapeBody> = Vec::new();
+    let mut wheel_drawn = 0;
     for (number, shapes) in &icons {
         // The back shape becomes the cap, the next one the label, and any
         // further ones nothing.
@@ -676,7 +804,24 @@ pub(crate) fn key_caps(
             continue;
         };
         let by_number = MOUSE_ICON_NUMBERS.get().is_some_and(|n| n.contains(number));
-        let drawn = if by_number || mouse_icon(MOUSE_RIGHT_STICK.get().is_some(), pictured) {
+        let wheel_icon = wheel.and_then(|(numbers, (prev, next))| {
+            if *number == numbers.panel {
+                // The scroll wheel, lit, for the next panel.
+                let (mouse, lit) = mouse_wheel_picture();
+                Some(gfx::shape_fills(*front, &[(BLACK, &mouse), (ACCENT, &lit)]))
+            } else if *number == numbers.prev || *number == numbers.next {
+                let key = if *number == numbers.prev { prev } else { next };
+                Some(label(&[key], &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label)))
+            } else {
+                None
+            }
+        });
+        if wheel_icon.as_ref().is_some_and(Option::is_some) {
+            wheel_drawn += 1;
+        }
+        let drawn = if let Some(drawn) = wheel_icon {
+            drawn
+        } else if by_number || mouse_icon(MOUSE_RIGHT_STICK.get().is_some(), pictured) {
             // A stick the mouse moves: the mouse, arrows round it in the accent colour.
             let (mouse, arrows) = mouse_move_picture();
             gfx::shape_fills(*front, &[(BLACK, &mouse), (ACCENT, &arrows)])
@@ -707,7 +852,14 @@ pub(crate) fn key_caps(
     if bodies.is_empty() {
         return Err(Refusal::NothingDrawn);
     }
-    movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)
+    let redrawn = movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)?;
+    // The wheel's prompts are sent to its icons only when all three are drawn.
+    if let Some((numbers, _)) = wheel
+        && wheel_drawn == 3
+    {
+        let _ = WHEEL_ICONS.set(numbers);
+    }
+    Ok(redrawn)
 }
 
 /// Hand-built movies for the tests of this module and of [`hook`].
@@ -1319,6 +1471,50 @@ mod mouse_prompt_tests {
         ACCENT, BLACK, CAP_MARGIN_TWIPS, CELL_TWIPS, ICONS, MouseButton, mouse_button, mouse_icon,
         mouse_move_picture, mouse_picture, mouse_picture_pressed,
     };
+    use super::{WHEEL_SPARES, controls, mouse_wheel_picture, wheel_labels, wheel_numbers};
+
+    /// Each spare pictures the same controls as its twin, the spares are
+    /// distinct, and the twins are not spares.
+    #[test]
+    fn a_wheel_spare_is_its_twin_s_double() {
+        for (spare, twin) in WHEEL_SPARES {
+            assert_eq!(controls(spare), controls(twin), "{spare} / {twin}");
+            assert!(WHEEL_SPARES.iter().all(|&(s, _)| s != twin));
+        }
+        let n = wheel_numbers();
+        assert!(n.panel != n.prev && n.prev != n.next && n.panel != n.next);
+    }
+
+    /// The previous / next weapon keys: the cover key's first label, and the
+    /// enter-vehicle key's with `E` before `F`.
+    #[test]
+    fn the_wheel_keys_are_the_cover_and_enter_keys() {
+        let bound = vec![
+            (C::RightShoulder, vec![b'Q', 0x04]),
+            (C::Y, vec![b'F', b'E']),
+        ];
+        assert_eq!(wheel_labels(Some(&bound)), Some(("Q", "E")));
+        let no_e = vec![(C::RightShoulder, vec![b'Q']), (C::Y, vec![b'F'])];
+        assert_eq!(wheel_labels(Some(&no_e)), Some(("Q", "F")));
+        assert_eq!(wheel_labels(None), None);
+    }
+
+    /// The lit wheel: inside the cap, with the buttons drawn apart from it.
+    #[test]
+    fn the_scroll_wheel_mouse_fits_and_clears_its_buttons() {
+        let (mouse, wheel) = mouse_wheel_picture();
+        assert!(gfx::shape_fills(4, &[(BLACK, &mouse), (ACCENT, &wheel)]).is_some());
+        let inside = CAP_MARGIN_TWIPS..=CELL_TWIPS - CAP_MARGIN_TWIPS;
+        for p in mouse.iter().chain(&wheel).flat_map(|c| c.points()) {
+            assert!(inside.contains(&p.x) && inside.contains(&p.y), "{p:?}");
+        }
+        let xs = |c: &gfx::Contour| {
+            let v: Vec<i32> = c.points().map(|p| p.x).collect();
+            (*v.iter().min().unwrap(), *v.iter().max().unwrap())
+        };
+        let (wheel_left, wheel_right) = xs(&wheel[0]);
+        assert!(xs(&mouse[0]).1 < wheel_left && xs(&mouse[1]).0 > wheel_right);
+    }
 
     /// The mouse to move: smaller, inside the cap, and clear of its four
     /// arrows, which point out from the centre.

@@ -79,6 +79,53 @@ static CONFIG_REV: AtomicU64 = AtomicU64::new(0);
 static SENS_BITS: AtomicU32 = AtomicU32::new(0);
 static INVERT_Y: AtomicBool = AtomicBool::new(false);
 static WHEEL_INVERT: AtomicBool = AtomicBool::new(false);
+/// `LARP_ITEM_WHEEL_KEYS=1` (off by default), while the weapon / item wheel
+/// is open and its key (LB, Tab) held:
+/// - a scroll of the mouse wheel either way taps RB (the next inventory
+///   panel, the cover key's job there) instead of the D-pad;
+/// - the cover key (RB, Q) is LT and the enter-vehicle key (Y, E) RT: the
+///   previous / next weapon of a slot that holds more (the wheel's own
+///   `HUD_QUICK_SELECT_PREV_ITEM` / `NEXT_ITEM`, on the triggers there;
+///   the D-pad does not do it, run of 2026-12-09).
+static ITEM_WHEEL_KEYS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    std::env::var("LARP_ITEM_WHEEL_KEYS").is_ok_and(|v| v.trim() == "1")
+});
+
+/// [`ITEM_WHEEL_KEYS`]' keys in the open item wheel: RB (the cover key) and
+/// Y (the enter-vehicle key) are taken from `buttons`; gives the buttons
+/// left, and whether LT and RT are pressed for them.
+fn item_wheel_buttons(on: bool, item_wheel_open: bool, buttons: u32) -> (u32, bool, bool) {
+    if !(on && item_wheel_open) {
+        return (buttons, false, false);
+    }
+    (
+        buttons & !(RIGHT_SHOULDER | Y),
+        buttons & RIGHT_SHOULDER != 0,
+        buttons & Y != 0,
+    )
+}
+/// When the RB tap of a panel scroll began, µs (`u64::MAX`: none).
+static PANEL_TAP_START_US: AtomicU64 = AtomicU64::new(u64::MAX);
+/// How long a panel scroll holds RB, and how long after it more scrolls
+/// are dropped (one notch, one panel, even with a free-spinning wheel).
+const PANEL_TAP_US: u64 = 60_000;
+const PANEL_TAP_REST_US: u64 = 150_000;
+
+/// What a panel scroll does this poll: whether RB is held, whether the
+/// wheel's scroll is taken (not the D-pad), and the tap's start after it.
+fn panel_scroll(on: bool, wheel_open: bool, wheel: i32, now: u64, started: u64) -> (bool, bool, u64) {
+    if !on {
+        return (false, false, started);
+    }
+    let since = (started != u64::MAX).then(|| now.saturating_sub(started));
+    match since {
+        // The tap goes on (RB let go if the wheel closed); scrolls are dropped.
+        Some(t) if t < PANEL_TAP_US => (wheel_open, true, started),
+        Some(t) if t < PANEL_TAP_US + PANEL_TAP_REST_US => (false, wheel_open || wheel == 0, started),
+        _ if wheel_open && wheel != 0 => (true, true, now),
+        _ => (false, false, u64::MAX),
+    }
+}
 /// `lmb_melee` / `LARP_LMB_MELEE` (off by default): on foot and unarmed, the
 /// left mouse button also presses X (melee). Needs the weapon read
 /// (`crate::vehicle::is_unarmed`, build 1.0.2.1).
@@ -3332,9 +3379,22 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     };
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
-    if wheel > 0 {
+    let started = PANEL_TAP_START_US.load(Ordering::Relaxed);
+    // Only the item wheel the wheel key (LB, Tab) holds open, not the radio
+    // wheel, where RB is not the next panel.
+    let item_wheel_open = wheel_open && buttons & LEFT_SHOULDER != 0;
+    let (kept, wheel_prev, wheel_next) = item_wheel_buttons(*ITEM_WHEEL_KEYS, item_wheel_open, buttons);
+    buttons = kept;
+    let (panel_rb, scroll_taken, started) =
+        panel_scroll(*ITEM_WHEEL_KEYS, item_wheel_open, wheel, super::now(), started);
+    PANEL_TAP_START_US.store(started, Ordering::Relaxed);
+    if panel_rb {
+        buttons |= RIGHT_SHOULDER;
+    }
+    // A scroll the panel scroll took is not the D-pad too.
+    if !scroll_taken && wheel > 0 {
         buttons |= LEFT;
-    } else if wheel < 0 {
+    } else if !scroll_taken && wheel < 0 {
         buttons |= RIGHT;
     }
 
@@ -3346,6 +3406,13 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
     let mut right_trigger =
         trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
+    // `LARP_ITEM_WHEEL_KEYS`: Q / E in the open item wheel.
+    if wheel_prev {
+        left_trigger = 1.0;
+    }
+    if wheel_next {
+        right_trigger = 1.0;
+    }
     let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
     let mut left_x = on_any(&cfg.move_right) - on_any(&cfg.move_left);
     if driving {
@@ -3469,6 +3536,45 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `LARP_ITEM_WHEEL_KEYS`: in the open item wheel Q (RB) is the previous
+    /// weapon (LT) and E (Y) the next (RT); elsewhere, or with the switch
+    /// off, they stay RB and Y.
+    #[test]
+    fn in_the_item_wheel_q_and_e_pick_the_slot_s_weapon() {
+        let lb = LEFT_SHOULDER;
+        assert_eq!(item_wheel_buttons(true, true, RIGHT_SHOULDER | lb), (lb, true, false));
+        assert_eq!(item_wheel_buttons(true, true, Y | lb), (lb, false, true));
+        assert_eq!(item_wheel_buttons(true, true, A | lb), (A | lb, false, false));
+        assert_eq!(item_wheel_buttons(true, false, RIGHT_SHOULDER | Y), (RIGHT_SHOULDER | Y, false, false));
+        assert_eq!(item_wheel_buttons(false, true, RIGHT_SHOULDER | Y), (RIGHT_SHOULDER | Y, false, false));
+    }
+
+    /// `LARP_ITEM_WHEEL_KEYS`: with the wheel open, one scroll taps RB
+    /// for `PANEL_TAP_US`, scrolls in the tap and its rest are dropped, and
+    /// with the wheel shut or the switch off the scroll stays the D-pad.
+    #[test]
+    fn a_scroll_in_the_open_wheel_taps_rb_once() {
+        const NONE: u64 = u64::MAX;
+        // Off, or the wheel shut: nothing taken, nothing pressed.
+        assert_eq!(panel_scroll(false, true, 120, 1_000, NONE), (false, false, NONE));
+        assert_eq!(panel_scroll(true, false, 120, 1_000, NONE), (false, false, NONE));
+        // Up or down, in the open wheel: RB from now.
+        assert_eq!(panel_scroll(true, true, 120, 1_000, NONE), (true, true, 1_000));
+        assert_eq!(panel_scroll(true, true, -120, 1_000, NONE), (true, true, 1_000));
+        // RB held through the tap; a scroll then is dropped.
+        assert_eq!(panel_scroll(true, true, 0, 50_000, 1_000), (true, true, 1_000));
+        assert_eq!(panel_scroll(true, true, -120, 60_000, 1_000), (true, true, 1_000));
+        // RB let go in the rest; a scroll then is dropped too.
+        let rest = 1_000 + PANEL_TAP_US;
+        assert_eq!(panel_scroll(true, true, -120, rest, 1_000), (false, true, 1_000));
+        // After the rest, a new scroll is a new tap; none, and the tap is over.
+        let after = rest + PANEL_TAP_REST_US;
+        assert_eq!(panel_scroll(true, true, 120, after, 1_000), (true, true, after));
+        assert_eq!(panel_scroll(true, true, 0, after, 1_000), (false, false, NONE));
+        // The wheel shut in the rest: a scroll is the D-pad again.
+        assert_eq!(panel_scroll(true, false, 120, rest, 1_000), (false, false, 1_000));
+    }
 
     static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
 

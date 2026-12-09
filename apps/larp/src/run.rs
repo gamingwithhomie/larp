@@ -175,6 +175,12 @@ pub fn run(
                 }
                 // `LARP_MOUSE_PROMPT_ICONS=17`: more icons (by number) drawn
                 // as a mouse, for a stick picture only the puzzles use.
+                // `LARP_WHEEL_ICONS=1`: the item wheel's prompts get icons of
+                // their own (the scroll wheel, the previous / next weapon keys).
+                if std::env::var("LARP_WHEEL_ICONS").is_ok_and(|v| v.trim() == "1") {
+                    larp_game::prompts::use_wheel_icons();
+                    println!("prompts        item wheel icons: scroll wheel and its keys (LARP_WHEEL_ICONS=1)");
+                }
                 if let Ok(list) = std::env::var("LARP_MOUSE_PROMPT_ICONS") {
                     let asked: Vec<u32> =
                         list.split(',').filter_map(|n| n.trim().parse().ok()).collect();
@@ -291,6 +297,9 @@ pub fn run(
     // The input-context probe (`LARP_CONTEXT_PROBE=1`, log only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::contextprobe::install(&hash, image.base()) };
+    // The prompt-icon probe (`LARP_ICON_PROBE=1`, log only).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::iconswap::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

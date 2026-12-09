@@ -335,6 +335,25 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
     let warning = match style.redraw(&original, &glyph) {
         Ok(drawn) => {
             let drawn = drawn.into_boxed_slice();
+            if std::env::var("LARP_ICON_PROBE").is_ok_and(|v| v.trim() == "1") {
+                tracing::info!(
+                    classes = super::class_list(&original).unwrap_or_default(),
+                    "icon probe: the icon movie's classes"
+                );
+            }
+            if super::wheel_icons_wanted() {
+                match super::wheel_icons() {
+                    Some(icons) => tracing::info!(
+                        panel = icons.panel,
+                        prev = icons.prev,
+                        next = icons.next,
+                        "prompts: the item wheel's prompts get their own icons (LARP_WHEEL_ICONS=1)"
+                    ),
+                    None => tracing::warn!(
+                        "prompts: the item wheel's icons could not be drawn: its prompts keep RB / LT / RT"
+                    ),
+                }
+            }
             let mut kept = kept();
             if let Some(redrawn) = drawn_before(&kept) {
                 return Some(redrawn);
@@ -429,6 +448,51 @@ fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
     }
 }
 
+/// `LARP_ICON_PROBE=1`: for a movie the store hands over, how often its
+/// bytes name the icon movie's classes (`Main_Button`, `input_icons`), so a
+/// run tells whether a movie's own script picks icons by number too (an
+/// uncompressed movie only; a compressed one is only noted).
+///
+/// # Safety
+///
+/// `text` names bytes the title holds readable for this call.
+unsafe fn probe_icon_users(text: &str) {
+    const LARGEST: usize = 64 << 20;
+    let Some((fields, tag)) = text.strip_prefix("memory:$").and_then(|t| t.split_once(':')) else {
+        return;
+    };
+    let mut fields = fields.split(',');
+    let (Some(Ok(address)), Some(Ok(len))) = (
+        fields.next().map(|f| usize::from_str_radix(f, 16)),
+        fields.next().map(str::parse::<usize>),
+    ) else {
+        return;
+    };
+    if address == 0 || !(8..=LARGEST).contains(&len) {
+        return;
+    }
+    // SAFETY: per the caller.
+    let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, len) };
+    let count = |needle: &[u8]| memchr::memmem::find_iter(bytes, needle).count();
+    let snippets: Vec<String> = memchr::memmem::find_iter(bytes, b"Main_Button")
+        .take(6)
+        .map(|at| {
+            let from = at.saturating_sub(24);
+            let to = (at + 40).min(len);
+            bytes[from..to].iter().map(|&b| if b.is_ascii_graphic() { b as char } else { '.' }).collect()
+        })
+        .collect();
+    tracing::info!(
+        tag,
+        len,
+        signature = %String::from_utf8_lossy(&bytes[..3]),
+        main_button = count(b"Main_Button"),
+        input_icons = count(b"input_icons"),
+        snippets = snippets.join(" | "),
+        "icon probe: a movie handed over"
+    );
+}
+
 /// The title's movie address function, with the icon movie's address
 /// replaced by our copy's.
 ///
@@ -455,6 +519,10 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
     let Some(answer) = (unsafe { UiText::read(answer) }) else {
         return;
     };
+    if request == Request::HandedOver && std::env::var("LARP_ICON_PROBE").is_ok_and(|v| v.trim() == "1") {
+        // SAFETY: the store has just read the movie into the bytes it names.
+        unsafe { probe_icon_users(answer.as_str()) };
+    }
     let Some(memory) = InMemory::parse(answer.as_str()) else {
         return;
     };

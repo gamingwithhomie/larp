@@ -30,6 +30,7 @@ developer or publisher.
 | **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, default PC action-game keys, custom [`controls.example.ini`](docs/controls.example.ini), native DualSense USB/BT, `mods\` loader |
 | **[Community FAQ (Q&A)](docs/faq.md)** | Why RAM/FPS is better (UMA), Ray Tracing & resolution defaults, 5–10 min 8 GB crash fix, Profile Inspector `victory.exe` mistake, building from source |
 | **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` environment switch |
+| **[Achievements (Popups & `F5` Page)](docs/achievements.md)** | Building the achievements folder with `tools/achievements-pack/make-pack.ps1`, unlock popups and sound, the `F5` progress page, crediting from a loaded save (saves are never opened) |
 
 ---
 
@@ -117,6 +118,7 @@ Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver ver
 - **Full Mouse & Keyboard + Live `F10 → Controls` Editor (`LARP_CONTROLS=auto|mnk|pad`):** Raw Input mouse look, direct 1:1 camera, world-map mouse, full mouse-button bindings, keyboard driving toggle, and custom `controls.ini`.
 - **Native DualSense / DualSense Edge / DualShock 4 HID** (USB & Bluetooth) with rumble, lightbar (`LARP_DS_LIGHTBAR`), adaptive triggers (`LARP_DS_TRIGGERS=1`), and PlayStation / PC keycap prompts (`LARP_PROMPTS=auto|playstation|keys|xbox`).
 - **Upscalers & Frame Gen:** DLSS, FSR, DittoSR, MVFG, NVIDIA Streamline FG (`LARP_FG_BACKEND=streamline`, or picked automatically when `LARP_MFG_UNLOCKER=1` and the Streamline files are present), Reflex, HDR10 (`LARP_HDR=1`), live Exposure slider, and `LARP_MFG_UNLOCKER=1`. The multiplier is chosen in the MFG Unlocker menu (Backspace by default), not only in `F10`. Setup: [docs/setup-and-quickstart.md](docs/setup-and-quickstart.md#6-mfg-unlocker-and-streamline-dlss-frame-generation).
+- **Achievements (`F5`):** an unlock popup with the achievement's icon and a sound (the shipped `sound.wav`, or your own), and an `F5` page showing every achievement, progress bars and unlock dates. Earned achievements are credited when a save loads, and progress is kept in larp's own `achievements\progress.txt`; save files are never read or written. The folder is built from your own copy with `tools/achievements-pack/make-pack.ps1` ([docs/achievements.md](docs/achievements.md)).
 - **Built-in Tools:** `larp nv-profile` (auto NVIDIA shader heap without Profile Inspector), `larp zip-logs` (sanitized log packager), startup hardware/driver advisor, `mods\` DLL/ASI loader, and `LARP_TRAINER=1`.
 
 ---

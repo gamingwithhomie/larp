@@ -150,9 +150,13 @@ enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    /// The top right corner: a short notice (an achievement unlocked).
+    Toast = 3,
+    /// The middle, over the menu's place: a full page (the achievements).
+    Board = 4,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 5] = [Place::Middle, Place::Corner, Place::Top, Place::Board, Place::Toast];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -173,7 +177,7 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 5] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 5];
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -242,6 +246,27 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// Shows in the top right corner, from the next present on, the picture
+/// `painter` paints (a notice; shown again to animate it).
+pub fn show_toast(painter: Painter) {
+    put_content(Place::Toast, Content::Painted(painter));
+}
+
+/// Shows no notice in the top right corner from the next present on.
+pub fn hide_toast() {
+    take_away(Place::Toast);
+}
+
+/// Shows in the middle, over the menu's place, the page `painter` paints.
+pub fn show_board(painter: Painter) {
+    put_content(Place::Board, Content::Painted(painter));
+}
+
+/// Shows no page in the middle's own place from the next present on.
+pub fn hide_board() {
+    take_away(Place::Board);
 }
 
 /// Whether a panel is to be drawn.
@@ -945,7 +970,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 5] = [const { Mutex::new(None) }; 5];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -1001,12 +1026,12 @@ mod copy {
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let draw = |panel: &Panel| {
             let (picture, inset) = match place {
-                Place::Middle => {
+                Place::Middle | Place::Board => {
                     let s = scale(panel, width, height);
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Top => {
+                Place::Corner | Place::Top | Place::Toast => {
                     let look = Look::corner(corner_scale(height));
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -1068,9 +1093,10 @@ mod copy {
             return None;
         }
         let (x, y) = match place {
-            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
+            Place::Middle | Place::Board => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::Toast => (width.saturating_sub(f.Width + toast_inset(height)), toast_inset(height)),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1091,6 +1117,11 @@ mod copy {
         Some(buffer.clone())
     }
 
+    /// Between a notice and the output's top and right edges.
+    fn toast_inset(height: u32) -> u32 {
+        (28 * height).div_ceil(1080)
+    }
+
     /// The painted picture in `d`, blended over the middle of the output.
     fn blended(
         host: &crate::host::Host,
@@ -1109,6 +1140,7 @@ mod copy {
         }
         let at = match place {
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
+            Place::Toast => (width.saturating_sub(f.Width + toast_inset(height)), toast_inset(height)),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))

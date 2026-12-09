@@ -977,7 +977,7 @@ pub(super) fn show(s: &State) -> bool {
 
 // ---------------------------------------------------------------- painting
 
-type Rgb = (u8, u8, u8);
+pub(crate) type Rgb = (u8, u8, u8);
 
 const PLUM_TL: Rgb = (0x5A, 0x2E, 0x63);
 const PLUM_BL: Rgb = (0x45, 0x24, 0x56);
@@ -990,9 +990,9 @@ const INK: Rgb = (0x24, 0x00, 0x38);
 const PINK: Rgb = (0xFD, 0x74, 0xAF);
 const DIM: Rgb = (0xB8, 0x9C, 0xC0);
 
-const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
-const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
-const BODY_FACE: &str = "Verdana";
+pub(crate) const TITLE_FACE: &str = "Bahnschrift SemiBold Condensed";
+pub(crate) const HEAD_FACE: &str = "Bahnschrift SemiBold Condensed";
+pub(crate) const BODY_FACE: &str = "Verdana";
 const CHINESE_FACE: &str = "Microsoft YaHei UI";
 
 #[repr(C)]
@@ -1064,12 +1064,12 @@ const TRANSPARENT: i32 = 1;
 const ANTIALIASED_QUALITY: u32 = 4;
 const DEFAULT_CHARSET: u32 = 1;
 
-type Font = (&'static str, u32, i32);
+pub(crate) type Font = (&'static str, u32, i32);
 
 /// A DIB section to paint on: shapes into its pixels, text with GDI as it
 /// comes (GDI leaves the alpha byte of the pixels it touched at 0, which
 /// [`Canvas::finish`] makes solid).
-struct Canvas {
+pub(crate) struct Canvas {
     dc: *mut c_void,
     bitmap: *mut c_void,
     old: *mut c_void,
@@ -1081,7 +1081,7 @@ struct Canvas {
 }
 
 impl Canvas {
-    fn new(w: u32, h: u32, chinese: bool) -> Option<Canvas> {
+    pub(crate) fn new(w: u32, h: u32, chinese: bool) -> Option<Canvas> {
         let info = BitmapInfo {
             header: BitmapInfoHeader {
                 size: size_of::<BitmapInfoHeader>() as u32,
@@ -1116,7 +1116,7 @@ impl Canvas {
         }
     }
 
-    fn px(&mut self) -> &mut [u8] {
+    pub(crate) fn px(&mut self) -> &mut [u8] {
         // SAFETY: the DIB section's pixels, 4 bytes each, ours while the canvas lives; GDI's
         // drawing so far is finished first.
         unsafe {
@@ -1125,7 +1125,7 @@ impl Canvas {
         }
     }
 
-    fn font(&mut self, (face, px, weight): Font) -> *mut c_void {
+    pub(crate) fn font(&mut self, (face, px, weight): Font) -> *mut c_void {
         let face = if self.chinese { CHINESE_FACE } else { face };
         *self.fonts.entry((face, px, weight)).or_insert_with(|| {
             let name: Vec<u16> = face.encode_utf16().chain([0]).collect();
@@ -1134,7 +1134,7 @@ impl Canvas {
         })
     }
 
-    fn width(&mut self, text: &str, font: Font) -> f32 {
+    pub(crate) fn width(&mut self, text: &str, font: Font) -> f32 {
         let f = self.font(font);
         let wide: Vec<u16> = text.encode_utf16().collect();
         let mut size = GdiSize { cx: 0, cy: 0 };
@@ -1147,7 +1147,7 @@ impl Canvas {
     }
 
     /// Text at `x` with its middle at `mid`.
-    fn text(&mut self, x: f32, mid: f32, text: &str, font: Font, (r, g, b): Rgb) {
+    pub(crate) fn text(&mut self, x: f32, mid: f32, text: &str, font: Font, (r, g, b): Rgb) {
         let f = self.font(font);
         let wide: Vec<u16> = text.encode_utf16().collect();
         let top = mid - font.1 as f32 * if font.0 == BODY_FACE { 0.70 } else { 0.62 };
@@ -1159,13 +1159,13 @@ impl Canvas {
         }
     }
 
-    fn text_right(&mut self, right: f32, mid: f32, text: &str, font: Font, rgb: Rgb) {
+    pub(crate) fn text_right(&mut self, right: f32, mid: f32, text: &str, font: Font, rgb: Rgb) {
         let w = self.width(text, font);
         self.text(right - w, mid, text, font, rgb);
     }
 
     /// `text` cut with "…" to fit `room`.
-    fn fitted(&mut self, text: &str, font: Font, room: f32) -> String {
+    pub(crate) fn fitted(&mut self, text: &str, font: Font, room: f32) -> String {
         if self.width(text, font) <= room {
             return text.to_owned();
         }
@@ -1180,7 +1180,7 @@ impl Canvas {
     }
 
     /// `text` broken into lines no wider than `room`.
-    fn wrap(&mut self, text: &str, font: Font, room: f32) -> Vec<String> {
+    pub(crate) fn wrap(&mut self, text: &str, font: Font, room: f32) -> Vec<String> {
         let mut lines = Vec::new();
         let mut line = String::new();
         let cjk = text.chars().any(|c| larp_core::i18n::char_width(c) > 1);
@@ -1202,7 +1202,7 @@ impl Canvas {
     }
 
     /// `rgb` over pixel `(x, y)` by `a`; `solid`: the pixel becomes as solid as that much of it.
-    fn put(px: &mut [u8], w: i32, h: i32, x: i32, y: i32, (r, g, b): Rgb, a: f32, solid: bool) {
+    pub(crate) fn put(px: &mut [u8], w: i32, h: i32, x: i32, y: i32, (r, g, b): Rgb, a: f32, solid: bool) {
         if x < 0 || y < 0 || x >= w || y >= h || a <= 0.0 {
             return;
         }
@@ -1218,7 +1218,7 @@ impl Canvas {
         }
     }
 
-    fn rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: Rgb, a: f32, solid: bool) {
+    pub(crate) fn rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: Rgb, a: f32, solid: bool) {
         let (w, h) = (self.w, self.h);
         let px = self.px();
         for y in (y0.floor() as i32).max(0)..(y1.ceil() as i32).min(h) {
@@ -1230,7 +1230,7 @@ impl Canvas {
         }
     }
 
-    fn gradient(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, left: Rgb, right: Rgb) {
+    pub(crate) fn gradient(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, left: Rgb, right: Rgb) {
         let (w, h) = (self.w, self.h);
         let px = self.px();
         let span = (x1 - x0).max(1.0);
@@ -1245,7 +1245,7 @@ impl Canvas {
         }
     }
 
-    fn outline(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, t: f32, rgb: Rgb, a: f32) {
+    pub(crate) fn outline(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, t: f32, rgb: Rgb, a: f32) {
         self.rect(x0, y0, x1, y0 + t, rgb, a, true);
         self.rect(x0, y1 - t, x1, y1, rgb, a, true);
         self.rect(x0, y0 + t, x0 + t, y1 - t, rgb, a, true);
@@ -1253,7 +1253,7 @@ impl Canvas {
     }
 
     /// A shape by its signed distance (negative inside) over its box, smoothed at the edge.
-    fn shape(&mut self, (x0, y0, x1, y1): (f32, f32, f32, f32), rgb: Rgb, a: f32, solid: bool, d: impl Fn(f32, f32) -> f32) {
+    pub(crate) fn shape(&mut self, (x0, y0, x1, y1): (f32, f32, f32, f32), rgb: Rgb, a: f32, solid: bool, d: impl Fn(f32, f32) -> f32) {
         let (w, h) = (self.w, self.h);
         let px = self.px();
         for y in (y0.floor() as i32 - 1).max(0)..(y1.ceil() as i32 + 1).min(h) {
@@ -1266,7 +1266,7 @@ impl Canvas {
         }
     }
 
-    fn capsule(&mut self, x: f32, y: f32, w: f32, h: f32, rgb: Rgb) {
+    pub(crate) fn capsule(&mut self, x: f32, y: f32, w: f32, h: f32, rgb: Rgb) {
         let r = h / 2.0;
         let (ax, bx, cy) = (x + r, x + w - r, y + r);
         self.shape((x, y, x + w, y + h), rgb, 1.0, true, |px, py| {
@@ -1275,17 +1275,17 @@ impl Canvas {
         });
     }
 
-    fn disc(&mut self, cx: f32, cy: f32, r: f32, rgb: Rgb) {
+    pub(crate) fn disc(&mut self, cx: f32, cy: f32, r: f32, rgb: Rgb) {
         self.shape((cx - r, cy - r, cx + r, cy + r), rgb, 1.0, true, |px, py| ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - r);
     }
 
-    fn ring(&mut self, cx: f32, cy: f32, r: f32, t: f32, rgb: Rgb) {
+    pub(crate) fn ring(&mut self, cx: f32, cy: f32, r: f32, t: f32, rgb: Rgb) {
         self.shape((cx - r - t, cy - r - t, cx + r + t, cy + r + t), rgb, 1.0, true, |px, py| {
             (((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - r).abs() - t / 2.0
         });
     }
 
-    fn line(&mut self, (ax, ay): (f32, f32), (bx, by): (f32, f32), t: f32, rgb: Rgb) {
+    pub(crate) fn line(&mut self, (ax, ay): (f32, f32), (bx, by): (f32, f32), t: f32, rgb: Rgb) {
         let (dx, dy) = (bx - ax, by - ay);
         let len2 = (dx * dx + dy * dy).max(1e-6);
         let r = t / 2.0;
@@ -1297,15 +1297,46 @@ impl Canvas {
     }
 
     /// A chevron pointing left or right, its middle at `(x, y)`, `h` high.
-    fn chevron(&mut self, x: f32, y: f32, h: f32, right: bool, rgb: Rgb) {
+    pub(crate) fn chevron(&mut self, x: f32, y: f32, h: f32, right: bool, rgb: Rgb) {
         let w = h * 0.45 * if right { 1.0 } else { -1.0 };
         let t = (h * 0.13).max(1.4);
         self.line((x - w / 2.0, y - h / 2.0), (x + w / 2.0, y), t, rgb);
         self.line((x + w / 2.0, y), (x - w / 2.0, y + h / 2.0), t, rgb);
     }
 
+    /// A `size` x `size` straight-RGBA picture (`side` pixels a side) at `(x, y)`, drawn `w` wide,
+    /// greyed by `grey` (0 to 1) and at `alpha`.
+    pub(crate) fn image(&mut self, x: f32, y: f32, w: f32, rgba: &[u8], side: u32, grey: f32, alpha: f32) {
+        if side == 0 || rgba.len() < (side * side * 4) as usize || w <= 0.0 {
+            return;
+        }
+        let (cw, ch) = (self.w, self.h);
+        let px = self.px();
+        let step = side as f32 / w;
+        for yy in (y.floor() as i32).max(0)..((y + w).ceil() as i32).min(ch) {
+            for xx in (x.floor() as i32).max(0)..((x + w).ceil() as i32).min(cw) {
+                // Bilinear from the picture.
+                let sx = ((xx as f32 + 0.5 - x) * step - 0.5).clamp(0.0, side as f32 - 1.0);
+                let sy = ((yy as f32 + 0.5 - y) * step - 0.5).clamp(0.0, side as f32 - 1.0);
+                let (x0, y0) = (sx.floor() as u32, sy.floor() as u32);
+                let (x1, y1) = ((x0 + 1).min(side - 1), (y0 + 1).min(side - 1));
+                let (fx, fy) = (sx - x0 as f32, sy - y0 as f32);
+                let at = |a: u32, b: u32, c: usize| f32::from(rgba[((b * side + a) * 4) as usize + c]);
+                let mut v = [0f32; 4];
+                for (c, v) in v.iter_mut().enumerate() {
+                    let top = at(x0, y0, c) * (1.0 - fx) + at(x1, y0, c) * fx;
+                    let bottom = at(x0, y1, c) * (1.0 - fx) + at(x1, y1, c) * fx;
+                    *v = top * (1.0 - fy) + bottom * fy;
+                }
+                let luma = 0.299 * v[0] + 0.587 * v[1] + 0.114 * v[2];
+                let g = |c: f32| (c + (luma * 0.55 - c) * grey).round().clamp(0.0, 255.0) as u8;
+                Self::put(px, cw, ch, xx, yy, (g(v[0]), g(v[1]), g(v[2])), alpha * v[3] / 255.0, true);
+            }
+        }
+    }
+
     /// The picture as RGBA: GDI's letters (alpha left at 0) made solid.
-    fn finish(mut self) -> Vec<[u8; 4]> {
+    pub(crate) fn finish(mut self) -> Vec<[u8; 4]> {
         self.px().chunks_exact(4).map(|p| [p[2], p[1], p[0], if p[3] == 0 { 255 } else { p[3] }]).collect()
     }
 }

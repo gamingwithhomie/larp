@@ -440,6 +440,22 @@ fn perf_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
     keys
 }
 
+/// F5 shows or hides the achievements page (`crate::achievements`), on its press; the title
+/// is not given the key. Without an achievements list F5 is left alone (force on-foot mode).
+fn achievements_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    const F5: u8 = 0x74;
+    if !crate::achievements::enabled() {
+        return keys;
+    }
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let held = keys.iter().any(|k| k.virtual_key == F5);
+    if !HELD.swap(held, Ordering::Relaxed) && held && !crate::settings::is_open() {
+        crate::achievements::toggle_board();
+    }
+    keys.retain(|k| k.virtual_key != F5);
+    keys
+}
+
 /// Diagnostics: F7 captures the next frame with its targets
 /// (`larp_gpu::capture::key`); F8, while the pass recorder is on
 /// (`larp_gpu::passrec`), starts or stops its continuous recording. The
@@ -949,6 +965,7 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
+        let keys = achievements_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();

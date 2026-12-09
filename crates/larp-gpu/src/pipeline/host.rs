@@ -615,7 +615,7 @@ fn with_rect_fallback<T>(
         return Fallback::PassedOver;
     }
     let (made, gs) = match made {
-        Err(ref e) if gs && super::blobs::may_retry_creation(e.code()) => {
+        Err(ref e) if gs && !super::blobs::device_lost(e.code()) => {
             retrying();
             (make(false), false)
         }

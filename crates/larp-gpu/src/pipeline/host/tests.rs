@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 
-use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG};
+use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG, E_OUTOFMEMORY};
+use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
 
 use super::{Fallback, GraphicsState, with_rect_fallback};
 
@@ -56,6 +57,8 @@ fn elements_saturates_the_running_offset_near_u32_max() {
 enum Outcome {
     Made,
     Refused,
+    OutOfMemory,
+    DeviceRemoved,
     PassedOver,
 }
 
@@ -76,6 +79,8 @@ fn run(gs: bool, outcomes: &[Outcome]) -> (Fallback<u32>, Vec<bool>, u32) {
             match outcome {
                 Outcome::Made => Ok(7),
                 Outcome::Refused => Err(E_INVALIDARG.into()),
+                Outcome::OutOfMemory => Err(E_OUTOFMEMORY.into()),
+                Outcome::DeviceRemoved => Err(DXGI_ERROR_DEVICE_REMOVED.into()),
                 Outcome::PassedOver => Err(E_ABORT.into()),
             }
         },
@@ -112,27 +117,19 @@ fn a_geometry_stage_the_host_refuses_falls_back_without_it() {
 }
 
 #[test]
-fn device_loss_or_memory_pressure_never_drops_the_geometry_stage_to_retry() {
-    use windows::Win32::Foundation::E_OUTOFMEMORY;
-    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
+fn device_loss_never_drops_the_geometry_stage_to_retry() {
+    let (made, asked, retries) = run(true, &[Outcome::DeviceRemoved, Outcome::Made]);
+    assert!(matches!(made, Fallback::Refused(e) if e.code() == DXGI_ERROR_DEVICE_REMOVED));
+    assert_eq!(asked, [true]);
+    assert_eq!(retries, 0);
+}
 
-    let mut observed = Vec::new();
-    for code in [DXGI_ERROR_DEVICE_REMOVED, E_OUTOFMEMORY] {
-        let calls = RefCell::new(Vec::new());
-        let retried = Cell::new(false);
-        let made = with_rect_fallback(
-            true,
-            |with_gs| -> windows::core::Result<()> {
-                calls.borrow_mut().push(with_gs);
-                Err(code.into())
-            },
-            || false,
-            || retried.set(true),
-        );
-        assert!(matches!(made, Fallback::Refused(e) if e.code() == code));
-        observed.push((calls.into_inner(), retried.get()));
-    }
-    assert_eq!(observed, [(vec![true], false), (vec![true], false)]);
+#[test]
+fn rectangle_oom_keeps_the_existing_fallback() {
+    let (made, asked, retries) = run(true, &[Outcome::OutOfMemory, Outcome::Made]);
+    assert!(matches!(made, Fallback::Made(7, false)), "{made:?}");
+    assert_eq!(asked, [true, false]);
+    assert_eq!(retries, 1);
 }
 
 #[test]

@@ -47,7 +47,6 @@ use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::E_OUTOFMEMORY;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
@@ -681,7 +680,8 @@ static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 /// a draw asked for meanwhile, and that is made after all, is not counted.
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
-fn device_lost(code: HRESULT) -> bool {
+/// Errors that make further creation attempts on the same device futile.
+pub(super) fn device_lost(code: HRESULT) -> bool {
     matches!(
         code,
         DXGI_ERROR_DEVICE_HUNG
@@ -689,12 +689,6 @@ fn device_lost(code: HRESULT) -> bool {
             | DXGI_ERROR_DEVICE_RESET
             | DXGI_ERROR_DRIVER_INTERNAL_ERROR
     )
-}
-
-/// Losing the device or running out of memory is not a rejection of the
-/// cached blob or the rectangle geometry stage.
-pub(super) fn may_retry_creation(code: HRESULT) -> bool {
-    code != E_OUTOFMEMORY && !device_lost(code)
 }
 
 /// D3D12 can return a generic error from creation after removing its device.
@@ -706,7 +700,11 @@ fn creation_failure(error: Error, removed_reason: impl FnOnce() -> windows::core
         Ok(()) => error,
         Err(reason) if device_lost(reason.code()) => reason,
         Err(reason) => {
-            tracing::debug!(error = %reason, "pipeline creation confirmed device removal");
+            tracing::debug!(
+                creation_error = %error,
+                removal_reason = %reason,
+                "pipeline creation: reporting device removal as DXGI_ERROR_DEVICE_REMOVED"
+            );
             DXGI_ERROR_DEVICE_REMOVED.into()
         }
     }
@@ -770,7 +768,7 @@ fn pipeline_in<T>(
                     });
                     return Ok(pso);
                 }
-                Err(e) if !may_retry_creation(e.code()) => return Err(e),
+                Err(e) if device_lost(e.code()) => return Err(e),
                 Err(e) => {
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());

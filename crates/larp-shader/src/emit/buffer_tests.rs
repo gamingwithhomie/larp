@@ -662,6 +662,295 @@ mod gpu {
         assert!(ran > 0, "no SM 6.6 device");
     }
 
+    mod f16_oracle_tests {
+        use super::*;
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Expected {
+            Bits(u16),
+            NaN(u16),
+        }
+
+        /// Convert an IEEE-754 binary16 value to the exact binary32 bit pattern.
+        /// This is deliberately independent of the translator's narrowing code.
+        fn half_to_f32_bits(value: u16) -> u32 {
+            let sign = (u32::from(value & 0x8000)) << 16;
+            let exponent = u32::from((value >> 10) & 0x1f);
+            let fraction = u32::from(value & 0x03ff);
+
+            match exponent {
+                0 if fraction == 0 => sign,
+                0 => {
+                    let mut significand = fraction;
+                    let mut unbiased_exponent = -14i32;
+                    while significand & 0x0400 == 0 {
+                        significand <<= 1;
+                        unbiased_exponent -= 1;
+                    }
+                    significand &= 0x03ff;
+                    sign | ((unbiased_exponent + 127) as u32) << 23 | (significand << 13)
+                }
+                0x1f => sign | 0x7f80_0000 | (fraction << 13),
+                _ => sign | ((exponent + 112) << 23) | (fraction << 13),
+            }
+        }
+
+        /// Independent binary32 -> binary16 round-to-nearest, ties-to-even oracle.
+        /// NaN payloads are intentionally unspecified. D3D12 requires a NaN result;
+        /// this project also expects quieting and sign preservation, but not payload bits.
+        fn f32_to_f16_rne(bits: u32) -> Expected {
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exponent = ((bits >> 23) & 0xff) as i32;
+            let fraction = bits & 0x007f_ffff;
+
+            if exponent == 0xff {
+                return if fraction == 0 {
+                    Expected::Bits(sign | 0x7c00)
+                } else {
+                    Expected::NaN(sign)
+                };
+            }
+
+            let unbiased_exponent = exponent - 127;
+            if unbiased_exponent > 15 {
+                return Expected::Bits(sign | 0x7c00);
+            }
+
+            if unbiased_exponent >= -14 {
+                let mut half_exponent = (unbiased_exponent + 15) as u16;
+                let mut half_fraction = (fraction >> 13) as u16;
+                let remainder = fraction & 0x1fff;
+
+                if remainder > 0x1000 || (remainder == 0x1000 && half_fraction & 1 != 0) {
+                    half_fraction += 1;
+                    if half_fraction == 0x0400 {
+                        half_fraction = 0;
+                        half_exponent += 1;
+                    }
+                }
+
+                if half_exponent >= 0x1f {
+                    Expected::Bits(sign | 0x7c00)
+                } else {
+                    Expected::Bits(sign | (half_exponent << 10) | half_fraction)
+                }
+            } else if unbiased_exponent < -25 {
+                Expected::Bits(sign)
+            } else {
+                let significand = 0x0080_0000 | fraction;
+                let shift = (-14 - unbiased_exponent + 13) as u32;
+                let base = (significand >> shift) as u16;
+                let remainder = significand & ((1u32 << shift) - 1);
+                let halfway = 1u32 << (shift - 1);
+                let mut half_fraction = base;
+
+                if remainder > halfway || (remainder == halfway && base & 1 != 0) {
+                    half_fraction += 1;
+                }
+
+                if half_fraction >= 0x0400 {
+                    Expected::Bits(sign | 0x0400)
+                } else {
+                    Expected::Bits(sign | half_fraction)
+                }
+            }
+        }
+
+        fn is_half_nan(value: u16) -> bool {
+            value & 0x7c00 == 0x7c00 && value & 0x03ff != 0
+        }
+
+        fn matches_expected(expected: Expected, actual: u16) -> bool {
+            match expected {
+                Expected::Bits(want) => actual == want,
+                Expected::NaN(sign) => {
+                    let is_nan = actual & 0x7c00 == 0x7c00 && actual & 0x03ff != 0;
+                    let is_quiet = actual & 0x0200 != 0;
+                    let same_sign = actual & 0x8000 == sign;
+                    is_nan && is_quiet && same_sign
+                }
+            }
+        }
+
+        fn add_midpoint_triplet(inputs: &mut Vec<u32>, midpoint: f32) {
+            let positive = midpoint.to_bits();
+            inputs.extend([positive - 1, positive, positive + 1]);
+
+            let negative = (-midpoint).to_bits();
+            inputs.extend([negative - 1, negative, negative + 1]);
+        }
+
+        fn next_random(state: &mut u64) -> u32 {
+            *state ^= *state >> 12;
+            *state ^= *state << 25;
+            *state ^= *state >> 27;
+            state.wrapping_mul(0x2545_f491_4f6c_dd1d) as u32
+        }
+
+        fn gpu_inputs() -> Vec<u32> {
+            let mut inputs = vec![
+                0x0000_0000,
+                0x8000_0000,
+                0x7f80_0000,
+                0xff80_0000,
+                0x7fc0_0000,
+                0xffc0_0000,
+                0x3300_0000, // halfway between zero and the smallest subnormal
+                0x3300_0001,
+                0x387f_e000, // midpoint between largest subnormal and smallest normal
+                0x3880_0000, // smallest normal
+                0x477f_e000, // largest finite
+                0x477f_f000, // overflow midpoint
+            ];
+
+            // Sample boundaries across the complete positive binary16 range.
+            // The CPU oracle below checks every boundary; this bounded GPU sample
+            // keeps the one-dispatch-per-case harness inexpensive in CI.
+            for half in (0..0x7bffu16).step_by(257) {
+                let low = f32::from_bits(half_to_f32_bits(half));
+                let high = f32::from_bits(half_to_f32_bits(half + 1));
+                let midpoint = ((f64::from(low) + f64::from(high)) * 0.5) as f32;
+                add_midpoint_triplet(&mut inputs, midpoint);
+            }
+            add_midpoint_triplet(&mut inputs, 65_520.0);
+            add_midpoint_triplet(&mut inputs, f32::from_bits(0x3300_0000));
+            add_midpoint_triplet(&mut inputs, f32::from_bits(0x387f_e000));
+
+            let mut state = 0x9e37_79b9_7f4a_7c15;
+            for _ in 0..1024 {
+                inputs.push(next_random(&mut state));
+            }
+
+            inputs.sort_unstable();
+            inputs.dedup();
+            inputs
+        }
+
+        #[test]
+        fn independent_oracle_round_trips_every_binary16_pattern() {
+            for raw in 0..=u16::MAX {
+                let input = half_to_f32_bits(raw);
+                let expected = f32_to_f16_rne(input);
+                if is_half_nan(raw) {
+                    assert_eq!(
+                        expected,
+                        Expected::NaN(raw & 0x8000),
+                        "binary16 NaN {raw:#06x}"
+                    );
+                } else {
+                    assert_eq!(expected, Expected::Bits(raw), "binary16 value {raw:#06x}");
+                }
+            }
+        }
+
+        #[test]
+        fn independent_oracle_rounds_every_adjacent_half_midpoint_to_even() {
+            for low_half in 0..0x7bffu16 {
+                let low = f32::from_bits(half_to_f32_bits(low_half));
+                let high = f32::from_bits(half_to_f32_bits(low_half + 1));
+                let midpoint = ((f64::from(low) + f64::from(high)) * 0.5) as f32;
+                let even_half = if low_half & 1 == 0 {
+                    low_half
+                } else {
+                    low_half + 1
+                };
+
+                assert_eq!(
+                    f32_to_f16_rne(midpoint.to_bits() - 1),
+                    Expected::Bits(low_half),
+                    "positive below midpoint {low_half:#06x}"
+                );
+                assert_eq!(
+                    f32_to_f16_rne(midpoint.to_bits()),
+                    Expected::Bits(even_half),
+                    "positive midpoint {low_half:#06x}"
+                );
+                assert_eq!(
+                    f32_to_f16_rne(midpoint.to_bits() + 1),
+                    Expected::Bits(low_half + 1),
+                    "positive above midpoint {low_half:#06x}"
+                );
+
+                let negative = (-midpoint).to_bits();
+                assert_eq!(
+                    f32_to_f16_rne(negative - 1),
+                    Expected::Bits(0x8000 | low_half),
+                    "negative below midpoint {low_half:#06x}"
+                );
+                assert_eq!(
+                    f32_to_f16_rne(negative),
+                    Expected::Bits(0x8000 | even_half),
+                    "negative midpoint {low_half:#06x}"
+                );
+                assert_eq!(
+                    f32_to_f16_rne(negative + 1),
+                    Expected::Bits(0x8000 | (low_half + 1)),
+                    "negative above midpoint {low_half:#06x}"
+                );
+            }
+
+            // The finite-to-infinity rounding boundary is 65520 for binary16.
+            let overflow_midpoint = 65_520.0f32;
+            assert_eq!(
+                f32_to_f16_rne(overflow_midpoint.to_bits() - 1),
+                Expected::Bits(0x7bff)
+            );
+            assert_eq!(
+                f32_to_f16_rne(overflow_midpoint.to_bits()),
+                Expected::Bits(0x7c00)
+            );
+            assert_eq!(
+                f32_to_f16_rne(overflow_midpoint.to_bits() + 1),
+                Expected::Bits(0x7c00)
+            );
+
+            let negative_overflow = (-overflow_midpoint).to_bits();
+            assert_eq!(
+                f32_to_f16_rne(negative_overflow - 1),
+                Expected::Bits(0xfbff)
+            );
+            assert_eq!(f32_to_f16_rne(negative_overflow), Expected::Bits(0xfc00));
+            assert_eq!(
+                f32_to_f16_rne(negative_overflow + 1),
+                Expected::Bits(0xfc00)
+            );
+        }
+
+        #[test]
+        fn wave64_f16_narrowing_lowering_validates() {
+            let shader = build_cs_with(&[vop1(0x0a, 0, vgpr(1))], false, [64, 1, 1], true, false);
+            assert!(!shader.dxil.is_empty());
+        }
+
+        #[test]
+        fn gpu_f16_narrowing_matches_the_independent_ieee_oracle() {
+            let shader = build_valu_cs(&[vop1(0x0a, 0, vgpr(1))]); // v_cvt_f16_f32
+            let inputs = gpu_inputs();
+            let cases: Vec<[u32; 4]> = inputs.iter().map(|&bits| [bits, 0, 0, 0]).collect();
+            let mut mismatches = Vec::new();
+            let mut mismatch_count = 0usize;
+
+            run_cases(&shader, &cases, |backend, [input, ..], output| {
+                let expected = f32_to_f16_rne(input);
+                let actual = output as u16;
+                if !matches_expected(expected, actual) {
+                    mismatch_count += 1;
+                    if mismatches.len() < 24 {
+                        mismatches.push(format!(
+                            "{backend}: f32 {input:#010x} -> f16 {actual:#06x}, expected {expected:?}"
+                        ));
+                    }
+                }
+            });
+
+            assert!(
+                mismatch_count == 0,
+                "{mismatch_count} binary16 conversion mismatches:\n{}",
+                mismatches.join("\n")
+            );
+        }
+    }
+
     /// Codes of the normalized formats sampled below: every code of up to
     /// 10 bits; for 16 bits a stride, the RX 6700 XT's division misses
     /// (257, 261, ...) and the ends.

@@ -96,6 +96,7 @@ pub(crate) enum C {
     /// ones over the pool's count or bytes.
     HostListsNotRun,
     HostListsOver,
+    SpareStatesOver,
     /// Parts of held submissions that ran while the part behind them could
     /// have run with them (its waits were met already).
     PartsTogether,
@@ -1197,7 +1198,7 @@ pub(crate) fn log(frames: f64) {
          submissions run at the present with their waits not met; waits for memory values: \
          {:.0} looks {:.1} ms; {:.0} host lists made {:.1} ms, {:.0} dropped at their landing as not run by their \
          submission and {:.0} as over the idle pool's bounds; {:.0} parts of held submissions \
-         ran alone that the next part could have run with",
+         ran alone that the next part could have run with; {:.0} spare draw states dropped over pool bounds",
         ms(c[C::UntilRecordUs as usize]),
         ms(c[C::UntilSubmitUs as usize]),
         ms(c[C::TailUs as usize]),
@@ -1213,6 +1214,7 @@ pub(crate) fn log(frames: f64) {
         c[C::HostListsNotRun as usize],
         c[C::HostListsOver as usize],
         c[C::PartsTogether as usize],
+        c[C::SpareStatesOver as usize],
     );
     // What is copied whole, largest first: memory nobody tells us about.
     let whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner()).take();

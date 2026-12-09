@@ -822,6 +822,16 @@ impl Drop for State {
     }
 }
 
+fn retained_vec_payload_bytes<T>(values: &Vec<T>) -> usize {
+    values.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+fn retained_map_payload_bytes<K, V>(values: &crate::host::FastMap<K, V>) -> usize {
+    values
+        .capacity()
+        .saturating_mul(std::mem::size_of::<(K, V)>())
+}
+
 impl State {
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its lists and root views took, and what those slots
@@ -1057,6 +1067,18 @@ impl Built {
         reuse_built_vec(&mut self.before);
         reuse_built_vec(&mut self.before_bytes);
         reuse_built_vec(&mut self.found);
+    }
+
+    fn estimated_payload_bytes(&self) -> usize {
+        retained_vec_payload_bytes(&self.entries)
+            + retained_vec_payload_bytes(&self.owing)
+            + retained_vec_payload_bytes(&self.at)
+            + retained_vec_payload_bytes(&self.words)
+            + retained_vec_payload_bytes(&self.bytes)
+            + retained_vec_payload_bytes(&self.records)
+            + retained_vec_payload_bytes(&self.before)
+            + retained_vec_payload_bytes(&self.before_bytes)
+            + retained_vec_payload_bytes(&self.found)
     }
 }
 
@@ -2396,6 +2418,141 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
+    }
+
+    /// Estimated retained element-capacity payload bytes after `clear`,
+    /// including nested descriptor-table scratch. This is a heuristic for
+    /// spare-state pool bounding, not an exact process-RAM accounting (`HashMap`
+    /// control tables and allocator metadata are not included).
+    pub(crate) fn estimated_payload_bytes(&self) -> usize {
+        // Destructure `State` exhaustively so any newly added allocating field
+        // must be accounted for or explicitly ignored at compile time.
+        let State {
+            hud_radar_group: _,
+            pipeline: _,
+            heaps: _,
+            graphics,
+            compute,
+            vertex: _,
+            index: _,
+            targets,
+            depth: _,
+            targets_key: _,
+            depth_state: _,
+            targets_noted: _,
+            topology: _,
+            topology_set: _,
+            target_handles,
+            depth_handle: _,
+            targets_set: _,
+            target_views,
+            depth_view: _,
+            viewports,
+            scissors,
+            hud_scissors,
+            blend: _,
+            stencil: _,
+            depth_bounds: _,
+            quad_mask: _,
+            quad_classed: _,
+            quad_bits: _,
+            #[cfg(feature = "diagnostics")]
+            quad_unused: _,
+            #[cfg(feature = "diagnostics")]
+            views,
+            host_pipeline: _,
+            host_roots: _,
+            sent,
+            host_heaps: _,
+            heap_tables: _,
+            dynamic,
+            held,
+            live: _,
+            seen,
+            root_uav_slots,
+            table_slots,
+            persistent,
+            built_pool,
+            lent,
+            singles,
+            list_views,
+            tables_gone: _,
+            upload_blocks,
+            part: _,
+            scratch,
+            memo,
+            input_vertex: _,
+            input_index: _,
+            input_copies,
+        } = self;
+        let mut bytes = std::mem::size_of::<Self>()
+            + retained_vec_payload_bytes(graphics)
+            + retained_vec_payload_bytes(compute)
+            + retained_vec_payload_bytes(targets)
+            + retained_vec_payload_bytes(target_handles)
+            + retained_vec_payload_bytes(target_views)
+            + retained_vec_payload_bytes(viewports)
+            + retained_vec_payload_bytes(scissors)
+            + retained_vec_payload_bytes(hud_scissors)
+            + retained_vec_payload_bytes(dynamic)
+            + retained_vec_payload_bytes(held)
+            + retained_vec_payload_bytes(&sent.had[0])
+            + retained_vec_payload_bytes(&sent.had[1])
+            + retained_map_payload_bytes(root_uav_slots)
+            + retained_vec_payload_bytes(&table_slots[0])
+            + retained_vec_payload_bytes(&table_slots[1])
+            + retained_map_payload_bytes(persistent)
+            + retained_vec_payload_bytes(built_pool)
+            + retained_vec_payload_bytes(&singles.1)
+            + retained_map_payload_bytes(list_views)
+            + retained_vec_payload_bytes(upload_blocks)
+            + retained_vec_payload_bytes(&scratch.values)
+            + retained_vec_payload_bytes(&scratch.made)
+            + retained_vec_payload_bytes(&scratch.addresses)
+            + retained_vec_payload_bytes(&scratch.constants)
+            + retained_vec_payload_bytes(&scratch.rtvs)
+            + retained_vec_payload_bytes(&scratch.words)
+            + retained_vec_payload_bytes(&scratch.starts)
+            + retained_vec_payload_bytes(&scratch.selected)
+            + retained_vec_payload_bytes(&memo.slots)
+            + retained_vec_payload_bytes(input_copies);
+        for bits in [
+            &seen.named,
+            &seen.read,
+            &seen.write,
+            &seen.texture,
+            &seen.owned_read,
+            &seen.owned_write,
+            &seen.object_read,
+        ] {
+            bytes += retained_vec_payload_bytes(&bits.words)
+                + retained_vec_payload_bytes(&bits.set);
+        }
+        for slot in table_slots.iter().flatten() {
+            bytes += std::mem::size_of::<Built>() + slot.built.estimated_payload_bytes();
+        }
+        for built in persistent.values() {
+            bytes += std::mem::size_of::<Built>() + built.estimated_payload_bytes();
+        }
+        for built in built_pool {
+            bytes += std::mem::size_of::<Built>() + built.estimated_payload_bytes();
+        }
+        if let Some(built) = lent {
+            bytes += std::mem::size_of::<Built>() + built.estimated_payload_bytes();
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            bytes += retained_vec_payload_bytes(&views.bound)
+                + retained_vec_payload_bytes(&views.keys);
+        }
+        bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_persistent_words_for_test(&mut self, key: u32, word_cap: usize) {
+        let mut built = Built::default();
+        built.words.reserve_exact(word_cap);
+        self.persistent.insert(key, Box::new(built));
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -7998,5 +8155,89 @@ mod hud_scissors_reuse_tests {
         map_hud_scissors_into(&mut output, &[], viewport);
         assert!(output.is_empty());
         assert_eq!(output.capacity(), capacity);
+    }
+}
+
+#[cfg(test)]
+mod retained_capacity_tests {
+    use super::*;
+
+    #[test]
+    fn estimated_payload_bytes_counts_state_and_nested_container_capacities() {
+        let mut state = State::default();
+        state.scratch.values.reserve_exact(128);
+        state.hud_scissors.reserve_exact(16);
+        state.seen.named.words.reserve_exact(64);
+        state.root_uav_slots.reserve(8);
+
+        let mut built = Built::default();
+        built.entries.reserve_exact(128);
+        let nested_bytes = std::mem::size_of::<Built>() + built.estimated_payload_bytes();
+        state.table_slots[0].push(SlotTable {
+            built: Box::new(built),
+            ..Default::default()
+        });
+
+        let expected = std::mem::size_of::<State>()
+            + retained_vec_payload_bytes(&state.scratch.values)
+            + retained_vec_payload_bytes(&state.hud_scissors)
+            + retained_vec_payload_bytes(&state.seen.named.words)
+            + retained_map_payload_bytes(&state.root_uav_slots)
+            + retained_vec_payload_bytes(&state.table_slots[0])
+            + nested_bytes;
+        assert_eq!(state.estimated_payload_bytes(), expected);
+    }
+
+    #[test]
+    fn estimated_payload_bytes_counts_persistent_built_allocations() {
+        let mut state = State::default();
+        let mut built = Built::default();
+        built.entries.reserve_exact(256);
+        built.words.reserve_exact(512);
+        let built_bytes = std::mem::size_of::<Built>() + built.estimated_payload_bytes();
+        state.persistent.insert(7, Box::new(built));
+
+        let expected = std::mem::size_of::<State>()
+            + retained_map_payload_bytes(&state.persistent)
+            + built_bytes;
+        assert_eq!(state.estimated_payload_bytes(), expected);
+    }
+
+    #[test]
+    #[ignore]
+    fn estimated_payload_bytes_cost() {
+        let mut state = State::default();
+        state.scratch.values.reserve_exact(1024);
+        state.scratch.made.reserve_exact(512);
+        state.hud_scissors.reserve_exact(64);
+        state.seen.named.words.reserve_exact(128);
+        for i in 0..8 {
+            let mut built = Built::default();
+            built.entries.reserve_exact(256);
+            built.words.reserve_exact(512);
+            state.table_slots[i & 1].push(SlotTable {
+                built: Box::new(built),
+                ..Default::default()
+            });
+        }
+        for i in 0..4 {
+            let mut built = Built::default();
+            built.entries.reserve_exact(128);
+            state.built_pool.push(Box::new(built));
+            let _ = i;
+        }
+        const ITERATIONS: usize = 100_000;
+        let start = std::time::Instant::now();
+        let mut sink = 0usize;
+        for _ in 0..ITERATIONS {
+            sink = sink.wrapping_add(std::hint::black_box(&state).estimated_payload_bytes());
+        }
+        let elapsed = start.elapsed();
+        std::hint::black_box(sink);
+        eprintln!(
+            "estimated_payload_bytes: {:.1} ns/state ({ITERATIONS} iterations in {:?})",
+            elapsed.as_secs_f64() * 1e9 / ITERATIONS as f64,
+            elapsed
+        );
     }
 }

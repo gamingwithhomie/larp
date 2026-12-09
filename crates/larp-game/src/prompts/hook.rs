@@ -121,11 +121,7 @@ fn pick() -> Option<Style> {
 static LOGGED: AtomicU8 = AtomicU8::new(u8::MAX);
 
 fn choice_code(style: Option<Style>) -> u8 {
-    match style {
-        None => 0,
-        Some(Style::KeyCaps) => 1,
-        Some(Style::PlayStation) => 2,
-    }
+    look_index(style) as u8
 }
 
 /// Logs what the title loads the icon movie with, when it changed.
@@ -138,6 +134,9 @@ fn log_choice(style: Option<Style>) {
         Some(Style::KeyCaps) => tracing::info!("prompts: the title loads the icon movie with key caps"),
         Some(Style::PlayStation) => {
             tracing::info!("prompts: the title loads the icon movie with PlayStation symbols");
+        }
+        Some(Style::Nintendo) => {
+            tracing::info!("prompts: the title loads the icon movie with Nintendo face letters");
         }
     }
 }
@@ -449,6 +448,10 @@ fn redrawn(
                     bytes = redrawn.len(),
                     "prompts: PlayStation symbols drawn into the icon movie"
                 ),
+                Style::Nintendo => tracing::info!(
+                    bytes = redrawn.len(),
+                    "prompts: Nintendo face letters drawn into the icon movie"
+                ),
             }
             return Ok(Some(redrawn));
         }
@@ -486,7 +489,7 @@ fn combined(
         if let Some(movie) = made_before(&kept) {
             return movie;
         }
-        if kept.combined.len() >= MOST_DRAWN * 3 {
+        if kept.combined.len() >= MOST_DRAWN * LOOK_MARKERS.len() {
             return base_movie;
         }
     }
@@ -655,13 +658,15 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
 
 /// Which icon numbers each look ([`look_index`]) is exported under in every
 /// icon movie served, as bits; none until one is made.
-static EXPORTED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static EXPORTED: [AtomicU64; LOOK_MARKERS.len()] =
+    [const { AtomicU64::new(0) }; LOOK_MARKERS.len()];
 
 fn look_index(style: Option<Style>) -> usize {
     match style {
         None => 0,
         Some(Style::KeyCaps) => 1,
         Some(Style::PlayStation) => 2,
+        Some(Style::Nintendo) => 3,
     }
 }
 
@@ -916,8 +921,7 @@ mod tests {
         )
     }
 
-    /// What the test's pick gives: 0 the title's own, 1 key caps, 2
-    /// PlayStation symbols.
+    /// The look picked by the test.
     static WANTED: AtomicU8 = AtomicU8::new(1);
 
     fn want(style: Option<Style>) {
@@ -925,6 +929,7 @@ mod tests {
             None => 0,
             Some(Style::KeyCaps) => 1,
             Some(Style::PlayStation) => 2,
+            Some(Style::Nintendo) => 3,
         };
         WANTED.store(code, Ordering::Relaxed);
     }
@@ -942,17 +947,18 @@ mod tests {
         assert!(
             CHOICE
                 .set(Choice {
-                    styles: vec![Style::KeyCaps, Style::PlayStation],
+                    styles: vec![Style::KeyCaps, Style::PlayStation, Style::Nintendo],
                     pick: Box::new(|| match WANTED.load(Ordering::Relaxed) {
                         1 => Some(Style::KeyCaps),
                         2 => Some(Style::PlayStation),
+                        3 => Some(Style::Nintendo),
                         _ => None,
                     }),
                 })
                 .is_ok()
         );
         let name = block(b"our.movie");
-        // Drawn like the title's, so that both styles can redraw it.
+        // Drawn like the title's, so that each style can redraw it.
         let icons = title_like();
         let again = icons.clone();
         let other = [&b"GFX\x0b"[..], &13u32.to_le_bytes(), &[0; 5]].concat();
@@ -991,6 +997,11 @@ mod tests {
         assert_eq!(symbols.len(), 1);
         assert_ne!(symbols, served);
         assert_eq!(InMemory::parse(&symbols[0]).unwrap().tag, "darner:our.movie");
+        want(Some(Style::Nintendo));
+        let nintendo = ask(3, &name, &two);
+        assert_eq!(nintendo.len(), 1);
+        assert_ne!(nintendo, served);
+        assert_ne!(nintendo, symbols);
         // The title's own Xbox pictures are served as our copy too, so that
         // it carries every look's alternate classes.
         want(None);
@@ -998,6 +1009,7 @@ mod tests {
         assert_eq!(xbox.len(), 1);
         assert_ne!(xbox, served);
         assert_ne!(xbox, symbols);
+        assert_ne!(xbox, nintendo);
         want(Some(Style::KeyCaps));
         assert_eq!(ask(3, &name, &two), served);
         want(Some(Style::PlayStation));
@@ -1014,6 +1026,8 @@ mod tests {
         assert_eq!(redirected(&class).map(<[u8]>::to_vec), Some(live));
         want(Some(Style::PlayStation));
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[2]));
+        want(Some(Style::Nintendo));
+        assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[3]));
         want(Some(Style::KeyCaps));
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[1]));
         want(None);

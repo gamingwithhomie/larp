@@ -537,6 +537,7 @@ pub(super) fn report() {
 
 #[cfg(test)]
 mod tests {
+    use super::super::LastInput;
     use std::sync::Arc;
 
     use tracing::span::{Attributes, Id, Record};
@@ -679,8 +680,8 @@ mod tests {
         tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
             assert!(!collecting());
             let mut packets = super::super::Packets::default();
-            packets.read(0, 1, 0, &idle_pad);
-            packets.read(0, 4, 0, &idle_pad);
+            packets.read(0, 1, 0, &idle_pad, LastInput::Pad);
+            packets.read(0, 4, 0, &idle_pad, LastInput::Pad);
             poll_begins();
             poll_begins();
             poll_host(Duration::from_millis(1), Duration::from_millis(2));
@@ -719,8 +720,8 @@ mod tests {
         tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::DEBUG), || {
             assert!(collecting());
             let mut packets = super::super::Packets::default();
-            packets.read(0, 10, 0, &idle_pad);
-            packets.read(0, 13, 0, &idle_pad);
+            packets.read(0, 10, 0, &idle_pad, LastInput::Pad);
+            packets.read(0, 13, 0, &idle_pad, LastInput::Pad);
             poll_begins();
             poll_begins();
             poll_host(Duration::from_millis(1), Duration::from_millis(2));

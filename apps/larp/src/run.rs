@@ -139,18 +139,20 @@ pub fn run(
     }
 
     // Native PlayStation button prompts (Cross / Circle / Square / Triangle / L1-R2 / Touchpad)
-    // and PC Keyboard key-cap prompts:
+    // Nintendo Switch face letters, and PC Keyboard key-cap prompts:
     //   LARP_PROMPTS=auto (default):
     //     LARP_CONTROLS=auto: follow the last device used, prompts already on
     //       screen included (key caps after a key or the mouse; PlayStation
-    //       symbols after a DualSense/DS4; stock Xbox prompts after another
-    //       pad). Until anything is used, as below.
+    //       symbols after a DualSense/DS4; Nintendo letters after a Switch
+    //       layout recognised by SDL; otherwise Xbox). Until anything is
+    //       used, as below.
     //     otherwise, chosen once at start:
     //       LARP_CONTROLS=mnk                      -> keyboard key caps
     //       a DualSense/DS4 pad is connected       -> PlayStation prompts
     //       LARP_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
     //       no controller at all                   -> keyboard key caps
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
+    //   LARP_PROMPTS=nintendo: force Nintendo Switch face letters
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
     {
@@ -166,7 +168,7 @@ pub fn run(
                 == larp_hle::modules::gameinput::mouse::ControlsMode::Auto;
         let plan: Option<(Vec<Style>, larp_game::prompts::hook::Pick, &str)> = if live {
             Some((
-                vec![Style::KeyCaps, Style::PlayStation],
+                vec![Style::KeyCaps, Style::PlayStation, Style::Nintendo],
                 Box::new(move || {
                     follow_last_input(larp_hle::modules::gameinput::last_input(), at_start)
                 }),
@@ -176,6 +178,7 @@ pub fn run(
             at_start.map(|style| {
                 let label = match style {
                     Style::PlayStation => "PlayStation symbols",
+                    Style::Nintendo => "Nintendo face letters",
                     Style::KeyCaps => "Keyboard key caps",
                 };
                 let pick: larp_game::prompts::hook::Pick = Box::new(move || Some(style));
@@ -753,7 +756,7 @@ enum PromptsAsked {
     Auto,
     /// `xbox`: the title's own prompts.
     Xbox,
-    /// `playstation` (`ps`, `dualsense`) or `keys` (`keycaps`, `keyboard`, `kb`).
+    /// A style explicitly chosen by the player.
     Forced(larp_game::prompts::Style),
 }
 
@@ -765,6 +768,7 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
         "playstation",
         "ps",
         "dualsense",
+        "nintendo",
         "keys",
         "keycaps",
         "keyboard",
@@ -774,6 +778,7 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
     match larp_core::switch::word_in("LARP_PROMPTS", value, &words) {
         Some("xbox") => PromptsAsked::Xbox,
         Some("playstation" | "ps" | "dualsense") => PromptsAsked::Forced(Style::PlayStation),
+        Some("nintendo") => PromptsAsked::Forced(Style::Nintendo),
         Some("keys" | "keycaps" | "keyboard" | "kb") => PromptsAsked::Forced(Style::KeyCaps),
         _ => PromptsAsked::Auto,
     }
@@ -800,6 +805,7 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
         style = match style {
             Some(larp_game::prompts::Style::KeyCaps) => "key caps",
             Some(larp_game::prompts::Style::PlayStation) => "PlayStation",
+            Some(larp_game::prompts::Style::Nintendo) => "Nintendo",
             None => "Xbox",
         },
         "prompts: LARP_PROMPTS=auto picked the button style"
@@ -808,11 +814,8 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
 }
 
 /// What `LARP_PROMPTS=auto` shows under `LARP_CONTROLS=auto` for the last
-/// device used: key caps for the keyboard and mouse, PlayStation symbols for
-/// a native DualSense/DS4, and for another pad (XInput or SDL, which do not
-/// say what it is) PlayStation symbols when a PlayStation pad was there at
-/// start, else the stock Xbox prompts (`None`). `at_start` until anything is
-/// used.
+/// device used. A pad whose layout is not known uses stock Xbox prompts.
+/// `at_start` is used until the first input.
 fn follow_last_input(
     last: Option<larp_hle::modules::gameinput::LastInput>,
     at_start: Option<larp_game::prompts::Style>,
@@ -823,7 +826,8 @@ fn follow_last_input(
         None => at_start,
         Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
         Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
-        Some(LastInput::Pad) => (at_start == Some(Style::PlayStation)).then_some(Style::PlayStation),
+        Some(LastInput::NintendoPad) => Some(Style::Nintendo),
+        Some(LastInput::Pad) => None,
     }
 }
 
@@ -861,6 +865,7 @@ mod prompt_style_tests {
         assert_eq!(prompts_asked(None), PromptsAsked::Auto, "unset");
         assert_eq!(asked("auto"), PromptsAsked::Auto);
         assert_eq!(asked("xbox"), PromptsAsked::Xbox);
+        assert_eq!(asked("nintendo"), PromptsAsked::Forced(Style::Nintendo));
         for v in ["playstation", "ps", "dualsense", " PS "] {
             assert_eq!(asked(v), PromptsAsked::Forced(Style::PlayStation), "{v:?}");
         }
@@ -908,14 +913,16 @@ mod prompt_style_tests {
                 Some(Style::PlayStation),
                 "{at_start:?}"
             );
+            assert_eq!(
+                follow_last_input(Some(LastInput::NintendoPad), at_start),
+                Some(Style::Nintendo),
+                "{at_start:?}"
+            );
         }
         // Started on key caps with no pad, then picked up an Xbox pad.
         assert_eq!(follow_last_input(Some(LastInput::Pad), Some(Style::KeyCaps)), None);
         assert_eq!(follow_last_input(Some(LastInput::Pad), None), None);
-        assert_eq!(
-            follow_last_input(Some(LastInput::Pad), Some(Style::PlayStation)),
-            Some(Style::PlayStation)
-        );
+        assert_eq!(follow_last_input(Some(LastInput::Pad), Some(Style::PlayStation)), None);
     }
 
     #[test]
@@ -955,6 +962,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         ("prompts", "LARP_PROMPTS", |v| match v {
             "xbox" => Some("xbox"),
             "playstation" => Some("playstation"),
+            "nintendo" => Some("nintendo"),
             "keys" => Some("keys"),
             _ => None,
         }),

@@ -257,10 +257,12 @@ impl PadState {
 pub enum LastInput {
     /// A key, a mouse button or a mouse movement.
     KeyboardMouse,
-    /// A host pad read through XInput or SDL, which do not say what it is.
+    /// A host pad without a recognised alternate face layout.
     Pad,
-    /// A DualSense or DualShock 4 read over native HID.
+    /// A PlayStation pad identified by native HID or SDL.
     PlayStationPad,
+    /// A Switch Pro or paired Joy-Con identified by SDL.
+    NintendoPad,
 }
 
 /// [`LastInput`] as a number; 0 until anything is used.
@@ -272,6 +274,7 @@ impl LastInput {
             Self::KeyboardMouse => 1,
             Self::Pad => 2,
             Self::PlayStationPad => 3,
+            Self::NintendoPad => 4,
         }
     }
 
@@ -280,6 +283,7 @@ impl LastInput {
             1 => Some(Self::KeyboardMouse),
             2 => Some(Self::Pad),
             3 => Some(Self::PlayStationPad),
+            4 => Some(Self::NintendoPad),
             _ => None,
         }
     }
@@ -297,7 +301,12 @@ pub fn last_input() -> Option<LastInput> {
 #[cfg(test)]
 #[test]
 fn each_last_device_kind_reads_back_and_nothing_used_reads_as_none() {
-    for input in [LastInput::Pad, LastInput::KeyboardMouse, LastInput::PlayStationPad] {
+    for input in [
+        LastInput::Pad,
+        LastInput::KeyboardMouse,
+        LastInput::PlayStationPad,
+        LastInput::NintendoPad,
+    ] {
         assert_eq!(LastInput::from_code(input.code()), Some(input));
     }
     assert_eq!(LastInput::from_code(0), None);
@@ -382,7 +391,7 @@ struct Packets {
 impl Packets {
     /// A read of `slot`: its packet number (a count of the host state's
     /// changes), what is down (in [`Packets::down`]'s layout), its state.
-    fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState) {
+    fn read(&mut self, slot: usize, packet: u32, down: u32, pad: &PadState, kind: LastInput) {
         let steps = self.packet[slot].map_or(0, |before| packet.wrapping_sub(before));
         if self.packet[slot] != Some(packet) {
             self.packet[slot] = Some(packet);
@@ -404,7 +413,7 @@ impl Packets {
         }
         ACTIVITY.observe(slot, pad, now());
         if pad.pressed() {
-            note_input(LastInput::Pad);
+            note_input(kind);
         }
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
@@ -1866,7 +1875,7 @@ mod host {
                         | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
                         | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
                     let pad = convert(&state.Gamepad);
-                    self.packets.read(slot, state.dwPacketNumber, down, &pad);
+                    self.packets.read(slot, state.dwPacketNumber, down, &pad, LastInput::Pad);
                     return Some(pad);
                 }
                 CONNECTED[slot].store(false, Ordering::Relaxed);

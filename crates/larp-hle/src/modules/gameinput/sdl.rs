@@ -35,7 +35,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
+    A, B, DOWN, KeyState, LastInput, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
     RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
 };
 
@@ -123,6 +123,7 @@ api! {
     get_version: c"SDL_GetVersion" => unsafe extern "C" fn() -> c_int,
     set_main_ready: c"SDL_SetMainReady" => unsafe extern "C" fn(),
     set_hint: c"SDL_SetHint" => unsafe extern "C" fn(*const c_char, *const c_char) -> bool,
+    get_hint: c"SDL_GetHint" => unsafe extern "C" fn(*const c_char) -> *const c_char,
     init: c"SDL_Init" => unsafe extern "C" fn(u32) -> bool,
     quit: c"SDL_Quit" => unsafe extern "C" fn(),
     get_error: c"SDL_GetError" => unsafe extern "C" fn() -> *const c_char,
@@ -135,12 +136,23 @@ api! {
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
+    get_real_gamepad_type: c"SDL_GetRealGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
 }
 
 impl Api {
+    fn has_custom_mapping(&self) -> bool {
+        [c"SDL_GAMECONTROLLERCONFIG", c"SDL_GAMECONTROLLERCONFIG_FILE"]
+            .iter()
+            .any(|name| {
+                // SAFETY: terminated name and SDL's string, read before another SDL call.
+                let value = unsafe { (self.get_hint)(name.as_ptr()) };
+                !value.is_null() && unsafe { *value != 0 }
+            })
+    }
+
     /// `SDL3.dll` from `LARP_SDL_PATH`'s folder or the executable's, and its
     /// path.
     fn load() -> Result<(Api, PathBuf), String> {
@@ -211,6 +223,7 @@ unsafe fn text(s: *const c_char) -> String {
 #[derive(Clone, Copy)]
 struct Snapshot {
     state: PadState,
+    kind: LastInput,
     /// What is down, in [`Packets`]' layout.
     down: u32,
     /// The changes of the slot's state the thread has seen.
@@ -237,7 +250,7 @@ impl Source for Sdl {
             self.packets.gone(slot);
             return None;
         };
-        self.packets.read(slot, pad.changes, pad.down, &pad.state);
+        self.packets.read(slot, pad.changes, pad.down, &pad.state, pad.kind);
         Some(pad.state)
     }
 
@@ -321,9 +334,40 @@ struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
+    kind: LastInput,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
+}
+
+fn prompt_kind(kind: c_int, custom_mapping: bool) -> LastInput {
+    // SDL_GamepadType in SDL_gamepad.h. Single Joy-Con orientation and
+    // GameCube face positions don't match the Switch Pro layout.
+    const PS4: c_int = 5;
+    const PS5: c_int = 6;
+    const SWITCH_PRO: c_int = 7;
+    const JOYCON_PAIR: c_int = 10;
+    if custom_mapping {
+        // A mapping can swap face positions (including the documented
+        // Nintendo letter-matching mapping). Keep stock prompts in auto.
+        return LastInput::Pad;
+    }
+    match kind {
+        PS4 | PS5 => LastInput::PlayStationPad,
+        SWITCH_PRO | JOYCON_PAIR => LastInput::NintendoPad,
+        _ => LastInput::Pad,
+    }
+}
+
+#[test]
+fn prompt_kind_requires_a_known_layout() {
+    for n in [0, 1, 2, 3, 4, 8, 9, 11, 255] {
+        assert_eq!(prompt_kind(n, false), LastInput::Pad);
+    }
+    assert_eq!(prompt_kind(6, false), LastInput::PlayStationPad);
+    assert_eq!(prompt_kind(7, false), LastInput::NintendoPad);
+    assert_eq!(prompt_kind(10, false), LastInput::NintendoPad);
+    assert_eq!(prompt_kind(7, true), LastInput::Pad);
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -478,18 +522,25 @@ impl Thread<'_> {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
+            // SAFETY: the same open gamepad on the SDL thread.
+            let kind = prompt_kind(
+                unsafe { (self.api.get_real_gamepad_type)(gamepad) },
+                self.api.has_custom_mapping(),
+            );
             tracing::info!(slot, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
+                kind,
                 raw,
                 rumble: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
                 state: raw.state(),
+                kind,
                 down: raw.down(),
                 changes: self.changes[slot],
             });
@@ -509,6 +560,7 @@ impl Thread<'_> {
                 self.changes[slot] = self.changes[slot].wrapping_add(1);
                 changed[slot] = Some(Snapshot {
                     state: raw.state(),
+                    kind: pad.kind,
                     down: raw.down(),
                     changes: self.changes[slot],
                 });

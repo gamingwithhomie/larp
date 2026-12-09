@@ -776,6 +776,35 @@ pub(crate) fn playstation(
     movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)
 }
 
+/// Relabels the face positions without changing which icon the title requests.
+pub(crate) fn nintendo(
+    movie: &[u8],
+    glyph: &dyn Fn(char) -> Option<Glyph>,
+) -> Result<Vec<u8>, Refusal> {
+    let Icons { movie, icons } = read_icons(movie)?;
+    let glyphs: HashMap<_, _> = "ABXY"
+        .chars()
+        .filter_map(|letter| glyph(letter).map(|outline| (letter, outline)))
+        .collect();
+    let bodies = super::FACE_BUTTONS
+        .into_iter()
+        .zip(["B", "A", "Y", "X"])
+        .map(|(position, label)| {
+            let (_, shapes) = icons
+                .iter()
+                .find(|(number, _)| controls(*number) == Some(&[position][..]))?;
+            let [_, .., front] = shapes.as_slice() else {
+                return None;
+            };
+            let (room, rgba) = look(&movie, *front)?;
+            let contours = lettering(label, &glyphs, room)?.concat();
+            gfx::shape(*front, rgba, &rounded(&contours))
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or(Refusal::NothingDrawn)?;
+    movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use larp_core::pad::PadControl;
@@ -879,6 +908,37 @@ pub(crate) mod tests {
 
     fn look(movie: &[u8], id: u16) -> Option<ShapeLook> {
         Movie::parse(movie).unwrap().shape_look(id)
+    }
+
+    #[test]
+    fn nintendo_relabels_only_face_positions() {
+        let glyph = |letter| {
+            let index = "ABXY".find(letter)?;
+            let mut glyph = square(letter)?;
+            let width = [0.1, 0.2, 0.3, 0.4][index];
+            glyph.contours[0] = glyph.contours[0].map(|[x, y]| [x * width, y]);
+            Some(glyph)
+        };
+        let original = title_like();
+        let redrawn = super::nintendo(&original, &glyph).unwrap();
+        let expected = super::super::FACE_BUTTONS.map(front).into_iter().zip([128, 64, 256, 192]);
+        let before = looks(&original);
+        let after = looks(&redrawn);
+        assert_eq!(before.len(), after.len());
+        for ((id, before), (after_id, after)) in before.into_iter().zip(after) {
+            assert_eq!(id, after_id);
+            if let Some((_, width)) = expected.clone().find(|(front, _)| *front == id) {
+                let after = after.unwrap();
+                assert_eq!(after.high.x - after.low.x, width, "shape {id}");
+                assert_eq!(after.rgba, Some(LETTERS));
+            } else {
+                assert_eq!(before, after, "shape {id}");
+            }
+        }
+        assert!(matches!(
+            super::nintendo(&original, &|letter| glyph(letter).filter(|_| letter != 'Y')),
+            Err(Refusal::NothingDrawn)
+        ));
     }
 
     #[test]

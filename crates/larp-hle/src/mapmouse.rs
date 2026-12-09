@@ -1329,13 +1329,35 @@ mod tests {
 
     #[test]
     fn pad_activity_clears_mouse_owned_map_cursor_state() {
+        let _guard = crate::modules::gameinput::mouse::INPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let was_active = CURSOR_ACTIVE.swap(true, Ordering::Relaxed);
         let old_wheel = WHEEL_DELTA.swap(120, Ordering::Relaxed);
+        let old_reset_pending = PAD_RESET_PENDING.swap(false, Ordering::Relaxed);
+
+        struct RestoreMapCursorState {
+            cursor_active: bool,
+            wheel_delta: i32,
+            reset_pending: bool,
+        }
+
+        impl Drop for RestoreMapCursorState {
+            fn drop(&mut self) {
+                CURSOR_ACTIVE.store(self.cursor_active, Ordering::Relaxed);
+                WHEEL_DELTA.store(self.wheel_delta, Ordering::Relaxed);
+                PAD_RESET_PENDING.store(self.reset_pending, Ordering::Relaxed);
+            }
+        }
+
+        let _restore = RestoreMapCursorState {
+            cursor_active: was_active,
+            wheel_delta: old_wheel,
+            reset_pending: old_reset_pending,
+        };
         on_pad_activity();
         assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed));
         assert_eq!(WHEEL_DELTA.load(Ordering::Relaxed), 0);
-        CURSOR_ACTIVE.store(was_active, Ordering::Relaxed);
-        WHEEL_DELTA.store(old_wheel, Ordering::Relaxed);
-        PAD_RESET_PENDING.store(false, Ordering::Relaxed);
+        assert!(PAD_RESET_PENDING.load(Ordering::Relaxed));
     }
 }

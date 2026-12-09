@@ -644,15 +644,25 @@ fn read_complete(input: &mut impl Read, bytes: &mut [u8]) -> io::Result<bool> {
 /// records advance the append boundary, even when a length was torn.
 fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
     let mut shaders = HashSet::new();
+    let whole = stream_shaders(path, |full| {
+        shaders.insert(full.to_hex()[..16].to_owned());
+    })?;
+    Ok((shaders, whole))
+}
+
+/// Visit the BLAKE3 of every complete container in the file, hashed in place
+/// in a [`CATALOG_BUFFER_CAPACITY`] read buffer: the file is never held whole.
+/// Returns the length up to the last complete record; a missing file is 0.
+fn stream_shaders(path: &Path, mut visit: impl FnMut(blake3::Hash)) -> io::Result<u64> {
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((shaders, 0)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(error) => return Err(error),
     };
     let mut reader = BufReader::with_capacity(CATALOG_BUFFER_CAPACITY, file);
     let mut tag = [0; SHADERS_TAG.len()];
     if !read_complete(&mut reader, &mut tag)? || &tag != SHADERS_TAG {
-        return Ok((shaders, 0));
+        return Ok(0);
     }
     let mut whole = SHADERS_TAG.len() as u64;
     let mut length = [0; 4];
@@ -664,16 +674,16 @@ fn shader_index(path: &Path) -> io::Result<(HashSet<String>, u64)> {
             let bytes = reader.fill_buf()?;
             let count = left.min(bytes.len());
             if count == 0 {
-                return Ok((shaders, whole));
+                return Ok(whole);
             }
             hash.update(&bytes[..count]);
             reader.consume(count);
             left -= count;
         }
-        shaders.insert(hash.finalize().to_hex()[..16].to_owned());
+        visit(hash.finalize());
         whole += 4 + u64::from(len);
     }
-    Ok((shaders, whole))
+    Ok(whole)
 }
 
 /// Visit only complete records, hashing each container once from its actual bytes.

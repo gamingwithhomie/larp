@@ -3710,6 +3710,19 @@ const INSTANCES_ROOT: RootShape = RootShape { constants: 4, srvs: 3, uavs: 3 };
 const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
+/// Whether a failed compile of a pass of ours, `errors` its error text, is the compiler's
+/// failing and not our source's: Microsoft's 2013 compiler does not know `cs_5_1`, a Wine
+/// builtin lacks `RWByteAddressBuffer` methods (`Load4`, `InterlockedAdd`), and Wine 9's builtin
+/// fails every compile with E_NOTIMPL and no error text.
+fn compiler_hint(errors: Option<&str>) -> bool {
+    errors.is_none_or(|e| {
+        e.trim().is_empty()
+            || e.contains("unrecognized compiler target")
+            || e.contains("is not defined on type")
+            || e.contains("Load4")
+    })
+}
+
 /// One of our passes, `source` compiled for a root signature of `shape`.
 fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
     let mut code: Option<ID3DBlob> = None;
@@ -3736,10 +3749,7 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
             let b = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
             String::from_utf8_lossy(b).into_owned()
         });
-        let compiler_hint = text.as_deref().is_some_and(|e| {
-            e.contains("unrecognized compiler target") || e.contains("Load4")
-        });
-        if compiler_hint && crate::host::on_wine() {
+        if compiler_hint(text.as_deref()) && crate::host::on_wine() {
             tracing::warn!(
                 what,
                 errors = text.unwrap_or_default(),
@@ -5094,6 +5104,41 @@ mod live_parts_tests {
         assert_eq!(leases, [10]);
         assert_eq!(spans, [20]);
         assert_eq!(ranges, [30, 40]);
+    }
+
+    /// What four compilers said of our passes and of two broken shaders.
+    #[test]
+    fn compiler_hint_blames_the_compiler_and_not_our_source() {
+        use super::compiler_hint;
+
+        let compiler = [
+            // Microsoft's 2013 d3dcompiler_47, every shader.
+            Some("error X3506: unrecognized compiler target 'cs_5_1'"),
+            // Proton Experimental 11's builtin, COPY and INSTANCES.
+            Some(
+                "<anonymous>:7:41: E5005: Method 'Load4' is not defined on type 'RWByteAddressBuffer'.",
+            ),
+            Some(
+                "<anonymous>:42:10: E5005: Method 'InterlockedAdd' is not defined on type 'RWByteAddressBuffer'.",
+            ),
+            // Ubuntu Wine 9.0's builtin, every shader: E_NOTIMPL and no error blob.
+            None,
+            Some(""),
+        ];
+        let source = [
+            // SDK 10.0.28000's d3dcompiler_47.
+            "(2,88): error X3000: syntax error: unexpected token '}'",
+            "(2,74-87): error X3004: undeclared identifier 'undefined_name'",
+            // Proton Experimental 11's builtin.
+            "<anonymous>:2:110: E5000: syntax error, unexpected '}', expecting ';'",
+            "<anonymous>:2:91: E5005: Identifier \"undefined_name\" is not declared.",
+        ];
+        for errors in compiler {
+            assert!(compiler_hint(errors), "{errors:?}");
+        }
+        for errors in source {
+            assert!(!compiler_hint(Some(errors)), "{errors}");
+        }
     }
 
     #[test]

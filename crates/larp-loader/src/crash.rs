@@ -149,23 +149,19 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
                 let mut bytes = [0u8; 32];
                 let n = room.min(bytes.len());
                 std::ptr::copy_nonoverlapping(code, bytes.as_mut_ptr(), n);
-                if let Some(pass) = clwb_loop(&bytes[..n]) {
+                if let Some(pass) = clwb_loop(&bytes[..n])
+                    && let Some(end) =
+                        clwb_loop_end(*gpr(context, pass.base), *gpr(context, pass.limit))
+                {
                     // A whole write-back loop in one exception (see `clwb_loop`).
                     let limit = *gpr(context, pass.limit);
-                    let base = gpr(context, pass.base);
-                    *base = if *base <= limit {
-                        base.wrapping_add(((limit - *base) / 64 + 1).wrapping_mul(64))
-                    } else {
-                        base.wrapping_add(64)
-                    };
-                    let flags = cmp_flags(*base, limit);
+                    *gpr(context, pass.base) = end;
+                    let flags = cmp_flags(end, limit);
                     context.EFlags = context.EFlags & !CMP_FLAGS | flags;
                     context.Rip += pass.len as u64;
                     return true;
                 }
-                if n >= 15
-                    && let Some(len) = clwb_len(bytes[..15].try_into().unwrap_or([0; 15]))
-                {
+                if let Some(len) = clwb_len(&bytes[..n]) {
                     // A write-back hint: the PC's memory is coherent, so it has nothing to do.
                     context.Rip += len as u64;
                     return true;
@@ -183,13 +179,14 @@ unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
 }
 
 /// `clwb m8` (`66 [rex] 0f ae /6`, a memory operand), which Intel CPUs before
-/// Ice Lake lack: its length, or `None` for any other instruction.
-fn clwb_len(code: [u8; 15]) -> Option<usize> {
-    let at = if code[1] & 0xf0 == 0x40 { 2 } else { 1 };
-    if code[0] != 0x66 || code[at] != 0x0f || code[at + 1] != 0xae {
+/// Ice Lake lack: its length, or `None` for any other instruction or one
+/// that does not end inside `code` (the bytes read of the faulting page).
+fn clwb_len(code: &[u8]) -> Option<usize> {
+    let at = if *code.get(1)? & 0xf0 == 0x40 { 2 } else { 1 };
+    if *code.first()? != 0x66 || code.get(at..at + 2)? != [0x0f, 0xae] {
         return None;
     }
-    let modrm = code[at + 2];
+    let modrm = *code.get(at + 2)?;
     let (mode, rm) = (modrm >> 6, modrm & 7);
     if mode == 3 || (modrm >> 3) & 7 != 6 {
         return None;
@@ -197,7 +194,7 @@ fn clwb_len(code: [u8; 15]) -> Option<usize> {
     let mut len = at + 3;
     let mut base = rm;
     if rm == 4 {
-        base = code[len] & 7;
+        base = *code.get(len)? & 7;
         len += 1;
     }
     len += match mode {
@@ -206,7 +203,7 @@ fn clwb_len(code: [u8; 15]) -> Option<usize> {
         2 => 4,
         _ => 0,
     };
-    Some(len)
+    (len <= code.len()).then_some(len)
 }
 
 /// A `clwb` write-back loop as the title's compilers build it, one cache line a
@@ -227,6 +224,19 @@ struct ClwbLoop {
     limit: u8,
     /// Bytes from `clwb` to the instruction after `jbe`.
     len: usize,
+}
+
+/// The `base` a [`clwb_loop`] leaves when it ends without `add base, 0x40`
+/// carrying past `u64::MAX`, or `None` if it would (the loop is then left to
+/// the processor, its `clwb` done alone).
+fn clwb_loop_end(base: u64, limit: u64) -> Option<u64> {
+    let step = if base <= limit {
+        ((limit - base) / 64 + 1).checked_mul(64)?
+    } else {
+        64
+    };
+    let end = base.checked_add(step)?;
+    (end > limit).then_some(end)
 }
 
 fn clwb_loop(code: &[u8]) -> Option<ClwbLoop> {
@@ -1177,10 +1187,11 @@ mod clwb_loop_tests {
     #[repr(align(16))]
     struct AlignedContext(CONTEXT);
 
-    #[test]
-    fn clwb_loop_does_not_overflow_near_u64_max() {
+    /// `base` and `limit` through one exception at the loop: the bytes
+    /// stepped over and `base` after.
+    fn run_loop(base: u64, limit: u64) -> (u64, u64) {
         // clwb [rax]; add rax, 0x40; cmp rax, rdx; jbe -13
-        let mut code = AlignedCode([0u8; 32]);
+        let mut code = AlignedCode([0xcc; 32]);
         let loop_bytes = [
             0x66, 0x0f, 0xae, 0x30, 0x48, 0x83, 0xc0, 0x40, 0x48, 0x39, 0xd0, 0x76, 0xf3,
         ];
@@ -1191,8 +1202,8 @@ mod clwb_loop_tests {
 
         let mut ctx = AlignedContext(unsafe { std::mem::zeroed() });
         ctx.0.Rip = code.0.as_ptr() as u64;
-        ctx.0.Rax = 0;
-        ctx.0.Rdx = u64::MAX - 63;
+        ctx.0.Rax = base;
+        ctx.0.Rdx = limit;
 
         let mut ptrs = EXCEPTION_POINTERS {
             ExceptionRecord: &mut record,
@@ -1200,7 +1211,46 @@ mod clwb_loop_tests {
         };
 
         assert!(unsafe { emulate_amd_only(&mut ptrs) });
-        assert_eq!(ctx.0.Rip, code.0.as_ptr() as u64 + loop_bytes.len() as u64);
-        assert_eq!(ctx.0.Rax, 0);
+        (ctx.0.Rip - code.0.as_ptr() as u64, ctx.0.Rax)
+    }
+
+    /// A loop whose last `add` would carry past `u64::MAX` is not done in
+    /// one (the processor would go round again from a small `base`): its
+    /// `clwb` alone is stepped over and the processor runs the rest.
+    #[test]
+    fn clwb_loop_does_not_overflow_near_u64_max() {
+        assert_eq!(run_loop(0x1000, 0x1080), (13, 0x10c0));
+        assert_eq!(run_loop(0x10c0, 0x1080), (13, 0x1100));
+        assert_eq!(run_loop(0, u64::MAX - 63), (4, 0));
+        assert_eq!(run_loop(0, u64::MAX - 10), (4, 0));
+        assert_eq!(run_loop(u64::MAX - 16, 0x100), (4, u64::MAX - 16));
+    }
+
+    #[test]
+    fn clwb_loop_ends_are_checked() {
+        assert_eq!(clwb_loop_end(0x1000, 0x1080), Some(0x10c0));
+        assert_eq!(clwb_loop_end(0x10c0, 0x1080), Some(0x1100));
+        assert_eq!(clwb_loop_end(0, u64::MAX - 10), None);
+        assert_eq!(clwb_loop_end(u64::MAX - 16, 0x100), None);
+        assert_eq!(clwb_loop_end(u64::MAX - 63, u64::MAX), None);
+        assert_eq!(clwb_loop_end(u64::MAX - 127, u64::MAX - 64), Some(u64::MAX - 63));
+    }
+
+    #[test]
+    fn clwb_lengths_stay_inside_the_bytes_read() {
+        assert_eq!(clwb_len(&[0x66, 0x41, 0x0f, 0xae, 0x31]), Some(5)); // clwb [r9]
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x30]), Some(4)); // clwb [rax]
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x70, 0x40]), Some(5)); // clwb [rax+0x40]
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0xb0, 0, 1, 0, 0]), Some(8)); // [rax+disp32]
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x34, 0x24]), Some(5)); // clwb [rsp]
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x35, 0, 0, 0, 0]), Some(8)); // [rip+disp32]
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x38]), None); // clflushopt, /7
+        assert_eq!(clwb_len(&[0x0f, 0xae, 0x30]), None); // xsaveopt, no 66
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0xf0]), None); // register form
+        // Cut off by the end of the page: no length past the bytes read.
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0xb0, 0, 1]), None);
+        assert_eq!(clwb_len(&[0x66, 0x0f, 0xae, 0x34]), None);
+        assert_eq!(clwb_len(&[0x66, 0x41, 0x0f]), None);
+        assert_eq!(clwb_len(&[]), None);
     }
 }

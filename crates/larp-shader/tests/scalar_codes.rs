@@ -4,7 +4,8 @@
 //! `v_readfirstlane_b32`, a VOP3 compare) can encode codes 128-255, which
 //! are not registers; the IR uses those codes for scalars the compiler
 //! parked in VGPR lanes. A program that encodes one is refused, and the
-//! parked codes still work.
+//! parked codes still work. The disassembler names every code from 127 up
+//! `exec_hi`, so the listings below do not tell those codes apart.
 
 use larp_shader::ShaderError;
 use larp_shader::gfx10;
@@ -13,6 +14,8 @@ use larp_shader::ir::{self, PARKED, Reg};
 const S_ENDPGM: u32 = 0xBF81_0000;
 const S_MOV_B64: u32 = 4;
 const V_READFIRSTLANE_B32: u32 = 0x02;
+/// VOP3 opcodes 0x180-0x1FF are the VOP1 ones.
+const VOP3_READFIRSTLANE_B32: u32 = 0x180 + V_READFIRSTLANE_B32;
 const V_CMP_EQ_U32: u32 = 0xC2;
 const V_READLANE_B32: u32 = 0x360;
 const V_WRITELANE_B32: u32 = 0x361;
@@ -91,13 +94,18 @@ fn build(
     ir::build(&code, wave64, 8)
 }
 
-fn refused(result: Result<ir::Program, ShaderError>) {
+/// Refused at the instruction at byte `at`.
+fn refused_at(at: usize, result: Result<ir::Program, ShaderError>) {
     match result {
-        Err(ShaderError::Isa { offset: 0, reason }) => {
+        Err(ShaderError::Isa { offset, reason }) if offset == at => {
             assert_eq!(reason, "register range out of bounds");
         }
-        other => panic!("expected the first instruction refused, got {other:?}"),
+        other => panic!("expected the instruction at {at} refused, got {other:?}"),
     }
+}
+
+fn refused(result: Result<ir::Program, ShaderError>) {
+    refused_at(0, result);
 }
 
 /// Every scalar register the built program reads or writes, in order.
@@ -117,8 +125,6 @@ fn scalars(p: &ir::Program) -> Vec<u8> {
     codes
 }
 
-// The disassembler names every code from 127 up `exec_hi`.
-
 #[test]
 fn readlane_into_a_code_past_the_machines_is_refused() {
     refused(build(
@@ -129,12 +135,30 @@ fn readlane_into_a_code_past_the_machines_is_refused() {
 }
 
 #[test]
-fn compare_into_codes_past_the_machines_is_refused_beside_a_parked_lane() {
+fn compare_into_codes_past_the_machines_is_refused_beside_a_lane_move() {
     // The lane move makes the IR look for parked scalars before it reads the
     // compare.
-    let words = [cmp_eq(254), writelane(1, 0, 0)].concat();
-    let listing = ["v_cmp_eq_u32 exec_hi, v0, v2", "v_writelane_b32 v1, s0, 0"];
-    refused(build(&words, &listing, true));
+    let words = [writelane(1, 0, 0), cmp_eq(254)].concat();
+    let listing = ["v_writelane_b32 v1, s0, 0", "v_cmp_eq_u32 exec_hi, v0, v2"];
+    refused_at(8, build(&words, &listing, true));
+}
+
+#[test]
+fn readlane_into_the_last_code_is_refused() {
+    refused(build(
+        &readlane(255, v(0), 0),
+        &["v_readlane_b32 exec_hi, v0, 0"],
+        true,
+    ));
+}
+
+#[test]
+fn vop3_readfirstlane_into_a_code_past_the_machines_is_refused() {
+    refused(build(
+        &vop3(VOP3_READFIRSTLANE_B32, 200, v(0), 0),
+        &["v_readfirstlane_b32 exec_hi, v0"],
+        true,
+    ));
 }
 
 #[test]
@@ -199,7 +223,7 @@ fn scalar_alu_keeps_the_last_machine_codes_and_refuses_a_range_past_them() {
 }
 
 #[test]
-fn scalar_alu_range_past_the_machines_codes_is_refused_beside_a_parked_lane() {
+fn scalar_alu_range_past_the_machines_codes_is_refused_beside_a_lane_move() {
     let words = [&[s_mov_b64(127)][..], &writelane(1, 0, 0)].concat();
     let listing = ["s_mov_b64 exec_hi, s[0:1]", "v_writelane_b32 v1, s0, 0"];
     refused(build(&words, &listing, false));
@@ -265,8 +289,9 @@ fn a_scalar_pair_parked_past_the_machines_codes_is_kept() {
 
 #[test]
 fn scalars_parked_up_to_the_last_code_are_kept() {
-    // 64 lanes of v1 and 63 of v2 take every code from `PARKED` to 254, the
-    // last one the IR parks in.
+    // 64 lanes of v1 and 63 of v2 (a wave64 program) take every code from
+    // `PARKED` to 254, the last one the IR parks in; saves of one register
+    // make no pairs.
     let (mut words, mut listing) = every_machine_code();
     let slots: Vec<(u32, u32)> = (0..64)
         .map(|lane| (1, lane))
@@ -280,7 +305,7 @@ fn scalars_parked_up_to_the_last_code_are_kept() {
         words.extend(readlane(0, v(n), lane));
         listing.push(format!("v_readlane_b32 s0, v{n}, {lane}"));
     }
-    let p = build(&words, &listing, false).unwrap();
+    let p = build(&words, &listing, true).unwrap();
     let parked: Vec<u8> = scalars(&p).into_iter().filter(|&c| c >= PARKED).collect();
     assert_eq!(parked, (PARKED..=254).collect::<Vec<u8>>());
 }

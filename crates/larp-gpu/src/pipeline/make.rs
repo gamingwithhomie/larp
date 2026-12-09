@@ -11,7 +11,22 @@
 //!
 //! A draw or dispatch whose pipeline is still not made (a first run has no
 //! list, and the title creates its second batch 23 s before its world)
-//! asks for it ahead of the queue and waits ([`ready`]).
+//! asks for it ahead of the queue and waits ([`ready`]). On a native-Windows
+//! AMD host ([`amd_defaults`]; not under Wine/Proton, which was not
+//! measured) a worker may be inside a driver compile of its own, so
+//! `LARP_PIPELINE_REQUESTED_WORKERS` (2 by default) of the steady workers
+//! take only the asked-for ones while the title is in play, and the opt-in
+//! wait budget (`LARP_PIPELINE_WAIT_MS`) defaults on there too. The drop
+//! window itself is not AMD-gated: while a wait budget is active (the AMD
+//! default, or set on any host), a not-lasting one's draw is dropped rather
+//! than waited for while its ask is within its drop window — the first
+//! `LARP_PIPELINE_DROP_FRAMES` frames or `LARP_PIPELINE_DROP_MS` of wall
+//! time since its first ask, whichever lasts longer (defaults 3 and 150).
+//! Without a budget the window never applies, so on an NVIDIA/Linux host
+//! with no env vars set the behaviour is main's; a host that already set
+//! `LARP_PIPELINE_WAIT_MS` sees this mixed window instead of main's
+//! dropped-once drop. The environment variables force or turn the budget
+//! and the reservation off on any host.
 //!
 //! By default, a graphics pipeline made before any draw asked for it is released as
 //! soon as it is made ([`Pending::make`]): what its making leaves is its
@@ -50,8 +65,11 @@ pub(crate) struct Pending {
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
-    /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
+    /// The frame a draw or dispatch first asked for it in ([`ready`]).
     asked: AtomicU64,
+    /// When a draw or dispatch first asked for it, for the wall-clock half of
+    /// the drop window ([`may_drop`]); set with `asked`.
+    asked_at: OnceLock<Instant>,
     /// It was made with nothing asking for it and released
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
@@ -64,11 +82,6 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
-    /// A budgeted wait already dropped a draw or dispatch with this
-    /// pipeline: never budget-drop it again (`ready` waits in full), so a
-    /// one-time draw unknown to [`Pending::lasting`] can only be lost once
-    /// per pipeline, not forever (#335).
-    dropped_once: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -100,11 +113,11 @@ impl Pending {
             made: OnceLock::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
+            asked_at: OnceLock::new(),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
             base: None,
         }
     }
@@ -121,11 +134,11 @@ impl Pending {
             made: OnceLock::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
+            asked_at: OnceLock::new(),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
             base: Some(base.clone()),
         }
     }
@@ -631,6 +644,10 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
+        // The wall-clock half of the drop window starts now too. Stored after
+        // `asked`, so a reader that sees the ask before the time falls back to
+        // the frames alone for that instant ([`may_drop`]).
+        let _ = p.asked_at.set(Instant::now());
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
@@ -642,10 +659,27 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        // Dropped while the ask is within the drop window: the first
+        // `pipeline_drop_frames` frames since it was first asked (frames, not
+        // asks: a mesh pipeline is asked 10-60 times in a frame), or the first
+        // `pipeline_drop_ms` of wall time since then, whichever lasts longer;
+        // after that the ask waits in full (below), so a one-time draw unknown
+        // to [`Pending::lasting`] is lost for a moment of play, never forever.
+        // At 46 fps three frames are 65 ms, well under a driver compile of
+        // 600-900 ms, so the wall clock is what keeps a new zone's pipelines
+        // from blocking on their first frame.
+        let within_drop_window = may_drop(
+            p.asked.load(Ordering::Relaxed),
+            p.asked_at.get().copied(),
+            frame,
+            Instant::now(),
+            pipeline_drop_frames(),
+            pipeline_drop_ms(),
+        );
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
-            p.dropped_once.load(Ordering::Relaxed),
+            within_drop_window,
             pipeline_wait_budget(),
             quad_variant_waits(),
         ) {
@@ -657,12 +691,6 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
             BudgetedWait::Wait(budget) => {
                 wait_budgeted(p, frame, budget);
-                if p.made.get().is_none() {
-                    // This pipeline has now lost a draw to the budget once;
-                    // the next ask waits in full (below), so an unknown
-                    // one-time draw can only be lost once, never forever.
-                    p.dropped_once.store(true, Ordering::Relaxed);
-                }
             }
             BudgetedWait::DefaultPath => {
                 if waits_for_all() {
@@ -695,7 +723,7 @@ enum BudgetedWait {
 fn budgeted_wait(
     lasting: bool,
     is_quad_variant: bool,
-    dropped_once: bool,
+    within_drop_window: bool,
     budget: Option<Duration>,
     quad_variant_waits: bool,
 ) -> BudgetedWait {
@@ -706,8 +734,7 @@ fn budgeted_wait(
         return BudgetedWait::SkipQuadVariant;
     }
     match budget {
-        Some(_) if !lasting && is_quad_variant => BudgetedWait::SkipQuadVariant,
-        Some(d) if !lasting && !dropped_once => BudgetedWait::Wait(d),
+        Some(d) if within_drop_window => BudgetedWait::Wait(d),
         _ => BudgetedWait::DefaultPath,
     }
 }
@@ -735,20 +762,140 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
-/// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
-/// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
+/// Whether the defaults measured on AMD Radeon (an RX 9060 XT, driver
+/// 32.0.32029.2010, Windows 11) apply: the wait budget and the worker
+/// reservation default on only on an AMD host (`is_amd()`) on native
+/// Windows, since NVIDIA and Linux/Proton were not measured; the
+/// environment overrides either way. The `!on_wine()` scope is the same one
+/// `host`'s `is_nvidia_blackwell` uses: under Wine the AMD adapter behind
+/// vkd3d-proton is a different driver path than the one measured.
+fn amd_defaults() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        amd_defaults_for(
+            crate::host::host().is_some_and(|h| h.is_amd()),
+            crate::host::on_wine(),
+        )
+    })
+}
+
+/// The [`amd_defaults`] gate on its two inputs: an AMD host, and not under
+/// Wine/Proton.
+fn amd_defaults_for(is_amd: bool, on_wine: bool) -> bool {
+    is_amd && !on_wine
+}
+
+/// The budget `LARP_PIPELINE_WAIT_MS` asks for: 10 ms when unset on an AMD
+/// host, none elsewhere.
+fn parse_wait_budget_env(raw: Option<&str>, amd: bool) -> Option<Duration> {
+    match raw {
+        Some(value) => parse_wait_budget(Some(value)),
+        None if amd => Some(Duration::from_millis(10)),
+        None => None,
+    }
+}
+
+/// Per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for non-lasting
+/// graphics pipelines: 10 ms when unset on an AMD host (played sessions:
+/// frames of 100 ms and more per 10k frames 35 -> 14, no pop-in); none on
+/// another host unless set (`=0` turns it off there too). With no budget the
+/// wait is main's default path: every pipeline waited for where the title's
+/// watchdog is fed ([`waits_for_all`]), a lasting one past the frame's
+/// budget. An active budget is also what activates the drop window
+/// ([`may_drop`]) on any host; its defaults (3 frames / 150 ms) are not
+/// host-gated, only this activation is.
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let budget = parse_wait_budget(std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref());
+        let raw = std::env::var("LARP_PIPELINE_WAIT_MS").ok();
+        let budget = parse_wait_budget_env(raw.as_deref(), amd_defaults());
         if let Some(d) = budget {
             tracing::info!(
                 budget_ms = d.as_millis() as u64,
-                "pipelines: graphics pipelines use opt-in per-frame wait budget (LARP_PIPELINE_WAIT_MS)"
+                "pipelines: graphics pipelines use a per-frame wait budget (LARP_PIPELINE_WAIT_MS)"
             );
         }
         budget
     })
+}
+
+/// How many frames since the first ask a not-yet-made non-lasting graphics
+/// pipeline may be budget-dropped before the ask waits in full:
+/// `LARP_PIPELINE_DROP_FRAMES`, 3 when unset on every host. The count only
+/// matters while a wait budget is active ([`pipeline_wait_budget`]): without
+/// one the drop window never applies, so the default is inert off-AMD
+/// (where the budget is off unless set). `0` reads as `1`.
+fn parse_drop_frames(raw: Option<&str>) -> u8 {
+    raw.and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(3).max(1)
+}
+
+/// [`parse_drop_frames`] of the environment: a worker needs 600-900 ms for
+/// a graphics pipeline (the range measured in the AMD sessions), and one
+/// frame of drop left the second ask blocking on it.
+fn pipeline_drop_frames() -> u8 {
+    static N: OnceLock<u8> = OnceLock::new();
+    *N.get_or_init(|| parse_drop_frames(std::env::var("LARP_PIPELINE_DROP_FRAMES").ok().as_deref()))
+}
+
+/// The wall-clock half of the drop window, `LARP_PIPELINE_DROP_MS`: 150 ms
+/// when unset or unreadable, on every host; like the frames half it only
+/// acts while a wait budget is active. `0` turns it off and leaves the
+/// frames ([`parse_drop_frames`]) as the whole window: together with
+/// `LARP_PIPELINE_DROP_FRAMES=1` that is the closest to main with a budget
+/// (main's dropped-once drop), not identical to it — main had no wall-clock
+/// half and dropped once per pipeline, here the window counts from the
+/// first ask.
+fn parse_drop_ms(raw: Option<&str>) -> Option<Duration> {
+    const DEFAULT_MS: u64 = 150;
+    let ms = match raw {
+        None => DEFAULT_MS,
+        Some(value) => value.trim().parse::<u64>().unwrap_or(DEFAULT_MS),
+    };
+    (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+/// [`parse_drop_ms`] of the environment: at 46 fps the default three frames
+/// are 65 ms, while a driver compile of a graphics pipeline takes 600-900 ms
+/// and the ask that passes the frames blocks in full on it; 150 ms of wall
+/// time keeps a zone's new pipelines from stalling the frame they first
+/// appear in, without holding back pipelines that were asked long ago.
+fn pipeline_drop_ms() -> Option<Duration> {
+    static MS: OnceLock<Option<Duration>> = OnceLock::new();
+    *MS.get_or_init(|| parse_drop_ms(std::env::var("LARP_PIPELINE_DROP_MS").ok().as_deref()))
+}
+
+/// Whether the ask of a not-yet-made non-lasting graphics pipeline, first
+/// asked at `asked` (in `asked_at`), may still be budget-dropped at `frame`
+/// (`now`): within the first `drop_frames` frames since that ask, or within
+/// `drop_ms` of wall time since it, whichever lasts longer. The two cover
+/// different play: three frames are 65 ms at 46 fps and 200 ms at 15, so the
+/// frames alone gave a pipeline of a new zone 65 ms of drops on a fast PC and
+/// then a full block on its compile, while the wall clock gave a slow one
+/// longer than the fast one. Without a recorded time (`asked_at`, a reader
+/// that raced the first ask) the frames alone are the window.
+fn may_drop(
+    asked: u64,
+    asked_at: Option<Instant>,
+    frame: u64,
+    now: Instant,
+    drop_frames: u8,
+    drop_ms: Option<Duration>,
+) -> bool {
+    if may_drop_in_frame(asked, frame, drop_frames) {
+        return true;
+    }
+    match (drop_ms, asked_at) {
+        (Some(window), Some(at)) => now.saturating_duration_since(at) < window,
+        _ => false,
+    }
+}
+
+/// Whether the ask of a not-yet-made non-lasting graphics pipeline, first
+/// asked at `asked`, may still be budget-dropped at `frame`: within the
+/// first `drop_frames` frames since that ask (the ask's own frame and the
+/// ones after it). A frame before the ask is within it too.
+fn may_drop_in_frame(asked: u64, frame: u64, drop_frames: u8) -> bool {
+    frame.saturating_sub(asked) < u64::from(drop_frames)
 }
 
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
@@ -1882,13 +2029,32 @@ impl Queue {
                 std::iter::from_fn(|| self.queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })?;
+        Some(Self::take(p, worker))
+    }
+
+    /// The next pipeline a draw or dispatch asked for, for a worker kept for
+    /// those ([`requested_workers`]): never one of the queued, so that one of
+    /// these workers is always free when a new zone first draws a pipeline.
+    fn pop_requested(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        // A requested entry can have been claimed by a title thread ([`claim`]).
+        let p = std::iter::from_fn(|| self.requested.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)?;
+        Some(Self::take(p, worker))
+    }
+
+    /// Marks `p`, taken from the queue, as being made by worker `worker`.
+    fn take(p: Arc<Pending>, worker: usize) -> Arc<Pending> {
         p.queue_state.store(MAKING, Ordering::Relaxed);
         p.maker.store(worker_id(worker), Ordering::Release);
-        Some(p)
+        p
     }
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
+/// Signalled when a pipeline a draw or dispatch asked for is queued
+/// ([`start`]): the workers kept for those ([`requested_workers`]) wait on
+/// this one only, and general work never wakes them.
+static REQUESTED_AVAILABLE: Condvar = Condvar::new();
 
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
@@ -1912,16 +2078,33 @@ fn start(p: &Arc<Pending>, priority: u8) {
             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
         }
         AVAILABLE.notify_one();
+        if priority == REQUESTED {
+            // A worker kept for these ([`requested_workers`]) takes it now,
+            // ahead of the queued ones the others are making.
+            REQUESTED_AVAILABLE.notify_one();
+        }
     }
 }
 
-fn next(worker: usize) -> Arc<Pending> {
+/// The next pipeline for a worker, waiting for one: a worker kept for the
+/// pipelines draws ask for (`requested_only`, [`requested_workers`]) waits
+/// on [`REQUESTED_AVAILABLE`], which only those notifications wake, so it is
+/// never busy with a queued one when a draw first asks. `requested_only` is
+/// re-evaluated at each wake, so a hold that starts or ends while the worker
+/// waits is honoured from its next wake on (a worker parked on
+/// [`REQUESTED_AVAILABLE`] when the hold starts is woken by the next asked
+/// pipeline, then re-evaluates; the hold is taken once at startup, before
+/// these workers spawn, so in play the parked mode does not change).
+fn next(worker: usize, requested_only: impl Fn() -> bool) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(worker) {
+        let only = requested_only();
+        let popped = if only { queue.pop_requested(worker) } else { queue.pop(worker) };
+        if let Some(p) = popped {
             return p;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        let signal = if only { &REQUESTED_AVAILABLE } else { &AVAILABLE };
+        queue = signal.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -2021,6 +2204,62 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
     index >= steady && !holding
 }
 
+/// The queue already puts a pipeline a draw or dispatch asks for
+/// (`REQUESTED`) ahead of the queued ones, both for the workers
+/// ([`Queue::pop`]) and for a title thread that makes one itself
+/// ([`claim`]), and a worker that takes one runs at normal priority
+/// ([`boost_on_pop`]). What that does not give is a worker to take it with:
+/// every worker may be inside a driver compile of its own (600-900 ms for a
+/// graphics pipeline, up to 14 s for a compute one), so the ask waits for
+/// one to come free and then for the compile.
+///
+/// `LARP_PIPELINE_REQUESTED_WORKERS` keeps that many of the steady workers
+/// for `REQUESTED` ones alone: they take nothing queued while the title is
+/// in play, so a new zone's first draws find one free. The count is taken
+/// from the steady workers (`worker_count`), never added to them, so a run
+/// makes no more threads than before; while the title is held at its menu,
+/// where nothing draws, they make the queued ones like any other worker and
+/// the hold loses no throughput. 2 when unset on an AMD host (the default is
+/// gated with the wait budget, [`amd_defaults`]), none elsewhere; 0 turns the
+/// reservation off. An unreadable value falls back to the same host default
+/// as unset (2 on AMD, 0 elsewhere) — unlike `LARP_PIPELINE_WAIT_MS`, where
+/// unreadable means no budget.
+fn parse_requested_workers(raw: Option<&str>, amd: bool) -> usize {
+    const DEFAULT_AMD: usize = 2;
+    match raw.and_then(|value| value.trim().parse::<usize>().ok()) {
+        Some(n) => n.min(16),
+        None if amd => DEFAULT_AMD,
+        None => 0,
+    }
+}
+
+fn requested_workers() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        parse_requested_workers(std::env::var("LARP_PIPELINE_REQUESTED_WORKERS").ok().as_deref(), amd_defaults())
+    })
+}
+
+/// How many of `steady` workers are kept for the asked-for pipelines: the
+/// wanted count, but never more than `steady - 2`, so at least two are left
+/// for the queued ones (none on a PC with fewer than three workers).
+fn reserved_requested_workers(wanted: usize, steady: usize) -> usize {
+    wanted.min(steady.saturating_sub(2))
+}
+
+/// Whether `index` is one of `reserved` steady slots kept for the asked-for
+/// pipelines: the last of them.
+fn reserved_slot(index: usize, steady: usize, reserved: usize) -> bool {
+    reserved > 0 && index < steady && index + reserved >= steady
+}
+
+/// Whether the worker at `index` may take a queued (not yet asked for)
+/// pipeline now: a reserved one only while the title is held at its menu,
+/// where nothing draws; in play it waits for an ask and is then free for it.
+fn takes_queued(index: usize, steady: usize, reserved: usize, holding: bool) -> bool {
+    holding || !reserved_slot(index, steady, reserved)
+}
+
 /// The pipeline workers' stack size, if not the default (2 MiB).
 ///
 /// The host driver compiles on these threads: under Wine, vkd3d-proton's
@@ -2044,6 +2283,15 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let (steady, while_held) = worker_count();
+        let reserved = reserved_requested_workers(requested_workers(), steady);
+        if reserved > 0 {
+            tracing::info!(
+                reserved,
+                steady,
+                "host pipeline workers: kept for the pipelines draws ask for while the title is in play \
+                 (LARP_PIPELINE_REQUESTED_WORKERS=0 to disable)"
+            );
+        }
         for i in 0..while_held {
             let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
             if let Some(stack) = worker_stack() {
@@ -2065,7 +2313,12 @@ fn workers() -> bool {
                             return;
                         }
                         let asked = Instant::now();
-                        let p = next(i);
+                        // A worker kept for the pipelines draws ask for takes
+                        // queued ones only while the title is held at its
+                        // menu, where nothing draws: the hold keeps its
+                        // workers. Re-evaluated by `next` at each wake, so a
+                        // hold that ends while it waits is not lost.
+                        let p = next(i, || !takes_queued(i, steady, reserved, holding_input()));
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then
@@ -2634,6 +2887,118 @@ mod tests {
     }
 
     #[test]
+    fn the_amd_defaults_gate_excludes_wine() {
+        // Native-Windows AMD: the measured defaults apply. Under
+        // Wine/Proton the same AMD adapter (vkd3d-proton) was not measured,
+        // so it gets main's defaults, like `is_nvidia_blackwell`'s scope.
+        // Non-AMD: off either way. Set env vars still override on any host
+        // (see `parse_wait_budget_env` / `parse_requested_workers`).
+        assert!(amd_defaults_for(true, false));
+        assert!(!amd_defaults_for(true, true));
+        assert!(!amd_defaults_for(false, false));
+        assert!(!amd_defaults_for(false, true));
+    }
+
+    #[test]
+    fn wait_budget_is_10_ms_on_amd_unless_told_otherwise() {
+        // Unset on AMD: 10 ms, the default that keeps a frame from holding on
+        // a maker. Unset elsewhere: no budget (the default wait path), since
+        // only AMD was measured.
+        assert_eq!(parse_wait_budget_env(None, true), Some(Duration::from_millis(10)));
+        assert_eq!(parse_wait_budget_env(None, false), None);
+        // 0 turns the budget off (the default wait path) on any host.
+        assert_eq!(parse_wait_budget_env(Some("0"), true), None);
+        assert_eq!(parse_wait_budget_env(Some(" 0 "), false), None);
+        // Set: it applies on any host.
+        assert_eq!(parse_wait_budget_env(Some("25"), true), Some(Duration::from_millis(25)));
+        assert_eq!(parse_wait_budget_env(Some("25"), false), Some(Duration::from_millis(25)));
+        assert_eq!(parse_wait_budget_env(Some("junk"), true), None);
+    }
+
+    #[test]
+    fn drop_frames_default_to_3_and_never_below_1() {
+        assert_eq!(parse_drop_frames(None), 3);
+        assert_eq!(parse_drop_frames(Some("")), 3);
+        assert_eq!(parse_drop_frames(Some("junk")), 3);
+        assert_eq!(parse_drop_frames(Some("0")), 1);
+        assert_eq!(parse_drop_frames(Some("1")), 1);
+        assert_eq!(parse_drop_frames(Some(" 5 ")), 5);
+        // Out of a u8's range: the default.
+        assert_eq!(parse_drop_frames(Some("300")), 3);
+    }
+
+    #[test]
+    fn the_drop_window_counts_frames_since_the_first_ask() {
+        // Three frames of drop: the ask's own frame and the two after it.
+        assert!(may_drop_in_frame(100, 100, 3));
+        assert!(may_drop_in_frame(100, 101, 3));
+        assert!(may_drop_in_frame(100, 102, 3));
+        assert!(!may_drop_in_frame(100, 103, 3));
+        assert!(!may_drop_in_frame(100, 200, 3));
+        // A frame before the ask (a count that went back) is within it.
+        assert!(may_drop_in_frame(100, 99, 3));
+        // One frame of drop is the old behaviour: only the ask's own frame.
+        assert!(may_drop_in_frame(7, 7, 1));
+        assert!(!may_drop_in_frame(7, 8, 1));
+    }
+
+    #[test]
+    fn drop_ms_defaults_to_150_and_zero_turns_it_off() {
+        assert_eq!(parse_drop_ms(None), Some(Duration::from_millis(150)));
+        assert_eq!(parse_drop_ms(Some("250")), Some(Duration::from_millis(250)));
+        assert_eq!(parse_drop_ms(Some(" 80 ")), Some(Duration::from_millis(80)));
+        // Off: the frames alone remain the window.
+        assert_eq!(parse_drop_ms(Some("0")), None);
+        assert_eq!(parse_drop_ms(Some(" 0 ")), None);
+        // Unreadable, like LARP_PIPELINE_DROP_FRAMES: the default.
+        assert_eq!(parse_drop_ms(Some("junk")), Some(Duration::from_millis(150)));
+        assert_eq!(parse_drop_ms(Some("-5")), Some(Duration::from_millis(150)));
+    }
+
+    /// A frame's wall time at `fps` for `frames` frames after the ask.
+    fn after(at: Instant, fps: u64, frames: u64) -> Instant {
+        at + Duration::from_micros(frames.saturating_mul(1_000_000) / fps)
+    }
+
+    #[test]
+    fn the_drop_window_is_the_longer_of_the_frames_and_the_wall_clock() {
+        let at = Instant::now();
+        let ms150 = Some(Duration::from_millis(150));
+        let frame = |frames| 100 + frames;
+        // The ask's own frame and the two after it stay within the frames,
+        // whatever the wall clock (the frames are the longer there).
+        for frames in 0..3 {
+            assert!(may_drop(100, Some(at), frame(frames), after(at, 15, frames), 3, ms150), "{frames}");
+            assert!(may_drop(100, Some(at), frame(frames), after(at, 15, frames), 3, None), "{frames}");
+        }
+        // 46 fps: three frames are 65 ms, so the 150 ms of wall time is the
+        // longer window; the frame after the third still drops, the seventh
+        // (152 ms) does not.
+        assert!(may_drop(100, Some(at), frame(3), after(at, 46, 3), 3, ms150));
+        assert!(may_drop(100, Some(at), frame(6), after(at, 46, 6), 3, ms150));
+        assert!(!may_drop(100, Some(at), frame(7), after(at, 46, 7), 3, ms150));
+        // 15 fps: three frames are 200 ms, so the frames are the longer
+        // window; the third frame after the ask is past both.
+        assert!(may_drop(100, Some(at), frame(2), after(at, 15, 2), 3, ms150));
+        assert!(!may_drop(100, Some(at), frame(3), after(at, 15, 3), 3, ms150));
+        // Whichever is longer: a slower PC with a longer wall clock, and a
+        // fast one with the frames turned off (`LARP_PIPELINE_DROP_MS=0`).
+        let ms400 = Some(Duration::from_millis(400));
+        assert!(may_drop(100, Some(at), frame(3), after(at, 15, 3), 3, ms400));
+        assert!(!may_drop(100, Some(at), frame(3), after(at, 46, 3), 3, None));
+        assert!(!may_drop(100, Some(at), frame(3), after(at, 46, 3), 3, Some(Duration::ZERO)));
+        // The boundary is exclusive: 150 ms exactly is past the window.
+        assert!(may_drop(100, Some(at), frame(7), at + Duration::from_millis(149), 3, ms150));
+        assert!(!may_drop(100, Some(at), frame(7), at + Duration::from_millis(150), 3, ms150));
+        // No time recorded (a reader that raced the first ask): the frames
+        // alone.
+        assert!(may_drop(100, None, frame(2), after(at, 46, 2), 3, ms150));
+        assert!(!may_drop(100, None, frame(3), after(at, 46, 3), 3, ms150));
+        // A frame count that went back is within the frames.
+        assert!(may_drop(100, Some(at), 99, at, 3, ms150));
+    }
+
+    #[test]
     fn parse_quad_prewarm_is_on_only_for_one() {
         assert!(!parse_quad_prewarm(None));
         assert!(!parse_quad_prewarm(Some("")));
@@ -2701,6 +3066,75 @@ mod tests {
         queue.push(&b, QUEUED);
         a.queue_state.store(MAKING, Ordering::Relaxed);
         assert_eq!(drained(&mut queue), ["b"]);
+    }
+
+    #[test]
+    fn a_worker_kept_for_asks_takes_only_those_and_a_claimed_one_is_passed_over() {
+        let mut queue = Queue::new();
+        let [v, c, asked] = [pending("vertex", "v"), pending("compute", "c"), pending("pixel", "asked")];
+        assert_eq!(queue.push(&v, QUEUED), Some(true));
+        assert_eq!(queue.push(&c, QUEUED), Some(true));
+        // Nothing asked for yet: the reserved worker waits, the others make.
+        assert!(queue.pop_requested(1).is_none());
+        assert_eq!(queue.push(&asked, REQUESTED), Some(true));
+        // A title thread claims the ask first ([`claim`]): the reserved
+        // worker passes over the stale entry and waits for the next.
+        asked.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(queue.pop_requested(1).is_none());
+        // A general worker still takes every lane, asked first.
+        let first = queue.pop(0).unwrap();
+        assert_eq!(first.shaders[0].hash, "c");
+        assert!(Arc::ptr_eq(&queue.pop(2).unwrap(), &v));
+        assert!(queue.pop(3).is_none());
+    }
+
+    #[test]
+    fn a_reserved_worker_that_finds_no_ask_leaves_the_queued_ones_alone() {
+        let mut queue = Queue::new();
+        let [a, b] = [pending("pixel", "a"), pending("vertex", "b")];
+        assert_eq!(queue.push(&a, REQUESTED), Some(true));
+        assert_eq!(queue.push(&b, QUEUED), Some(true));
+        // The requested lane comes first, then nothing queued for it.
+        assert!(Arc::ptr_eq(&queue.pop_requested(4).unwrap(), &a));
+        assert!(queue.pop_requested(4).is_none());
+        // The queued one is still there for a general worker.
+        assert!(Arc::ptr_eq(&queue.pop(5).unwrap(), &b));
+    }
+
+    #[test]
+    fn requested_workers_default_to_two_on_amd_and_take_only_from_the_steady_ones() {
+        // Unset: 2 on AMD, none elsewhere (only AMD was measured).
+        assert_eq!(parse_requested_workers(None, true), 2);
+        assert_eq!(parse_requested_workers(None, false), 0);
+        assert_eq!(parse_requested_workers(Some(""), true), 2);
+        assert_eq!(parse_requested_workers(Some("junk"), false), 0);
+        // Unreadable on AMD: the reserved-workers default, like unset (not
+        // off, as an unreadable LARP_PIPELINE_WAIT_MS is).
+        assert_eq!(parse_requested_workers(Some("junk"), true), 2);
+        assert_eq!(parse_requested_workers(Some("-1"), true), 2);
+        // Set: it applies on any host.
+        assert_eq!(parse_requested_workers(Some("0"), true), 0);
+        assert_eq!(parse_requested_workers(Some(" 1 "), false), 1);
+        assert_eq!(parse_requested_workers(Some("4"), true), 4);
+        // Capped, and never more than all but two of the steady workers.
+        assert_eq!(parse_requested_workers(Some("99"), true), 16);
+        assert_eq!(reserved_requested_workers(2, 12), 2);
+        assert_eq!(reserved_requested_workers(2, 4), 2);
+        assert_eq!(reserved_requested_workers(2, 3), 1);
+        assert_eq!(reserved_requested_workers(2, 2), 0);
+        assert_eq!(reserved_requested_workers(0, 12), 0);
+        assert_eq!(reserved_requested_workers(16, 12), 10);
+        // The last steady slots are the reserved ones; hold-only workers
+        // past them are not.
+        for (index, reserved) in [(0, false), (1, false), (2, true), (3, true), (4, false)] {
+            assert_eq!(reserved_slot(index, 4, 2), reserved, "{index}");
+        }
+        assert!(!reserved_slot(2, 4, 0));
+        // In play they take requests only; at the menu they help the hold.
+        assert!(!takes_queued(3, 4, 2, false));
+        assert!(takes_queued(3, 4, 2, true));
+        assert!(takes_queued(1, 4, 2, false));
+        assert!(takes_queued(5, 4, 2, false));
     }
 
     #[test]
@@ -2781,28 +3215,37 @@ mod tests {
     }
 
     #[test]
-    fn quad_mask_variants_skip_wait_budget_while_normal_pipelines_keep_dropped_once_guard() {
+    fn quad_mask_variants_skip_wait_budget_unless_asked_to_wait() {
         let b = Some(Duration::from_millis(8));
         // With LARP_QUAD_VARIANT_WAIT=1, an unset budget keeps the default path.
         for lasting in [false, true] {
             for is_quad in [false, true] {
-                for dropped_once in [false, true] {
-                    assert_eq!(budgeted_wait(lasting, is_quad, dropped_once, None, true), BudgetedWait::DefaultPath);
+                for within_drop_frames in [false, true] {
+                    assert_eq!(
+                        budgeted_wait(lasting, is_quad, within_drop_frames, None, true),
+                        BudgetedWait::DefaultPath
+                    );
                 }
             }
         }
         // Lasting pipelines keep the default wait path.
         assert_eq!(budgeted_wait(true, false, false, b, true), BudgetedWait::DefaultPath);
         assert_eq!(budgeted_wait(true, true, false, b, true), BudgetedWait::DefaultPath);
-        // Non-lasting quad_mask variants skip spending wait budget (base fallback).
-        assert_eq!(budgeted_wait(false, true, false, b, true), BudgetedWait::SkipQuadVariant);
-        assert_eq!(budgeted_wait(false, true, true, b, true), BudgetedWait::SkipQuadVariant);
-        // Normal non-lasting pipelines spend budget once, then fall back to DefaultPath.
+        // The budget does not overrule LARP_QUAD_VARIANT_WAIT=1: a non-lasting
+        // quad mask variant spends the budget within the drop frames, then
+        // falls back to the default path.
         assert_eq!(
-            budgeted_wait(false, false, false, b, true),
+            budgeted_wait(false, true, true, b, true),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
-        assert_eq!(budgeted_wait(false, false, true, b, true), BudgetedWait::DefaultPath);
+        assert_eq!(budgeted_wait(false, true, false, b, true), BudgetedWait::DefaultPath);
+        // Normal non-lasting pipelines spend budget while within the drop frames,
+        // then fall back to DefaultPath.
+        assert_eq!(
+            budgeted_wait(false, false, true, b, true),
+            BudgetedWait::Wait(Duration::from_millis(8))
+        );
+        assert_eq!(budgeted_wait(false, false, false, b, true), BudgetedWait::DefaultPath);
     }
 
     #[test]
@@ -2818,17 +3261,23 @@ mod tests {
     fn quad_mask_variants_are_not_waited_for_by_default() {
         let b = Some(Duration::from_millis(8));
         for budget in [None, b] {
-            for dropped_once in [false, true] {
-                assert_eq!(budgeted_wait(false, true, dropped_once, budget, false), BudgetedWait::SkipQuadVariant);
+            for within_drop_frames in [false, true] {
+                assert_eq!(
+                    budgeted_wait(false, true, within_drop_frames, budget, false),
+                    BudgetedWait::SkipQuadVariant
+                );
                 // A lasting variant (a bake target) keeps the default wait.
-                assert_eq!(budgeted_wait(true, true, dropped_once, budget, false), BudgetedWait::DefaultPath);
+                assert_eq!(
+                    budgeted_wait(true, true, within_drop_frames, budget, false),
+                    BudgetedWait::DefaultPath
+                );
             }
         }
         // Other pipelines are unchanged by it.
         assert_eq!(budgeted_wait(false, false, false, None, false), BudgetedWait::DefaultPath);
         assert_eq!(budgeted_wait(true, false, false, None, false), BudgetedWait::DefaultPath);
         assert_eq!(
-            budgeted_wait(false, false, false, b, false),
+            budgeted_wait(false, false, true, b, false),
             BudgetedWait::Wait(Duration::from_millis(8))
         );
     }

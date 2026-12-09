@@ -112,6 +112,30 @@ fn a_geometry_stage_the_host_refuses_falls_back_without_it() {
 }
 
 #[test]
+fn device_loss_or_memory_pressure_never_drops_the_geometry_stage_to_retry() {
+    use windows::Win32::Foundation::E_OUTOFMEMORY;
+    use windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED;
+
+    let mut observed = Vec::new();
+    for code in [DXGI_ERROR_DEVICE_REMOVED, E_OUTOFMEMORY] {
+        let calls = RefCell::new(Vec::new());
+        let retried = Cell::new(false);
+        let made = with_rect_fallback(
+            true,
+            |with_gs| -> windows::core::Result<()> {
+                calls.borrow_mut().push(with_gs);
+                Err(code.into())
+            },
+            || false,
+            || retried.set(true),
+        );
+        assert!(matches!(made, Fallback::Refused(e) if e.code() == code));
+        observed.push((calls.into_inner(), retried.get()));
+    }
+    assert_eq!(observed, [(vec![true], false), (vec![true], false)]);
+}
+
+#[test]
 fn refused_with_and_without_the_geometry_stage_is_refused() {
     let (made, asked, _) = run(true, &[Outcome::Refused, Outcome::Refused]);
     assert!(

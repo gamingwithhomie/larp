@@ -293,6 +293,64 @@ fn legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory()
 }
 
 #[test]
+fn creation_failure_preserves_healthy_errors_and_recognizes_confirmed_removal() {
+    use windows::Win32::Foundation::E_FAIL;
+
+    let healthy = creation_failure(E_INVALIDARG.into(), || Ok(()));
+    assert_eq!(healthy.code(), E_INVALIDARG);
+    assert!(may_retry_creation(healthy.code()));
+
+    let hung = creation_failure(E_FAIL.into(), || Err(DXGI_ERROR_DEVICE_HUNG.into()));
+    assert_eq!(hung.code(), DXGI_ERROR_DEVICE_HUNG);
+
+    let generic = creation_failure(E_FAIL.into(), || Err(E_FAIL.into()));
+    assert_eq!(generic.code(), DXGI_ERROR_DEVICE_REMOVED);
+
+    let removed = creation_failure(DXGI_ERROR_DEVICE_REMOVED.into(), || {
+        panic!("explicit device removal needs no follow-up query")
+    });
+    assert_eq!(removed.code(), DXGI_ERROR_DEVICE_REMOVED);
+}
+
+#[test]
+fn memory_pressure_or_device_failure_does_not_retry_a_cached_pso() {
+    use windows::Win32::Foundation::E_OUTOFMEMORY;
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
+        DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+    };
+
+    let scratch = Scratch::new();
+    let store = disk(&scratch.0, A);
+    write(store.entries.as_deref().unwrap(), PSO, BLOB_A, false);
+    let bytes = fs::read(entry(&store)).unwrap();
+    let mut observed = Vec::new();
+    for code in [
+        E_OUTOFMEMORY,
+        DXGI_ERROR_DEVICE_REMOVED,
+        DXGI_ERROR_DEVICE_RESET,
+        DXGI_ERROR_DEVICE_HUNG,
+        DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+    ] {
+        let calls = RefCell::new(Vec::new());
+        let result = pipeline_in(
+            Some(&store),
+            PSO,
+            "graphics",
+            |cached| -> windows::core::Result<()> {
+                calls.borrow_mut().push(cached.is_some());
+                Err(code.into())
+            },
+            |_| panic!("a failed PSO has no blob to persist"),
+        );
+        assert_eq!(result.unwrap_err().code(), code);
+        assert_eq!(fs::read(entry(&store)).unwrap(), bytes);
+        observed.push(calls.into_inner());
+    }
+    assert_eq!(observed, std::array::from_fn::<_, 5, _>(|_| vec![true]), "cached vs fresh attempts per error");
+}
+
+#[test]
 fn corrupt_or_refused_blob_is_repaired_once_and_other_scope_stays_warm() {
     let scratch = Scratch::new();
     let driver = Driver::default();

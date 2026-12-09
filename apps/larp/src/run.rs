@@ -159,11 +159,16 @@ pub fn run(
                 larp_game::prompts::Style::PlayStation => "PlayStation symbols",
                 larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
                 larp_game::prompts::Style::Combined => "Buttons with key caps",
+                larp_game::prompts::Style::CombinedPlayStation => {
+                    "PlayStation buttons with key caps"
+                }
             };
             
             if matches!(
                 style,
-                larp_game::prompts::Style::KeyCaps | larp_game::prompts::Style::Combined
+                larp_game::prompts::Style::KeyCaps
+                    | larp_game::prompts::Style::Combined
+                    | larp_game::prompts::Style::CombinedPlayStation
             ) && larp_hle::modules::gameinput::mouse::mnk_enabled()
             {
                 larp_game::prompts::use_bound_keys(
@@ -720,6 +725,8 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
         "kb",
         "combined",
         "both",
+        "combined-playstation",
+        "combined-ps",
         "xbox",
     ];
     match larp_core::switch::word_in("LARP_PROMPTS", value, &words) {
@@ -727,6 +734,9 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
         Some("playstation" | "ps" | "dualsense") => PromptsAsked::Forced(Style::PlayStation),
         Some("keys" | "keycaps" | "keyboard" | "kb") => PromptsAsked::Forced(Style::KeyCaps),
         Some("combined" | "both") => PromptsAsked::Forced(Style::Combined),
+        Some("combined-playstation" | "combined-ps") => {
+            PromptsAsked::Forced(Style::CombinedPlayStation)
+        }
         _ => PromptsAsked::Auto,
     }
 }
@@ -753,6 +763,9 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
             Some(larp_game::prompts::Style::KeyCaps) => "key caps",
             Some(larp_game::prompts::Style::PlayStation) => "PlayStation",
             Some(larp_game::prompts::Style::Combined) => "buttons with key caps",
+            Some(larp_game::prompts::Style::CombinedPlayStation) => {
+                "PlayStation buttons with key caps"
+            }
             None => "Xbox",
         },
         "prompts: LARP_PROMPTS=auto picked the button style"
@@ -798,6 +811,12 @@ mod prompt_style_tests {
         }
         for v in ["keys", "keycaps", "keyboard", "kb", "Keys\r"] {
             assert_eq!(asked(v), PromptsAsked::Forced(Style::KeyCaps), "{v:?}");
+        }
+        for v in ["combined", "both"] {
+            assert_eq!(asked(v), PromptsAsked::Forced(Style::Combined), "{v:?}");
+        }
+        for v in ["combined-playstation", "combined-ps", " Combined-PS "] {
+            assert_eq!(asked(v), PromptsAsked::Forced(Style::CombinedPlayStation), "{v:?}");
         }
     }
 
@@ -865,6 +884,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "playstation" => Some("playstation"),
             "keys" => Some("keys"),
             "combined" => Some("combined"),
+            "combined-playstation" => Some("combined-playstation"),
             _ => None,
         }),
         ("ds_triggers", "LARP_DS_TRIGGERS", |v| match v {

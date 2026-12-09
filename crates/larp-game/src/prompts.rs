@@ -38,6 +38,8 @@ pub enum Style {
     /// The Xbox button's name in a disc beside the key's cap, for a player
     /// who changes device while playing.
     Combined,
+    /// [`Self::Combined`] with a PlayStation pad's buttons.
+    CombinedPlayStation,
 }
 
 impl Style {
@@ -54,7 +56,10 @@ impl Style {
         match self {
             Self::KeyCaps => key_caps(movie, glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
-            Self::Combined => combined::combined(movie, glyph),
+            Self::Combined => combined::combined(movie, glyph, combined::Family::Xbox),
+            Self::CombinedPlayStation => {
+                combined::combined(movie, glyph, combined::Family::PlayStation)
+            }
         }
     }
 }

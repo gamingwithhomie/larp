@@ -60,7 +60,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "prompts",
         store: Store::Menu,
-        values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("keys", "look.prompts.keys"), ("combined", "look.prompts.combined")],
+        values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("keys", "look.prompts.keys"), ("combined", "look.prompts.combined"), ("combined-playstation", "look.prompts.combined_playstation")],
         first: Some("LARP_PROMPTS"),
     },
     Start {

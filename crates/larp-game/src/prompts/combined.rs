@@ -21,7 +21,10 @@ use std::collections::{HashMap, HashSet};
 use larp_core::pad::PadControl;
 use larp_formats::gfx::{self, Contour, Edge, ShapeBody};
 
-use super::playstation::{Twips, circle, lettering, polygon, ring, rounded, rounded_box};
+use super::playstation::{
+    Symbol, Twips, circle, lettering, options, polygon, ring, rounded, rounded_box, symbol,
+    touchpad,
+};
 use super::{CELL_TWIPS, Glyph, Icons, Refusal, controls, input_labels, read_icons};
 
 /// The button's disc: its middle (on the diagonal) and radius, as shares
@@ -44,11 +47,33 @@ const CAP_INSET: f64 = 0.075;
 const WHITE: [u8; 4] = [0xFF; 4];
 const BLACK: [u8; 4] = [0, 0, 0, 0xFF];
 
+/// Whose pad the buttons are drawn as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Family {
+    Xbox,
+    /// A DualSense's: the face symbols, L1/R1/L2/R2/L3/R3, the touchpad
+    /// for View and the Options button for Menu.
+    PlayStation,
+}
+
 /// The names an icon's button may be given, the first whose characters
 /// the font has is drawn.
-fn button_names(controls: &[PadControl]) -> &'static [&'static str] {
+fn button_names(controls: &[PadControl], family: Family) -> &'static [&'static str] {
     use PadControl as C;
     let all = |of: &[PadControl]| !controls.is_empty() && controls.iter().all(|c| of.contains(c));
+    if family == Family::PlayStation {
+        match controls {
+            [C::LeftShoulder] => return &["L1"],
+            [C::RightShoulder] => return &["R1"],
+            [C::LeftTrigger] => return &["L2"],
+            [C::RightTrigger] => return &["R2"],
+            [C::LeftStick] => return &["L3"],
+            [C::RightStick] => return &["R3"],
+            // Drawn, not lettered.
+            [C::A | C::B | C::X | C::Y | C::Menu] => return &[],
+            _ => {}
+        }
+    }
     match controls {
         [C::A] => &["A"],
         [C::B] => &["B"],
@@ -88,6 +113,12 @@ fn button_names(controls: &[PadControl]) -> &'static [&'static str] {
 enum Outline {
     /// A round button with its name: A, B, X, Y and Menu.
     Disc,
+    /// A PlayStation face button: a disc holding its symbol.
+    Face(Symbol),
+    /// The PlayStation View button: a disc holding the touchpad.
+    Touchpad,
+    /// The PlayStation Menu button: a disc holding the Options button.
+    Options,
     /// The View button: a disc holding two overlapping squares, drawn
     /// rather than lettered, as the font may lack the sign.
     View,
@@ -119,12 +150,26 @@ const PAD: [PadControl; 4] = [
 impl Outline {
     /// Whether the button's name is lettered in it.
     fn lettered(self) -> bool {
-        !matches!(self, Self::View | Self::Pad(_))
+        !matches!(
+            self,
+            Self::View | Self::Pad(_) | Self::Face(_) | Self::Touchpad | Self::Options
+        )
     }
 }
 
-fn outline(controls: &[PadControl]) -> Outline {
+fn outline(controls: &[PadControl], family: Family) -> Outline {
     use PadControl as C;
+    if family == Family::PlayStation {
+        match controls {
+            [C::A] => return Outline::Face(Symbol::Cross),
+            [C::B] => return Outline::Face(Symbol::Circle),
+            [C::X] => return Outline::Face(Symbol::Square),
+            [C::Y] => return Outline::Face(Symbol::Triangle),
+            [C::View] => return Outline::Touchpad,
+            [C::Menu] => return Outline::Options,
+            _ => {}
+        }
+    }
     let stick = |c: &PadControl| {
         matches!(
             c,
@@ -162,6 +207,9 @@ const PAD_REACH: f64 = 0.25;
 /// The white gap between a filled arm and the cross's edge, as a share of
 /// the edge: without it a filled arm merges with the edge into one shape.
 const PAD_GAP: f64 = 0.7;
+/// The Options button's height (its lines, the gap and its pill) in frames,
+/// as `playstation::options` draws it.
+const OPTIONS_TALL: f64 = 1.1;
 /// The View button's squares: each one's side and the front one's offset
 /// down and right, as shares of the disc's lettering room, and their
 /// stroke as a share of a side.
@@ -599,19 +647,29 @@ fn icon(
             ];
             black.extend(lettering(name, glyphs, room)?.concat());
         }
-        Outline::View => {
+        Outline::View | Outline::Face(_) | Outline::Touchpad | Outline::Options => {
             let middle = [at(disc_middle); 2];
             let radius = at(disc_radius);
             let disc = circle(middle, radius, true);
             black.extend(ring(disc.clone(), &circle(middle, radius - at(EDGE), true)));
             white.push(disc);
             let half = radius * DISC_LETTERING;
-            black.extend(view_squares([
-                middle[0] - half,
-                middle[1] - half,
-                middle[0] + half,
-                middle[1] + half,
-            ]));
+            match shape {
+                Outline::Face(drawn) => {
+                    black.extend(symbol(drawn, middle, 2.0 * (radius - at(EDGE))));
+                }
+                // As wide as the lettering's room is tall (the touchpad is
+                // wider than its frame), well inside the disc.
+                Outline::Touchpad => black.push(touchpad(middle, 2.0 * half)),
+                // Its lines and pill are about OPTIONS_TALL frames tall.
+                Outline::Options => black.extend(options(middle, 2.0 * half / OPTIONS_TALL)),
+                _ => black.extend(view_squares([
+                    middle[0] - half,
+                    middle[1] - half,
+                    middle[0] + half,
+                    middle[1] + half,
+                ])),
+            }
         }
         Outline::Pad(pressed) => {
             let middle = [at(disc_middle); 2];
@@ -734,6 +792,7 @@ fn key_cap(
 pub(crate) fn combined(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
+    family: Family,
 ) -> Result<Vec<u8>, Refusal> {
     let Icons { movie, icons } = read_icons(movie)?;
     // The font is asked for each character once.
@@ -752,7 +811,9 @@ pub(crate) fn combined(
         let Some(controls) = controls(*number) else {
             continue;
         };
-        button_names(controls).iter().for_each(|name| ask(name));
+        button_names(controls, family)
+            .iter()
+            .for_each(|name| ask(name));
         input_labels(controls)
             .into_iter()
             .flatten()
@@ -766,9 +827,9 @@ pub(crate) fn combined(
         let Some(controls) = controls(*number) else {
             continue;
         };
-        let shape = outline(controls);
+        let shape = outline(controls, family);
         // A drawn button (View, the direction pad) needs no name.
-        let found = button_names(controls)
+        let found = button_names(controls, family)
             .iter()
             .find(|name| name.chars().all(|c| glyphs.contains_key(&c)));
         let Some(name) = found.copied().or((!shape.lettered()).then_some("")) else {
@@ -799,8 +860,8 @@ mod tests {
     use super::super::Glyph;
     use super::super::fixtures::{icon_movie, known_icons};
     use super::{
-        CAP_FROM, CAP_RADIUS, DISC_MIDDLE, DISC_RADIUS, Key, KeyPicture, MouseButton, SHIFT_ARROW,
-        combined, inset_polygon, key, key_rows,
+        CAP_FROM, CAP_RADIUS, DISC_MIDDLE, DISC_RADIUS, Family, Key, KeyPicture, MouseButton,
+        SHIFT_ARROW, combined, inset_polygon, key, key_rows,
     };
 
     fn square(_: char) -> Option<Glyph> {
@@ -818,7 +879,7 @@ mod tests {
     #[test]
     fn the_icon_movie_is_redrawn() {
         let movie = icon_movie(&known_icons());
-        let drawn = combined(&movie, &square).expect("redrawn");
+        let drawn = combined(&movie, &square, Family::Xbox).expect("redrawn");
         assert_ne!(drawn, movie);
     }
 
@@ -922,22 +983,22 @@ mod tests {
         use super::{Outline, outline};
         use larp_core::pad::PadControl as C;
         assert_eq!(
-            outline(&[C::Up, C::Down]),
+            outline(&[C::Up, C::Down], Family::Xbox),
             Outline::Pad([true, true, false, false])
         );
         assert_eq!(
-            outline(&[C::Left, C::Right]),
+            outline(&[C::Left, C::Right], Family::Xbox),
             Outline::Pad([false, false, true, true])
         );
         assert_eq!(
-            outline(&[C::Right]),
+            outline(&[C::Right], Family::Xbox),
             Outline::Pad([false, false, false, true])
         );
         assert_eq!(
-            outline(&[C::Up, C::Down, C::Left, C::Right]),
+            outline(&[C::Up, C::Down, C::Left, C::Right], Family::Xbox),
             Outline::Pad([true; 4])
         );
-        assert_eq!(outline(&[C::View]), Outline::View);
+        assert_eq!(outline(&[C::View], Family::Xbox), Outline::View);
         assert!(!Outline::View.lettered() && Outline::Disc.lettered());
     }
 
@@ -1026,6 +1087,42 @@ mod tests {
             assert!(dx.hypot(dy) > radius, "{column} {row}");
             assert!(left > middle + half || top > middle + reach);
         }
+    }
+
+    #[test]
+    fn the_icon_movie_is_redrawn_with_playstation_buttons() {
+        let movie = icon_movie(&known_icons());
+        let xbox = combined(&movie, &square, Family::Xbox).expect("redrawn");
+        let playstation = combined(&movie, &square, Family::PlayStation).expect("redrawn");
+        assert_ne!(playstation, movie);
+        assert_ne!(playstation, xbox);
+    }
+
+    #[test]
+    fn playstation_buttons_get_their_symbols_and_names() {
+        use super::super::playstation::Symbol;
+        use super::{Outline, Side, button_names, outline};
+        use larp_core::pad::PadControl as C;
+        let ps = Family::PlayStation;
+        assert_eq!(outline(&[C::A], ps), Outline::Face(Symbol::Cross));
+        assert_eq!(outline(&[C::B], ps), Outline::Face(Symbol::Circle));
+        assert_eq!(outline(&[C::X], ps), Outline::Face(Symbol::Square));
+        assert_eq!(outline(&[C::Y], ps), Outline::Face(Symbol::Triangle));
+        assert_eq!(outline(&[C::View], ps), Outline::Touchpad);
+        assert_eq!(outline(&[C::Menu], ps), Outline::Options);
+        assert_eq!(outline(&[C::LeftShoulder], ps), Outline::Bumper(Side::Left));
+        assert_eq!(
+            outline(&[C::Up, C::Down], ps),
+            Outline::Pad([true, true, false, false])
+        );
+        assert_eq!(button_names(&[C::LeftShoulder], ps), ["L1"]);
+        assert_eq!(button_names(&[C::RightTrigger], ps), ["R2"]);
+        assert_eq!(button_names(&[C::LeftStick], ps), ["L3"]);
+        assert!(button_names(&[C::A], ps).is_empty());
+        assert!(!Outline::Face(Symbol::Cross).lettered());
+        // The Xbox family keeps its names.
+        assert_eq!(button_names(&[C::LeftShoulder], Family::Xbox), ["LB"]);
+        assert_eq!(outline(&[C::A], Family::Xbox), Outline::Disc);
     }
 
     #[test]

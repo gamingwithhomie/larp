@@ -84,7 +84,7 @@ const DPAD_IDLE: [u8; 4] = [0x8A, 0x8A, 0x8A, 0xFF];
 
 /// The face buttons' symbols.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Symbol {
+pub(super) enum Symbol {
     Cross,
     Circle,
     Square,
@@ -228,7 +228,7 @@ fn inset(corners: [Twips; 3], by: f64) -> [Twips; 3] {
 }
 
 /// A face button's symbol around `middle`, in a disc `disc` across.
-fn symbol(symbol: Symbol, middle: Twips, disc: f64) -> Vec<Contour<Twips>> {
+pub(super) fn symbol(symbol: Symbol, middle: Twips, disc: f64) -> Vec<Contour<Twips>> {
     let [size, stroke] = match symbol {
         Symbol::Cross => CROSS,
         Symbol::Circle => CIRCLE,
@@ -296,7 +296,7 @@ fn symbol(symbol: Symbol, middle: Twips, disc: f64) -> Vec<Contour<Twips>> {
 /// The touchpad around `middle`, sized against a frame `frame` across: a
 /// filled silhouette wider than the frame and short, its top edge wider
 /// than its bottom one, which bows down.
-fn touchpad(middle: Twips, frame: f64) -> Contour<Twips> {
+pub(super) fn touchpad(middle: Twips, frame: f64) -> Contour<Twips> {
     touchpad_grown(middle, frame, 0.0)
 }
 
@@ -391,7 +391,7 @@ pub(super) fn rounded_box(middle: Twips, half: [f64; 2], radius: f64) -> Contour
 
 /// The Options button around `middle`, in a frame `frame` across: three
 /// short lines over a small upright pill.
-fn options(middle: Twips, frame: f64) -> Vec<Contour<Twips>> {
+pub(super) fn options(middle: Twips, frame: f64) -> Vec<Contour<Twips>> {
     let [x, y] = middle;
     let [pill_width, pill_height] = OPTIONS_PILL.map(|share| share * frame);
     let [width, thickness, gap] = OPTIONS_LINES.map(|share| share * frame);

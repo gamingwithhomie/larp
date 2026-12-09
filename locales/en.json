@@ -76,6 +76,7 @@
         "look.preset.performance.restored": "Previous graphics settings restored.",
         "look.prompts.keys": "Keyboard",
         "look.prompts.combined": "Xbox + Keyboard",
+        "look.prompts.combined_playstation": "PlayStation + Keyboard",
         "look.res.needs_upscaler": "Only used with DLSS or FSR on; the render scale sets the size otherwise.",
         "look.res.output": "Output: {0}. Each value shows the render size it gives.",
         "look.res.unused_upscaler": "Not used: DLSS or FSR is on and its mode sets the render size.",

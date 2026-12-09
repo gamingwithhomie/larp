@@ -76,6 +76,7 @@
         "look.preset.performance.restored": "Impostazioni grafiche precedenti ripristinate.",
         "look.prompts.keys": "Tastiera",
         "look.prompts.combined": "Xbox + Tastiera",
+        "look.prompts.combined_playstation": "PlayStation + Tastiera",
         "look.res.needs_upscaler": "Usato solo con DLSS o FSR attivi; altrimenti la scala di rendering imposta la dimensione.",
         "look.res.output": "Uscita: {0}. Ogni valore mostra la dimensione di rendering che ne risulta.",
         "look.res.unused_upscaler": "Non usato: DLSS o FSR è attivo e la sua modalità imposta la dimensione di rendering.",

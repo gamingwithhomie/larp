@@ -76,6 +76,7 @@
         "look.preset.performance.restored": "Önceki grafik ayarları geri yüklendi.",
         "look.prompts.keys": "Klavye",
         "look.prompts.combined": "Xbox + Klavye",
+        "look.prompts.combined_playstation": "PlayStation + Klavye",
         "look.res.needs_upscaler": "Yalnızca DLSS veya FSR açıkken kullanılır; aksi halde boyutu işleme ölçeği belirler.",
         "look.res.output": "Çıkış: {0}. Her değer verdiği işleme boyutunu gösterir.",
         "look.res.unused_upscaler": "Etkisiz: DLSS veya FSR açık ve boyutu onun modu belirler.",

@@ -79,6 +79,7 @@
         "look.preset.performance.restored": "已恢复之前的图形设置。",
         "look.prompts.keys": "键盘",
         "look.prompts.combined": "Xbox + 键盘",
+        "look.prompts.combined_playstation": "PlayStation + 键盘",
         "look.res.needs_upscaler": "仅在开启 DLSS 或 FSR 时使用；否则由渲染比例决定。",
         "look.res.output": "输出：{0}。每个值显示对应的渲染分辨率。",
         "look.res.unused_upscaler": "无效：DLSS 或 FSR 已开启，渲染分辨率由其模式决定。",

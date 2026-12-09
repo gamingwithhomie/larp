@@ -17957,6 +17957,7 @@ impl Host {
             }
             crate::cardzones::layer_close(list);
             copy.close();
+            let cuts = crate::hud_plane::recorded_into(list);
             let flown = match slot {
                 Some(i) => {
                     let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
@@ -17975,6 +17976,9 @@ impl Host {
             if let Some(panel) = overlay {
                 // Until the list that copies from it has run.
                 retire(panel);
+            }
+            for cuts in cuts {
+                retire(cuts);
             }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);

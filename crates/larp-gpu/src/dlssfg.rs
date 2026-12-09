@@ -1712,6 +1712,7 @@ impl Presenting {
         let whole = crate::planes::can_copy_scene([pictures.made_for.0, pictures.made_for.1], size, ui);
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
+        let mut cuts = Vec::new();
         let ran = self.run(host, CARD_SHOWN, |list, _| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -1747,10 +1748,14 @@ impl Presenting {
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
+            cuts = crate::hud_plane::recorded_into(list);
         });
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
+        }
+        for cuts in cuts {
+            self.retire(Box::new(cuts));
         }
         if ran {
             self.present(host);

@@ -241,15 +241,16 @@ mod tests {
     }
 
     #[test]
-    fn a_subdirectory_cannot_escape_its_configured_root() {
+    fn configured_subdirectories_cannot_escape_their_roots() {
         let root = scratch("subdir-containment");
         let name = format!("{}-outside", root.file_name().unwrap().to_string_lossy());
         let outside = root.with_file_name(&name);
-        assert!(subdir(&root, &format!("../{name}")).is_err());
-        assert!(!outside.exists());
+        let absolute = root.with_file_name(format!("{name}-absolute"));
+        let config = Config { cache_dir: root.clone(), data_dir: root.clone(), ..Config::default() };
 
-        let absolute = root.join("absolute-target");
-        assert!(subdir(&root, absolute.to_str().unwrap()).is_err());
+        assert!(config.data_subdir(&format!("../{name}")).is_err());
+        assert!(!outside.exists());
+        assert!(config.cache_subdir(absolute.to_str().unwrap()).is_err());
         assert!(!absolute.exists());
         let _ = std::fs::remove_dir_all(&root);
     }

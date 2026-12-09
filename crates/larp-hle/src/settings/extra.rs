@@ -727,6 +727,38 @@ mod tests {
         assert!(!file_off.contains("display_mode"), "{file_off:?}");
     }
 
+    /// Each button-icon choice the menu keeps is the one the next start
+    /// reads back (`larp::run::menu_choices` reads it with `menu_value`).
+    #[test]
+    fn every_prompts_choice_survives_being_kept_and_read_back() {
+        let option = STARTS.iter().find(|o| o.key == "prompts").expect("prompts");
+        let dir = std::env::temp_dir().join(format!("larp-extra-prompts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        let path = dir.join("settings.ini");
+        let fresh = || State {
+            path: path.clone(),
+            file: super::super::file::File::parse(""),
+            opts: Vec::new(),
+            menu: super::super::menu::Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let mut read_back = Vec::new();
+        for &(value, _) in option.values {
+            let mut s = fresh();
+            menu::set_value(&mut s, "prompts", Some(value));
+            // A new start: nothing kept in memory, only the file.
+            read_back.push((value, crate::settings::menu_value(&path, "prompts"), menu::value(&fresh(), "prompts")));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(option.values.iter().any(|&(v, _)| v == "combined-playstation"));
+        for (value, by_start, by_menu) in read_back {
+            assert_eq!(by_start.as_deref(), Some(value));
+            assert_eq!(by_menu.as_deref(), Some(value));
+        }
+    }
+
     #[test]
     fn a_controls_row_shows_the_value_the_game_reads() {
         // `crate::modules::gameinput::mouse` takes a key's last line, skips

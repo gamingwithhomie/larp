@@ -936,8 +936,10 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
         ("display_mode", "LARP_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),
         ("panel_corner", "LARP_PANEL_CORNER", |v| match v {
+            "top-center" => Some("top-center"),
             "top-right" => Some("top-right"),
             "bottom-left" => Some("bottom-left"),
+            "bottom-center" => Some("bottom-center"),
             "bottom-right" => Some("bottom-right"),
             _ => None,
         }),

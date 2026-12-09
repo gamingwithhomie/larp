@@ -18,8 +18,11 @@ pub const PARTS: [(Part, &str); 1] = [(Part::SmallDetail, "panel_small_detail")]
 const UNREAD: u32 = u32::MAX;
 /// The hidden parts, a bit each ([`UNREAD`] until the start was read).
 static HIDDEN: AtomicU32 = AtomicU32::new(UNREAD);
-/// The corner: bit 0 the right side, bit 1 the bottom (`u8::MAX` unread).
+/// The horizontal and vertical placement flags (`u8::MAX` unread).
 static CORNER: AtomicU8 = AtomicU8::new(u8::MAX);
+const RIGHT: u8 = 1;
+const BOTTOM: u8 = 2;
+const CENTER: u8 = 4;
 /// The shade's strength in percent (`u8::MAX` unread).
 static OPACITY: AtomicU8 = AtomicU8::new(u8::MAX);
 /// The background's colour, an index into [`COLOURS`] (`u8::MAX` unread).
@@ -57,10 +60,12 @@ fn var(key: &str) -> Option<String> {
 }
 
 fn corner_of(value: &str) -> u8 {
-    match value.trim() {
-        "top-right" | "right" => 1,
-        "bottom-left" => 2,
-        "bottom-right" => 3,
+    match value.trim().to_ascii_lowercase().as_str() {
+        "top-right" | "right" => RIGHT,
+        "top-center" | "top-centre" | "center" | "centre" => CENTER,
+        "bottom-left" => BOTTOM,
+        "bottom-right" => BOTTOM | RIGHT,
+        "bottom-center" | "bottom-centre" => BOTTOM | CENTER,
         _ => 0,
     }
 }
@@ -91,14 +96,19 @@ pub fn shows(part: Part) -> bool {
     hidden() & 1 << part as u32 == 0
 }
 
-/// The corner: whether it is on the right, and whether at the bottom.
-pub fn sides() -> (bool, bool) {
+fn anchor() -> u8 {
     let mut c = CORNER.load(Ordering::Relaxed);
     if c == u8::MAX {
         c = corner_of(&var("panel_corner").unwrap_or_default());
         CORNER.store(c, Ordering::Relaxed);
     }
-    (c & 1 != 0, c & 2 != 0)
+    c
+}
+
+/// The corner: whether it is on the right, and whether at the bottom.
+pub fn sides() -> (bool, bool) {
+    let c = anchor();
+    (c & RIGHT != 0, c & BOTTOM != 0)
 }
 
 /// The shade's strength behind the panels, 0 to 1.
@@ -146,12 +156,83 @@ pub fn set(key: &str, value: &str) -> bool {
     true
 }
 
-/// Where a box `(w, h)` goes in an output `(width, height)`: in the corner,
-/// `margin` from its edges (at the edge where it does not fit).
-pub(crate) fn place((w, h): (u32, u32), (width, height): (u32, u32), margin: u32) -> (u32, u32) {
-    let (right, bottom) = sides();
+fn place_at(anchor: u8, (w, h): (u32, u32), (width, height): (u32, u32), margin: u32) -> (u32, u32) {
     let (room_x, room_y) = (width.saturating_sub(w), height.saturating_sub(h));
-    let x = if right { room_x.saturating_sub(margin) } else { margin.min(room_x) };
-    let y = if bottom { room_y.saturating_sub(margin) } else { margin.min(room_y) };
+    let x = if anchor & CENTER != 0 {
+        room_x / 2
+    } else if anchor & RIGHT != 0 {
+        room_x.saturating_sub(margin)
+    } else {
+        margin.min(room_x)
+    };
+    let y = if anchor & BOTTOM != 0 { room_y.saturating_sub(margin) } else { margin.min(room_y) };
     (x, y)
+}
+
+/// Where a box `(w, h)` goes in an output `(width, height)`: in the chosen
+/// corner or horizontal center, `margin` from the top or bottom edge (clamped
+/// where it does not fit).
+pub(crate) fn place((w, h): (u32, u32), (width, height): (u32, u32), margin: u32) -> (u32, u32) {
+    place_at(anchor(), (w, h), (width, height), margin)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BOTTOM, CENTER, RIGHT, corner_of, place, place_at, set};
+
+    #[test]
+    fn corner_of_parses_all_six_positions_and_aliases() {
+        assert_eq!(corner_of("top-left"), 0);
+        assert_eq!(corner_of(""), 0);
+        assert_eq!(corner_of("unknown"), 0);
+        assert_eq!(corner_of("top-center"), CENTER);
+        assert_eq!(corner_of(" TOP-CENTRE "), CENTER);
+        assert_eq!(corner_of("center"), CENTER);
+        assert_eq!(corner_of("top-right"), RIGHT);
+        assert_eq!(corner_of("right"), RIGHT);
+        assert_eq!(corner_of("bottom-left"), BOTTOM);
+        assert_eq!(corner_of("bottom-center"), BOTTOM | CENTER);
+        assert_eq!(corner_of("bottom-centre"), BOTTOM | CENTER);
+        assert_eq!(corner_of("bottom-right"), BOTTOM | RIGHT);
+    }
+
+    #[test]
+    fn place_at_positions_all_six_anchors_within_even_and_odd_outputs() {
+        // Even 2560x1440 output, 300x40 panel, 22 px margin.
+        let out = (2560, 1440);
+        let box_sz = (300, 40);
+        assert_eq!(place_at(0, box_sz, out, 22), (22, 22));
+        assert_eq!(place_at(CENTER, box_sz, out, 22), ((2560 - 300) / 2, 22));
+        assert_eq!(place_at(RIGHT, box_sz, out, 22), (2560 - 300 - 22, 22));
+        assert_eq!(place_at(BOTTOM, box_sz, out, 22), (22, 1440 - 40 - 22));
+        assert_eq!(place_at(BOTTOM | CENTER, box_sz, out, 22), ((2560 - 300) / 2, 1440 - 40 - 22));
+        assert_eq!(place_at(BOTTOM | RIGHT, box_sz, out, 22), (2560 - 300 - 22, 1440 - 40 - 22));
+
+        // Odd dimensions: panel footprint never overflows the output bounds.
+        let odd_out = (2561, 1601);
+        let odd_box = (317, 39);
+        for name in ["top-left", "top-center", "top-right", "bottom-left", "bottom-center", "bottom-right"] {
+            let (x, y) = place_at(corner_of(name), odd_box, odd_out, 25);
+            assert!(x + odd_box.0 <= odd_out.0, "{name}: x={x}");
+            assert!(y + odd_box.1 <= odd_out.1, "{name}: y={y}");
+        }
+    }
+
+    #[test]
+    fn place_at_clamps_exact_fit_and_oversized_panels_to_origin() {
+        for name in ["top-left", "top-center", "top-right", "bottom-left", "bottom-center", "bottom-right"] {
+            let a = corner_of(name);
+            assert_eq!(place_at(a, (1920, 1080), (1920, 1080), 20), (0, 0), "exact fit {name}");
+            assert_eq!(place_at(a, (2000, 1200), (1920, 1080), 20), (0, 0), "oversized {name}");
+        }
+    }
+
+    #[test]
+    fn live_set_updates_panel_corner_through_place() {
+        assert!(set("panel_corner", "top-center"));
+        assert_eq!(place((200, 30), (1000, 500), 14), (400, 14));
+        assert!(set("panel_corner", "bottom-center"));
+        assert_eq!(place((200, 30), (1000, 500), 14), (400, 500 - 30 - 14));
+        assert!(set("panel_corner", "top-left"));
+    }
 }

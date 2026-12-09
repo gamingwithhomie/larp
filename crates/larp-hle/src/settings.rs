@@ -18,6 +18,8 @@
 //! boundary before it makes the renderer's resources again
 //! (`larp_game::settings::When::Reset`).
 
+mod folders;
+pub use folders::{remember_storage_places, StoragePlaces};
 mod extra;
 mod file;
 mod look;
@@ -453,7 +455,7 @@ pub fn menu_value(settings: &Path, key: &str) -> Option<String> {
 
 /// The settings file's keys that are the layer's own and no option of the
 /// menu: `larp run` reads them before the title starts ([`layer_value`]).
-pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines"];
+pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "saves_dir", "keep_graphics_pipelines"];
 
 /// The value of one of the layer's own keys ([`LAYER_KEYS`]) in the
 /// settings file at `settings`, as written (its last line); none without
@@ -473,6 +475,86 @@ pub fn layer_value(settings: &Path, key: &str) -> Option<String> {
     Some(value)
 }
 
+/// The value of one of the layer's own keys, or why the settings file
+/// cannot be read. A missing file is `Ok(None)`: nothing was asked. A file
+/// that cannot be read (locked, a directory, NUL/UTF-16 without a BOM) or
+/// whose `key` value contains non-UTF-8/UTF-16 bytes returns `Err` so a
+/// configured saves folder is not silently ignored, while unrelated legacy
+/// code-page bytes in comments or other lines do not block startup.
+pub fn layer_value_checked(settings: &Path, key: &str) -> Result<Option<String>, String> {
+    let Some(text) = read_settings_text_checked(settings)? else {
+        return Ok(None);
+    };
+    let Some(value) = layer_value_in(&text, key) else {
+        return Ok(None);
+    };
+    if value.contains('\u{FFFD}') {
+        return Err(format!(
+            "{} `{key}` cannot be read (it has a byte that is not text in UTF-8 or UTF-16)",
+            settings.display()
+        ));
+    }
+    Ok(Some(value))
+}
+
+/// The settings file's text. `Ok(None)` if there is no file. UTF-16 with a
+/// BOM (Notepad's "Unicode") is decoded strictly; NUL bytes without a BOM
+/// (such as BOM-less UTF-16) return `Err`; otherwise decodes UTF-8 lossily
+/// like [`read_text`] so legacy code-page comments do not fail unrelated
+/// startups.
+fn read_settings_text_checked(settings: &Path) -> Result<Option<String>, String> {
+    let bytes = match std::fs::read(settings) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{} cannot be read ({e})", settings.display())),
+    };
+    decode_settings_bytes(&bytes)
+        .map(Some)
+        .map_err(|why| format!("{} cannot be read ({why})", settings.display()))
+}
+
+fn decode_settings_bytes(bytes: &[u8]) -> Result<String, String> {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(rest, true);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(rest, false);
+    }
+    if bytes.contains(&0) {
+        return Err("it contains NUL bytes (UTF-16 without a byte order mark or non-text)".to_owned());
+    }
+    let text = String::from_utf8_lossy(bytes);
+    Ok(text.strip_prefix('\u{FEFF}').unwrap_or(&text).to_owned())
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String, String> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err("it is UTF-16 with an odd number of bytes".to_owned());
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| {
+            if little_endian {
+                u16::from_le_bytes([c[0], c[1]])
+            } else {
+                u16::from_be_bytes([c[0], c[1]])
+            }
+        })
+        .collect();
+    let text = String::from_utf16(&units).map_err(|_| "it is not valid UTF-16".to_owned())?;
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+    if text.contains('\0') {
+        return Err("it contains NUL bytes".to_owned());
+    }
+    Ok(text.to_owned())
+}
+
+/// The folder the title's compiled pipelines are kept in this run (the
+/// menu's Storage tab shows it).
+pub fn pipelines_in_use(dir: PathBuf) {
+    folders::in_use_is(dir);
+}
+
 fn layer_value_in(text: &str, key: &str) -> Option<String> {
     let file = file::File::parse(text);
     let mut value = None;
@@ -487,6 +569,79 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod layer_tests {
     use super::{LAYER_KEYS, SETTINGS, file, layer_value, layer_value_in, menu_value};
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-layer-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_missing_settings_file_is_no_saves_override_and_an_unreadable_one_is_an_error() {
+        let root = scratch("missing");
+        let missing = root.join("settings.ini");
+        assert_eq!(super::layer_value_checked(&missing, "saves_dir").unwrap(), None);
+        // A folder where the file should be cannot be read as a file.
+        let as_dir = root.join("as-dir");
+        std::fs::create_dir_all(&as_dir).unwrap();
+        let err = super::layer_value_checked(&as_dir, "saves_dir").unwrap_err();
+        assert!(err.contains("cannot be read"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn utf16_crlf_and_a_bom_round_trip_through_the_layer_key() {
+        let root = scratch("utf16");
+        let path = root.join("settings.ini");
+        let text = "\u{FEFF}[layer]\r\nsaves_dir = E:\\kayıtlar\r\n";
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            super::layer_value_checked(&path, "saves_dir").unwrap().as_deref(),
+            Some(r"E:\kayıtlar")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_code_page_comments_without_saves_dir_allow_default_saves() {
+        let root = scratch("cp1254-comment");
+        let path = root.join("settings.ini");
+        // CP1254 / ANSI accented comment (e.g. "kayıt ayarları") with no saves_dir.
+        std::fs::write(&path, b"; kay\xFDt ayarlar\xFD \xFC\xF0\r\n[picture]\r\ntaa = default\r\n").unwrap();
+        assert_eq!(super::layer_value_checked(&path, "saves_dir").unwrap(), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_code_page_bytes_inside_saves_dir_value_are_rejected() {
+        let root = scratch("cp1254-value");
+        let path = root.join("settings.ini");
+        std::fs::write(&path, b"[layer]\r\nsaves_dir = E:\\kay\xFDtlar\r\n").unwrap();
+        let err = super::layer_value_checked(&path, "saves_dir").unwrap_err();
+        assert!(err.contains("saves_dir"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bomless_utf16_is_rejected_instead_of_silently_ignored() {
+        let root = scratch("utf16-nobom");
+        let path = root.join("settings.ini");
+        let text = "[layer]\r\nsaves_dir = E:\\saves\r\n";
+        let le_bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(&path, le_bytes).unwrap();
+        let err_le = super::layer_value_checked(&path, "saves_dir").unwrap_err();
+        assert!(err_le.contains("NUL bytes"), "{err_le}");
+        let be_bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        std::fs::write(&path, be_bytes).unwrap();
+        let err_be = super::layer_value_checked(&path, "saves_dir").unwrap_err();
+        assert!(err_be.contains("NUL bytes"), "{err_be}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_layer_key_is_read_as_written_whatever_its_section() {
@@ -537,6 +692,35 @@ mod layer_tests {
         assert_eq!(beside_a_code_page_comment.as_deref(), Some(r"D:\cache"));
         assert_eq!(a_code_page_path, None);
         assert_eq!(menu.as_deref(), Some("series-s"));
+    }
+
+    #[test]
+    fn a_layer_value_set_from_the_menu_replaces_its_line_or_makes_the_section() {
+        // The default file has the key under [layer]: its line is replaced.
+        let mut file = file::File::parse(&file::default_text());
+        file.set_layer("pipeline_cache_dir", r"D:\pso");
+        let text = file.text();
+        assert_eq!(layer_value_in(&text, "pipeline_cache_dir").as_deref(), Some(r"D:\pso"));
+        assert_eq!(text.matches("pipeline_cache_dir =").count(), 1);
+        assert!(text.contains("[picture]"), "the rest of the file stays");
+        file.set_layer("pipeline_cache_dir", "default");
+        assert_eq!(layer_value_in(&file.text(), "pipeline_cache_dir").as_deref(), Some("default"));
+        // The save data folder is the file's too, and starts as `default`.
+        assert_eq!(layer_value_in(&file.text(), "saves_dir").as_deref(), Some("default"));
+        file.set_layer("saves_dir", r"E:\my saves");
+        assert_eq!(layer_value_in(&file.text(), "saves_dir").as_deref(), Some(r"E:\my saves"));
+        assert_eq!(layer_value_in(&file.text(), "pipeline_cache_dir").as_deref(), Some("default"));
+        // A file from before the key: it goes in a [layer] section of its own.
+        let mut old = file::File::parse("[picture]\nresolution = default\n");
+        old.set_layer("pipeline_cache_dir", r"E:\x y");
+        let text = old.text();
+        assert!(text.contains("[layer]\npipeline_cache_dir = E:\\x y"), "{text}");
+        assert_eq!(layer_value_in(&text, "pipeline_cache_dir").as_deref(), Some(r"E:\x y"));
+        // An existing [layer] section without the key gets it at its end.
+        let mut layer = file::File::parse("[layer]\n; note\n\n[picture]\nresolution = default\n");
+        layer.set_layer("pipeline_cache_dir", "default");
+        let text = layer.text();
+        assert!(text.find("pipeline_cache_dir").unwrap() < text.find("[picture]").unwrap(), "{text}");
     }
 
     #[test]

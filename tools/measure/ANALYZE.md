@@ -29,3 +29,8 @@ column the duration is the sum of the frame gaps. Exit code and `status`:
 
 Usernames, absolute paths, hostnames, e-mails and IPs are stripped from the report; version fields and
 hashes are kept. Metrics are observations, not gates. Tests: `python -m unittest discover -s tools/measure/tests -v`.
+
+On Windows, the host section also records a GlobalMemoryStatusEx snapshot: installed and available physical
+RAM plus system commit limit, used commit, and available commit. The commit values are not free pagefile disk
+space; they describe the system-wide commit charge/limit and are sampled when the report is generated, not
+continuously during the capture. They help distinguish physical-RAM pressure from exhausted commit headroom.

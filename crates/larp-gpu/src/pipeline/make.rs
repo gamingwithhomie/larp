@@ -2734,6 +2734,7 @@ mod tests {
             stage,
             hash: name.to_owned(),
             container: Default::default(),
+            renodx: None,
             translated: OnceLock::new(),
             quad: OnceLock::new(),
         });
@@ -2764,6 +2765,7 @@ mod tests {
             stage,
             hash: name.to_owned(),
             container: Default::default(),
+            renodx: None,
             translated: OnceLock::new(),
             quad: OnceLock::new(),
         })

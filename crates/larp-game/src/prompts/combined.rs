@@ -60,7 +60,10 @@ pub(crate) enum Family {
 /// the font has is drawn.
 fn button_names(controls: &[PadControl], family: Family) -> &'static [&'static str] {
     use PadControl as C;
-    let all = |of: &[PadControl]| !controls.is_empty() && controls.iter().all(|c| of.contains(c));
+    // Any part of a stick (one way, a pair or all four) is named after the
+    // stick: every control of the icon is one of `of`, not all of `of`.
+    let within =
+        |of: &[PadControl]| !controls.is_empty() && controls.iter().all(|c| of.contains(c));
     if family == Family::PlayStation {
         match controls {
             [C::LeftShoulder] => return &["L1"],
@@ -86,7 +89,7 @@ fn button_names(controls: &[PadControl], family: Family) -> &'static [&'static s
         [C::LeftStick] => &["LS"],
         [C::RightStick] => &["RS"],
         [C::Menu] => &["\u{2261}", "M"],
-        _ if all(&[
+        _ if within(&[
             C::LeftStickUp,
             C::LeftStickDown,
             C::LeftStickLeft,
@@ -95,7 +98,7 @@ fn button_names(controls: &[PadControl], family: Family) -> &'static [&'static s
         {
             &["L"]
         }
-        _ if all(&[
+        _ if within(&[
             C::RightStickUp,
             C::RightStickDown,
             C::RightStickLeft,
@@ -1392,6 +1395,33 @@ mod tests {
             // d-pad directions among them, has its back shape redrawn.
             for (number, shapes) in known_icons() {
                 let back = shapes[0];
+                assert_ne!(
+                    drawn.shape_look(back),
+                    original.shape_look(back),
+                    "{family:?} icon {number}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_part_of_a_stick_is_named_and_redrawn_for_both_families() {
+        use larp_formats::gfx::Movie;
+        let parts = [12, 13, 14, 15, 18, 19, 21, 22, 23, 24, 27, 28];
+        let movie = icon_movie(&known_icons());
+        let original = Movie::parse(&movie).unwrap();
+        for family in [Family::Xbox, Family::PlayStation] {
+            let drawn = combined(&movie, &square, family).expect("redrawn");
+            let drawn = Movie::parse(&drawn).unwrap();
+            for number in parts {
+                let controls = crate::prompts::controls(number).unwrap();
+                let stick = if number < 20 { "L" } else { "R" };
+                assert_eq!(
+                    super::button_names(controls, family),
+                    [stick],
+                    "{family:?} icon {number}"
+                );
+                let back = 100 * u16::try_from(number).unwrap();
                 assert_ne!(
                     drawn.shape_look(back),
                     original.shape_look(back),

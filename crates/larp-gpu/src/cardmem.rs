@@ -166,7 +166,7 @@ fn look() -> (Option<Figures>, u64) {
     }
     let asked = ASKED.load(Relaxed);
     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
+        budget: effective_budget(system, asked),
         system,
         used,
     });
@@ -178,6 +178,20 @@ fn look() -> (Option<Figures>, u64) {
         add(LOOKS_OVER, 1);
     }
     (l.figures, l.heaps)
+}
+
+/// The effective local-memory budget for a one-time policy decision. Unlike
+/// [`figures`], this does not take the frame look lock or reset
+/// `PLACED_SINCE`, so asking for a residency default cannot disturb the
+/// per-frame placement accounting. The launch's `--card-budget` cap applies.
+pub(crate) fn residency_budget() -> Option<u64> {
+    let host = crate::host::host_if_initialized()?;
+    let [system, ..] = host.video_memory()?;
+    Some(effective_budget(system, ASKED.load(Relaxed)))
+}
+
+fn effective_budget(system: u64, asked: u64) -> u64 {
+    if asked == 0 { system } else { system.min(asked) }
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -357,4 +371,18 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+
+#[cfg(test)]
+mod residency_budget_tests {
+    use super::effective_budget;
+
+    #[test]
+    fn residency_budget_uses_the_lower_of_dxgi_and_launch_budgets() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(effective_budget(8 * GIB, 0), 8 * GIB);
+        assert_eq!(effective_budget(8 * GIB, 6 * GIB), 6 * GIB);
+        assert_eq!(effective_budget(6 * GIB, 8 * GIB), 6 * GIB);
+    }
 }

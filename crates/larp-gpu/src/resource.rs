@@ -1673,14 +1673,15 @@ pub(crate) fn host_waits(this: This) -> bool {
 /// superseded alias pool heap (`1 <= placement < before`) into fresh committed
 /// textures, preserving their contents via `CopyResource`, so the old ~600 MB
 /// alias pool heap is no longer pinned in VRAM after a renderer reset.
-pub(crate) fn migrate_stale_pool_textures(before: u64) -> (usize, u64) {
+pub(crate) fn migrate_stale_pool_textures(before: u64) -> (usize, u64, bool) {
     use std::sync::atomic::Ordering::Relaxed;
     let Some(host_dev) = crate::host::host() else {
-        return (0, 0);
+        return (0, 0, true);
     };
     let mut copy_pairs: Vec<(std::sync::Arc<HostTexture>, windows::Win32::Graphics::Direct3D12::ID3D12Resource, Vec<([u32; 6], u32)>)> =
         Vec::new();
     let mut retired = Vec::new();
+    let mut alloc_failed = false;
     {
         let all = textures();
         for &at in all.iter() {
@@ -1707,6 +1708,7 @@ pub(crate) fn migrate_stale_pool_textures(before: u64) -> (usize, u64) {
             let Some((new_tex, casts)) =
                 host_texture(&r.desc, crate::barriers::LAYOUT_COPY_DEST, clear, Some(&r.host.casts), 0)
             else {
+                alloc_failed = true;
                 continue;
             };
             let old_layouts = old_host.layouts();
@@ -1735,9 +1737,9 @@ pub(crate) fn migrate_stale_pool_textures(before: u64) -> (usize, u64) {
         }
     }
     if copy_pairs.is_empty() {
-        return (0, 0);
+        return (0, 0, alloc_failed);
     }
-    commit_migrated_entries(
+    let (migrated, bytes, copy_ok) = commit_migrated_entries(
         || host_dev.copy_migrated_textures(&copy_pairs),
         retired,
         |at, old_arc, new_arc, new_twin| {
@@ -1764,20 +1766,25 @@ pub(crate) fn migrate_stale_pool_textures(before: u64) -> (usize, u64) {
                 None
             }
         },
-    )
+    );
+    (migrated, bytes, alloc_failed || !copy_ok)
 }
 
 /// Production commit seam for alias-pool texture migration: runs `submit_copy`
 /// first and only invokes `commit_one` for each staged entry if the GPU copy
-/// succeeded. Leaving `submit_copy` -> `false` guarantees zero host-state
-/// mutations and zero retirements.
+/// succeeded. Returns `(migrated, bytes, copy_ok)`; `copy_ok == false`
+/// guarantees zero host-state mutations and zero retirements so the caller can
+/// requeue the superseded generation for retry.
 fn commit_migrated_entries<H, T>(
     submit_copy: impl FnOnce() -> bool,
     staged: Vec<(usize, std::sync::Arc<H>, std::sync::Arc<H>, T)>,
     mut commit_one: impl FnMut(usize, std::sync::Arc<H>, std::sync::Arc<H>, T) -> Option<u64>,
-) -> (usize, u64) {
-    if staged.is_empty() || !submit_copy() {
-        return (0, 0);
+) -> (usize, u64, bool) {
+    if staged.is_empty() {
+        return (0, 0, true);
+    }
+    if !submit_copy() {
+        return (0, 0, false);
     }
     let mut migrated = 0usize;
     let mut migrated_bytes = 0u64;
@@ -1787,7 +1794,7 @@ fn commit_migrated_entries<H, T>(
             migrated_bytes += bytes;
         }
     }
-    (migrated, migrated_bytes)
+    (migrated, migrated_bytes, true)
 }
 
 #[cfg(test)]
@@ -1804,12 +1811,12 @@ mod alias_migration_tests {
         let mut retired: Vec<Arc<u64>> = Vec::new();
         let staged = vec![(0x1000usize, old.clone(), new.clone(), ())];
 
-        let (n, bytes) = commit_migrated_entries(|| false, staged, |_at, o, n_arc, t| {
+        let (n, bytes, ok) = commit_migrated_entries(|| false, staged, |_at, o, n_arc, t| {
             *made.lock().unwrap() = Some((n_arc, t));
             retired.push(o);
             Some(4096)
         });
-        assert_eq!((n, bytes), (0, 0));
+        assert_eq!((n, bytes, ok), (0, 0, false));
         assert!(retired.is_empty());
         assert!(Arc::ptr_eq(&made.lock().unwrap().as_ref().unwrap().0, &old));
     }
@@ -1831,7 +1838,7 @@ mod alias_migration_tests {
             (0x1000usize, old1.clone(), new1.clone(), ()),
             (0x2000usize, old2.clone(), new2.clone(), ()),
         ];
-        let (n, bytes) = commit_migrated_entries(|| true, staged, |at, o, n_arc, t| {
+        let (n, bytes, ok) = commit_migrated_entries(|| true, staged, |at, o, n_arc, t| {
             if !live.contains(&at) {
                 return None;
             }
@@ -1845,6 +1852,7 @@ mod alias_migration_tests {
                 None
             }
         });
+        assert!(ok);
         assert_eq!((n, bytes), (1, 8192));
         // Dropped entry untouched & not retired; live entry swapped to new2 and old2 retired.
         assert!(Arc::ptr_eq(&made1.lock().unwrap().as_ref().unwrap().0, &old1));

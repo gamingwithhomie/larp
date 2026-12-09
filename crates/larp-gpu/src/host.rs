@@ -1282,17 +1282,23 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
-    let stale_before = crate::poolheap::take_stale_before();
+    let stale_before = crate::poolheap::take_stale_before_at(now);
     if stale_before > 0 {
-        let (tex_n, tex_bytes) = crate::resource::migrate_stale_pool_textures(stale_before);
+        let (tex_n, tex_bytes, incomplete) = crate::resource::migrate_stale_pool_textures(stale_before);
         let buf_n = crate::shadow::evict_pool_before(stale_before);
         let slot_n = crate::descriptor::unmake_stale_pool(stale_before);
+        if incomplete {
+            crate::poolheap::requeue_stale_before(stale_before, now);
+        } else {
+            crate::poolheap::clear_stale_backoff();
+        }
         tracing::info!(
             before = stale_before,
             migrated_textures = tex_n,
             migrated_mb = tex_bytes >> 20,
             evicted_shadows = buf_n,
             unmade_pool_slots = slot_n,
+            requeued = incomplete,
             "alias pool: evicted stale references to superseded pool heap(s)"
         );
     }

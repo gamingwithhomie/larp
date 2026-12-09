@@ -198,6 +198,8 @@ pub(crate) fn evict_range(from: usize, to: usize, evicted_placement: u64) {
     let had_any = evict_state_range(s, from, to, evicted_placement);
     if had_any {
         STALE_BEFORE.fetch_max(evicted_placement.saturating_add(1), Relaxed);
+        STALE_RETRY_AFTER_MS.store(0, Relaxed);
+        STALE_RETRY_SHIFT.store(0, Relaxed);
     }
 }
 
@@ -236,10 +238,52 @@ const PLACEMENT_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x9a1c
 /// and should be migrated/evicted on the submitting thread so the old ~600 MB
 /// heap can be freed.
 static STALE_BEFORE: AtomicU64 = AtomicU64::new(0);
+static STALE_RETRY_AFTER_MS: AtomicU64 = AtomicU64::new(0);
+static STALE_RETRY_SHIFT: AtomicU64 = AtomicU64::new(0);
 
-/// Returns and clears the highest superseded placement threshold, or 0 if none.
-pub(crate) fn take_stale_before() -> u64 {
-    STALE_BEFORE.swap(0, Relaxed)
+fn take_stale_from(
+    pending: &AtomicU64,
+    retry_after: &AtomicU64,
+    now_ms: u64,
+) -> u64 {
+    if now_ms < retry_after.load(Relaxed) {
+        return 0;
+    }
+    pending.swap(0, Relaxed)
+}
+
+fn requeue_stale_into(
+    pending: &AtomicU64,
+    retry_after: &AtomicU64,
+    shift: &AtomicU64,
+    before: u64,
+    now_ms: u64,
+) {
+    if before == 0 {
+        return;
+    }
+    pending.fetch_max(before, Relaxed);
+    let step = shift.fetch_add(1, Relaxed).min(5);
+    let backoff_ms = 250u64 << step; // 250 ms .. 8 s
+    retry_after.store(now_ms.saturating_add(backoff_ms), Relaxed);
+}
+
+/// Returns and clears the highest superseded placement threshold when ready
+/// (respecting retry backoff after a transient migration failure), or 0.
+pub(crate) fn take_stale_before_at(now_ms: u64) -> u64 {
+    take_stale_from(&STALE_BEFORE, &STALE_RETRY_AFTER_MS, now_ms)
+}
+
+/// Preserves `before` for retry with exponential backoff after a transient
+/// allocation or copy-submission failure during alias-pool texture migration.
+pub(crate) fn requeue_stale_before(before: u64, now_ms: u64) {
+    requeue_stale_into(&STALE_BEFORE, &STALE_RETRY_AFTER_MS, &STALE_RETRY_SHIFT, before, now_ms);
+}
+
+/// Resets retry backoff once a sweep finishes without incomplete migrations.
+pub(crate) fn clear_stale_backoff() {
+    STALE_RETRY_AFTER_MS.store(0, Relaxed);
+    STALE_RETRY_SHIFT.store(0, Relaxed);
 }
 
 /// Returns the alias-pool placement generation attached to `resource`, or 0
@@ -676,5 +720,33 @@ mod evict_tests {
         assert_eq!(s.refused, vec![(range.0, range.1, 2)]);
         assert!(!s.members.contains_key(&(range.0 + 0x1000)));
         assert_eq!(s.members.get(&(range.0 + 0x3000)).map(|m| (m.object, m.placement)), Some((22, 2)));
+    }
+
+    #[test]
+    fn stale_before_requeues_with_backoff_on_failure_and_recovers_without_new_reset() {
+        use super::{requeue_stale_into, take_stale_from};
+        use std::sync::atomic::AtomicU64;
+
+        let pending = AtomicU64::new(2);
+        let retry_after = AtomicU64::new(0);
+        let shift = AtomicU64::new(0);
+
+        // First sweep at t=1000 takes threshold 2, migration fails -> requeued with 250 ms backoff.
+        assert_eq!(take_stale_from(&pending, &retry_after, 1_000), 2);
+        requeue_stale_into(&pending, &retry_after, &shift, 2, 1_000);
+
+        // Before backoff expires (t=1249), sweep skips (does not spin-retry every frame).
+        assert_eq!(take_stale_from(&pending, &retry_after, 1_249), 0);
+
+        // Once backoff expires (t=1250), sweep retries threshold 2 WITHOUT any second renderer reset.
+        assert_eq!(take_stale_from(&pending, &retry_after, 1_250), 2);
+
+        // If a higher generation (4) arrived concurrently before requeue of 2, highest (4) is preserved.
+        pending.store(4, std::sync::atomic::Ordering::Relaxed);
+        requeue_stale_into(&pending, &retry_after, &shift, 2, 1_250);
+        // Second failure uses 500 ms backoff (`250 << 1`), so ready at t=1750.
+        assert_eq!(take_stale_from(&pending, &retry_after, 1_749), 0);
+        assert_eq!(take_stale_from(&pending, &retry_after, 1_750), 4);
+        assert_eq!(take_stale_from(&pending, &retry_after, 2_000), 0);
     }
 }

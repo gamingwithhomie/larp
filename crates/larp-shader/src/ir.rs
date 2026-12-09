@@ -32,7 +32,9 @@ pub enum Reg {
 pub const VCC: u8 = 106;
 pub const M0: u8 = 124;
 pub const EXEC: u8 = 126;
-/// The first scalar code past the machine's (0-127): see [`Reg`].
+/// The first scalar code past the machine's (0-127): see [`Reg`]. Only
+/// scalar ALU moves (`Fields::Sop`) may carry it and the codes above it;
+/// elsewhere the IR refuses them.
 pub const PARKED: u8 = 128;
 
 /// An SSA value: the content of one register dword (SCC: one bit).

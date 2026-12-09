@@ -942,6 +942,28 @@ mod tests {
     }
 
     #[test]
+    fn the_combined_styles_keep_a_broken_icons_picture_and_draw_the_rest() {
+        use super::combined::{Family, combined};
+        // Icon 4 broken four ways: its label is no shape, a shape is defined
+        // twice, a shape is a mask, or it changes over frames.
+        let broken: [fn(&mut super::fixtures::Parts); 4] = [
+            |parts| parts.shapes.retain(|&shape| shape != 401),
+            |parts| parts.shapes.push(400),
+            |parts| parts.sprites[0].1[2] = mask(3, 402),
+            |parts| parts.sprites[0].1.insert(2, tag(SHOW_FRAME, &[])),
+        ];
+        for family in [Family::Xbox, Family::PlayStation] {
+            for (way, break_it) in broken.iter().enumerate() {
+                let mut parts = parts(&known_icons());
+                break_it(&mut parts);
+                let redrawn = combined(&parts.movie(), &square, family)
+                    .unwrap_or_else(|refusal| panic!("{family:?} way {way}: {refusal:?}"));
+                redrawn_only(&redrawn, |id| id / 100 != 4);
+            }
+        }
+    }
+
+    #[test]
     fn the_back_shape_is_found_by_depth_not_by_tag_order_or_id() {
         let icons = known_icons();
         let mut parts = parts(&icons);

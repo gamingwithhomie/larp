@@ -1126,6 +1126,27 @@ mod tests {
     }
 
     #[test]
+    fn every_known_icon_is_redrawn_for_both_families() {
+        use larp_formats::gfx::Movie;
+        let movie = icon_movie(&known_icons());
+        let original = Movie::parse(&movie).unwrap();
+        for family in [Family::Xbox, Family::PlayStation] {
+            let drawn = combined(&movie, &square, family).expect("redrawn");
+            let drawn = Movie::parse(&drawn).unwrap();
+            // Every icon of the table, the single and paired stick and
+            // d-pad directions among them, has its back shape redrawn.
+            for (number, shapes) in known_icons() {
+                let back = shapes[0];
+                assert_ne!(
+                    drawn.shape_look(back),
+                    original.shape_look(back),
+                    "{family:?} icon {number}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn four_keys_are_two_rows() {
         assert_eq!(key_rows(&["W", "A", "S", "D"]), ["WA", "SD"]);
         assert_eq!(key_rows(&["E"]), ["E"]);

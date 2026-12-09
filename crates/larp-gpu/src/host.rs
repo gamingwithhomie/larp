@@ -65,6 +65,17 @@ thread_local! {
     static TARGET_VIEWS: std::cell::OnceCell<TargetViews> = const { std::cell::OnceCell::new() };
 }
 
+/// Resolves the selected D3D12 adapter's PCI vendor ID if the initial adapter query failed.
+fn query_vendor_by_luid(luid: windows::Win32::Foundation::LUID) -> u32 {
+    // SAFETY: plain DXGI queries for the adapter identified by the live D3D12 device's LUID.
+    unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid))
+            .and_then(|adapter| adapter.GetDesc1())
+            .map_or(0, |desc| desc.VendorId)
+    }
+}
+
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
@@ -3212,11 +3223,14 @@ fn create() -> windows::core::Result<Host> {
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen;
         // `LARP_HOST_FLOAT` only acts there too.
-        let nvidia = adapter
+        let vendor = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x10de);
+            .map_or_else(|| query_vendor_by_luid(device.GetAdapterLuid()), |d| d.VendorId);
+        let nvidia = vendor == 0x10de;
+        let intel = vendor == 0x8086;
         larp_shader::emit::set_host_nvidia(nvidia);
+        larp_shader::emit::set_host_intel(intel);
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = larp_shader::emit::host_float_bits(),

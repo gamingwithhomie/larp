@@ -245,32 +245,7 @@ pub(crate) fn make(device: &ID3D12Device, nvidia: bool) -> Option<&'static Prese
                 }
                 return None;
             }
-            // SAFETY: plain object creation.
-            let made = unsafe {
-                (|| -> windows::core::Result<PresentQueue> {
-                    let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
-                        Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
-                        ..Default::default()
-                    })?;
-                    let behind: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-                    let after: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-                    let idle: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
-                    let event = CreateEventW(None, false, false, None)?;
-                    Ok(PresentQueue {
-                        queue,
-                        behind,
-                        behind_sent: Signals::default(),
-                        after,
-                        after_sent: Presents::default(),
-                        idle,
-                        idle_sent: AtomicU64::new(0),
-                        event: event.0 as usize,
-                        plain: Mutex::new(Plain::default()),
-                    })
-                })()
-            };
-            match made {
+            match PresentQueue::new(device) {
                 Ok(made) => {
                     tracing::info!("presents: on a queue of their own");
                     Some(made)
@@ -290,6 +265,33 @@ pub(crate) fn get() -> Option<&'static PresentQueue> {
 }
 
 impl PresentQueue {
+    /// The queue, its fences and its event on `device`.
+    fn new(device: &ID3D12Device) -> windows::core::Result<PresentQueue> {
+        // SAFETY: plain object creation.
+        unsafe {
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                Priority: D3D12_COMMAND_QUEUE_PRIORITY_HIGH.0,
+                ..Default::default()
+            })?;
+            let behind: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            let after: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            let idle: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            let event = CreateEventW(None, false, false, None)?;
+            Ok(PresentQueue {
+                queue,
+                behind,
+                behind_sent: Signals::default(),
+                after,
+                after_sent: Presents::default(),
+                idle,
+                idle_sent: AtomicU64::new(0),
+                event: event.0 as usize,
+                plain: Mutex::new(Plain::default()),
+            })
+        }
+    }
+
     pub(crate) fn queue(&self) -> &ID3D12CommandQueue {
         &self.queue
     }
@@ -377,14 +379,19 @@ impl PresentQueue {
     pub(crate) fn idle(&self) {
         let value = self.idle_sent.fetch_add(1, Relaxed) + 1;
         let event = HANDLE(self.event as *mut c_void);
-        // SAFETY: our queue, fence and event; a finite wait.
+        // (The event may still be set from an earlier call's value, reached
+        // after that call's wait ran out: so the fence is read again after
+        // each wait, until it has come to this value or the time is up.)
+        let until = std::time::Instant::now() + IDLE_WAIT;
+        // SAFETY: our queue, fence and event; finite waits.
         let (signalled, completed) = unsafe {
             let signalled = self.queue.Signal(&self.idle, value).is_ok();
-            if signalled
-                && self.idle.GetCompletedValue() < value
-                && self.idle.SetEventOnCompletion(value, event).is_ok()
-            {
-                WaitForSingleObject(event, 2000);
+            while signalled && self.idle.GetCompletedValue() < value {
+                let left = until.saturating_duration_since(std::time::Instant::now()).as_millis() as u32;
+                if left == 0 || self.idle.SetEventOnCompletion(value, event).is_err() {
+                    break;
+                }
+                WaitForSingleObject(event, left);
             }
             (signalled, self.idle.GetCompletedValue())
         };
@@ -400,6 +407,9 @@ impl PresentQueue {
         }
     }
 }
+
+/// How long [`PresentQueue::idle`] waits for the queue at most.
+const IDLE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The queue has run everything sent to it before the signal of `value` on
 /// its idle fence: the signal was sent and the fence has come to it. A
@@ -527,4 +537,94 @@ impl Present<'_> {
             tracing::warn!(error = %e, "presents: no signal behind a present; the graphics queue's next drawing waits for the presents before");
         }
     }
+}
+
+/// On a real queue (the software adapter, WARP: no graphics card needed):
+/// while the queue is held up, [`PresentQueue::idle`]'s wait runs out and
+/// the earlier pictures are kept; once the queue has run, the next call
+/// lets them go. Where no device can be made on that adapter, it says so
+/// and checks nothing.
+#[cfg(test)]
+#[test]
+fn a_queue_that_has_not_run_keeps_the_earlier_pictures_until_it_has() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::IDXGIFactory4;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter};
+
+    // SAFETY: plain DXGI and D3D12 calls with valid out pointers.
+    let made = unsafe {
+        (|| -> windows::core::Result<ID3D12Device> {
+            let adapter: IDXGIAdapter =
+                CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?.EnumWarpAdapter()?;
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device)?;
+            Ok(device.expect("a device"))
+        })()
+    };
+    let device = match made {
+        Ok(device) => device,
+        Err(e) => {
+            eprintln!("no device on the software adapter ({e}): not checked here");
+            return;
+        }
+    };
+    let own = PresentQueue::new(&device).expect("a queue");
+    // An earlier picture: any resource does.
+    let picture = || {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Alignment: 0,
+            Width: 64 << 10,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a buffer.
+        unsafe {
+            let state = D3D12_RESOURCE_STATE_COMMON;
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut made)
+        }
+        .expect("a buffer");
+        made.expect("a buffer")
+    };
+    let kept = || own.plain.lock().unwrap().old.len();
+
+    // A queue with nothing held up: the wait is short and the picture goes.
+    own.plain.lock().unwrap().old.push(picture());
+    let from = std::time::Instant::now();
+    own.idle();
+    assert_eq!(kept(), 0, "the queue ran: the earlier picture goes");
+    assert!(from.elapsed() < IDLE_WAIT, "no full wait for a queue that ran: {:?}", from.elapsed());
+
+    // The queue held up, as by work not yet run: it waits for a fence
+    // nothing has signalled.
+    // SAFETY: plain creation; our queue and a fence of the same device.
+    let gate: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+    unsafe { own.queue.Wait(&gate, 1) }.expect("a wait");
+    own.plain.lock().unwrap().old.push(picture());
+    let from = std::time::Instant::now();
+    own.idle();
+    // (Its whole time, but for the timer's grain.)
+    let nearly = IDLE_WAIT - std::time::Duration::from_millis(100);
+    assert!(from.elapsed() >= nearly, "it waited its whole time: {:?}", from.elapsed());
+    assert_eq!(kept(), 1, "the wait ran out: the earlier picture is kept");
+    own.idle();
+    assert_eq!(kept(), 1, "and kept again while the queue is still held up");
+
+    // The queue runs again: the next call lets them go, without a full wait
+    // (also with the event left set by the calls whose wait ran out).
+    // SAFETY: a fence of ours.
+    unsafe { gate.Signal(1) }.expect("a signal");
+    own.plain.lock().unwrap().old.push(picture());
+    let from = std::time::Instant::now();
+    own.idle();
+    assert_eq!(kept(), 0, "the queue ran: the earlier pictures go");
+    assert!(from.elapsed() < IDLE_WAIT, "no full wait once the queue runs: {:?}", from.elapsed());
 }

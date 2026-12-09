@@ -1,192 +1,183 @@
-# Setup, Quick Start & Save Migration Guide
+# Instalación, primer arranque y migración de partidas
 
-> **Important:** This repository (**LarpCity**, `github.com/larpcity/larp`) contains **only** the open-source `larp.exe` compatibility layer (`GPL-3.0-or-later`). It contains **no** game files, assets, or proprietary SDK DLLs.
+[ArgenLARP](../README.md) · [Publicaciones](releases.md) · [Compilar](building.md)
 
----
+## 1. Requisitos y carpetas
 
-## 1. Prerequisites & Folder Layout
+Necesitás tu propia copia descomprimida del juego y un runtime de la capa de compatibilidad. El código fuente de ArgenLARP no incluye los archivos del juego, los launchers del paquete ni las DLL externas.
 
-To run the game, you need **two things**:
-1. **Your unpacked game folder** containing `game_scarlett_master.exe`, the `.rpf` archives (`appdata0.rpf`, `common.rpf`, `levels.rpf`, etc.), and `data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes).
-2. **The full Larp runtime folder** (which includes `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `options.ini`, `bin\dlss\`, `bin\fsr\`, and `bin\shader-replace\`).
+En Windows, prepará un sistema de 64 bits, un driver actualizado y una GPU con las funciones D3D12 que requiere el título: Shader Model 6.6, mesh shaders y DXR para los caminos que las usan. El log informa las capacidades realmente disponibles. Una GPU sin DXR se rechaza por defecto con salida 78; forzar el arranque no agrega las funciones que faltan.
 
-> [!WARNING]
-> **Download a `...-FULL.zip` release package (not "Source code (zip)")!**
-> Running `larp.exe` outside a `Larp\bin\` folder without `shader-replace\` will fail immediately with:
-> `Error: no replacement shaders: none of these folders exists: ...\shader-replace`
-> Download the **`...-FULL.zip`** for your channel from [**Releases**](https://github.com/larpcity/larp/releases/latest) for a first install, or extract **`...-UPDATE.zip`** over an existing `Larp\` folder to update without losing saves or caches.
+La carpeta del juego debe contener `game_scarlett_master.exe`, los `.rpf` y la estructura `data\` completa. Para el build cubierto por los diagnósticos, `data\ttdb\graphics\ttdb_graphics.ttpf` tiene `34.411.776` bytes.
 
-Expected `Larp\` folder layout:
+Un paquete Windows FULL suele tener esta estructura; comprobá su manifiesto:
+
 ```text
 Larp\
 ├── configure.cmd
 ├── series-s.cmd
 ├── series-x.cmd
 ├── options.ini
-├── controls.ini          (optional — see docs/controls.example.ini)
-├── game-dir.txt          (created by configure.cmd)
-├── mods\                 (optional — drop .dll / .asi trainers here)
-├── mfg\                  (optional — drop external winmm.dll / MFGUnlocker.dll here; also needs bin\streamline\ and LARP_MFG_UNLOCKER=1)
+├── game-dir.txt                 creado al seleccionar el juego
+├── controls.ini                 opcional
+├── cache\                       datos derivados
+├── data\                        partidas y configuración persistente
+├── logs\                        salida del launcher
 └── bin\
-    ├── larp.exe          <-- replace this with the LarpCity release binary
+    ├── larp.exe
     ├── launch.ps1
-    ├── SDL3.dll          (optional — not in the package; for Switch Pro, 8BitDo and generic pads, see docs/controls-and-input.md §3)
-    ├── dlss\               (DLSS; can also hold the Streamline DLLs)
-    ├── streamline\         (optional — NVIDIA Streamline: sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll; needed by MFG Unlocker, also used when LARP_FG_BACKEND=streamline)
-    ├── fsr\
-    ├── mfg\                (optional — MFG Unlocker winmm.dll, alternative to Larp\mfg\)
-    └── shader-replace\
+    ├── D3D12\                   Agility SDK
+    ├── shader-replace\          shaders compilados de esa build
+    ├── dlss\                    modelos/DLL de DLSS
+    ├── fsr\                     runtime de FSR
+    ├── streamline\              opcional: backend NVIDIA Streamline
+    └── SDL3.dll                 opcional: mandos adicionales
 ```
 
----
+**Source code (zip)** contiene fuentes, no esta instalación completa. Si compilás, seguí [preparación del runtime](building.md#runtime). Si usás un runtime upstream como base, identificá por separado ese paquete y el ejecutable del fork que colocás en él.
 
-## 2. Step-by-Step First Launch
+## 2. Primer arranque en Windows
 
-### Step 1 — Point Larp to your game folder
-Double-click **`configure.cmd`** inside your `Larp\` folder and select your unpacked game directory (the folder containing `game_scarlett_master.exe`). This writes `game-dir.txt`.
+### Seleccionar la carpeta del juego
 
-### Step 2 — Apply the NVIDIA Shader Heap Fix (NVIDIA GPUs only)
-By default, NVIDIA's D3D12 driver limits the shader heap to **512 MiB**, which causes **`exit -2005270523` (`0x887A0005` Device Removed)** right after the loading screen.
+Ejecutá `configure.cmd`, si está incluido, y elegí la carpeta con el ejecutable y los `.rpf`. El launcher guarda la ruta en `game-dir.txt`. No agregues `game_dir = ...` a `options.ini`: el launcher no acepta esa opción. Para ejecución directa existe `LARP_GAME_DIR`.
 
-With LarpCity's `larp.exe`, you **do not** need NVIDIA Profile Inspector. Open **Windows PowerShell as Administrator** and run **one** line (replace the path with your actual `Larp\bin\larp.exe` path):
+### Shader heap de NVIDIA
 
-- **For 12 GB+ VRAM cards** (RTX 3060 12GB, 3080 12GB, 3090, 4070+, 5070+, 5080, 5090):
-  ```powershell
-  & "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048
-  ```
-- **For 8–10 GB VRAM cards** (RTX 3060 Ti, 3070, 3070 Ti, 3080 10GB, 4060, 4060 Ti 8GB):
-  ```powershell
-  & "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 1024
-  ```
+Consultá el valor desde PowerShell en `Larp\`:
 
-*(You can check the current setting anytime without admin rights using `& "C:\path\to\Larp\bin\larp.exe" nv-profile`.)*
+```powershell
+.\bin\larp.exe nv-profile
+```
 
-### Step 3 — Laptop / Dual-GPU Users: Dedicated GPU Selection
-Since **v1.1.8 (#852)**, `larp.exe` automatically prefers high-performance hardware D3D12 adapters that support Enhanced Barriers and skips integrated GPUs that lack it. If your laptop still routes `larp.exe` to an iGPU (e.g., `exit -1073740791` / `WaterTarget`), also set it manually:
-1. Open **Windows Settings > System > Display > Graphics**.
-2. Click **Add desktop app** and select `Larp\bin\larp.exe`.
-3. Set GPU preference to **High Performance** (your dedicated RTX / Radeon GPU).
+Para establecerlo, abrí PowerShell **como administrador** y elegí un valor:
 
-### Step 4 — Choose `series-s.cmd` or `series-x.cmd` by VRAM
+```powershell
+# 8–10 GB de VRAM
+.\bin\larp.exe nv-profile --mb 1024
+# 12 GB o más: alternativa al anterior
+.\bin\larp.exe nv-profile --mb 2048
+```
 
-| GPU VRAM | Recommended Launcher | Recommended `options.ini` | Recommended `F10` Menu Settings |
-|---|---|---|---|
-| **16–32 GB** (RTX 4080/4090/5070 Ti/5080/5090, RX 7900/9070 XT) | `series-x.cmd` | `stream_budget = default` | DLSS/FSR Quality, Frame Gen 2x–4x, Reflex On |
-| **12 GB** (RTX 3060 12GB, 4070, 5070, RX 6700 XT / 9060 XT) | `series-s.cmd` *(or `series-x.cmd` w/ budget)* | `stream_budget = 3000` (if Series X) | DLSS/FSR Quality or Balanced, Frame Gen 2x |
-| **8–10 GB** (RTX 3070, 3070 Ti, 3080 10GB, 4060 Ti 8GB) | **`series-s.cmd`** | `stream_budget = 2500` (8 GB cards: auto ≈2500 if unset) | DLSS Quality or Balanced, Frame Gen 2x, Texture Detail Default/-1 |
-| **6 GB** (RTX 2060, 3060 Laptop, 4050 Laptop — *tight!*) | **`series-s.cmd`** | `stream_budget = 1500` | DLSS Performance, Texture Detail -2, close browsers/overlays |
+El comando modifica el perfil del driver para `larp.exe`; no requiere NVIDIA Profile Inspector. Una consulta posterior permite comprobar el resultado. Ejecutá el juego normalmente, sin elevarlo. El comando no aplica a Radeon.
 
-> [!NOTE]
-> **Do I always launch via `series-s.cmd` or `series-x.cmd`?**
-> Yes! Do **not** double-click `larp.exe` directly — `series-s.cmd` and `series-x.cmd` set `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching.
->
-> **Prefer separate one-click launchers for KB+M, Xbox, and PlayStation gamepads?** See [docs/launchers/README.md](launchers/README.md) for pure-ASCII `.bat` templates with matching on-screen prompts (`keys` / `xbox` / `playstation` + DualSense adaptive triggers).
+### Elegir la GPU y el perfil
 
-### Step 5 — Wait for Shader Precompilation at Startup!
-On first launch (or after clearing `Larp\cache`), **all keyboard, mouse, and controller input is intentionally held** until the pipeline compilation counter at the top of the window reaches 100%. Once `play.log` prints:
+En notebooks o equipos con iGPU, agregá `Larp\bin\larp.exe` a Configuración de Windows → Sistema → Pantalla → Gráficos y elegí **Alto rendimiento**. Comprobá en el log o en F10 → Developer → Overview qué adaptador se utilizó.
+
+| VRAM | Punto de partida | Ajuste ante presión de memoria |
+| --- | --- | --- |
+| 16 GB o más | `series-x.cmd` | Reducir resolución de salida o presupuesto si otras aplicaciones usan VRAM |
+| 12 GB | `series-s.cmd` | Probar Series X sólo tras medir margen de memoria |
+| 8–10 GB | `series-s.cmd` | `stream_budget = 2500` como prueba inicial; bajar a 2000 si hace falta |
+| 6 GB | Series S, de forma experimental | Menor escala interna y detalle de texturas; no se garantiza memoria suficiente |
+
+Estos valores son puntos de partida, no requisitos mínimos certificados ni promesas de FPS. `stream_budget` limita el streaming del título; `card_budget` limita el presupuesto que usa la capa al menor valor entre el solicitado y el del sistema. Ambos se aplican al arrancar. Mantené un archivo de paginación administrado por Windows y espacio libre: VRAM, RAM física y memoria comprometida son límites distintos.
+
+### Iniciar y esperar la compilación
+
+Usá `series-s.cmd` o `series-x.cmd` desde el runtime. El primer arranque puede compilar muchos pipelines. La entrada del juego se retiene hasta que termine la cola; el log anuncia:
+
 ```text
 pipelines: every queued one is made, the title gets its input
 ```
-your controller, keyboard, and mouse will immediately work!
 
-Right after the counter reaches 100%, the title lands on its idle screen, which can look like a plain grey screen that waits for a **Start** press — that is expected, not a hang. Press **Enter** (keyboard) or **Start**/**A** (controller) to continue to the title menu.
+Si después del 100 % aparece una pantalla gris sin errores, presioná **Enter** o **Start/A** para continuar. Una pantalla negra persistente con audio requiere otro diagnóstico; revisá las DLL del upscaler y los logs.
 
----
+**F10** abre la configuración; **F9** alterna el HUD de rendimiento. Ver [manual del centro F10](runtime-center.md).
 
-## 3. Updating GPU Drivers, Moving the Cache, or Updating `larp.exe`
+## 3. Configuración, actualizaciones y rutas
 
-- **Driver updates (v1.1.7+):** Native Windows pipeline caches are automatically scoped by adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`, PR #376), so driver updates safely create a fresh folder without colliding with old blobs. You can delete older driver folders (or the legacy `cache\pipelines\blobs\` folder) to reclaim ~6 GB of disk space.
-- **Move pipeline cache to another drive (#512):** Set `LARP_PIPELINE_CACHE_DIR=D:\larp-pipelines` or add `pipeline_cache_dir = D:\larp-pipelines` in `data\7952987A\settings.ini`.
-- **Faster first compilation on Windows:** Optionally run `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` (included in Windows zips) to exclude `cache\pipelines` from real-time antivirus scans.
-- **Deleting `Larp\cache` never touches your saves** — saves always live in `Larp\data\`.
+| Archivo o carpeta | Función |
+| --- | --- |
+| `options.ini` | Opciones que entiende el launcher del paquete; su lista puede diferir de la del ejecutable |
+| `<data_dir>\7952987A\settings.ini` | Opciones persistentes del título y de la capa |
+| `<data_dir>\7952987A\menu_style.ini` | Preferencias del menú y opciones de inicio |
+| `controls.ini` | Bindings y opciones de entrada; la ruta cargada aparece en el log |
+| `<data_dir>\7952987A\argenlarp\profiles\` | Perfiles gráficos del nuevo centro F10 |
+| `<cache_dir>\` | Traducciones y otros datos derivados |
 
----
+Los launchers de paquete suelen establecer `LARP_DATA_DIR` y `LARP_CACHE_DIR` en `Larp\data` y `Larp\cache`. Sin esas variables, Windows usa `%LOCALAPPDATA%\larp\data` y `%LOCALAPPDATA%\larp\cache`.
 
-## 4. Migrating Game Saves (Darner / VIctory / FoxHound ↔ Larp)
+```powershell
+.\bin\larp.exe config
+```
 
-Saves are **100% compatible** across Darner, VIctory, FoxHound, and Larp because they all use the same Xbox save container format — **as long as you copy BOTH `saves` and `storage` into the exact folder level**:
+Ejecutá la consulta en el mismo entorno que inicia el juego: las variables fijadas dentro de un script no quedan necesariamente en la consola que lo llamó. El bloque de limpieza de `bin\launch.ps1` puede eliminar variables `LARP_*` heredadas; agregá tus ajustes después de ese bloque o usá [ejecución directa](building.md#ejecucion-directa).
 
-1. **Close the game completely.**
-2. Open your source save directory:
-   - **Darner:** `%LOCALAPPDATA%\darner\data\7952987A\`
-   - **VIctory / FoxHound:** `%LOCALAPPDATA%\victory\data\7952987A\`
-3. Copy **both** the **`saves`** folder and the **`storage`** folder.
-4. Paste both folders into the active data directory's `7952987A` folder:
-   - **Bundled-launcher example** (`series-s.cmd` / `series-x.cmd`): `Larp\data\7952987A\saves\` and `Larp\data\7952987A\storage\`, because those launchers set `LARP_DATA_DIR` to the package's `data` folder.
-   - **Custom launcher / custom data directory**: `<data_dir>\7952987A\saves\` and `<data_dir>\7952987A\storage\`, where `<data_dir>` is the effective `LARP_DATA_DIR` value. Run `larp.exe config` in the same environment to see it.
+Conservá `data\` y `cache\` al actualizar. El cambio de GPU/driver/PIX usa otro ámbito de blobs automáticamente. Un cambio FULL del traductor usa otra huella; no necesita borrar los archivos anteriores. Para mover sólo los pipelines, configurá `LARP_PIPELINE_CACHE_DIR` o `pipeline_cache_dir` y copiá los archivos con el juego cerrado. Ver [actualizaciones y caché](releases.md).
 
+<a id="4-migrating-game-saves-darner--victory--foxhound--larp"></a>
+<a id="partidas"></a>
 
+## 4. Migrar partidas
 
-> [!IMPORTANT]
-> If you only copy `saves` without `storage`, or accidentally create an extra nested folder (`Larp\data\7952987A\7952987A\saves`), the game will treat the profile as empty, start from scratch, and overwrite it! Always keep a backup copy first.
+Los proyectos base usan el mismo formato de contenedor de guardado, pero verificá la migración con un respaldo antes de continuar una partida.
 
----
+1. Cerrá ambos runtimes y respaldá origen y destino.
+2. Localizá el perfil anterior: por ejemplo `%LOCALAPPDATA%\darner\data\7952987A\` o `%LOCALAPPDATA%\victory\data\7952987A\`.
+3. Copiá **las dos carpetas `saves\` y `storage\`** al perfil de destino efectivo.
+4. Verificá el nivel de carpetas y abrí el juego para comprobar que reconoce la partida.
 
-## 5. Using `larp` Inside AmericasLauncher (Optional)
+```text
+<data_dir>\7952987A\
+├── saves\
+└── storage\
+```
 
-Larp does not require an external launcher, but if you want to build and launch LarpCity from **AmericasLauncher** (credit to `u/xI_AM_AFRICAx`):
+Evitá una carpeta duplicada como `7952987A\7952987A\saves`. No copies `settings.ini`, `menu_style.ini` ni `temp\` desde otro port como parte de la migración. Si aparece una partida nueva, cerrá el juego y revisá las rutas antes de sobrescribir el respaldo.
 
-1. Close **AmericasLauncher**.
-2. Open `<AmericasLauncher>\Data\runners.json` in Notepad.
-3. Add a comma `,` after the last `}` entry before the closing `]`, and add:
-   ```json
-   {
-     "id": "larp",
-     "name": "LarpCity",
-     "gitUrl": "https://github.com/larpcity/larp.git",
-     "dependencies": [
-       { "name": "Git", "wingetId": "Git.Git", "check": "command:git" },
-       { "name": "Visual Studio Build Tools (C++)", "wingetId": "Microsoft.VisualStudio.2022.BuildTools", "check": "vsbuildtools" },
-       { "name": "Rust (rustup)", "wingetId": "Rustlang.Rustup", "check": "command:rustup" }
-     ],
-     "buildCommands": [
-       "cargo build --release -p larp"
-     ],
-     "exe": "target\\release\\larp.exe",
-     "launchArgs": "run \"{gameExe}\" --execute",
-     "notes": "LarpCity build of larp (github.com/larpcity/larp). Not CNF's original larp or another fork.",
-     "recommended": {}
-   }
-   ```
-4. To skip the intro video as the package's `series-x.cmd` / `series-s.cmd` do, end `launchArgs` with ` -- -skipToIIS`: `"launchArgs": "run \"{gameExe}\" --execute -- -skipToIIS"` (everything after `--` goes to the game). Leave it out to keep the intro.
-5. Note that when launching outside `Larp\bin\`, you must also point `LARP_SHADER_REPLACE`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH` to the folders from the Larp runtime package.
+## 5. AmericasLauncher y launchers alternativos
 
----
+AmericasLauncher es opcional. Si su versión admite el esquema `runners.json` documentado por la base, cerralo y respaldá `<AmericasLauncher>\Data\runners.json` antes de agregar esta entrada al array existente:
 
-## 6. MFG Unlocker and Streamline DLSS Frame Generation
+```json
+{
+  "id": "argenlarp",
+  "name": "ArgenLARP",
+  "gitUrl": "https://github.com/bashhie/Argenlarp.git",
+  "dependencies": [
+    { "name": "Git", "wingetId": "Git.Git", "check": "command:git" },
+    { "name": "Visual Studio Build Tools (C++)", "wingetId": "Microsoft.VisualStudio.2022.BuildTools", "check": "vsbuildtools" },
+    { "name": "Rust (rustup)", "wingetId": "Rustlang.Rustup", "check": "command:rustup" }
+  ],
+  "buildCommands": ["cargo build --release --locked -p larp"],
+  "exe": "target\\release\\larp.exe",
+  "launchArgs": "run \"{gameExe}\" --execute --console series-s",
+  "notes": "Fork ArgenLARP. Preparar DLL externas y rutas de datos/cache fuera del repositorio.",
+  "recommended": {}
+}
+```
 
-Use this when you want DLSS Frame Generation / Multi-Frame Generation through [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) (typically on RTX 30-series cards), or the built-in unlocker on RTX 40/50. An external unlocker hooks NVIDIA Streamline, not larp's default NGX path. The Streamline backend was merged in #133; from v1.1.7 it is picked automatically for the unlocker when the files are there (#492, #438, #473).
+Es un ejemplo de configuración, no una integración probada con todas las versiones del launcher. Comprobá qué rama clonó; para la base integrada se usa `integration/optimization`, y el centro F10 de este checkout está en `feat/argenlarp-runtime-center`. Prepará las DLL descritas en [compilación](building.md) y configurá las rutas. No se requiere `LARP_SHADER_REPLACE` si el build encuentra sus shaders compilados; si no los encuentra, apuntá a `target\shader-replace` de ese checkout.
 
-Set this in `Larp\bin\launch.ps1` (or in the shell before `larp.exe run`), or turn on **Start → MFG Unlocker** in the `F10` menu:
+Los argumentos posteriores a `--` se pasan al juego. Para omitir su introducción con el argumento de los launchers base, agregá ` -- -skipToIIS` a `launchArgs`.
+
+También hay [plantillas `.bat`](launchers/README.md) para teclado, Xbox y PlayStation.
+
+<a id="6-mfg-unlocker-and-streamline-dlss-frame-generation"></a>
+<a id="mfg"></a>
+
+## 6. MFG Unlocker y Streamline
+
+La base admite el backend NGX propio y NVIDIA Streamline. La generación depende de GPU, DLL, driver y proveedor. El multiplicador solicitado no demuestra que se estén generando cuadros.
 
 ```powershell
 $env:LARP_MFG_UNLOCKER = '1'
 ```
 
-You do not also have to set `LARP_FG_BACKEND=streamline`. If that variable is unset, and the Streamline DLLs plus an external unlocker DLL are found, larp picks the Streamline backend itself and logs `frame generation: Streamline backend picked for MFG Unlocker`. If a file is missing, the log names it and the folders searched, and the backend stays as it is (the default NGX path, which the unlocker does not hook). When Streamline is missing, the external unlocker DLL is also not loaded, so NGX does not fail with `0xBAD00001`. Setting `LARP_FG_BACKEND` yourself, including to `ngx`, always wins over that pick.
+En RTX 40/50, la base incorpora un unlocker nativo que puede solicitar 2x–6x con un runtime DLSS-G compatible. No necesita una DLL de unlocker externa en ese caso. Para un [MFG Unlocker externo](https://github.com/dashdogy/MFG-Unlocker), el camino previsto es Streamline; las limitaciones del proveedor siguen vigentes.
 
-On RTX 40 Ada and RTX 50 Blackwell, `LARP_MFG_UNLOCKER=1` enables larp's built-in unlocker (`2x`–`6x`) when no external DLL is present; no `winmm.dll` is required then.
+| Pieza | Ubicación |
+| --- | --- |
+| DLSS Super Resolution | `bin\dlss\nvngx_dlss.dll` o `LARP_DLSS_PATH` |
+| Streamline | `LARP_STREAMLINE_DIR`, o una carpeta de búsqueda con `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll` y `nvngx_dlssg.dll` |
+| Unlocker externo | `mfg\` o `bin\mfg\` del paquete; alternativamente la ruta completa de `LARP_MFG_UNLOCKER_DLL` |
 
-1. **Unlocker DLL (external).** With `LARP_MFG_UNLOCKER=1`, larp loads the first of these that exists, before the D3D12 device or Streamline starts. In each folder it looks for `winmm.dll`, then `MFGUnlocker.dll`:
-   - `<exe dir>\mfg\` (for example `Larp\bin\mfg\`)
-   - `<exe dir>\..\mfg\` (for example `Larp\mfg\`)
-   - `%LOCALAPPDATA%\larp\mfg\`
-   - `%LOCALAPPDATA%\larp\mfg-unlocker\`
-   - `%LOCALAPPDATA%\darner\mfg\`
-   - `%LOCALAPPDATA%\darner\mfg-unlocker\`
-   - then `<exe dir>\winmm.dll` (beside `larp.exe`)
+Con `LARP_FG_BACKEND` sin definir, un unlocker externo y Streamline completos pueden seleccionar ese backend automáticamente. Si fijás `LARP_FG_BACKEND`, incluso a `ngx`, esa elección tiene prioridad. Si faltan archivos, el log informa el motivo y puede mantenerse la presentación sin generación.
 
-   Or set `LARP_MFG_UNLOCKER_DLL` to the full path of that DLL (this alone is enough; `LARP_MFG_UNLOCKER=1` is then not required). A `winmm.dll` beside `larp.exe` is also the delay-loaded proxy; if that file is already loaded, it is reused as the unlocker.
+En F10, elegí el generador y activá la generación; revisá el estado runtime. Si usás un unlocker externo, su propio menú puede controlar el multiplicador (Backspace por defecto en el mencionado). En RTX 20/30 se han documentado límites y errores NGX como `0xBAD00004`; no son una garantía de compatibilidad del fork.
 
-2. **Streamline DLLs (NVIDIA-signed).** Put all of these in one folder:
-   `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, and `nvngx_dlssg.dll`.
+## 7. Linux y Proton
 
-   The folder is `LARP_STREAMLINE_DIR` if that is set; otherwise the first of `<exe dir>\streamline`, `<exe dir>\dlss`, and `LARP_DLSS_PATH` that holds `sl.interposer.dll`. larp checks the Authenticode signature of `sl.interposer.dll` before loading it (`LARP_STREAMLINE_VERIFY=0` skips the check). Anything missing: a warning, and larp's plain present stays (the unlocker then typically stays on "Waiting for an active DLSS-G wrapper").
-
-   The DLSS Super Resolution model (`nvngx_dlss.dll`) can stay in the usual `bin\dlss` folder even if Streamline is in `bin\streamline`: Streamline is also given that model folder as a plugin search path (#1080, #1250).
-
-3. **In game.** In the `F10` menu, set the frame generator to DLSS and turn frame generation on. Then choose the multiplier in the **MFG Unlocker menu** (Backspace by default), not only in `F10`.
-
-On some setups an external unlocker stays at 2x even when a higher multiplier is asked for — for example an RTX 30-series card when the title is not on NVIDIA's list. That cap comes from the unlocker / DLSS-G, not from a larp switch. On RTX 20/30, an external unlocker's NGX detours can also make larp's DLSS Super Resolution fail with `0xBAD00004` while Streamline frame generation still works (#818, #1080); a warning is logged.
-
-`LARP_FG_BACKEND` also accepts `sl` as a synonym of `streamline`.
+La compatibilidad Linux heredada usa el ejecutable Windows mediante Wine/Proton y vkd3d-proton. Elegí un paquete que incluya los scripts y su guía `README-LINUX.txt`; no ejecutes los wrappers PowerShell de Windows como si fueran scripts Linux. Los informes de optimización de este checkout no constituyen validación de hardware AMD/Linux.

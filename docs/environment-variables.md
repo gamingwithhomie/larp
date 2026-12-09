@@ -1,29 +1,65 @@
-# CLI Commands & Environment Variables Reference
+# Referencia de comandos y variables de ArgenLARP
 
----
+[ArgenLARP](../README.md) · [Instalación](setup-and-quickstart.md) · [Compilar](building.md)
 
-## 1. CLI Subcommands (`larp.exe`)
+Los nombres técnicos y las tablas detalladas heredadas se conservan en inglés. Los comandos siguientes se contrastaron con `apps/larp/src/main.rs`; usá `larp.exe <comando> --help` para consultar el binario concreto. Esta lista no convierte variables de otros forks en opciones válidas.
 
-Use the global `--lang <TAG>` option to choose the display language for a command, for example `larp.exe --lang fr config`. An explicit tag takes precedence over `LARP_LANGUAGE`. Use `auto` for the system language.
+## 1. Comandos de `larp.exe`
 
-| Command | Description |
-|---|---|
-| `larp.exe run "<game_exe>" --execute [--console series-x\|series-s] [--stream-budget <MB>] [--card-budget <MB>]` | Runs the title (normally invoked via `series-s.cmd` / `series-x.cmd`). `--stream-budget` caps memory for streamed textures and geometry. `--card-budget` caps the GPU memory budget used by the layer at the lower of the requested and system budgets. Each accepts 1 to 1,048,576 MiB and overrides its saved setting. |
-| `larp.exe nv-profile` | Shows the current NVIDIA driver shader heap (`0x001ABC0F`) setting for `larp.exe` (no Admin needed). |
-| `larp.exe nv-profile --mb 2048` *(or `1024`)* | Creates/updates the `"Larp (shader heap)"` NVIDIA driver profile (run from **Administrator** PowerShell/CMD). |
-| `larp.exe nv-profile --remove` | Removes the `"Larp (shader heap)"` NVIDIA profile (requires Administrator). |
-| `larp.exe zip-logs` | Bundles the `*.log` files from `logs/` and `bin/logs/` (kept under those paths in the archive, so two `play.log` files stay apart), `options.ini`, `controls.ini`, `crashes.log`, and `settings.ini` into `larp-logs-<timestamp>.zip`. The zip goes to `Larp\logs\` when that folder exists, otherwise to the package root (`Larp\`). Common profile paths in text are masked. Review the archive before sharing. |
-| `larp.exe config` | Displays active `LARP_GAME_DIR`, `LARP_CACHE_DIR`, and `LARP_DATA_DIR` paths. |
+`--lang <TAG>` es global: por ejemplo `larp.exe --lang es config`. Tiene prioridad sobre `LARP_LANGUAGE`; `auto` elige el idioma del sistema. Los textos nuevos del centro F10 pueden permanecer en inglés.
 
-`larp.exe config` also checks that the cache and data folders are outside the source tree. See [FAQ #12](faq.md#12-where-are-the-cache-and-data-folders-and-can-i-move-them) for moving them.
+| Comando | Argumentos y efecto |
+| --- | --- |
+| `run "<exe>"` | Prepara, mapea y enlaza el título. **`--execute`** inicia su ejecución; sin ese flag se detiene tras el enlace |
+| `run … --console series-s` / `series-x` | Modelo que ve el título; sin argumento usa la opción guardada y después Series X como fallback |
+| `run … --stream-budget <MB>` | Limita streaming de texturas/geometría; 1–1.048.576 MiB, precede al valor guardado |
+| `run … --card-budget <MB>` | Usa el menor presupuesto entre el solicitado y el del sistema; mismo rango |
+| `run … --strict` | Desactiva pass-through de imports al host |
+| `run … --unimplemented trap` / `zero` | Política para imports sin implementar; `trap` por defecto. `zero` no corrige la implementación que falta |
+| `run … -- <argumentos>` | Pasa lo posterior a `--` al título, por ejemplo `-- -skipToIIS` |
+| `config` | Muestra idioma y rutas efectivas de juego/caché/datos; informa ubicaciones no permitidas dentro del repositorio |
+| `zip-logs` | Empaqueta logs y configuración de rutas conocidas; imprime el destino. No agrega automáticamente CSV, logs externos ni snapshots F10 |
+| `nv-profile` | Windows/NVIDIA: consulta el shader heap del perfil del ejecutable, sin administrador |
+| `nv-profile --mb 1024` / `2048` | Crea/actualiza el perfil NVIDIA, con administrador; `--exe <EXE>` agrega otros ejecutables |
+| `nv-profile --remove` | Quita ese perfil, con administrador; no se combina con `--mb` ni `--exe` |
+| `inspect "<archivo>"` | Resume PE, secciones, imports, TLS y build. `--imports` / `--exports` detallan tablas |
+| `census [rutas…]` | Resume cobertura de imports. `--strict` no cuenta pass-through; `--missing` enumera faltantes |
+| `lib-exports "<archivo.lib>"` | Resume exports de import libraries; `--list` enumera todos |
+| `shader-info [rutas…]` | Busca contenedores. `--verbose` detalla cada uno; `--disasm` agrega instrucciones e implica verbose |
+| `translate [rutas…]` | Traducción offline. `--jobs <N>` exige N positivo; `--validate` valida DXIL; `--pipelines` crea PSO de prueba; `--list` detalla resultados |
 
----
+En `census`, `shader-info` y `translate`, sin rutas se usa `LARP_GAME_DIR`. Para comparar builds, pasá la misma entrada y cantidad de jobs. El camino offline no mide todo el startup runtime.
 
-## 2. Environment Variables (`LARP_*`)
+`zip-logs` busca `*.log` bajo `logs/` y `bin/logs/` del paquete, `options.ini`, el `controls.ini` encontrado y `settings.ini`/`crashes.log` de datos conocidos. Escribe en `Larp\logs\` si existe o en la raíz del paquete. Conserva los prefijos para distinguir dos `play.log`. Oculta rutas de perfil comunes, pero revisá el contenido antes de compartir. Ver [reportes](troubleshooting-and-crashes.md#reportes).
 
-The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` variables in `Larp\bin\launch.ps1`. To override a variable through those launchers, add it **after the cleanup block** in that script. When invoking `larp.exe run` directly, shell variables are inherited.
+<a id="rutas"></a>
+
+## 2. Precedencia y rutas
+
+Las variables de settings fijan sus valores por encima de `settings.ini`; los argumentos explícitos de `run` preceden a sus opciones guardadas. El centro puede bloquear una fila fijada por el entorno. Un valor solicitado no demuestra que el proveedor esté activo.
+
+Los launchers de paquete pueden limpiar `LARP_*` en `bin\launch.ps1`. Agregá overrides **después del bloque de limpieza** o ejecutá directamente. `options.ini` pertenece al launcher y no acepta automáticamente todas las opciones del ejecutable.
+
+En Windows, sin overrides, los datos y la caché usan `%LOCALAPPDATA%\larp\data` y `%LOCALAPPDATA%\larp\cache`. Los launchers suelen fijar `Larp\data` y `Larp\cache`. Comprobá `config` con el mismo entorno. `LARP_PIPELINE_CACHE_DIR` precede a `pipeline_cache_dir` y selecciona otra ubicación sin mover archivos. Ver [FAQ de carpetas](faq.md#12-where-are-the-cache-and-data-folders-and-can-i-move-them).
+
+## 3. Variables de la integración
+
+| Variable | Valores / default | Efecto |
+| --- | --- | --- |
+| `LARP_PROFILE_CSV` | Ruta a un **archivo nuevo**, fuera del checkout | Profiler de recursos/pipelines cada 500 ms. La carpeta debe existir; no sobrescribe archivos. Ver [profiling](resource-profiling.md) |
+| `LARP_DUALSENSE` | `0`, `1`, otro/no definido | 0 no lee PlayStation; 1 lee junto a XInput; automático sólo cuando XInput no lista pads |
+| `DXC` | Ruta del compilador HLSL | Se lee al compilar reemplazos, no configura el runtime |
+| `LARP_BUILD` | Identificador embebido al compilar | Mensajes heredados de versión; no sustituye al commit |
+| `CARGO_TARGET_DIR` | Ruta de salida Cargo | Puede mover el ejecutable; esta base sigue generando reemplazos en `<checkout>\target\shader-replace` |
+
+El profiler es diagnóstico opcional, no un preset de rendimiento. El centro F10 agrega perfiles y snapshots bajo `<data_dir>\7952987A\argenlarp\` sin requerir variables nuevas. Los formatos se describen en el [manual del centro](runtime-center.md).
+
+## 4. Tablas técnicas heredadas (`LARP_*`)
+
+Estas tablas conservan el detalle de la base. Los defaults describen sus lectores, no una certificación de rendimiento o hardware. Las medidas citadas pertenecen a las pruebas originales identificadas; no se atribuyen a una nueva build del fork.
 
 ### Input, Mouse & DualSense
+
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `LARP_CONTROLS` | `auto`, `mnk`, `pad` | `auto` | `mnk` forces PC Mouse & Keyboard mode; `pad` disables Raw Input mouse capture; `auto` uses KB+M until a gamepad is used. |
@@ -46,6 +82,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_PAD_EFFECTS_LOG` | `0`, `1` | `0` | Logs PS5 R2 vehicle throttle notch state transitions. |
 
 ### Display, HDR, Upscaling & Frame Generation
+
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `LARP_RESOLUTION` | `<WxH>`, `4k`/`2160p`, `1440p`, `1080p`, `936p`, `720p` | title default | Selects the output size at startup (`3840x2160`, `2560x1440`, `1920x1080`, `1664x936`, `1280x720`; lowers Series X VRAM usage below 4K while auto-patching the UI pool). On retail build 1.0.2.1, `3440x1440` and `5120x1440` enable native ultrawide output. `LARP_NATIVE_OUTPUT` and `LARP_NATIVE_SIZE` take precedence, in that order. |
@@ -97,16 +134,18 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_STRETCH` | `0`, `1` | `0` (off) | `1` stretches the picture to the window instead of keeping its aspect with black letter/pillar-box bars on non-16:9 windows. |
 
 ### Audio
+
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `LARP_DSP_REVERB` | `0`, `1` | `1` | Set `0` to bypass the CPU convolution reverb. Convolution streams pass their dry input through with the DSP command's gain ramp; useful for comparing audio stutter, but changes the sound. |
 
 ### Mods, AMD Workarounds, Performance & Diagnostics
+
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `LARP_GAME_DIR` | `<folder>` | unset | The user's dump of the title. An empty value is as unset. |
-| `LARP_CACHE_DIR` | `<folder>` | unset (`%LOCALAPPDATA%\larp\cache`) | Root for all derived data (translated shaders, pipeline cache, images). An empty value is as unset; the launchers set it next to `larp.exe`. |
-| `LARP_DATA_DIR` | `<folder>` | unset (`%LOCALAPPDATA%\larp\data`) | Root for persistent local storage — what titles write and must keep (saves, settings), kept separate from the cache, which may be deleted at any time. An empty value is as unset; the launchers set it next to `larp.exe`. |
+| `LARP_CACHE_DIR` | `<folder>` | unset (`%LOCALAPPDATA%\larp\cache`) | Derived data: translated shaders, pipelines and images. Empty is unset. Package launchers normally use `Larp\cache`; preserve it across updates so compatible entries can be reused. |
+| `LARP_DATA_DIR` | `<folder>` | unset (`%LOCALAPPDATA%\larp\data`) | Persistent saves and settings, separate from derived cache data. Empty is unset. Package launchers normally use `Larp\data`. Back up this directory before migration. |
 | `LARP_NO_MODS` | `0`, `1` | `0` | Skips loading `.dll`/`.asi` files from `mods\` when `1`. |
 | `LARP_ALLOW_NO_RT` | any switch word | off | On a GPU with no DirectX ray tracing (DXR tier 0.0), larp stops when it makes its GPU device, with `host device: unsupported GPU` (exit code 78). On starts the title anyway with host ray tracing off; expect stalls or a crash in 3D scenes. Tier 1.0 GPUs run without it, with a warning (host ray tracing needs 1.1). |
 | `LARP_TITLE_MEMORY` | `title`, `process` | `process` | What `XMemGetWorkingSetStatistics` tells the title it uses. `process`: everything the process has committed (larp's own memory included). `title`: only the title's own memory (its `XMemVirtualAlloc` reservations' committed pages, its default-allocator blocks and its physical pages); the `title memory:` info line then shows both. Another value is taken as `process`, with a warning. |
@@ -126,10 +165,10 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_PIPELINE_BLOBS` | `0`, `1` | `1` | `0` keeps no compiled pipelines on disk (`pipelines\blobs-*`) and loads none from there: every pipeline is compiled anew each run, while the lists of earlier runs' pipelines are kept. A workaround for corruption from cached blobs under Wine with Mesa RADV (#732). |
 | `LARP_WARM_MANIFEST` | `0`, `off`, `false`, `no` to disable; `verify` | on | Keeps `warm-manifest-v1.bin` beside the compiled pipelines (`pipelines\blobs-*\`): for each pipeline compiled in an earlier run of the same build, the name of its file there, so the next start skips a pipeline whose file is already on disk without translating its shaders first. Only used with the compiled pipelines kept on disk (`LARP_PIPELINE_BLOBS=1` and a folder for them). Another larp build, driver, D3D12 runtime, replacement shaders, translation setting, or any other `LARP_`/`VKD3D_` setting except runtime-only ones (`LARP_LOG`, `LARP_PRELOAD*`, `LARP_KEEP_*`, `LARP_QUAD_PREWARM`, ...) starts a new manifest by itself. `verify` translates each such pipeline anyway, warns of any entry naming a different file, and replaces it. |
 | `LARP_PIPELINE_BLOBS_MEMORY_MB` | `<MiB>`, `0` to disable | `1024` | Cap on the compiled pipelines kept in memory for the current run when there is no folder for them on disk (the native adapter or driver identity is unavailable); the oldest are dropped first and compiled again if asked for. `0` keeps none. Has no effect while they are kept on disk. |
-| `LARP_PIPELINE_WAIT_MS` | `<ms>` (e.g. `8`) | `0` (off) | Opt-in per-frame wait budget (ms) for non-lasting graphics pipelines to eliminate shader-compilation hitches while driving. |
+| `LARP_PIPELINE_WAIT_MS` | `<ms>` (e.g. `8`) | `0` (off) | Opt-in per-frame wait budget for non-lasting graphics pipelines. Compare the same route before keeping it: added waits can affect frame time. |
 | `LARP_QUAD_VARIANT_WAIT` | `1` | off | A draw waits for its quad mask variant being made, as before. Off: drawn with its base pipeline until the workers have made it (a few frames, the first time), instead of the title's thread making it (up to seconds). |
 | `LARP_KEEP_WORLD_LOAD` | `0`, `1` | `0` (off) | Opt-in. `1` keeps the pipelines the title creates during its world's load (after the menu's hold, before its render phases are built). Without it, one nothing has asked for yet is made and released, or skipped, and the world's first frames make it again at its draws (139 in the first second of one run, a 1.6 s frame at world entry). Only while larp's detour of the title's render-phase build is placed (it closes the window); the window also closes 10 minutes after the hold. At most 256 are kept, and none once Windows commit headroom falls below 4 GiB (the floor that also pauses `LARP_KEEP_DRAWN_PIPELINES` and the quad mask variants' retention). |
-| `LARP_KEEP_DRAWN_PIPELINES` | `0`, `off`, `false`, `no` to disable | `1` (on) | Keeps only the graphics pipelines that actual draws asked for in earlier runs (`drawn-pipelines.txt`) resident in RAM at startup to eliminate first-use hitches without requiring 64 GB RAM. Automatically pauses retention if Windows commit headroom falls below 4 GiB, and is disabled during `LARP_PRELOAD=1` runs. |
+| `LARP_KEEP_DRAWN_PIPELINES` | `0`, `off`, `false`, `no` to disable | `1` (on) | Keeps the graphics pipelines requested by draws in earlier runs (`drawn-pipelines.txt`) resident at startup to reduce recreation work. Pauses retention below 4 GiB of Windows commit headroom and is disabled during `LARP_PRELOAD=1`. This is not a guarantee that all first-use hitches disappear. |
 | `LARP_KEEP_GRAPHICS_PIPELINES` | `0`, `1` | `0` (off) | Keeps warmed graphics pipelines in system RAM to reduce first-use hitches. Enable only with **64 GB or more of installed system RAM** and sufficient Windows commit headroom. The page file and memory committed by other processes affect that headroom. The log reports current commit and the limit at startup, warns below 64 GiB of startup headroom, and checks every 30 seconds for headroom below 8 GiB during play. Set `keep_graphics_pipelines = on` under `[layer]` in `data\<title id>\settings.ini` for a persistent setting. The environment variable takes precedence when set. Restart to apply. |
 | `LARP_LANGUAGE` | `auto`, `en`, `de`, `fr`, `es`, `it`, `pl`, `pt-BR`, `ru`, `tr`, `zh-CN`, `zh-TW` | `auto` (OS UI) | UI/overlay/CLI language (also switchable live in the `F10` menu or via `--lang`). |
 | `LARP_LOG` | `<filter>` (e.g. `larp_loader=trace,info`) | unset (`info` in release builds; `info,larp=debug` in diagnostics builds) | Tracing log filter for `play.log`; falls back to `RUST_LOG` when unset. In a release build the filter is capped at info level however it is set. |
@@ -156,7 +195,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_LOOP_REPORT` | `1` to enable, `0` to disable | Off | In a diagnostics build, logs the shader hash and loop offset when a translated loop hits its iteration limit. Any set value other than the literal `0` enables it. |
 | `LARP_MESH_EDGE_FLAGS` | `1` to enable | Off | Reads each mesh primitive corner as a 9-bit vertex index plus an edge flag. By default all 10 bits form the index. |
 | `LARP_DXIL` | Path to `dxil.dll` | Newest installed x64 Windows SDK validator, then DLL search path | Overrides the validator library used by `larp.exe translate <path> --validate`. |
-| `LARP_SHADER_REPLACE` | `<folder>`, `0` | `bin\shader-replace` | Folder of replacement shaders; `0` runs every shader as translated (no folder needed). For bisecting `0x887A0005`. |
+| `LARP_SHADER_REPLACE` | `<folder>`, `0` | compiled replacements beside the executable or in the detected build tree | Folder of compiled replacement shaders; `0` runs every shader as translated for diagnosis. `build.rs` writes `<checkout>\target\shader-replace`; `shaders\replace` holds HLSL sources and is not usable here. |
 | `LARP_NVIDIA_SHADOW_REPLACE` | `auto`, `1`/`o3`, `od`, `0` | `auto` | Controls `191ecaed66eea3b1` (`CS_ShadowRenderTiledCascades`) on Windows NVIDIA. `auto` uses `-O3` on Ada/Ampere/Turing (`#1201`) and selects the `nvidia-od` `-Od` sidecar on Blackwell `616.00..620.99` to avoid `ptxas` OOM (`#249`/`#1215`); `1`/`o3` forces `-O3`, `od` forces `-Od`, `0` skips the replacement. |
 | `LARP_OWNERLESS_VIEWS` | `<n>`, `0` | `1048576` | How many view-table entries with no resource to free them are kept. A placed view that no longer fits a shape record becomes one, and nothing else frees it: about 15,000 a second once the shapes are full, 16.7 GB after 70 minutes, and the frame time doubles. `0` keeps them all, as before. The oldest past the cap are dropped. A slot still naming a dropped entry reads as no view until the title writes that slot again. Every five minutes the log has a `views' table:` line with the shapes used, these entries kept, and how many placed views found the shapes full since the last line; a warning marks when the shapes first fill and when the cap is first reached. |
 | `LARP_KEPT_MIPS_MB` | `<MiB>` | one twenty-fourth of the card's target, bounded between 128 and 512 MiB | Overrides the ceiling for unused mip textures. `0` disables the cache. The card's budget can still cause earlier eviction. A smaller cache may reread textures when an area is revisited. |

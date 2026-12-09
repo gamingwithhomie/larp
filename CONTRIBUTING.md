@@ -1,12 +1,14 @@
-# Contributing to larp
+# Contributing to ArgenLARP
 
-Thank you for helping improve `larp`! Because this project moves fast across Windows NVIDIA, Windows AMD, and Linux/Proton, please follow these guidelines so maintainers can review and merge your work quickly and safely.
+ArgenLARP is a fork of LarpCity. Keep upstream authorship and license notices, and follow the rules below across Windows NVIDIA, Windows AMD, and Linux/Proton. The fork's integration branch is `integration/optimization`; `main` is the upstream reference. See [fork maintenance](docs/fork-maintenance.md), the [documentation index](docs/README.md) and [change provenance](docs/argenlarp-changes.md).
+
+For documentation changes, verify commands, local links and examples against the relevant source revision. Describe unmerged interface work as development work, distinguish fork releases from upstream releases, and retain benchmark limitations. Documentation-only changes do not need new code regression tests; report documentation checks separately from builds and hardware tests.
 
 ## Pull Request Rules
 1. **Keep PRs small and focused.** One PR = one bug fix, optimization, or feature. Large multi-feature PRs are hard to bisect and will be asked to split.
 2. **Never break Windows NVIDIA Stable (`main`).** Any AMD-only or Linux/Wine-only workaround must be cleanly vendor-gated (`is_amd()`, `on_wine()`) or target `amd-test` / `linux-test`.
 3. **State cache impact honestly.** Any change to `crates/larp-shader/` or `shaders/` invalidates users' compiled shader/pipeline caches — note `NONE`, `PARTIAL`, or `FULL` in the PR template.
-4. **Add tests and report real hardware honestly.** Always run:
+4. **Add tests and report real hardware honestly.** For runtime/code changes, run:
    ```pwsh
    cargo test --workspace
    cargo check --workspace --features diagnostics

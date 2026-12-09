@@ -1,4 +1,13 @@
-# Optimization fork maintenance
+# ArgenLARP fork maintenance
+
+[Project documentation](../README.md) · [Source and change provenance](argenlarp-changes.md)
+
+The current checkout uses `bashhie/Argenlarp` as its remote. Historical reports
+refer to `bashhie/larp` and `bashhie/Amerilarp`; those names identify earlier
+publication stages. Keep their pinned commits and measurements intact. The local
+`feat/argenlarp-runtime-center` branch contains interface development on top of
+the integration base; its documentation does not establish a release or runtime
+validation of that work.
 
 This personal fork keeps the official `larpcity/larp` history and GPL-3.0-or-later
 license, copyright and contributor notices. Original fork changes are identified
@@ -6,13 +15,14 @@ by their individual commits; existing upstream improvements are not attributed t
 the fork's author. No game content or generated caches belong in Git.
 
 - `main` tracks official main. Only reviewed upstream updates go there.
-- `integration/optimization` contains individually reviewed and verified ports.
+- `integration/optimization` contains integrated ports; consult each change's
+  report for the exact automated and hardware validation performed.
 - `sync/upstream-main` contains official main for a proposed synchronization PR.
 - Feature branches may hold one coherent change before integration.
 
 The fork's default branch is `integration/optimization`: GitHub runs scheduled
 workflows only from the default branch. This keeps fork maintenance configuration
-off the reference `main` branch. The daily check runs at 06:23 UTC and also supports
+off the reference `main` branch. The configured check runs at 06:23 UTC and supports
 manual execution from Actions. It fetches only the verified official repository,
 advances the dedicated synchronization branch with a regular push, and opens or
 updates a PR into integration when official commits are missing. It never merges

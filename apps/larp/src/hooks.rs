@@ -2534,6 +2534,42 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Whether the title's camera-turn limit can be removed without changing its
+/// native temporal filtering. The longer vectors are only used when the layer
+/// answers the title's upscaler (DLSS, FSR or DittoSR).
+fn turn_limit_patch_enabled(upscaler_answers: bool, leave_limit: bool) -> bool {
+    upscaler_answers && !leave_limit
+}
+
+/// From SAS CNF LARP LAUNCHER 1.4.2 (SASKOMANDO, GPL-3.0, 3c3ed03):
+/// takes out the title's limit on the camera's turn between two frames,
+/// which made the motion vectors of fast turns far too short. It is scoped
+/// to runs where the layer answers the upscaler, so the title's own TAA and
+/// motion blur keep their original camera clamp. `LARP_TURN_LIMIT=1` leaves
+/// the clamp in place even with an external upscaler. Call before the title runs.
+pub fn turn_limit(blake3_hex: &str, base: usize) {
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.turn_limit) else {
+        tracing::warn!("hook: none for this build (turn limit): the motion vectors of fast turns stay short");
+        return;
+    };
+    let upscaler_answers = larp_hle::dlss::answers();
+    let leave_limit = larp_core::switch::on("LARP_TURN_LIMIT");
+    if !turn_limit_patch_enabled(upscaler_answers, leave_limit) {
+        if leave_limit {
+            tracing::info!("hook: the title's limit on the camera's turn between frames is left (LARP_TURN_LIMIT)");
+        } else {
+            tracing::info!("hook: the title's camera-turn limit is kept for native TAA and motion blur (no external upscaler)");
+        }
+        return;
+    }
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title
+    // code runs yet; the bytes are checked before they are changed.
+    match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!("hook: motion vectors follow the camera through fast turns (title+{:#x})", l.rva),
+        Err(e) => tracing::warn!("hook: the turn limit at title+{:#x} not patched: {e}; the motion vectors of fast turns stay short", l.rva),
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's
@@ -2921,7 +2957,15 @@ pub fn speech(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::map_upscaler_mode;
+    use super::{map_upscaler_mode, turn_limit_patch_enabled};
+
+    #[test]
+    fn fast_turn_limit_is_removed_only_for_an_answered_external_upscaler() {
+        assert!(turn_limit_patch_enabled(true, false));
+        assert!(!turn_limit_patch_enabled(true, true));
+        assert!(!turn_limit_patch_enabled(false, false));
+        assert!(!turn_limit_patch_enabled(false, true));
+    }
 
     #[test]
     fn map_upscaler_mode_handles_series_s_fallback_and_pc_upscaler() {

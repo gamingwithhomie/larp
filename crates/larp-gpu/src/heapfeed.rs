@@ -195,6 +195,8 @@ pub(crate) struct Queued {
     /// Number of [`Staging`] arena cuts coalesced into this copy, so
     /// [`Staging::taken`] decrements `waiting` once per cut.
     pieces: u32,
+    /// With [`blocks_now`]: where its bytes begin in [`Feed::side`] too.
+    side: Option<usize>,
 }
 
 /// The card buffer and what it is of.
@@ -218,6 +220,9 @@ struct Heap {
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    /// With [`blocks_now`]: the bytes of the small copies queued, in the
+    /// PC's own memory (the upload memory is write-combined: not read back).
+    side: Vec<u8>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -238,6 +243,7 @@ struct Feed {
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
     queued: Vec::new(),
+    side: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -363,8 +369,13 @@ impl Feed {
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
     fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
+        self.push_queued_side(buffer, offset, arena, at, len, None);
+    }
+
+    fn push_queued_side(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64, side: Option<usize>) {
         if let Some(prev) = self.queued.last_mut()
             && prev.buffer == buffer
+            && prev.side.map(|s| s + prev.len as usize) == side
             && let Some(merged_len) =
                 can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
         {
@@ -373,7 +384,7 @@ impl Feed {
             return;
         }
         let was_empty = self.queued.is_empty();
-        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1 });
+        self.queued.push(Queued { buffer, offset, arena, at, len, pieces: 1, side });
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -398,6 +409,18 @@ impl Feed {
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
             self.push_queued(buffer, offset, arena, (from - start) as u64, len);
+            return Ok(());
+        }
+        // Small copies of a fed heap's announcements, with blocks on: their
+        // bytes kept in the PC's memory too, then put in the upload memory.
+        if self.heap.is_some() && len <= BLOCK_PIECE_MOST && blocks_now() {
+            let at = self.side.len();
+            self.side.resize(at + len as usize, 0);
+            take(from, self.side[at..].as_mut_ptr(), to - from);
+            // SAFETY: `data` is mapped upload memory of `len` bytes, apart
+            // from the feed's own memory.
+            unsafe { std::ptr::copy_nonoverlapping(self.side[at..].as_ptr(), data, to - from) };
+            self.push_queued_side(buffer, offset, arena, (from - start) as u64, len, Some(at));
             return Ok(());
         }
         take(from, data, to - from);
@@ -1770,21 +1793,236 @@ fn take_queued_pieces<T>(
 /// Drains queued fed-heap copies for submission `number` so `Host::submit`
 /// can batch them with disjoint `small_send` copies in one `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = {
+    let (queued, buffer, side, own, start) = {
         let mut feed = feed();
         QUEUED.store(false, Ordering::Release);
         if feed.queued.is_empty() {
             return None;
         }
         let queued = std::mem::take(&mut feed.queued);
+        // (The side bytes' room kept for the next ones.)
+        let side = if feed.side.is_empty() { Vec::new() } else { feed.side.clone() };
+        feed.side.clear();
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
         let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
+        let own = if side.is_empty() { Vec::new() } else { feed.cards_own.clone() };
+        (queued, heap.shadow.buffer.clone(), side, own, heap.start)
     };
     if crate::cardzones::times() {
         lie(&queued);
     }
-    Some((queued, buffer))
+    if side.is_empty() {
+        return Some((queued, buffer));
+    }
+    Some((blocks(queued, &side, &own, start), buffer))
+}
+
+/// `LARP_HEAP_BLOCKS`: `1`, a send's small copies of the fed heap ([`blocks`])
+/// go up as a few blocks; `ab`, as blocks and as they are by turns, one
+/// report line each ([`blocks_line_ended`]).
+fn blocks_mode() -> (bool, bool) {
+    static MODE: OnceLock<(bool, bool)> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("LARP_HEAP_BLOCKS").as_deref().map(str::trim) {
+            Ok("1") => (true, false),
+            Ok("ab") => (true, true),
+            _ => (false, false),
+        };
+        if mode.0 {
+            tracing::info!(ab = mode.1, "the fed graphics heap: a send's small copies go up in blocks (LARP_HEAP_BLOCKS)");
+        }
+        mode
+    })
+}
+
+static BLOCKS_NOW: AtomicBool = AtomicBool::new(true);
+
+fn blocks_now() -> bool {
+    match blocks_mode() {
+        (false, _) => false,
+        (true, false) => true,
+        (true, true) => BLOCKS_NOW.load(Ordering::Relaxed),
+    }
+}
+
+/// At a report line, with `LARP_HEAP_BLOCKS=ab`: says how the line above
+/// sent and turns it the other way.
+pub(crate) fn blocks_line_ended() {
+    if blocks_mode() == (true, true) {
+        let was = BLOCKS_NOW.fetch_xor(true, Ordering::Relaxed);
+        tracing::info!("the fed graphics heap: small copies sent {} for the line above (LARP_HEAP_BLOCKS)", if was { "in blocks" } else { "as they are" });
+    }
+}
+
+/// The largest copy that goes into a block (its bytes kept on the side).
+const BLOCK_PIECE_MOST: u64 = 64 << 10;
+/// Copies whose places are at most this far apart go in one block.
+const BLOCK_GAP: u64 = 4096;
+/// A block's most bytes.
+const BLOCK_MOST: u64 = 1 << 20;
+
+/// Since the last report line: sends in blocks, the copies they replaced,
+/// the blocks, their bytes; sends left as they were (a copy left out
+/// meeting a block, or no fewer copies).
+static BLOCKS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// A send's small copies of the fed heap as a few blocks, the rest as they
+/// are. Sorted by where they go, the copies whose places lie at most
+/// [`BLOCK_GAP`] apart, with none of the card's own ranges between, make one
+/// block: title memory over the whole block as it is now (the bytes between
+/// the copies are the title's, which the console's card sees as soon as a
+/// cache line leaves the processor, as it may), each copy's own bytes over
+/// it as taken at its announcement, in the order announced, so that the
+/// later of two copies of a byte wins as it would. One copy a block, from
+/// one upload buffer of the send's own. The send's other copies (large
+/// ones, or queued before blocks were on) go as they are, before the
+/// blocks; if one of them meets a block, the send goes as it is.
+fn blocks(queued: Vec<Queued>, side: &[u8], own: &[(usize, usize)], start: usize) -> Vec<Queued> {
+    let small: Vec<usize> = {
+        let mut small: Vec<usize> = (0..queued.len()).filter(|&i| queued[i].side.is_some()).collect();
+        small.sort_unstable_by_key(|&i| (queued[i].at, i));
+        small
+    };
+    if small.len() < 2 {
+        return queued;
+    }
+    // The card's own ranges, as offsets in the heap.
+    let own: Vec<(u64, u64)> =
+        own.iter().map(|&(a, b)| (a.saturating_sub(start) as u64, b.saturating_sub(start) as u64)).filter(|r| r.0 < r.1).collect();
+    let (spans, of_small) = spans_of(&small.iter().map(|&i| (queued[i].at, queued[i].len)).collect::<Vec<_>>(), &own);
+    let mut block_of = vec![usize::MAX; queued.len()];
+    for (n, &i) in small.iter().enumerate() {
+        block_of[i] = of_small[n];
+    }
+    let meets_block = |from: u64, to: u64| {
+        let k = spans.partition_point(|s| s.1 <= from);
+        k < spans.len() && spans[k].0 < to
+    };
+    let left_out_meets = (0..queued.len()).any(|j| block_of[j] == usize::MAX && meets_block(queued[j].at, queued[j].at + queued[j].len));
+    if left_out_meets || spans.len() * 4 > small.len() * 3 {
+        BLOCKS[4].fetch_add(1, Ordering::Relaxed);
+        return queued;
+    }
+    // Where each block begins in the send's upload buffer.
+    let mut place = Vec::with_capacity(spans.len());
+    let mut total = 0u64;
+    for &(a, b) in &spans {
+        place.push(total);
+        total += (b - a).next_multiple_of(16);
+    }
+    let Some(host) = crate::host::host() else {
+        return queued;
+    };
+    let Some((buffer, data)) = host.upload_buffer(crate::hostmem::Pool::Upload, total) else {
+        BLOCKS[4].fetch_add(1, Ordering::Relaxed);
+        return queued;
+    };
+    let mut bytes = vec![0u8; total as usize];
+    for (k, &(a, b)) in spans.iter().enumerate() {
+        let at = place[k] as usize;
+        let into = &mut bytes[at..at + (b - a) as usize];
+        // A block whose title memory cannot be read: the send as it is.
+        if !crate::safecopy::copy_known((start + a as usize) as *const u8, into.as_mut_ptr(), into.len())
+            && !crate::host::read_title((start + a as usize) as *const u8, into)
+        {
+            BLOCKS[4].fetch_add(1, Ordering::Relaxed);
+            return queued;
+        }
+    }
+    for (i, q) in queued.iter().enumerate() {
+        let (k, Some(s)) = (block_of[i], q.side) else { continue };
+        if k == usize::MAX {
+            continue;
+        }
+        let at = place[k] as usize + (q.at - spans[k].0) as usize;
+        let len = q.len as usize;
+        bytes[at..at + len].copy_from_slice(&side[s..s + len]);
+    }
+    // SAFETY: `data` is the upload buffer's mapping, `total` bytes long.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, total as usize) };
+    BLOCKS[0].fetch_add(1, Ordering::Relaxed);
+    BLOCKS[1].fetch_add(small.len() as u64, Ordering::Relaxed);
+    BLOCKS[2].fetch_add(spans.len() as u64, Ordering::Relaxed);
+    BLOCKS[3].fetch_add(total, Ordering::Relaxed);
+    let mut out: Vec<Queued> = queued.into_iter().enumerate().filter(|(i, _)| block_of[*i] == usize::MAX).map(|(_, q)| q).collect();
+    for (k, &(a, b)) in spans.iter().enumerate() {
+        out.push(Queued { buffer: buffer.clone(), offset: place[k], arena: None, at: a, len: b - a, pieces: 0, side: None });
+    }
+    out
+}
+
+/// The blocks of copies `(at, len)` sorted by `at` ([`blocks`]): each
+/// block's `[from, to)`, apart and in order, and each copy's block. A copy
+/// meeting the block before is always in it; one at most [`BLOCK_GAP`]
+/// behind it joins it unless the block would pass [`BLOCK_MOST`] or one of
+/// the card's own ranges `own` lies between.
+fn spans_of(items: &[(u64, u64)], own: &[(u64, u64)]) -> (Vec<(u64, u64)>, Vec<usize>) {
+    let meets_own = |from: u64, to: u64| own.iter().any(|&(a, b)| a < to && from < b);
+    let mut spans: Vec<(u64, u64)> = Vec::new();
+    let mut of = Vec::with_capacity(items.len());
+    for &(a, len) in items {
+        let b = a + len;
+        match spans.last_mut() {
+            Some(span) if a <= span.1 || (a <= span.1 + BLOCK_GAP && b.max(span.1) - span.0 <= BLOCK_MOST && !meets_own(span.1, a)) => {
+                span.1 = span.1.max(b);
+            }
+            _ => spans.push((a, b)),
+        }
+        of.push(spans.len() - 1);
+    }
+    (spans, of)
+}
+
+#[cfg(test)]
+#[test]
+fn blocks_hold_their_copies_apart_and_never_span_the_cards_own() {
+    let mut seed = 5u64;
+    for trial in 0..400 {
+        let mut items: Vec<(u64, u64)> = (0..1 + trial % 200)
+            .map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                ((seed >> 33) % (4 << 20), 1 + (seed >> 20) % 3000)
+            })
+            .collect();
+        items.sort_unstable();
+        let own = [(1 << 20, (1 << 20) + 100), (3 << 20, (3 << 20) + 5000)];
+        let (spans, of) = spans_of(&items, &own);
+        for w in spans.windows(2) {
+            assert!(w[0].1 < w[1].0, "blocks apart and in order: {w:?}");
+        }
+        for (n, &(a, len)) in items.iter().enumerate() {
+            let s = spans[of[n]];
+            assert!(s.0 <= a && a + len <= s.1, "a copy inside its block");
+        }
+        // Between the copies of a block, no byte of the card's own that no
+        // copy covers.
+        for (k, s) in spans.iter().enumerate() {
+            let mut covered: Vec<(u64, u64)> = items.iter().zip(&of).filter(|(_, b)| **b == k).map(|(i, _)| (i.0, i.0 + i.1)).collect();
+            covered.sort_unstable();
+            let mut reach = s.0;
+            for (a, b) in covered {
+                if a > reach {
+                    assert!(!own.iter().any(|&(x, y)| x < a && reach < y), "a gap over the card's own");
+                }
+                reach = reach.max(b);
+            }
+        }
+    }
+}
+
+/// At a report line: what [`blocks`] did since the line before.
+pub(crate) fn blocks_report(frames: f64) {
+    let [sends, copies, blocks, bytes, left] = BLOCKS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    if sends + left > 0 && frames > 0.0 {
+        tracing::info!(
+            "the fed graphics heap per frame: {:.1} sends in blocks, {:.0} small copies as {:.0} blocks ({:.2} MB); {:.1} sends as they were",
+            sends as f64 / frames,
+            copies as f64 / frames,
+            blocks as f64 / frames,
+            bytes as f64 / 1e6 / frames,
+            left as f64 / frames,
+        );
+    }
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
@@ -1799,6 +2037,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
             return;
         }
         let queued = std::mem::take(&mut feed.queued);
+        feed.side.clear();
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| feed.staging.taken(arena, number));
         let Some(heap) = &feed.heap else { return };
         (queued, heap.shadow.buffer.clone())

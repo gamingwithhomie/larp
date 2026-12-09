@@ -1174,6 +1174,7 @@ pub(crate) fn copy_line(frames: f64) {
     let host_ms = COPY_HOST_NS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let resets = crate::allocators::RESETS_IN_PLACE.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     let sizes = HEAP_SIZES.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    crate::heapfeed::blocks_report(frames);
     if sizes[..7].iter().any(|&v| v > 0) && crate::cardzones::times() {
         let all: u64 = sizes[..7].iter().sum();
         tracing::info!(
@@ -15465,6 +15466,7 @@ impl Meter {
             crate::draw::table_cache_line_ended();
             copy_parallel_line_ended();
             crate::allocators::aside_line_ended();
+            crate::heapfeed::blocks_line_ended();
             crate::threadcpu::line_ended();
             crate::threadcpu::report(line_frames, draws);
             if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {

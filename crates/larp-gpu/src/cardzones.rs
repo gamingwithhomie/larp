@@ -741,6 +741,14 @@ pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
     landed_on(queue, &list.zones, sent);
 }
 
+/// Whether `a` and `b` are under the same render phase. Compared by the
+/// name's text, not its address: `&'static str` promises neither that equal
+/// names share an address nor that distinct ones do not.
+#[inline(always)]
+fn same_scope(a: Option<&str>, b: Option<&str>) -> bool {
+    a == b
+}
+
 /// [`landed`] for a list whose marks are `zones`.
 fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     let m = zones.marks();
@@ -773,11 +781,12 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     let Some(row) = row(queue) else {
         return;
     };
-    let same = |a: Option<&str>, b: Option<&str>| a.map(str::as_ptr) == b.map(str::as_ptr);
     let mut i = 0;
     while i < m.marks.len() {
         let scope = m.marks[i].scope;
-        let end = (i + 1..m.marks.len()).find(|&j| !same(m.marks[j].scope, scope)).unwrap_or(m.marks.len());
+        let end = (i + 1..m.marks.len())
+            .find(|&j| !same_scope(m.marks[j].scope, scope))
+            .unwrap_or(m.marks.len());
         if let Some(scope) = scope {
             row.begin(scope, t[i] as i64);
         }
@@ -820,12 +829,11 @@ fn accumulate_phase_spans(
     marks: &[Mark],
     t: &[u64],
 ) {
-    let same = |a: Option<&str>, b: Option<&str>| a.map(str::as_ptr) == b.map(str::as_ptr);
     let mut i = 0;
     while i < marks.len() {
         let scope = marks[i].scope;
         let end = (i + 1..marks.len())
-            .find(|&j| !same(marks[j].scope, scope))
+            .find(|&j| !same_scope(marks[j].scope, scope))
             .unwrap_or(marks.len());
         let ticks = t[end].saturating_sub(t[i]);
         let key = scope.unwrap_or(OUTSIDE_PHASES);
@@ -1395,6 +1403,30 @@ mod phase_tests {
         let out = sums.get(OUTSIDE_PHASES).copied().expect("outside present");
         assert_eq!(out.stretches, 1);
         assert_eq!(out.ticks, 20);
+    }
+
+    #[test]
+    fn equal_scopes_at_distinct_addresses_stay_one_phase() {
+        // Two equal but separately allocated `'static` slices: pointer
+        // identity would call these different phases and split one stretch
+        // into two, overcounting stretches and under-reporting the longest.
+        let a: &'static str = Box::leak("phase 21: paraboloid shadows".to_string().into_boxed_str());
+        let b: &'static str = Box::leak("phase 21: paraboloid shadows".to_string().into_boxed_str());
+        assert_eq!(a, b);
+        assert_ne!(a.as_ptr(), b.as_ptr(), "the test needs distinct allocations");
+
+        let marks = vec![
+            Mark { scope: Some(a), name: Cow::Borrowed("draws: vs a + ps b") },
+            Mark { scope: Some(b), name: Cow::Borrowed("draws: vs c + ps d") },
+        ];
+        let t = [100u64, 140, 210];
+        let mut sums = HashMap::new();
+        accumulate_phase_spans(&mut sums, &marks, &t);
+
+        let s = sums.get("phase 21: paraboloid shadows").copied().expect("one phase");
+        assert_eq!(s.stretches, 1, "an equal scope at another address is the same phase");
+        assert_eq!(s.ticks, 110);
+        assert_eq!(s.longest, 110);
     }
 
     #[test]

@@ -29,3 +29,20 @@ column the duration is the sum of the frame gaps. Exit code and `status`:
 
 Usernames, absolute paths, hostnames, e-mails and IPs are stripped from the report; version fields and
 hashes are kept. Metrics are observations, not gates. Tests: `python -m unittest discover -s tools/measure/tests -v`.
+
+
+## Texture-event lifetime diagnostics
+
+A diagnostics-enabled LARP log can be summarized without loading the entire log into memory:
+
+```powershell
+python tools/measure/analyze_texevents.py path\to\larp.log --csv out\texevents.csv --json out\texevents-summary.json
+```
+
+The CSV contains one row per `texture events per frame, releases` sample. The JSON summary compares the first and last samples and reports changes in registry entries, slots, live host textures, live texture MB, queued uploads, and cumulative made/retired counts. It also reports the balance between the live count and cumulative creation/retirement counters.
+
+- `alive_mb` and `waiting_mb` are decimal megabytes, matching the runtime diagnostic output.
+- `entries`, `slots`, `alive_textures`, and `waiting_uploads` are current gauges; the `made_*` and `retired_*` fields are cumulative counters since process start.
+- Growth rates are omitted when timestamps are missing/non-monotonic or cumulative counters reset. A concatenated log from multiple runs should be split before comparing rates.
+- The parser reports counters; it does not infer a leak or identify the allocation caller. Compare these values with host-memory and driver/GEM samples from the same time window.
+- Only numeric counters and timestamps are exported. Raw log lines and local file paths are not copied to the CSV or JSON output.

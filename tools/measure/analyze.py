@@ -174,7 +174,25 @@ def sha256_file(path: Path | None) -> str | None:
         return None
 
 
-def _windows_ram_bytes() -> int | None:
+def _memory_status_values(
+    total_phys: int,
+    avail_phys: int,
+    total_pagefile: int,
+    avail_pagefile: int,
+) -> dict[str, int | None]:
+    """Normalize GlobalMemoryStatusEx values without calling pagefile bytes 'free disk'."""
+    return {
+        "ram_bytes": total_phys,
+        "available_ram_bytes": avail_phys,
+        "system_commit_limit_bytes": total_pagefile,
+        "system_commit_available_bytes": avail_pagefile,
+        "system_commit_used_bytes": (
+            total_pagefile - avail_pagefile if avail_pagefile <= total_pagefile else None
+        ),
+    }
+
+
+def _windows_memory_status() -> dict[str, int | None] | None:
     try:
         import ctypes
 
@@ -194,7 +212,12 @@ def _windows_ram_bytes() -> int | None:
         status = MEMORYSTATUSEX()
         status.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
         if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-            return int(status.ullTotalPhys)
+            return _memory_status_values(
+                int(status.ullTotalPhys),
+                int(status.ullAvailPhys),
+                int(status.ullTotalPageFile),
+                int(status.ullAvailPageFile),
+            )
     except (AttributeError, OSError, ValueError):
         pass
     return None
@@ -241,6 +264,7 @@ def _cpu_name() -> str | None:
 
 def host_info() -> dict:
     gpu, driver = _gpu_info()
+    memory = _windows_memory_status() or {}
     windows_build = None
     try:
         windows_build = platform.version()
@@ -250,7 +274,11 @@ def host_info() -> dict:
         "gpu": gpu,
         "driver": driver,
         "cpu": _cpu_name(),
-        "ram_bytes": _windows_ram_bytes(),
+        "ram_bytes": memory.get("ram_bytes"),
+        "available_ram_bytes": memory.get("available_ram_bytes"),
+        "system_commit_limit_bytes": memory.get("system_commit_limit_bytes"),
+        "system_commit_available_bytes": memory.get("system_commit_available_bytes"),
+        "system_commit_used_bytes": memory.get("system_commit_used_bytes"),
         "os": platform.platform(),
         "windows_build": windows_build,
         "python": platform.python_version(),
@@ -669,7 +697,19 @@ def _minimal_report(tag: str, status: str, flags: list[str], evidence: list[str]
             "presentmon_sha256": None,
             "presentmon_version": None,
         },
-        "host": {"gpu": None, "driver": None, "cpu": None, "ram_bytes": None, "os": None, "windows_build": None, "python": None},
+        "host": {
+            "gpu": None,
+            "driver": None,
+            "cpu": None,
+            "ram_bytes": None,
+            "available_ram_bytes": None,
+            "system_commit_limit_bytes": None,
+            "system_commit_available_bytes": None,
+            "system_commit_used_bytes": None,
+            "os": None,
+            "windows_build": None,
+            "python": None,
+        },
         "capture": {
             "valid": False,
             "reason": None,
@@ -713,6 +753,7 @@ def write_summary_md(path: Path, report: dict) -> None:
     metrics = report.get("metrics") or {}
     capture = report.get("capture") or {}
     identity = report.get("identity") or {}
+    host = report.get("host") or {}
 
     def value(key: str) -> str:
         item = metrics.get(key)
@@ -720,6 +761,11 @@ def write_summary_md(path: Path, report: dict) -> None:
 
     def short(digest: str | None) -> str:
         return "n/a" if not digest else digest[:12]
+
+    def gib(value: int | None) -> str:
+        if not isinstance(value, int) or isinstance(value, bool):
+            return "n/a"
+        return f"{value / (1024 ** 3):.1f} GiB"
 
     lines = [
         "# larp measurement report",
@@ -743,6 +789,22 @@ def write_summary_md(path: Path, report: dict) -> None:
         f"{value('frames_over_500ms')} / {value('frames_over_1000ms')}",
         "",
     ]
+    if any(host.get(key) is not None for key in (
+        "ram_bytes",
+        "available_ram_bytes",
+        "system_commit_limit_bytes",
+        "system_commit_available_bytes",
+    )):
+        lines += [
+            "## System memory snapshot (at report generation)",
+            "",
+            f"- physical RAM: {gib(host.get('ram_bytes'))} total, "
+            f"{gib(host.get('available_ram_bytes'))} available",
+            f"- system commit: {gib(host.get('system_commit_used_bytes'))} used / "
+            f"{gib(host.get('system_commit_limit_bytes'))} limit, "
+            f"{gib(host.get('system_commit_available_bytes'))} available",
+            "",
+        ]
     flags = report.get("flags") or []
     if flags:
         lines += ["## Flags", ""]

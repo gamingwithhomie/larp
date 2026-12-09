@@ -50,9 +50,52 @@ class AnalyzeTests(unittest.TestCase):
         self.assertTrue(report["capture"]["valid"])
         self.assertEqual(report["flags"], [])
         self.assertIn("**pass**", md)
+        self.assertIn("physical RAM: 32.0 GiB total, 8.0 GiB available", md)
+        self.assertIn("system commit: 36.0 GiB used / 48.0 GiB limit, 12.0 GiB available", md)
         for key, path in (("summary_sha256", paths["summary"]), ("csv_sha256", paths["csv"]), ("log_sha256", paths["log"])):
             self.assertEqual(report["source"][key], hashlib.sha256(path.read_bytes()).hexdigest())
         self.assertNotIn(b"\r\n", paths["report"].read_bytes())
+
+    def test_windows_memory_status_distinguishes_commit_headroom_from_ram(self):
+        gib = 1024 ** 3
+        snapshot = analyze._memory_status_values(
+            total_phys=32 * gib,
+            avail_phys=8 * gib,
+            total_pagefile=48 * gib,
+            avail_pagefile=12 * gib,
+        )
+        self.assertEqual(snapshot["ram_bytes"], 32 * gib)
+        self.assertEqual(snapshot["available_ram_bytes"], 8 * gib)
+        self.assertEqual(snapshot["system_commit_limit_bytes"], 48 * gib)
+        self.assertEqual(snapshot["system_commit_available_bytes"], 12 * gib)
+        self.assertEqual(snapshot["system_commit_used_bytes"], 36 * gib)
+
+    def test_windows_memory_status_does_not_invent_negative_commit_usage(self):
+        snapshot = analyze._memory_status_values(
+            total_phys=16,
+            avail_phys=4,
+            total_pagefile=8,
+            avail_pagefile=12,
+        )
+        self.assertIsNone(snapshot["system_commit_used_bytes"])
+
+    def test_host_info_includes_system_commit_snapshot(self):
+        snapshot = {
+            "ram_bytes": 32,
+            "available_ram_bytes": 8,
+            "system_commit_limit_bytes": 48,
+            "system_commit_available_bytes": 12,
+            "system_commit_used_bytes": 36,
+        }
+        with support.mock.patch.object(analyze, "_windows_memory_status", return_value=snapshot), \
+                support.mock.patch.object(analyze, "_gpu_info", return_value=(None, None)), \
+                support.mock.patch.object(analyze, "_cpu_name", return_value=None):
+            host = analyze.host_info()
+        self.assertEqual(host["ram_bytes"], 32)
+        self.assertEqual(host["available_ram_bytes"], 8)
+        self.assertEqual(host["system_commit_limit_bytes"], 48)
+        self.assertEqual(host["system_commit_available_bytes"], 12)
+        self.assertEqual(host["system_commit_used_bytes"], 36)
 
     def test_utf16_files_with_a_byte_order_mark_are_read(self):
         # Windows PowerShell's `>` and Out-File write UTF-16 with a byte order mark.

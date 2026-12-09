@@ -114,7 +114,7 @@ jobs:
 
       - name: Test the Python tools
         run: |
-          for dir in $(git ls-files 'tools/**/test_*.py' | xargs -n1 dirname | sort -u); do
+          for dir in $(git ls-files 'tools/**/test_*.py' | xargs -r -n1 dirname | sort -u); do
             echo "== $dir"
             python3 -m unittest discover -s "$dir"
           done

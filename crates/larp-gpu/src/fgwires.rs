@@ -16,10 +16,15 @@
 //!   inside a mesh's area was made good.
 //!
 //! The copies of the title's depth and motion vectors are left as they are (they are not this module's alone): the
-//! depth for frame generation is a texture of ours. With the wires redrawn, NGX writes its frame into another
-//! texture of ours and the redraw writes the generated picture from it; the picture before is kept in a third.
-//! Where there is a picture without the title's interface (`crate::hudless`) the wires are taken from it and none
-//! is drawn where the interface is.
+//! depth for frame generation is a texture of ours. With the wires redrawn, the redraw changes NGX's generated
+//! picture where the wires go, in place (or, where the picture's format cannot be read where it is written, NGX
+//! writes its frame into a texture of ours and the redraw writes the picture from it); the picture before is kept
+//! in a texture of ours. Where there is a picture without the title's interface (`crate::hudless`) the wires are
+//! taken from it and none is drawn where the interface is.
+//!
+//! The passes at render size are five a frame (four for the depth alone), each working on a tile of texels and
+//! those around it in groupshared memory; what they give is what the passes they replaced gave, one neighbourhood
+//! step at a time over whole textures, to the bit. The masks between them are a bit a texel.
 //!
 //! Both are done for NGX's frame generation ([`crate::dlssfg`]'s own present), whose frames are ours to write.
 //! Streamline's (`crate::slfg`) makes and shows its frames inside its present and hands none back: it is given the
@@ -43,20 +48,23 @@ use crate::mvfg::{read_format, write_format};
 const SOURCE: &str = include_str!("fgwires.hlsl");
 
 /// The passes, by the shader's PASS number.
-const NEAR: usize = 0;
-const THIN: usize = 1;
-const LINE: usize = 2;
-const DEPTH: usize = 3;
-const PICK: usize = 4;
-const REDRAW: usize = 5;
-const PASSES: usize = 6;
+const THIN: usize = 0;
+const BOX: usize = 1;
+const MESH: usize = 2;
+const PICK: usize = 3;
+const REDRAW: usize = 4;
+const PASSES: usize = 5;
 
-/// Descriptors in one pass's table: t0-t6, then u0 and u1.
+/// The side of the square of texels (or, for the redraw, pixels) each pass's thread group does (`TILE` in the
+/// shader). The render-size masks' tiles are a word of them wide.
+const TILE: [u32; PASSES] = [32, 32, 32, 16, 8];
+
+/// Descriptors in one pass's table: t0-t6, then u0 to u3.
 const SRVS: u32 = 7;
-const UAVS: u32 = 2;
+const UAVS: u32 = 4;
 const TABLE: u32 = SRVS + UAVS;
 
-/// Tables in our heap, used as a ring: each lasts until its list has run. A frame takes 9, or with the redraw 14
+/// Tables in our heap, used as a ring: each lasts until its list has run. A frame takes 4, or with the redraw 5
 /// and one more for each frame generated to it.
 const TABLES: u32 = 512;
 
@@ -67,11 +75,15 @@ const CONSTANTS: u32 = 20;
 const F_DEPTH_INVERTED: u32 = 1;
 const F_HDR: u32 = 2;
 const F_INTERFACE: u32 = 4;
+const F_REDRAW: u32 = 8;
+const F_IN_PLACE: u32 = 16;
 
-// The line pass's modes.
-const SUM: u32 = 0;
+// The box pass's modes.
+const DENSITY: u32 = 0;
 const LEAST: u32 = 1;
-const MOST: u32 = 2;
+
+/// The widest square the box and mesh passes count over: texels each side of its middle (`BOX_MOST` in the shader).
+const BOX_MOST: i32 = 12;
 
 /// The state our textures are in between the passes that write them: a shader's read outside the pixel stage, which
 /// is also what NGX reads its inputs in.
@@ -111,29 +123,20 @@ pub(crate) fn wanted() -> Wanted {
     })
 }
 
-/// One of the line pass's uses, along the rows and then along the columns: taps each side, the mode, what each of
-/// the two sums is multiplied by, and what the second result is cut at (0: not cut).
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Lines {
-    radius: i32,
-    mode: u32,
-    scale: [f32; 2],
-    above: f32,
-}
+/// A mesh's area from the thin texels: where more than 15% of the 25x25 texels around are thin (texels each side,
+/// what the count is multiplied by, what that must be above); less the parts no 21x21 square fits in (a cable, a
+/// railing, a tree's edge are thin and are no mesh); widened by two texels, which with the opening's own widening
+/// is one by 25x25.
+const DENSE: (i32, f32, f32) = (12, 1.0 / 625.0, 0.15);
+const OPENED: i32 = 10;
+const WIDENED: i32 = 12;
+const _: () = assert!(DENSE.0 <= BOX_MOST && OPENED <= BOX_MOST && WIDENED <= BOX_MOST);
 
-/// A mesh's area from the thin texels: where more than 15% of the 25x25 texels around are thin; less the parts no
-/// 21x21 square fits in (a cable, a railing, a tree's edge are thin and are no mesh); widened by two texels.
-const AREA: [Lines; 3] = [
-    Lines { radius: 12, mode: SUM, scale: [1.0, 1.0 / 625.0], above: 0.15 },
-    Lines { radius: 10, mode: LEAST, scale: [1.0, 1.0], above: 0.0 },
-    Lines { radius: 12, mode: MOST, scale: [1.0, 1.0], above: 0.0 },
-];
+/// The area's edge for the redraw: its mean over 7x7 texels (the shader's square), as what the count is multiplied by.
+const FEATHER: f32 = 1.0 / 49.0;
 
-/// The area's edge for the redraw, over seven texels.
-const FEATHER: Lines = Lines { radius: 3, mode: SUM, scale: [1.0, 1.0 / 49.0], above: 0.0 };
-
-/// The wire motion's blur, over five texels.
-const SHEET: Lines = Lines { radius: 2, mode: SUM, scale: [0.2, 0.2], above: 0.0 };
+/// The wire motion's blur over 5x5 texels: what a sum of five is multiplied by, along the rows and then the columns.
+const SHEET: f32 = 0.2;
 
 /// The time of generated frame `index` (from 1) of `count`, 0 at the picture before and 1 at this one.
 pub(crate) fn time_of(index: u32, count: u32) -> f32 {
@@ -153,11 +156,12 @@ struct Constants {
     far: f32,
     t: f32,
     flags: u32,
-    dir: [i32; 2],
     radius: i32,
     mode: u32,
     scale: f32,
     above: f32,
+    feather: f32,
+    sheet: f32,
 }
 const _: () = assert!(size_of::<Constants>() == CONSTANTS as usize * 4);
 
@@ -198,7 +202,7 @@ fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
 
 /// One pass's code.
 fn compile(pass: usize) -> Result<Vec<u8>, String> {
-    let source = format!("#define PASS {pass}\n{SOURCE}");
+    let source = format!("#define PASS {pass}\n#define TILE {}\n{SOURCE}", TILE[pass]);
     crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
         .map_err(|e| format!("its pass {pass} did not compile ({e})"))
 }
@@ -352,7 +356,7 @@ impl Shared {
             list.SetPipelineState(&self.pipelines[pass]);
             list.SetComputeRoot32BitConstants(0, CONSTANTS, (constants as *const Constants).cast(), 0);
             list.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu + u64::from(slot * self.step) });
-            list.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+            list.Dispatch(size[0].div_ceil(TILE[pass]), size[1].div_ceil(TILE[pass]), 1);
         }
     }
 }
@@ -387,17 +391,20 @@ fn described(texture: &ID3D12Resource) -> ([u32; 2], DXGI_FORMAT) {
     ([desc.Width.min(u64::from(u32::MAX)) as u32, desc.Height], desc.Format)
 }
 
-/// What the redraw keeps: NGX's frame before the wires are put back over it, and the picture before; and what it
-/// reads of the frame's meshes, at the render size.
+/// What the redraw keeps: the picture before, NGX's frame before the wires are put back over it where the picture
+/// cannot be changed in place; and what it reads of the frame's meshes, at the render size.
 struct Redrawn {
-    made: ID3D12Resource,
     before: ID3D12Resource,
+    made: Option<ID3D12Resource>,
     size: [u32; 2],
     format: DXGI_FORMAT,
-    /// The meshes' area, feathered.
+    /// The opened area, before it is widened, and the meshes' wire texels: masks.
+    opened: ID3D12Resource,
+    wires: ID3D12Resource,
+    /// The wire texels as half floats (read filtered), their area's feather, and the wire motion.
+    wire_texels: ID3D12Resource,
     feather: ID3D12Resource,
-    /// The wire motion, and what it is blurred through.
-    motion: [ID3D12Resource; 2],
+    motion: ID3D12Resource,
 }
 
 /// The passes' textures: for a depth texture of one size, and pictures of one size and format.
@@ -405,10 +412,8 @@ pub(crate) struct Context {
     shared: &'static Shared,
     /// The size of the title's depth texture, and of every render-size texture of ours.
     render: [u32; 2],
-    /// Three the area is worked out in.
-    scratch: [ID3D12Resource; 3],
-    /// A mesh's wire texels.
-    wires: ID3D12Resource,
+    /// The thin texels, and the dense ones (then, with the redraw, the meshes' area): masks.
+    masks: [ID3D12Resource; 2],
     /// The depths frame generation is given, a frame's in the one after the last frame's, and which that was.
     depth: Vec<ID3D12Resource>,
     given: AtomicUsize,
@@ -422,9 +427,26 @@ unsafe impl Send for Context {}
 // SAFETY: as above.
 unsafe impl Sync for Context {}
 
+/// A mask, a bit a texel: bit i of the word at (x, y) is texel (32 x + i, y).
+const MASK: DXGI_FORMAT = DXGI_FORMAT_R32_UINT;
 const SCALAR: DXGI_FORMAT = DXGI_FORMAT_R16_FLOAT;
 const VECTOR: DXGI_FORMAT = DXGI_FORMAT_R16G16_FLOAT;
 const DEPTH_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_FLOAT;
+
+/// Whether a texture of `format` can be read through a view of unordered access (a typed load), as the redraw reads
+/// the picture it changes in place.
+fn read_in_place(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
+    // SAFETY: the structure the feature asks for, and its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&mut support as *mut D3D12_FEATURE_DATA_FORMAT_SUPPORT).cast(),
+            size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
+        )
+    };
+    asked.is_ok() && (support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD.0) != 0
+}
 
 impl Context {
     /// A context for a depth texture like `depth`, with `depths` (one at least) depths of its own that its frames
@@ -436,18 +458,32 @@ impl Context {
         picture: Option<([u32; 2], DXGI_FORMAT)>,
         depths: usize,
     ) -> Result<Context, String> {
+        let in_place = picture.is_some_and(|(_, format)| read_in_place(device, write_format(format)));
+        Self::made(device, depth, picture, depths, in_place)
+    }
+
+    /// As [`Self::make`], with the generated pictures changed in place or not.
+    fn made(
+        device: &ID3D12Device,
+        depth: &ID3D12Resource,
+        picture: Option<([u32; 2], DXGI_FORMAT)>,
+        depths: usize,
+        in_place: bool,
+    ) -> Result<Context, String> {
         let shared = shared(device)?;
         let (render, _) = described(depth);
-        let scalar = |what| texture(device, render, SCALAR, what);
-        let vector = |what| texture(device, render, VECTOR, what);
+        let mask = |what| texture(device, [render[0].div_ceil(32), render[1]], MASK, what);
         let redrawn = match picture {
             Some((size, format)) => Some(Redrawn {
-                made: texture(device, size, format, "the generated frame before its wires")?,
                 before: texture(device, size, format, "the picture before")?,
+                made: if in_place { None } else { Some(texture(device, size, format, "the generated frame before its wires")?) },
                 size,
                 format,
-                feather: scalar("the meshes' feather")?,
-                motion: [vector("the wire motion")?, vector("the wire motion")?],
+                opened: mask("the opened area")?,
+                wires: mask("the wire texels")?,
+                wire_texels: texture(device, render, SCALAR, "the wire texels")?,
+                feather: texture(device, render, SCALAR, "the meshes' feather")?,
+                motion: texture(device, render, VECTOR, "the wire motion")?,
             }),
             None => None,
         };
@@ -455,8 +491,7 @@ impl Context {
         Ok(Context {
             shared,
             render,
-            scratch: [scalar("a mesh texture")?, scalar("a mesh texture")?, scalar("a mesh texture")?],
-            wires: scalar("the wire texels")?,
+            masks: [mask("the thin texels")?, mask("the dense texels")?],
             depth: depth.collect::<Result<_, _>>()?,
             given: AtomicUsize::new(0),
             redrawn,
@@ -477,13 +512,13 @@ impl Context {
     }
 
     /// Records on `list` the meshes found in the frame's depth, the depth without their wires and, for the redraw,
-    /// their wires' motion. Err: the frame does not fit; nothing is recorded.
+    /// their wires, their wires' motion and their area's feather. Err: the frame does not fit; nothing is recorded.
     pub(crate) fn prepare(&self, device: &ID3D12Device, list: &ID3D12GraphicsCommandList, g: &Guides) -> Result<(), String> {
         let base = self.constants(g)?;
         let (_, depth_format) = described(g.depth);
         let (_, vectors_format) = described(g.vectors);
         let depth_in = (g.depth, read_format(depth_format));
-        let [a, b, c] = &self.scratch;
+        let [thin, dense] = &self.masks;
         let shared = self.shared;
         let given = (self.given.load(Relaxed) + 1) % self.depth.len();
         self.given.store(given, Relaxed);
@@ -496,25 +531,24 @@ impl Context {
             // SAFETY: an open list; our textures as the barrier above left them.
             unsafe { list.ResourceBarrier(&written(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST)) };
         };
-        // Along the rows from `from` into `through`, then along the columns into `to`.
-        let lines = |l: &Lines, from: &ID3D12Resource, through: &ID3D12Resource, to: &ID3D12Resource, format: DXGI_FORMAT| {
-            let rows = Constants { dir: [1, 0], radius: l.radius, mode: l.mode, scale: l.scale[0], above: 0.0, ..base };
-            run(LINE, &rows, &[(from, format)], &[(through, format)]);
-            let columns = Constants { dir: [0, 1], scale: l.scale[1], above: l.above, ..rows };
-            run(LINE, &columns, &[(through, format)], &[(to, format)]);
-        };
+        let (radius, scale, above) = DENSE;
         shared.begin(list);
-        run(NEAR, &base, &[depth_in], &[(a, SCALAR)]);
-        run(THIN, &base, &[(a, SCALAR)], &[(b, SCALAR)]);
-        lines(&AREA[0], b, a, c, SCALAR);
-        lines(&AREA[1], c, a, c, SCALAR);
-        lines(&AREA[2], c, a, c, SCALAR);
-        run(DEPTH, &base, &[depth_in, (c, SCALAR), (b, SCALAR)], &[(&self.depth[given], DEPTH_FORMAT), (&self.wires, SCALAR)]);
-        if let Some(redrawn) = &self.redrawn {
-            lines(&FEATHER, c, a, &redrawn.feather, SCALAR);
-            let [first, second] = &redrawn.motion;
-            run(PICK, &base, &[depth_in, (g.vectors, read_format(vectors_format)), (&self.wires, SCALAR)], &[(first, VECTOR)]);
-            lines(&SHEET, first, second, first, VECTOR);
+        run(THIN, &base, &[depth_in], &[(thin, MASK)]);
+        run(BOX, &Constants { radius, mode: DENSITY, scale, above, ..base }, &[(thin, MASK)], &[(dense, MASK)]);
+        // Without the redraw the thin texels are not read again: the opened area takes their texture.
+        let opened = self.redrawn.as_ref().map_or(thin, |r| &r.opened);
+        run(BOX, &Constants { radius: OPENED, mode: LEAST, ..base }, &[(dense, MASK)], &[(opened, MASK)]);
+        let widened = Constants { radius: WIDENED, ..base };
+        match &self.redrawn {
+            None => run(MESH, &widened, &[(opened, MASK), depth_in], &[(&self.depth[given], DEPTH_FORMAT)]),
+            Some(r) => {
+                let mesh = Constants { flags: base.flags | F_REDRAW, ..widened };
+                let outputs = [(&self.depth[given], DEPTH_FORMAT), (dense, MASK), (&r.wires, MASK), (&r.wire_texels, SCALAR)];
+                run(MESH, &mesh, &[(opened, MASK), depth_in, (thin, MASK)], &outputs);
+                let pick = Constants { feather: FEATHER, sheet: SHEET, ..base };
+                let inputs = [depth_in, (g.vectors, read_format(vectors_format)), (&r.wires, MASK), (dense, MASK)];
+                run(PICK, &pick, &inputs, &[(&r.motion, VECTOR), (&r.feather, SCALAR)]);
+            }
         }
         Ok(())
     }
@@ -525,27 +559,44 @@ impl Context {
         self.fresh.swap(false, Relaxed) && !reset && self.redrawn.is_some()
     }
 
-    /// Where NGX writes a frame whose wires are redrawn, with `list` made ready for that write; none: no redraw.
-    /// [`Self::close`] follows the write, whether or not it was recorded.
-    pub(crate) fn open(&self, list: &ID3D12GraphicsCommandList) -> Option<&ID3D12Resource> {
+    /// Where NGX writes a frame whose wires are redrawn into `output` (in the state of unordered access), with
+    /// `list` made ready for that write: `output` itself where the redraw changes it in place, else a texture of
+    /// ours. None: no redraw. [`Self::close`] follows the write, whether or not it was recorded.
+    pub(crate) fn open<'a>(&'a self, list: &ID3D12GraphicsCommandList, output: &'a ID3D12Resource) -> Option<&'a ID3D12Resource> {
         let redrawn = self.redrawn.as_ref()?;
+        let Some(made) = &redrawn.made else { return Some(output) };
         // SAFETY: an open list; our texture at rest.
-        unsafe { list.ResourceBarrier(&[transition(&redrawn.made, REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]) };
-        Some(&redrawn.made)
+        unsafe { list.ResourceBarrier(&[transition(made, REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]) };
+        Some(made)
     }
 
-    /// After NGX's write into [`Self::open`]'s texture: the texture at rest again.
-    pub(crate) fn close(&self, list: &ID3D12GraphicsCommandList) {
+    /// After NGX's write into `opened`, [`Self::open`]'s texture: a texture of ours at rest again, or the output's
+    /// write done before the redraw reads it.
+    pub(crate) fn close(&self, list: &ID3D12GraphicsCommandList, opened: &ID3D12Resource) {
         let Some(redrawn) = self.redrawn.as_ref() else { return };
-        // SAFETY: an open list; our texture, in the state [`Self::open`] left it in.
-        unsafe { list.ResourceBarrier(&[transition(&redrawn.made, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST)]) };
+        let barrier = match &redrawn.made {
+            Some(made) => transition(made, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST),
+            None => D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        // SAFETY: a borrowed pointer; the barrier never releases it.
+                        pResource: unsafe { std::mem::transmute_copy(opened) },
+                    }),
+                },
+            },
+        };
+        // SAFETY: an open list; our texture in the state [`Self::open`] left it in, or the output NGX wrote.
+        unsafe { list.ResourceBarrier(&[barrier]) };
     }
 
     /// Records on `list`, after NGX's write of the frame at `time` into [`Self::open`]'s texture, the generated
     /// picture `output` (in the state of unordered access): that frame with the wires put back over it from the
     /// picture before and `picture`, this frame's, both without the title's interface where `with_interface` is
-    /// this frame's with it. `picture` and `with_interface` in the state of a shader's read outside the pixel
-    /// stage. After a [`Self::prepare`] of the same frame on the same list.
+    /// this frame's with it; in place, only the pixels the wires go to are written. `picture` and `with_interface`
+    /// in the state of a shader's read outside the pixel stage. After a [`Self::prepare`] of the same frame on the
+    /// same list.
     pub(crate) fn redraw(
         &self,
         device: &ID3D12Device,
@@ -565,6 +616,9 @@ impl Context {
         if with_interface.is_some() {
             flags |= F_INTERFACE;
         }
+        if redrawn.made.is_none() {
+            flags |= F_IN_PLACE;
+        }
         let constants = Constants { osz: redrawn.size, t: time, flags, ..base };
         self.shared.begin(list);
         self.shared.pass(
@@ -573,13 +627,14 @@ impl Context {
             REDRAW,
             &constants,
             &[
-                (&redrawn.made, seen),
+                // In place NGX's frame is the output's, and this is not read.
+                (redrawn.made.as_ref().unwrap_or(&redrawn.before), seen),
                 (&redrawn.before, seen),
                 (picture, seen),
                 (with_interface.unwrap_or(picture), seen),
-                (&self.wires, SCALAR),
+                (&redrawn.wire_texels, SCALAR),
                 (&redrawn.feather, SCALAR),
-                (&redrawn.motion[0], VECTOR),
+                (&redrawn.motion, VECTOR),
             ],
             &[(output, seen)],
             redrawn.size,
@@ -774,17 +829,16 @@ mod tests {
     #[test]
     fn a_meshs_area_is_dense_thin_texels_opened_and_widened() {
         // 25x25 texels, more than 15% of them thin.
-        assert_eq!((AREA[0].radius * 2 + 1, AREA[0].mode, AREA[0].above), (25, SUM, 0.15));
-        assert_eq!(AREA[0].scale[0] * AREA[0].scale[1], 1.0 / 625.0);
+        let (radius, scale, above) = DENSE;
+        assert_eq!((radius * 2 + 1, scale, above), (25, 1.0 / 625.0, 0.15));
         // Opened by 21x21: the erosion, and a widening of 21x21 and then 5x5, which is one of 25x25.
-        assert_eq!((AREA[1].radius * 2 + 1, AREA[1].mode), (21, LEAST));
-        assert_eq!((AREA[2].radius * 2 + 1, AREA[2].mode), (21 + 5 - 1, MOST));
-        // The blurs are means.
-        for l in [FEATHER, SHEET] {
-            let taps = (l.radius * 2 + 1) as f32;
-            assert!((l.scale[0] * l.scale[1] * taps * taps - 1.0).abs() < 1e-6);
-            assert_eq!(l.mode, SUM);
-        }
+        assert_eq!(OPENED * 2 + 1, 21);
+        assert_eq!(WIDENED * 2 + 1, 21 + 5 - 1);
+        // The shader's tiles are as wide as the squares need.
+        assert!(SOURCE.contains(&format!("#define BOX_MOST {BOX_MOST}\n")));
+        // The blurs are means: the feather's over 7x7, the wire motion's over 5 and then 5.
+        assert_eq!(FEATHER, 1.0 / 49.0);
+        assert!((SHEET * 5.0 - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -1025,6 +1079,15 @@ mod card_tests {
     #[ignore = "requires a D3D12 device"]
     fn a_meshs_wires_leave_the_depth_and_are_drawn_where_they_move_to() {
         let card = Card::new();
+        assert!(read_in_place(&card.device, DXGI_FORMAT_R8G8B8A8_UNORM), "the card reads RGBA8 where it writes it");
+        for in_place in [true, false] {
+            wires_drawn(&card, in_place);
+        }
+    }
+
+    /// The scene's frames through the passes, with the generated picture changed in place or written from NGX's
+    /// frame in a texture of ours.
+    fn wires_drawn(card: &Card, in_place: bool) {
         let depth = card.texture(RENDER, DXGI_FORMAT_R32_FLOAT, &floats(|x, y| {
             if mesh(x, y) || pole(x, y) || block(x, y) { FRONT } else { BEHIND }
         }));
@@ -1043,7 +1106,7 @@ mod card_tests {
         // What frame generation made, as far as this test goes: one grey.
         let made = card.texture(PICTURE, format, &vec![100u8; (PICTURE[0] * PICTURE[1] * 4) as usize]);
         let output = card.texture(PICTURE, format, &vec![0u8; (PICTURE[0] * PICTURE[1] * 4) as usize]);
-        let context = Context::make(&card.device, &depth, Some((PICTURE, format)), 1).unwrap_or_else(|why| panic!("{why}"));
+        let context = Context::made(&card.device, &depth, Some((PICTURE, format)), 1, in_place).unwrap_or_else(|why| panic!("{why}"));
         let guides = Guides {
             depth: &depth,
             vectors: &vectors,
@@ -1062,7 +1125,10 @@ mod card_tests {
         card.run(|list| {
             context.prepare(&card.device, list, &guides).unwrap_or_else(|why| panic!("{why}"));
             assert!(context.begin(false));
-            let through = context.open(list).expect("a texture for the generated frame");
+            // SAFETY: an open list; the output at rest.
+            unsafe { list.ResourceBarrier(&[transition(&output, REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]) };
+            let through = context.open(list, &output).expect("a texture for the generated frame");
+            assert_eq!(through == &output, in_place, "NGX writes the output itself where the redraw is in place");
             // SAFETY: an open list; our textures, at rest but for the one just opened.
             unsafe {
                 list.ResourceBarrier(&[
@@ -1074,8 +1140,7 @@ mod card_tests {
                     transition(through, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                     transition(&made, D3D12_RESOURCE_STATE_COPY_SOURCE, REST),
                 ]);
-                context.close(list);
-                list.ResourceBarrier(&[transition(&output, REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                context.close(list, through);
                 context.redraw(&card.device, list, &guides, time_of(1, 1), &now, None, &output);
                 list.ResourceBarrier(&[transition(&output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, REST)]);
             }

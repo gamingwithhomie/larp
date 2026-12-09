@@ -2339,12 +2339,12 @@ pub(crate) fn present(
                         };
                         for index in 1..=each {
                             let output = &pictures.generated[index as usize - 1];
-                            // With the wires redrawn NGX writes a texture of
-                            // the passes', and the redraw the picture.
-                            let through = redrawn.and_then(|w| Some((w, w.open(list)?)));
+                            // With the wires redrawn NGX writes the picture, or
+                            // a texture of the passes' the redraw writes it from.
+                            let through = redrawn.and_then(|w| Some((w, w.open(list, output)?)));
                             let result = evaluate(list, &evaluation, index, through.map_or(output, |(_, made)| made));
-                            if let Some((w, _)) = through {
-                                w.close(list);
+                            if let Some((w, made)) = through {
+                                w.close(list, made);
                             }
                             if !succeeded(result) {
                                 failure = Some(evaluation_failure(result));

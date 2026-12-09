@@ -3311,8 +3311,12 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // Puzzle drag (`left_stick_drag` / `right_stick_drag`): while held the
     // mouse places that stick, and it stays where the mouse leaves it.
     let drag_ok = captured && !map_open;
-    let left_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.left_drag_vks);
-    let right_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
+    let left_drag_held = drag_ok
+        && (any_bound_vk_held(keys, mb, &cfg.left_drag_vks) || crate::contextprobe::auto_left_drag());
+    // `LARP_PUZZLE_MOUSE=1`: a minigame that reads the right stick's position
+    // is on (`crate::contextprobe`): the drag is on without a key.
+    let right_drag_held = drag_ok
+        && (any_bound_vk_held(keys, mb, &cfg.right_drag_vks) || crate::contextprobe::auto_right_drag());
     // The mouse is on a stick now, not the direct camera.
     let mouse_on_pad = rs_mouse_held || left_drag_held || right_drag_held || flight_mouse;
     let was_on_pad = RIGHT_STICK_MOUSE_ACTIVE.swap(mouse_on_pad, Ordering::Relaxed);

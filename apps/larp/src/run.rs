@@ -166,6 +166,21 @@ pub fn run(
                 larp_game::prompts::use_bound_keys(
                     larp_hle::modules::gameinput::mouse::bound_keys(),
                 );
+                // `LARP_MOUSE_PROMPTS=1` (off by default): the right stick's
+                // direction icons show a mouse with arrows (the mouse is that
+                // stick), and `LMB` / `RMB` a mouse with that button lit.
+                if std::env::var("LARP_MOUSE_PROMPTS").is_ok_and(|v| v.trim() == "1") {
+                    larp_game::prompts::use_mouse_for_right_stick();
+                    println!("prompts        right stick icons: a mouse (LARP_MOUSE_PROMPTS=1)");
+                }
+                // `LARP_MOUSE_PROMPT_ICONS=17`: more icons (by number) drawn
+                // as a mouse, for a stick picture only the puzzles use.
+                if let Ok(list) = std::env::var("LARP_MOUSE_PROMPT_ICONS") {
+                    let asked: Vec<u32> =
+                        list.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+                    let taken = larp_game::prompts::use_mouse_for_icons(&asked);
+                    println!("prompts        icons drawn as a mouse: {taken:?} (LARP_MOUSE_PROMPT_ICONS={list})");
+                }
             }
             
             if let Some(b) = build {
@@ -273,6 +288,9 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // The input-context probe (`LARP_CONTEXT_PROBE=1`, log only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::contextprobe::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),

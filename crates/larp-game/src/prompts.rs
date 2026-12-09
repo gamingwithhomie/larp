@@ -248,6 +248,153 @@ pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
     BOUND_KEYS.set(keys).is_ok()
 }
 
+/// `LARP_MOUSE_PROMPTS=1` with mouse and keyboard: the right stick's
+/// direction icons (the camera, the stick minigames) show a mouse.
+static MOUSE_RIGHT_STICK: OnceLock<()> = OnceLock::new();
+
+/// Has the right stick's direction icons drawn as a mouse in a key cap
+/// (the mouse is the right stick). Called before the hook is placed.
+pub fn use_mouse_for_right_stick() -> bool {
+    MOUSE_RIGHT_STICK.set(()).is_ok()
+}
+
+/// More icons drawn as a mouse, by number (`LARP_MOUSE_PROMPT_ICONS`): a
+/// stick picture that only the mouse-placed minigames use.
+static MOUSE_ICON_NUMBERS: OnceLock<Vec<u32>> = OnceLock::new();
+
+/// Has the icons `numbers` (the known ones) drawn as a mouse too; gives the
+/// numbers taken. Called before the hook is placed.
+pub fn use_mouse_for_icons(numbers: &[u32]) -> Vec<u32> {
+    let known: Vec<u32> = numbers.iter().copied().filter(|&n| controls(n).is_some()).collect();
+    if MOUSE_ICON_NUMBERS.set(known.clone()).is_err() {
+        return Vec::new();
+    }
+    known
+}
+
+/// An icon of only the right stick's directions, drawn as a mouse when `on`.
+fn mouse_icon(on: bool, controls: &[PadControl]) -> bool {
+    use PadControl as C;
+    on && !controls.is_empty()
+        && controls.iter().all(|c| {
+            matches!(c, C::RightStickUp | C::RightStickDown | C::RightStickLeft | C::RightStickRight)
+        })
+}
+
+/// The colour of the pressed button in a mouse-button icon (a warm orange,
+/// clear on the white cap and beside the black mouse).
+const ACCENT: [u8; 4] = [0xFF, 0x8A, 0x00, 0xFF];
+
+/// A mouse button a key cap names (`LMB`, `RMB`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MouseButton {
+    Left,
+    Right,
+}
+
+/// The mouse button an icon's labels name alone, when the mouse icons are on.
+fn mouse_button(on: bool, labels: &[&str]) -> Option<MouseButton> {
+    match (on, labels) {
+        (true, ["LMB"]) => Some(MouseButton::Left),
+        (true, ["RMB"]) => Some(MouseButton::Right),
+        _ => None,
+    }
+}
+
+/// [`mouse_picture`] split by colour: the rest of the mouse, and `button` alone.
+fn mouse_picture_pressed(button: MouseButton) -> (Vec<Contour>, Vec<Contour>) {
+    let mut parts = mouse_picture();
+    let pressed = parts.remove(match button {
+        MouseButton::Left => 0,
+        MouseButton::Right => 1,
+    });
+    (parts, vec![pressed])
+}
+
+/// A mouse seen from above, in the cell: two buttons over the body, with a
+/// gap between them (outer contours clockwise, as the cap). In order: left
+/// button, right button, body.
+fn mouse_picture() -> Vec<Contour> {
+    let point = |x, y| Point { x, y };
+    let curve = |cx, cy, x, y| Edge::Curve {
+        control: point(cx, cy),
+        to: point(x, y),
+    };
+    let (left, middle_low, middle_high, right) = (420, 620, 660, 860);
+    let (top, buttons_end, body_top, bottom) = (300, 560, 600, 980);
+    let button_radius = 160;
+    let body_radius = 200;
+    vec![
+        // Left button: its outer top corner rounded.
+        Contour {
+            start: point(left + button_radius, top),
+            edges: vec![
+                Edge::Line(point(middle_low, top)),
+                Edge::Line(point(middle_low, buttons_end)),
+                Edge::Line(point(left, buttons_end)),
+                Edge::Line(point(left, top + button_radius)),
+                curve(left, top, left + button_radius, top),
+            ],
+        },
+        // Right button.
+        Contour {
+            start: point(middle_high, top),
+            edges: vec![
+                Edge::Line(point(right - button_radius, top)),
+                curve(right, top, right, top + button_radius),
+                Edge::Line(point(right, buttons_end)),
+                Edge::Line(point(middle_high, buttons_end)),
+                Edge::Line(point(middle_high, top)),
+            ],
+        },
+        // The body: its bottom corners rounded.
+        Contour {
+            start: point(left, body_top),
+            edges: vec![
+                Edge::Line(point(right, body_top)),
+                Edge::Line(point(right, bottom - body_radius)),
+                curve(right, bottom, right - body_radius, bottom),
+                Edge::Line(point(left + body_radius, bottom)),
+                curve(left, bottom, left, bottom - body_radius),
+                Edge::Line(point(left, body_top)),
+            ],
+        },
+    ]
+}
+
+/// The mouse to move: [`mouse_picture`] made smaller about the cell's
+/// centre, with an arrow on each side pointing out (outer contours
+/// clockwise, as the cap). Gives the mouse, then the four arrows.
+fn mouse_move_picture() -> (Vec<Contour>, Vec<Contour>) {
+    const MOUSE_PERCENT: i32 = 65;
+    // Each arrow's tip and base, from the cell's edge, and half its width.
+    const TIP: i32 = 120;
+    const BASE: i32 = 300;
+    const HALF_WIDTH: i32 = 120;
+    let centre = CELL_TWIPS / 2;
+    let point = |x, y| Point { x, y };
+    let shrink = |p: Point| {
+        point(
+            centre + (p.x - centre) * MOUSE_PERCENT / 100,
+            centre + (p.y - centre) * MOUSE_PERCENT / 100,
+        )
+    };
+    let mouse = mouse_picture().iter().map(|contour| contour.map(shrink)).collect();
+    let triangle = |a: Point, b: Point, c: Point| Contour {
+        start: a,
+        edges: vec![Edge::Line(b), Edge::Line(c), Edge::Line(a)],
+    };
+    let (far_tip, far_base) = (CELL_TWIPS - TIP, CELL_TWIPS - BASE);
+    let (low, high) = (centre - HALF_WIDTH, centre + HALF_WIDTH);
+    let arrows = vec![
+        triangle(point(centre, TIP), point(high, BASE), point(low, BASE)),
+        triangle(point(far_tip, centre), point(far_base, high), point(far_base, low)),
+        triangle(point(centre, far_tip), point(low, far_base), point(high, far_base)),
+        triangle(point(TIP, centre), point(BASE, low), point(BASE, high)),
+    ];
+    (mouse, arrows)
+}
+
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
     labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
 }
@@ -525,11 +672,28 @@ pub(crate) fn key_caps(
         let [back, front, rest @ ..] = shapes.as_slice() else {
             continue;
         };
-        let Some(keys) = controls(*number).and_then(input_labels) else {
+        let Some(pictured) = controls(*number) else {
             continue;
         };
-        let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
-        else {
+        let by_number = MOUSE_ICON_NUMBERS.get().is_some_and(|n| n.contains(number));
+        let drawn = if by_number || mouse_icon(MOUSE_RIGHT_STICK.get().is_some(), pictured) {
+            // A stick the mouse moves: the mouse, arrows round it in the accent colour.
+            let (mouse, arrows) = mouse_move_picture();
+            gfx::shape_fills(*front, &[(BLACK, &mouse), (ACCENT, &arrows)])
+        } else {
+            let Some(keys) = input_labels(pictured) else {
+                continue;
+            };
+            match mouse_button(MOUSE_RIGHT_STICK.get().is_some(), &keys) {
+                // `LMB` / `RMB` alone: the mouse, that button in the accent colour.
+                Some(button) => {
+                    let (rest, pressed) = mouse_picture_pressed(button);
+                    gfx::shape_fills(*front, &[(BLACK, &rest), (ACCENT, &pressed)])
+                }
+                None => label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label)),
+            }
+        };
+        let Some(label) = drawn else {
             continue;
         };
         // Fill style 0, as the title's own shapes have it: with the cap's
@@ -1143,5 +1307,97 @@ mod tests {
         assert_eq!(icon_number(b"icon_1a"), None);
         assert_eq!(icon_number(b""), None);
         assert_eq!(icon_number(b"icon_99999999999"), None);
+    }
+}
+
+#[cfg(test)]
+mod mouse_prompt_tests {
+    use larp_core::pad::PadControl as C;
+    use larp_formats::gfx;
+
+    use super::{
+        ACCENT, BLACK, CAP_MARGIN_TWIPS, CELL_TWIPS, ICONS, MouseButton, mouse_button, mouse_icon,
+        mouse_move_picture, mouse_picture, mouse_picture_pressed,
+    };
+
+    /// The mouse to move: smaller, inside the cap, and clear of its four
+    /// arrows, which point out from the centre.
+    #[test]
+    fn the_mouse_to_move_has_arrows_round_it() {
+        let (mouse, arrows) = mouse_move_picture();
+        assert_eq!((mouse.len(), arrows.len()), (3, 4));
+        assert!(gfx::shape_fills(3, &[(BLACK, &mouse), (ACCENT, &arrows)]).is_some());
+        let inside = CAP_MARGIN_TWIPS..=CELL_TWIPS - CAP_MARGIN_TWIPS;
+        for point in mouse.iter().chain(&arrows).flat_map(|c| c.points()) {
+            assert!(inside.contains(&point.x) && inside.contains(&point.y), "{point:?}");
+        }
+        let extent = |contours: &[gfx::Contour], x: bool| {
+            let values: Vec<i32> =
+                contours.iter().flat_map(|c| c.points()).map(|p| if x { p.x } else { p.y }).collect();
+            (*values.iter().min().unwrap(), *values.iter().max().unwrap())
+        };
+        let (mouse_x, mouse_y) = (extent(&mouse, true), extent(&mouse, false));
+        let centre = CELL_TWIPS / 2;
+        let [up, right, down, left] = [0, 1, 2, 3].map(|i| std::slice::from_ref(&arrows[i]));
+        assert!(extent(up, false).1 < mouse_y.0 && extent(up, false).0 < centre);
+        assert!(extent(down, false).0 > mouse_y.1);
+        assert!(extent(left, true).1 < mouse_x.0);
+        assert!(extent(right, true).0 > mouse_x.1);
+    }
+
+    /// `LMB` / `RMB` alone become the mouse with that button lit; a key cap
+    /// that names more, or another key, stays a key cap, and nothing when off.
+    #[test]
+    fn mouse_button_caps_light_their_button() {
+        assert_eq!(mouse_button(true, &["LMB"]), Some(MouseButton::Left));
+        assert_eq!(mouse_button(true, &["RMB"]), Some(MouseButton::Right));
+        assert_eq!(mouse_button(true, &["MMB"]), None);
+        assert_eq!(mouse_button(true, &["LMB", "Z"]), None);
+        assert_eq!(mouse_button(false, &["LMB"]), None);
+        let whole = mouse_picture();
+        let (rest, pressed) = mouse_picture_pressed(MouseButton::Left);
+        assert_eq!((rest.len(), pressed.len()), (2, 1));
+        assert_eq!(pressed[0], whole[0]);
+        let (_, pressed) = mouse_picture_pressed(MouseButton::Right);
+        assert_eq!(pressed[0], whole[1]);
+        assert!(gfx::shape_fills(7, &[(BLACK, &rest), (ACCENT, &pressed)]).is_some());
+    }
+
+    /// One colour through `shape_fills` is byte for byte `shape`; two colours
+    /// write two fill styles and two index bits.
+    #[test]
+    fn shape_fills_keeps_one_colour_as_shape() {
+        let whole = mouse_picture();
+        let one = gfx::shape(9, BLACK, &whole).unwrap();
+        let same = gfx::shape_fills(9, &[(BLACK, &whole)]).unwrap();
+        assert_eq!(format!("{one:?}"), format!("{same:?}"));
+        let (rest, pressed) = mouse_picture_pressed(MouseButton::Left);
+        let two = format!("{:?}", gfx::shape_fills(9, &[(BLACK, &rest), (ACCENT, &pressed)]).unwrap());
+        assert_ne!(two, format!("{one:?}"));
+        assert!(gfx::shape_fills(9, &[]).is_none());
+    }
+
+    /// The right stick's direction icons become a mouse; its click (RS) and
+    /// every other control keep their key, and nothing changes when off.
+    #[test]
+    fn only_right_stick_direction_icons_become_a_mouse() {
+        let mice: Vec<u32> =
+            ICONS.iter().filter(|(_, c)| mouse_icon(true, c)).map(|&(n, _)| n).collect();
+        assert_eq!(mice, vec![21, 22, 23, 24, 26, 27, 28, 29, 59]);
+        assert!(!mouse_icon(true, &[C::RightStick]));
+        assert!(!mouse_icon(true, &[C::LeftStickUp, C::LeftStickDown]));
+        assert!(ICONS.iter().all(|(_, c)| !mouse_icon(false, c)));
+    }
+
+    /// The picture is a shape the movie writer takes, inside the cap.
+    #[test]
+    fn the_mouse_is_closed_and_inside_the_cap() {
+        let picture = mouse_picture();
+        assert!(gfx::shape(1, BLACK, &picture).is_some());
+        for point in picture.iter().flat_map(|c| c.points()) {
+            for v in [point.x, point.y] {
+                assert!((CAP_MARGIN_TWIPS..=CELL_TWIPS - CAP_MARGIN_TWIPS).contains(&v), "{v}");
+            }
+        }
     }
 }

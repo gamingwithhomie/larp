@@ -187,7 +187,9 @@ pub fn loop_report() -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
-///   over the blocks above it.
+///   over the blocks above it, 512 barrier deduplication, loop-invariant
+///   and LCA handle hoisting, guarded-select narrowing, and loop-exit-safe
+///   wave-uniform folding.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

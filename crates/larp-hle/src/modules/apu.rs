@@ -15,7 +15,8 @@ use std::alloc::Layout;
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::thread::JoinHandle;
 
 use opus_pure::OpusDecoder;
@@ -139,7 +140,8 @@ pub struct Connection {
     layout: Layout,
     event: HANDLE,
     inner: Arc<Inner>,
-    workers: Vec<JoinHandle<()>>,
+    /// Shared process-wide worker pool (ref-counted across active connections).
+    pool: Arc<SharedPool>,
     has_workers: bool,
     /// Scratch PCM buffer reused when running synchronously (`LARP_AUDIO_ASYNC=0`).
     sync_scratch: Mutex<Vec<f32>>,
@@ -147,7 +149,7 @@ pub struct Connection {
 
 struct Inner {
     /// Raw event handle stored as `usize` so `Inner` is `Send + Sync`; valid
-    /// until `XApuDisconnect` joins all workers.
+    /// until `XApuDisconnect` finishes draining all accepted work.
     event: usize,
     options: u32,
     per_stream: u32,
@@ -159,10 +161,10 @@ struct Inner {
     conn_addr: usize,
     control: Mutex<Control>,
     streams: Vec<StreamSlot>,
-    sched: Mutex<Sched>,
-    work_cv: Condvar,
+    drain: Mutex<DrainState>,
+    drain_cv: Condvar,
     /// Test-only execution gate holding workers before `execute_work_item` so
-    /// shutdown-drain tests deterministically exercise queued work after shutdown.
+    /// shutdown-drain tests deterministically exercise queued work after disconnect.
     #[cfg(test)]
     pause_gate: (Mutex<bool>, Condvar),
     /// Test-only hook invoked in `XApuEnqueueCommand` right before acquiring
@@ -179,6 +181,129 @@ struct Inner {
     /// `execute_work_item` so panic-recovery tests can fault a specific ticket.
     #[cfg(test)]
     before_execute_hook: Mutex<Option<Arc<dyn Fn(u64) + Send + Sync>>>,
+}
+
+struct DrainState {
+    /// Commands accepted on this connection that have not yet finished
+    /// execution, result publication (`SetEvent`), and stream-queue release.
+    in_flight: usize,
+    /// Set by `XApuDisconnect` before waiting for `in_flight == 0`.
+    disconnecting: bool,
+}
+
+/// Process-wide bounded XAPU worker pool shared across all live `Connection`s.
+///
+/// Caps aggregate worker threads (and thus thread stacks and per-worker PCM
+/// scratch buffers) to at most [`MAX_SHARED_WORKERS`] regardless of how many
+/// concurrent connections are open, and joins all workers when the last active
+/// connection disconnects.
+struct SharedPool {
+    lifecycle: Mutex<PoolLifecycle>,
+    inner: Arc<SharedPoolInner>,
+}
+
+struct PoolLifecycle {
+    active_connections: usize,
+    workers: Vec<JoinHandle<()>>,
+}
+
+struct SharedPoolInner {
+    sched: Mutex<Sched>,
+    work_cv: Condvar,
+    /// Aggregate bytes currently retained in live workers' `pcm_scratch` buffers.
+    retained_scratch_bytes: AtomicUsize,
+}
+
+static SHARED_POOL: LazyLock<Arc<SharedPool>> = LazyLock::new(|| Arc::new(SharedPool::new()));
+
+impl SharedPool {
+    fn new() -> Self {
+        Self {
+            lifecycle: Mutex::new(PoolLifecycle {
+                active_connections: 0,
+                workers: Vec::new(),
+            }),
+            inner: Arc::new(SharedPoolInner {
+                sched: Mutex::new(Sched {
+                    ready_streams: VecDeque::new(),
+                    idle_workers: 0,
+                    shutdown: false,
+                }),
+                work_cv: Condvar::new(),
+                retained_scratch_bytes: AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    /// Registers an active connection and grows the shared pool up to
+    /// `target_workers.min(MAX_SHARED_WORKERS)`. Returns the number of live
+    /// workers in the shared pool (0 if async is disabled or spawning failed).
+    fn acquire(&self, target_workers: usize) -> usize {
+        if target_workers == 0 {
+            return 0;
+        }
+        let mut lc = lock_mutex(&self.lifecycle);
+        if lc.active_connections == 0 {
+            lock_mutex(&self.inner.sched).shutdown = false;
+        }
+        lc.active_connections += 1;
+        let desired = target_workers.min(MAX_SHARED_WORKERS);
+        while lc.workers.len() < desired {
+            let id = lc.workers.len();
+            let pool = Arc::clone(&self.inner);
+            match std::thread::Builder::new()
+                .name(format!("larp XAPU {id}"))
+                .spawn(move || apu_worker(pool))
+            {
+                Ok(h) => lc.workers.push(h),
+                Err(e) => {
+                    tracing::warn!(%e, worker = id, "failed to spawn XAPU worker thread");
+                    break;
+                }
+            }
+        }
+        if lc.workers.is_empty() {
+            lc.active_connections -= 1;
+        }
+        lc.workers.len()
+    }
+
+    /// Unregisters a disconnected connection; shuts down and joins all shared
+    /// workers once no connections remain active so thread stacks and decode
+    /// scratch buffers are released back to the OS.
+    fn release(&self) {
+        let mut lc = lock_mutex(&self.lifecycle);
+        lc.active_connections = lc.active_connections.saturating_sub(1);
+        if lc.active_connections == 0 && !lc.workers.is_empty() {
+            {
+                let mut sched = lock_mutex(&self.inner.sched);
+                sched.shutdown = true;
+            }
+            self.inner.work_cv.notify_all();
+            for worker in lc.workers.drain(..) {
+                let _ = worker.join();
+            }
+            lock_mutex(&self.inner.sched).shutdown = false;
+        }
+    }
+
+    fn enqueue(&self, inner: Arc<Inner>, stream: usize) {
+        let mut sched = lock_mutex(&self.inner.sched);
+        sched.ready_streams.push_back((inner, stream));
+        if sched.idle_workers > 0 {
+            self.inner.work_cv.notify_one();
+        }
+    }
+
+    #[cfg(test)]
+    fn live_worker_count(&self) -> usize {
+        lock_mutex(&self.lifecycle).workers.len()
+    }
+
+    #[cfg(test)]
+    fn retained_scratch_bytes(&self) -> usize {
+        self.inner.retained_scratch_bytes.load(Ordering::Relaxed)
+    }
 }
 
 struct Control {
@@ -209,7 +334,7 @@ struct StreamQueue {
 }
 
 struct Sched {
-    ready_streams: VecDeque<usize>,
+    ready_streams: VecDeque<(Arc<Inner>, usize)>,
     idle_workers: usize,
     shutdown: bool,
 }
@@ -262,11 +387,15 @@ pub(super) fn async_audio_enabled() -> bool {
     })
 }
 
+/// Process-wide hard cap on aggregate XAPU decoder worker threads across all
+/// live connections.
+const MAX_SHARED_WORKERS: usize = 4;
+
 fn worker_count_for(cpus: usize, streams: usize, async_enabled: bool) -> usize {
     if !async_enabled {
         return 0;
     }
-    let target = (cpus / 3).clamp(2, 4);
+    let target = (cpus / 3).clamp(2, MAX_SHARED_WORKERS);
     target.min(streams.max(1))
 }
 
@@ -318,7 +447,39 @@ fn execute_work_item_catching_panic(
     }
 }
 
-fn apu_worker(inner: Arc<Inner>) {
+struct ScratchBytesTracker {
+    pool: Arc<SharedPoolInner>,
+    reported: usize,
+}
+
+impl ScratchBytesTracker {
+    fn update(&mut self, scratch: &Vec<f32>) {
+        let bytes = scratch.capacity() * std::mem::size_of::<f32>();
+        if bytes > self.reported {
+            self.pool
+                .retained_scratch_bytes
+                .fetch_add(bytes - self.reported, Ordering::Relaxed);
+            self.reported = bytes;
+        } else if bytes < self.reported {
+            self.pool
+                .retained_scratch_bytes
+                .fetch_sub(self.reported - bytes, Ordering::Relaxed);
+            self.reported = bytes;
+        }
+    }
+}
+
+impl Drop for ScratchBytesTracker {
+    fn drop(&mut self) {
+        if self.reported > 0 {
+            self.pool
+                .retained_scratch_bytes
+                .fetch_sub(self.reported, Ordering::Relaxed);
+        }
+    }
+}
+
+fn apu_worker(pool: Arc<SharedPoolInner>) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::Threading::{
@@ -330,19 +491,23 @@ fn apu_worker(inner: Arc<Inner>) {
         unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
     }
     let mut pcm_scratch = Vec::new();
+    let mut scratch_tracker = ScratchBytesTracker {
+        pool: Arc::clone(&pool),
+        reported: 0,
+    };
 
     loop {
-        let stream_idx = {
-            let mut sched = lock_mutex(&inner.sched);
+        let (inner, stream_idx) = {
+            let mut sched = lock_mutex(&pool.sched);
             loop {
-                if let Some(idx) = sched.ready_streams.pop_front() {
-                    break idx;
+                if let Some(work) = sched.ready_streams.pop_front() {
+                    break work;
                 }
                 if sched.shutdown {
                     return;
                 }
                 sched.idle_workers += 1;
-                sched = inner.work_cv.wait(sched).unwrap_or_else(|e| e.into_inner());
+                sched = pool.work_cv.wait(sched).unwrap_or_else(|e| e.into_inner());
                 sched.idle_workers -= 1;
             }
         };
@@ -369,10 +534,12 @@ fn apu_worker(inner: Arc<Inner>) {
         }
 
         let result = execute_work_item_catching_panic(&inner, slot, stream_idx, &item, &mut pcm_scratch);
+        scratch_tracker.update(&pcm_scratch);
         publish_result(&inner, item.ticket, result);
 
         // If this stream has more queued items, re-queue at the back of the
-        // scheduler for round-robin fairness across streams; otherwise mark idle.
+        // shared scheduler for round-robin fairness across streams and
+        // connections; otherwise mark idle.
         let requeue = {
             let mut q = lock_mutex(&slot.queue);
             if q.pending.is_empty() {
@@ -383,10 +550,21 @@ fn apu_worker(inner: Arc<Inner>) {
             }
         };
         if requeue {
-            let mut sched = lock_mutex(&inner.sched);
-            sched.ready_streams.push_back(stream_idx);
+            let mut sched = lock_mutex(&pool.sched);
+            sched.ready_streams.push_back((Arc::clone(&inner), stream_idx));
             if sched.idle_workers > 0 {
-                inner.work_cv.notify_one();
+                pool.work_cv.notify_one();
+            }
+        }
+
+        // Release our in-flight claim only AFTER `execute_work_item` (which
+        // touches connection memory), `publish_result` (which signals
+        // `connection.event`), and stream-queue state updates have completed.
+        {
+            let mut drain = lock_mutex(&inner.drain);
+            drain.in_flight -= 1;
+            if drain.in_flight == 0 && drain.disconnecting {
+                inner.drain_cv.notify_all();
             }
         }
     }
@@ -490,10 +668,12 @@ fn publish_result(inner: &Inner, ticket: u64, result: ApuResult) {
     }
 }
 
-pub extern "system" fn XApuConnect(
+fn connect_in_pool(
     input: *const ConnectInput,
     output: *mut ConnectOutput,
     handle: *mut *mut Connection,
+    pool: Arc<SharedPool>,
+    async_enabled: bool,
 ) -> HRESULT {
     if input.is_null() || output.is_null() || handle.is_null() {
         return E_INVALIDARG;
@@ -537,12 +717,21 @@ pub extern "system" fn XApuConnect(
         std::ptr::null_mut()
     };
     let streams = input.streams as usize;
-    let n_workers = worker_count(streams);
+    let target_workers = if async_enabled {
+        worker_count(streams)
+    } else {
+        0
+    };
+    let live_workers = pool.acquire(target_workers);
+    let has_workers = live_workers > 0;
+    if target_workers > 0 && !has_workers {
+        tracing::warn!("audio decoder: no worker threads could be spawned, falling back to synchronous execution");
+    }
     tracing::info!(
         streams,
         memory = input.memory,
         options = input.options,
-        workers = n_workers,
+        workers = live_workers,
         "audio decoder connected"
     );
     let inner = Arc::new(Inner {
@@ -570,12 +759,11 @@ pub extern "system" fn XApuConnect(
                 state: Mutex::new(None),
             })
             .collect(),
-        sched: Mutex::new(Sched {
-            ready_streams: VecDeque::new(),
-            idle_workers: 0,
-            shutdown: false,
+        drain: Mutex::new(DrainState {
+            in_flight: 0,
+            disconnecting: false,
         }),
-        work_cv: Condvar::new(),
+        drain_cv: Condvar::new(),
         #[cfg(test)]
         pause_gate: (Mutex::new(false), Condvar::new()),
         #[cfg(test)]
@@ -585,29 +773,12 @@ pub extern "system" fn XApuConnect(
         #[cfg(test)]
         before_execute_hook: Mutex::new(None),
     });
-    let mut workers = Vec::with_capacity(n_workers);
-    for i in 0..n_workers {
-        let worker_inner = Arc::clone(&inner);
-        match std::thread::Builder::new()
-            .name(format!("larp XAPU {i}"))
-            .spawn(move || apu_worker(worker_inner))
-        {
-            Ok(h) => workers.push(h),
-            Err(e) => {
-                tracing::warn!(%e, worker = i, "failed to spawn XAPU worker thread");
-            }
-        }
-    }
-    let has_workers = !workers.is_empty();
-    if n_workers > 0 && !has_workers {
-        tracing::warn!("audio decoder: no worker threads could be spawned, falling back to synchronous execution");
-    }
     let connection = Box::new(Connection {
         memory,
         layout,
         event,
         inner,
-        workers,
+        pool,
         has_workers,
         sync_scratch: Mutex::new(Vec::new()),
     });
@@ -622,27 +793,42 @@ pub extern "system" fn XApuConnect(
     S_OK
 }
 
+pub extern "system" fn XApuConnect(
+    input: *const ConnectInput,
+    output: *mut ConnectOutput,
+    handle: *mut *mut Connection,
+) -> HRESULT {
+    connect_in_pool(input, output, handle, Arc::clone(&SHARED_POOL), async_audio_enabled())
+}
+
 pub extern "system" fn XApuDisconnect(handle: *mut Connection) -> HRESULT {
     if handle.is_null() {
         return E_INVALIDARG;
     }
     // SAFETY: made by `XApuConnect`; disconnected once.
     let connection = unsafe { Box::from_raw(handle) };
-    // Signal shutdown and join workers after they drain all already-accepted
-    // commands so no queued work is dropped before `memory` and `event` are freed.
+    // Drain all already-accepted commands on this connection before freeing
+    // `memory` and `event`, without interrupting other live connections sharing
+    // the process-wide pool.
     {
-        let mut sched = lock_mutex(&connection.inner.sched);
-        sched.shutdown = true;
+        let mut drain = lock_mutex(&connection.inner.drain);
+        drain.disconnecting = true;
+        while drain.in_flight > 0 {
+            drain = connection
+                .inner
+                .drain_cv
+                .wait(drain)
+                .unwrap_or_else(|e| e.into_inner());
+        }
     }
-    connection.inner.work_cv.notify_all();
-    for worker in connection.workers {
-        let _ = worker.join();
+    if connection.has_workers {
+        connection.pool.release();
     }
     if !connection.event.is_null() {
-        // SAFETY: our event; all workers have exited.
+        // SAFETY: our event; all in-flight commands for this connection have finished.
         unsafe { CloseHandle(connection.event) };
     }
-    // SAFETY: allocated in `XApuConnect` with this layout; all workers have exited.
+    // SAFETY: allocated in `XApuConnect` with this layout; all in-flight work has finished.
     unsafe { std::alloc::dealloc(connection.memory, connection.layout) };
     S_OK
 }
@@ -751,14 +937,11 @@ pub extern "system" fn XApuEnqueueCommand(
                 false
             }
         };
+        lock_mutex(&inner.drain).in_flight += 1;
         (control.commands as u32, need_sched)
     };
     if need_sched {
-        let mut sched = lock_mutex(&inner.sched);
-        sched.ready_streams.push_back(stream);
-        if sched.idle_workers > 0 {
-            inner.work_cv.notify_one();
-        }
+        connection.pool.enqueue(Arc::clone(inner), stream);
     }
 
     if !total.is_null() {
@@ -1835,32 +2018,33 @@ mod tests {
             }
         }
 
-        // Prove work is still queued in both `ready_streams` and per-stream
-        // pending queues before disconnect sets `sched.shutdown`.
+        // Prove work is still queued in both `drain.in_flight` and per-stream
+        // pending queues before disconnect sets `drain.disconnecting`.
         assert_eq!(
             lock_mutex(&inner.control).next_publish,
             0,
-            "workers must remain gated before shutdown"
+            "workers must remain gated before disconnect"
         );
-        assert!(
-            !lock_mutex(&inner.sched).ready_streams.is_empty(),
-            "ready_streams must be non-empty when shutdown is set"
+        assert_eq!(
+            lock_mutex(&inner.drain).in_flight,
+            STREAMS * (1 + PROCS_PER_STREAM),
+            "all accepted commands must be tracked in flight before disconnect"
         );
         assert!(
             inner.streams.iter().any(|s| !lock_mutex(&s.queue).pending.is_empty()),
-            "per-stream pending queues must be non-empty when shutdown is set"
+            "per-stream pending queues must be non-empty when disconnect starts"
         );
 
         // Start `XApuDisconnect` on another thread, wait until it sets
-        // `sched.shutdown = true`, then release the gate so workers must drain
-        // all 64 commands after shutdown.
+        // `drain.disconnecting = true`, then release the gate so workers must
+        // drain all 64 commands before disconnect returns.
         let handle_addr = handle as usize;
         let disconnect = std::thread::spawn(move || XApuDisconnect(handle_addr as *mut Connection));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !lock_mutex(&inner.sched).shutdown {
+        while !lock_mutex(&inner.drain).disconnecting {
             assert!(
                 std::time::Instant::now() < deadline,
-                "timed out waiting for XApuDisconnect to set shutdown"
+                "timed out waiting for XApuDisconnect to set disconnecting"
             );
             std::thread::yield_now();
         }
@@ -1887,8 +2071,8 @@ mod tests {
             assert!(q.pending.is_empty(), "stream {s} still has pending work");
             assert!(!q.running, "stream {s} still marked running");
         }
-        let sched = lock_mutex(&inner.sched);
-        assert!(sched.ready_streams.is_empty(), "scheduler queue must be empty");
+        let drain = lock_mutex(&inner.drain);
+        assert_eq!(drain.in_flight, 0, "all in-flight commands must be drained");
     }
 
     #[test]
@@ -2276,8 +2460,9 @@ mod tests {
         assert_eq!(worker_count_for(8, 8, true), 2);
         assert_eq!(worker_count_for(12, 8, true), 4);
 
-        // Simulate `LARP_AUDIO_ASYNC=0` by running a connection with `has_workers = false`
-        // and verifying commands execute inline and are immediately dequeuable.
+        // Simulate `LARP_AUDIO_ASYNC=0` directly via `connect_in_pool(..., false)`
+        // and verify commands execute inline with zero worker threads spawned.
+        let pool = Arc::new(SharedPool::new());
         let input = ConnectInput {
             process: DECODE_OPUS,
             streams: 2,
@@ -2291,20 +2476,11 @@ mod tests {
             result_event: std::ptr::null_mut(),
         };
         let mut handle = std::ptr::null_mut();
-        assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
-        // Stop worker threads and flip to synchronous mode to test the inline path deterministically.
-        unsafe {
-            let conn = &mut *handle;
-            {
-                let mut sched = lock_mutex(&conn.inner.sched);
-                sched.shutdown = true;
-            }
-            conn.inner.work_cv.notify_all();
-            for w in conn.workers.drain(..) {
-                let _ = w.join();
-            }
-            conn.has_workers = false;
-        }
+        assert_eq!(
+            connect_in_pool(&input, &mut output, &mut handle, Arc::clone(&pool), false),
+            S_OK
+        );
+        assert_eq!(pool.live_worker_count(), 0);
         let cmd = CommandId {
             kind: NOTIFY,
             stream: 0,
@@ -2323,6 +2499,320 @@ mod tests {
         assert_eq!((seq, err), (77, S_OK));
 
         assert_eq!(XApuDisconnect(handle), S_OK);
+        assert_eq!(pool.live_worker_count(), 0);
+    }
+
+    #[cfg(windows)]
+    fn process_private_bytes() -> usize {
+        use windows_sys::Win32::System::ProcessStatus::{
+            K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let mut pmc = std::mem::MaybeUninit::<PROCESS_MEMORY_COUNTERS_EX>::zeroed();
+        let cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        // SAFETY: `pmc` is sized and aligned for `PROCESS_MEMORY_COUNTERS_EX`.
+        unsafe {
+            (*pmc.as_mut_ptr()).cb = cb;
+            let ok = K32GetProcessMemoryInfo(GetCurrentProcess(), pmc.as_mut_ptr().cast(), cb);
+            assert_ne!(ok, 0, "K32GetProcessMemoryInfo failed");
+            pmc.assume_init().PrivateUsage
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn process_private_bytes() -> usize {
+        0
+    }
+
+    fn make_stereo_opus_packet() -> (Vec<u8>, usize) {
+        let tone: Vec<f32> = (0..960 * 2)
+            .map(|i| ((i / 2) as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+            .collect();
+        let mut encoder = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
+        let mut packet = vec![0u8; 1500];
+        let n = encoder.encode(&tone, 960, &mut packet).unwrap();
+        packet.truncate(n);
+        (packet, n)
+    }
+
+    fn warm_connection_with_opus(handle: *mut Connection, base: *mut u8, packet: &[u8], streams: usize) {
+        const OUT_STRIDE: usize = 960 * 8;
+        // SAFETY: inside connection memory (`>= 0x1000 + streams * OUT_STRIDE`).
+        unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), base, packet.len()) };
+        for s in 0..streams {
+            let mut act = activate(s as u32, 2, 1.0);
+            act.id.sequence = (s * 2) as u32;
+            assert_eq!(
+                XApuEnqueueCommand(handle, (&raw const act).cast(), std::ptr::null_mut()),
+                S_OK
+            );
+            let proc_cmd = Process {
+                id: CommandId {
+                    kind: PROCESS,
+                    stream: s as u32,
+                    sequence: (s * 2 + 1) as u32,
+                    options: 0,
+                    context: (s * 2 + 1) as u64,
+                },
+                pitch_ramp: 0.0,
+                target_pitch: 1.0,
+                first_frame: 0,
+                frame_count: 960,
+                input_length: packet.len() as u32,
+                input: base,
+                output_length: OUT_STRIDE as u32,
+                output: base.wrapping_add(0x1000 + s * OUT_STRIDE),
+            };
+            assert_eq!(
+                XApuEnqueueCommand(handle, (&raw const proc_cmd).cast(), std::ptr::null_mut()),
+                S_OK
+            );
+        }
+        for i in 0..(streams * 2) {
+            let r = dequeue_blocking(handle);
+            let (seq, err, kind, frames) = (r.id.sequence, r.error, r.id.kind, r.frames);
+            assert_eq!((seq, err), (i as u32, S_OK));
+            if kind == PROCESS {
+                assert_eq!(frames, 960);
+            }
+        }
+    }
+
+    #[test]
+    fn shared_pool_bounds_workers_and_scratch_across_multiple_connections() {
+        const CONNECTIONS: usize = 8;
+        const STREAMS: usize = 8;
+        const OUT_STRIDE: usize = 960 * 8;
+        let (packet, _) = make_stereo_opus_packet();
+        let pool = Arc::new(SharedPool::new());
+        let expected_workers = worker_count_for(
+            std::thread::available_parallelism().map_or(2, |n| n.get()),
+            STREAMS,
+            true,
+        );
+        assert!((1..=MAX_SHARED_WORKERS).contains(&expected_workers));
+
+        let input = ConnectInput {
+            process: DECODE_OPUS,
+            streams: STREAMS as u32,
+            commands_per_stream: 4,
+            memory: (0x1000 + STREAMS * OUT_STRIDE) as u32,
+            frames_per_output: 0,
+            options: 0,
+        };
+
+        let mut handles = Vec::with_capacity(CONNECTIONS);
+        let mut bases = Vec::with_capacity(CONNECTIONS);
+        for c in 0..CONNECTIONS {
+            let mut output = ConnectOutput {
+                memory: std::ptr::null_mut(),
+                result_event: std::ptr::null_mut(),
+            };
+            let mut handle = std::ptr::null_mut();
+            assert_eq!(
+                connect_in_pool(&input, &mut output, &mut handle, Arc::clone(&pool), true),
+                S_OK
+            );
+            assert_eq!(
+                pool.live_worker_count(),
+                expected_workers,
+                "connection {c} must reuse the bounded shared pool without spawning extra workers"
+            );
+            handles.push(handle);
+            bases.push(output.memory.cast::<u8>());
+        }
+
+        // Decode real Opus packets across all 8 simultaneous connections so
+        // every shared worker allocates its `pcm_scratch` buffer.
+        for (&handle, &base) in handles.iter().zip(bases.iter()) {
+            warm_connection_with_opus(handle, base, &packet, STREAMS);
+        }
+        assert_eq!(pool.live_worker_count(), expected_workers);
+        let max_expected_scratch = expected_workers * MAX_FRAMES * 2 * std::mem::size_of::<f32>();
+        assert!(
+            pool.retained_scratch_bytes() > 0 && pool.retained_scratch_bytes() <= max_expected_scratch,
+            "retained scratch bytes ({}) must stay within {} shared workers ({} B)",
+            pool.retained_scratch_bytes(),
+            expected_workers,
+            max_expected_scratch
+        );
+
+        // Disconnecting one connection drains it cleanly without stopping the
+        // shared workers needed by the remaining 7 live connections.
+        assert_eq!(XApuDisconnect(handles.remove(0)), S_OK);
+        bases.remove(0);
+        assert_eq!(pool.live_worker_count(), expected_workers);
+
+        // Remaining connections continue processing normally.
+        let deact = CommandId {
+            kind: DEACTIVATE,
+            stream: 0,
+            sequence: 900,
+            options: 0,
+            context: 900,
+        };
+        assert_eq!(XApuEnqueueCommand(handles[0], &deact, std::ptr::null_mut()), S_OK);
+        let r = dequeue_blocking(handles[0]);
+        let (seq, err) = (r.id.sequence, r.error);
+        assert_eq!((seq, err), (900, S_OK));
+
+        // Disconnecting the last active connection shuts down and joins all
+        // shared workers, releasing all thread stacks and scratch buffers.
+        for handle in handles {
+            assert_eq!(XApuDisconnect(handle), S_OK);
+        }
+        assert_eq!(pool.live_worker_count(), 0);
+        assert_eq!(pool.retained_scratch_bytes(), 0);
+
+        // Reconnecting later cleanly restarts the shared pool.
+        let mut output = ConnectOutput {
+            memory: std::ptr::null_mut(),
+            result_event: std::ptr::null_mut(),
+        };
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(
+            connect_in_pool(&input, &mut output, &mut handle, Arc::clone(&pool), true),
+            S_OK
+        );
+        assert_eq!(pool.live_worker_count(), expected_workers);
+        warm_connection_with_opus(handle, output.memory.cast(), &packet, 2);
+        assert_eq!(XApuDisconnect(handle), S_OK);
+        assert_eq!(pool.live_worker_count(), 0);
+        assert_eq!(pool.retained_scratch_bytes(), 0);
+    }
+
+    #[test]
+    fn synthetic_ab_worker_count_and_private_bytes_single_vs_multiple_connections() {
+        const MULTI_CONNS: usize = 8;
+        const STREAMS: usize = 8;
+        const OUT_STRIDE: usize = 960 * 8;
+        const CONN_MEM: usize = 0x1000 + STREAMS * OUT_STRIDE;
+
+        let (packet, _) = make_stereo_opus_packet();
+        let input = ConnectInput {
+            process: DECODE_OPUS,
+            streams: STREAMS as u32,
+            commands_per_stream: 4,
+            memory: CONN_MEM as u32,
+            frames_per_output: 0,
+            options: 0,
+        };
+
+        struct ArmMetrics {
+            label: &'static str,
+            conns: usize,
+            workers: usize,
+            scratch_bytes: usize,
+            private_before: usize,
+            private_after: usize,
+        }
+
+        let measure = |label: &'static str, conns: usize, shared: bool| -> ArmMetrics {
+            let private_before = process_private_bytes();
+            let shared_pool = shared.then(|| Arc::new(SharedPool::new()));
+            let mut pools = Vec::with_capacity(conns);
+            let mut handles = Vec::with_capacity(conns);
+            let mut bases = Vec::with_capacity(conns);
+
+            for _ in 0..conns {
+                let pool = match &shared_pool {
+                    Some(p) => Arc::clone(p),
+                    None => Arc::new(SharedPool::new()),
+                };
+                let mut output = ConnectOutput {
+                    memory: std::ptr::null_mut(),
+                    result_event: std::ptr::null_mut(),
+                };
+                let mut handle = std::ptr::null_mut();
+                assert_eq!(
+                    connect_in_pool(&input, &mut output, &mut handle, Arc::clone(&pool), true),
+                    S_OK
+                );
+                pools.push(pool);
+                handles.push(handle);
+                bases.push(output.memory.cast::<u8>());
+            }
+
+            // Drive multiple Opus decodes per connection so every worker thread
+            // commits its stack frames and retains its `pcm_scratch` buffer.
+            for (&handle, &base) in handles.iter().zip(bases.iter()) {
+                warm_connection_with_opus(handle, base, &packet, STREAMS);
+            }
+
+            let (workers, scratch_bytes) = match &shared_pool {
+                Some(p) => (p.live_worker_count(), p.retained_scratch_bytes()),
+                None => (
+                    pools.iter().map(|p| p.live_worker_count()).sum(),
+                    pools.iter().map(|p| p.retained_scratch_bytes()).sum(),
+                ),
+            };
+            let private_after = process_private_bytes();
+
+            for handle in handles {
+                assert_eq!(XApuDisconnect(handle), S_OK);
+            }
+            match &shared_pool {
+                Some(p) => {
+                    assert_eq!(p.live_worker_count(), 0);
+                    assert_eq!(p.retained_scratch_bytes(), 0);
+                }
+                None => {
+                    for p in &pools {
+                        assert_eq!(p.live_worker_count(), 0);
+                        assert_eq!(p.retained_scratch_bytes(), 0);
+                    }
+                }
+            }
+
+            ArmMetrics {
+                label,
+                conns,
+                workers,
+                scratch_bytes,
+                private_before,
+                private_after,
+            }
+        };
+
+        // Warm process allocator & opus_pure one-time globals before measuring.
+        let _ = measure("warmup", 1, true);
+
+        let baseline_1 = measure("per_conn_pool_1x", 1, false);
+        let shared_1 = measure("shared_pool_1x", 1, true);
+        let baseline_multi = measure("per_conn_pool_8x", MULTI_CONNS, false);
+        let shared_multi = measure("shared_pool_8x", MULTI_CONNS, true);
+
+        for m in [&baseline_1, &shared_1, &baseline_multi, &shared_multi] {
+            let delta_bytes = m.private_after as isize - m.private_before as isize;
+            let conn_mem_total = m.conns * CONN_MEM;
+            eprintln!(
+                "[XAPU A/B] {:<18} conns={} workers={:<2} scratch_kib={:<6.1} conn_mem_kib={:<6.1} private_before_kib={:<8.1} private_after_kib={:<8.1} delta_private_kib={:+.1}",
+                m.label,
+                m.conns,
+                m.workers,
+                m.scratch_bytes as f64 / 1024.0,
+                conn_mem_total as f64 / 1024.0,
+                m.private_before as f64 / 1024.0,
+                m.private_after as f64 / 1024.0,
+                delta_bytes as f64 / 1024.0,
+            );
+        }
+
+        // Single connection: identical bounded worker count.
+        assert_eq!(shared_1.workers, baseline_1.workers);
+        assert!(shared_1.workers <= MAX_SHARED_WORKERS);
+
+        // Multiple connections: shared pool stays O(1) while per-connection
+        // pools multiply worker threads and retained scratch buffers by N.
+        assert_eq!(shared_multi.workers, shared_1.workers);
+        assert_eq!(baseline_multi.workers, MULTI_CONNS * baseline_1.workers);
+        assert!(shared_multi.workers < baseline_multi.workers);
+        assert!(
+            shared_multi.scratch_bytes < baseline_multi.scratch_bytes,
+            "shared pool scratch ({} B) must stay strictly below per-connection pools ({} B)",
+            shared_multi.scratch_bytes,
+            baseline_multi.scratch_bytes
+        );
     }
 }
 

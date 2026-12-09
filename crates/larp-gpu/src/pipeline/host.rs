@@ -696,7 +696,10 @@ impl HostPipeline {
             translation(s, quad)?;
         }
         let host = host()?;
-        let is_amd = host.is_amd();
+        // The adapter does not change for the process: ask DXGI once, not
+        // once per pipeline.
+        static IS_AMD: OnceLock<bool> = OnceLock::new();
+        let is_amd = *IS_AMD.get_or_init(|| host.is_amd());
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -710,16 +713,15 @@ impl HostPipeline {
         // On AMD, place every stage's user-data root constants ahead of all
         // root views so hot per-draw constants stay in the first user-data
         // SGPRs instead of spilling behind another stage's descriptors.
-        let mut user_data = vec![None; stages.len()];
-        if constants_first(is_amd) {
-            for (k, &(shader, visibility, quad)) in stages.iter().enumerate() {
-                let dwords = translation(shader, quad)?.host.user_data_dwords();
-                if dwords > 0 {
-                    user_data[k] = Some((params.len() as u32, dwords));
-                    params.push(user_data_param(dwords, visibility));
-                }
-            }
-        }
+        let user_data = if constants_first(is_amd) {
+            let wanted = stages
+                .iter()
+                .map(|&(shader, visibility, quad)| Some((translation(shader, quad)?.host.user_data_dwords(), visibility)))
+                .collect::<Option<Vec<_>>>()?;
+            hoist_user_data(&mut params, &wanted)
+        } else {
+            vec![None; stages.len()]
+        };
         for (k, &(shader, visibility, quad)) in stages.iter().enumerate() {
             let translated = translation(shader, quad)?;
             let t = &translated.host;
@@ -1380,6 +1382,25 @@ fn user_data_param(dwords: u32, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_RO
     }
 }
 
+/// Pushes one user-data root constants parameter per stage of `stages`
+/// (`(dwords, visibility)`, none where `dwords == 0`) onto `params`, before
+/// any root view, and returns each stage's `(root index, dwords)`.
+pub(crate) fn hoist_user_data(
+    params: &mut Vec<D3D12_ROOT_PARAMETER1>,
+    stages: &[(u32, D3D12_SHADER_VISIBILITY)],
+) -> Vec<Option<(u32, u32)>> {
+    stages
+        .iter()
+        .map(|&(dwords, visibility)| {
+            (dwords > 0).then(|| {
+                let at = params.len() as u32;
+                params.push(user_data_param(dwords, visibility));
+                (at, dwords)
+            })
+        })
+        .collect()
+}
+
 /// On AMD (`is_amd()`), place every stage's user-data root constants ahead of
 /// any stage's root views. Temporary A/B kill-switch `LARP_ROOT_CONSTANTS_FIRST=0`
 /// disables this for comparison; remove the env var once RX 9070 XT A/B confirms
@@ -1398,6 +1419,11 @@ fn deny_unused_stages(is_amd: bool) -> bool {
     is_amd && !*DISABLED.get_or_init(|| std::env::var_os("LARP_ROOT_DENY_UNUSED").is_some_and(|v| v == "0"))
 }
 
+/// Root dwords one AMD graphics stage can take before the driver spills the
+/// rest of its root arguments to memory: an estimate of the user-data SGPRs
+/// left after the ones the driver keeps for itself (heap bases, spill table
+/// pointer), not a documented limit. It only drives the debug note in
+/// `note_root_cost`.
 const ROOT_DWORD_BUDGET: u32 = 13;
 
 /// `(total_dwords, max_stage_dwords)` across `params` using D3D12 root cost
@@ -1423,6 +1449,9 @@ pub(crate) fn root_cost(params: &[D3D12_ROOT_PARAMETER1]) -> (u32, u32) {
             D3D12_SHADER_VISIBILITY_VERTEX => vs += cost,
             D3D12_SHADER_VISIBILITY_MESH => ms += cost,
             D3D12_SHADER_VISIBILITY_PIXEL => ps += cost,
+            // Translated pipelines give geometry, hull, domain and
+            // amplification no root parameter of their own, so the
+            // per-stage maximum leaves them out; they still count in `total`.
             _ => {}
         }
     }

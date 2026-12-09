@@ -254,3 +254,22 @@ fn user_data_param_targets_user_data_space_b0_with_stage_visibility() {
     assert_eq!(c.RegisterSpace, larp_shader::emit::USER_DATA_SPACE);
     assert_eq!(c.Num32BitValues, 8);
 }
+
+#[test]
+fn hoisted_user_data_takes_the_first_root_indices_in_stage_order() {
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    let mut params = Vec::new();
+    let at = super::hoist_user_data(
+        &mut params,
+        &[(4, D3D12_SHADER_VISIBILITY_VERTEX), (0, D3D12_SHADER_VISIBILITY_PIXEL), (6, D3D12_SHADER_VISIBILITY_PIXEL)],
+    );
+    assert_eq!(at, [Some((0, 4)), None, Some((1, 6))]);
+    assert_eq!(params.len(), 2);
+    for (p, (dwords, visibility)) in params.iter().zip([(4, D3D12_SHADER_VISIBILITY_VERTEX), (6, D3D12_SHADER_VISIBILITY_PIXEL)]) {
+        assert_eq!(p.ParameterType, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS);
+        assert_eq!(p.ShaderVisibility, visibility);
+        // SAFETY: `ParameterType` is `32BIT_CONSTANTS`.
+        assert_eq!(unsafe { p.Anonymous.Constants.Num32BitValues }, dwords);
+    }
+}

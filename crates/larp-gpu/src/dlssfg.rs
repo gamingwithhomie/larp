@@ -2177,7 +2177,7 @@ pub(crate) fn present(
                 // (ours, a copy's destination at rest).
                 if let Some(hudless) = &hudless {
                     list.ResourceBarrier(&[transition(
-                        hudless,
+                        &hudless.texture,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     )]);
@@ -2194,7 +2194,7 @@ pub(crate) fn present(
                             earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
                             reset,
                             count: each,
-                            hudless: hudless.as_ref(),
+                            hudless: hudless.as_ref().map(|h| &h.texture),
                         };
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
@@ -2209,7 +2209,7 @@ pub(crate) fn present(
                         // interface its configuration names, and moves all it is
                         // given: it is given that picture, and the interface is
                         // put back over its frame, unmoved ([`crate::mvfg::interface`]).
-                        let bare = hudless.as_ref().filter(|h| {
+                        let bare = hudless.as_ref().map(|h| &h.texture).filter(|h| {
                             context.library() == crate::ffx::Library::Ditto && crate::mvfg::interface_ready() && {
                                 let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
                                 (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
@@ -2235,7 +2235,7 @@ pub(crate) fn present(
                             up,
                             right,
                             forward,
-                            hudless: hudless.as_ref(),
+                            hudless: hudless.as_ref().map(|h| &h.texture),
                         };
                         failure = context.generate(list, &frame).err();
                         if let (None, Some(bare)) = (&failure, bare) {
@@ -2273,7 +2273,7 @@ pub(crate) fn present(
                 list.ResourceBarrier(&to_show);
                 if let Some(hudless) = &hudless {
                     list.ResourceBarrier(&[transition(
-                        hudless,
+                        &hudless.texture,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     )]);

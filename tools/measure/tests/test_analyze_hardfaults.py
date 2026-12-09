@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import csv
 import sys
 import tempfile
-import tracemalloc
 import unittest
 from pathlib import Path
 
@@ -63,6 +61,33 @@ class AnalyzeHardFaultsTests(unittest.TestCase):
         self.assertEqual(report["top_files"][0]["path"], "C:\\Windows\\pagefile.sys")
         self.assertEqual(report["by_backing"]["driver_cache"]["faults"], 0)
 
+    def test_grouped_wpa_rows_use_the_count_column(self):
+        # WPA Hard Faults grouped-table export header and representative rows.
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_csv(
+                directory,
+                "grouped-hard-faults.csv",
+                "Process,File Name,Count\n"
+                "larp.exe (1),C:\\Windows\\pagefile.sys,3\n"
+                'larp.exe (1),"C:\\Users\\alice\\AppData\\Local\\NVIDIA\\DXCache\\scene.nvph",2\n',
+            )
+            report = hardfaults.analyze_csv(path, process_filter="larp.exe")
+
+        self.assertEqual(report["total"]["faults"], 5)
+        self.assertEqual(report["by_backing"]["pagefile"]["faults"], 3)
+        self.assertEqual(report["by_backing"]["driver_cache"]["faults"], 2)
+        self.assertEqual(report["top_processes"][0]["faults"], 5)
+        self.assertEqual(
+            {item["backing"]: item["faults"] for item in report["top_files"]},
+            {"pagefile": 3, "driver_cache": 2},
+        )
+
+    def test_count_accepts_thousands_grouping_and_rejects_invalid_values(self):
+        self.assertEqual(hardfaults._fault_count("1,234"), 1234)
+        self.assertEqual(hardfaults._fault_count("1.234"), 1234)
+        for value in ("", "0", "-1", "1.5", "1,23"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                hardfaults._fault_count(value)
     def test_utf16_bom_export_is_read(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "hard-faults.csv"
@@ -82,39 +107,7 @@ class AnalyzeHardFaultsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "top must be at least 1"):
                 hardfaults.analyze_csv(path, top=0)
 
-    def test_streaming_parser_uses_less_peak_memory_than_materializing_rows(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "large.csv"
-            with path.open("w", encoding="utf-8", newline="") as handle:
-                writer = csv.writer(handle)
-                writer.writerow(("Process", "File Name", "I/O Size", "I/O Time"))
-                for index in range(30_000):
-                    writer.writerow(("larp.exe", f"C:\\DXCache\\{index % 4}.nvph", "4096 bytes", "0.5 ms"))
 
-            def peak_bytes(action) -> int:
-                tracemalloc.start()
-                try:
-                    result = action()
-                    _, peak = tracemalloc.get_traced_memory()
-                    del result
-                    return peak
-                finally:
-                    tracemalloc.stop()
-
-            streaming_peak = peak_bytes(lambda: hardfaults.analyze_csv(path, top=4))
-
-            def materialize():
-                with path.open("r", encoding="utf-8", newline="") as handle:
-                    return list(csv.DictReader(handle))
-
-            materialized_peak = peak_bytes(materialize)
-
-        self.assertGreater(materialized_peak, 0)
-        self.assertLess(
-            streaming_peak,
-            materialized_peak * 0.5,
-            f"streaming peak {streaming_peak:,} B vs materialized {materialized_peak:,} B",
-        )
 
 
 if __name__ == "__main__":

@@ -35,6 +35,7 @@ ALIASES = {
         "iotime", "iotimems", "iotimes", "iotimeus",
         "ioduration", "durationms",
     ),
+    "count": ("count", "faultcount", "numberoffaults", "numfaults"),
 }
 
 _SIZE_FACTORS = {
@@ -77,8 +78,8 @@ class Totals:
     io_time_ms: float = 0.0
     timed_rows: int = 0
 
-    def add(self, size: int | None, duration_ms: float | None) -> None:
-        self.faults += 1
+    def add(self, size: int | None, duration_ms: float | None, fault_count: int = 1) -> None:
+        self.faults += fault_count
         if size is not None:
             self.io_bytes += size
             self.sized_rows += 1
@@ -164,6 +165,26 @@ def _quantity(value: str | None, header: str | None, *, time: bool) -> int | flo
     return float(result) if time else int(result)
 
 
+def _fault_count(value: str | None) -> int:
+    """Return the number of faults represented by a WPA row.
+
+    WPA exports grouped rows with a Count column. Ungrouped exports omit it
+    and are treated as one fault per row. Counts are integers; accept common
+    thousands grouping but reject decimal or empty values rather than silently
+    turning an aggregate row into a single fault.
+    """
+    raw = (value or "").strip()
+    if re.fullmatch(r"\d+", raw):
+        count = int(raw)
+    elif re.fullmatch(r"\d{1,3}(?:[,.]\d{3})+", raw):
+        count = int(raw.replace(",", "").replace(".", ""))
+    else:
+        raise ValueError(f"invalid WPA Count value: {value!r}")
+    if count < 1:
+        raise ValueError(f"WPA Count must be positive: {value!r}")
+    return count
+
+
 def classify_backing_file(path: str) -> str:
     value = (path or "").strip().casefold().replace("/", "\\")
     if not value:
@@ -212,6 +233,7 @@ def analyze_csv(
         file_col = _column(reader.fieldnames, ALIASES["file"], required=True)
         size_col = _column(reader.fieldnames, ALIASES["size"], required=False)
         time_col = _column(reader.fieldnames, ALIASES["time"], required=False)
+        count_col = _column(reader.fieldnames, ALIASES["count"], required=False)
 
         total = Totals()
         by_backing = {name: Totals() for name in ("pagefile", "driver_cache", "other_file", "unknown")}
@@ -227,18 +249,19 @@ def analyze_csv(
             category = classify_backing_file(backing_path)
             size = _quantity(row.get(size_col) if size_col else None, size_col, time=False)
             duration = _quantity(row.get(time_col) if time_col else None, time_col, time=True)
-            total.add(size, duration)
-            by_backing[category].add(size, duration)
+            fault_count = _fault_count(row.get(count_col)) if count_col else 1
+            total.add(size, duration, fault_count)
+            by_backing[category].add(size, duration, fault_count)
 
             file_key = backing_path.casefold() or "<unknown>"
             if file_key not in by_file:
                 by_file[file_key] = (backing_path, category, Totals())
-            by_file[file_key][2].add(size, duration)
+            by_file[file_key][2].add(size, duration, fault_count)
 
             process_key = process.casefold()
             if process_key not in by_process:
                 by_process[process_key] = (process, Totals())
-            by_process[process_key][1].add(size, duration)
+            by_process[process_key][1].add(size, duration, fault_count)
 
     def file_item(item: tuple[str, str, Totals]) -> dict:
         raw_path, category, counts = item

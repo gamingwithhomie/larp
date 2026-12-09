@@ -29,3 +29,5 @@ column the duration is the sum of the frame gaps. Exit code and `status`:
 
 Usernames, absolute paths, hostnames, e-mails and IPs are stripped from the report; version fields and
 hashes are kept. Metrics are observations, not gates. Tests: `python -m unittest discover -s tools/measure/tests -v`.
+
+For backing-file attribution of Windows hard faults, see [HARDFAULTS.md](HARDFAULTS.md).

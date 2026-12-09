@@ -358,6 +358,11 @@ impl Even {
 
 /// The even hand-out is asked for with `LARP_MOUSE_CAMERA_EVEN=1`. Unset or anything else: no pump
 /// dates the motion, so an ask is handed all of it since the last one, as before the hand-out.
+///
+/// An experiment (#3706), not in `docs/environment-variables.md`: it has been measured under Proton
+/// only. It becomes a documented switch, or the default, once a native Windows run of one build at
+/// one scene has compared it on and unset: the mouse time each ask is handed, and the title's
+/// message pumps between two asks.
 fn even_asked(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
 }

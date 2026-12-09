@@ -677,6 +677,18 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     }
 }
 
+/// The layout a block header may name on free: what [`layout`] could have
+/// stored for it — an alignment of 16 to 2^31 (a power of two, at least the
+/// header) and a size at least that alignment (the block holds the header
+/// region plus the caller's bytes) that forms a valid [`Layout`]. Anything
+/// else is a corrupted header, or a pointer that is no block of ours.
+fn free_layout(size: usize, align: usize) -> Option<Layout> {
+    if align < HEADER || align > (1usize << 31) || !align.is_power_of_two() || size < align {
+        return None;
+    }
+    Layout::from_size_align(size, align).ok()
+}
+
 /// Frees what [`XMemAllocDefault`] returned, given the same attributes.
 pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     if address.is_null() {
@@ -696,11 +708,17 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
-        HEAP_BYTES.fetch_sub(size, Ordering::Relaxed);
-        dealloc(
-            user.sub(align),
-            Layout::from_size_align_unchecked(size, align),
-        );
+        let Some(layout) = free_layout(size, align) else {
+            // The header is the title's to corrupt: freeing on a layout it
+            // does not name would be undefined behaviour in the host heap,
+            // so the block is leaked instead.
+            tracing::warn!(
+                "xmem: block header names size {size} and align {align}, which no allocation here has; the block is not freed"
+            );
+            return;
+        };
+        HEAP_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
+        dealloc(user.sub(align), layout);
     }
 }
 
@@ -2113,6 +2131,22 @@ mod tests {
         assert!(HEAP_BYTES.load(Ordering::Relaxed) >= before + 1000);
         XMemFreeDefault(block, 0);
         assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), before);
+    }
+
+    /// A block header may only free the layout [`layout`] could have stored.
+    #[test]
+    fn free_layout_accepts_only_what_layout_stores() {
+        assert!(free_layout(1016, 16).is_some());
+        assert!(free_layout(16, 16).is_some());
+        assert!(free_layout(4096, 4096).is_some());
+        // No room for the header, a non-power-of-two or wild alignment, a
+        // size that cannot hold the header region, and absurd sizes.
+        assert!(free_layout(1016, 8).is_none());
+        assert!(free_layout(1016, 24).is_none());
+        assert!(free_layout(1016, 0).is_none());
+        assert!(free_layout(1016, 1usize << 32).is_none());
+        assert!(free_layout(8, 16).is_none());
+        assert!(free_layout(usize::MAX, 16).is_none());
     }
 
     /// A reservation of `PAGES` placeholder pages cut at `cuts` (pages from

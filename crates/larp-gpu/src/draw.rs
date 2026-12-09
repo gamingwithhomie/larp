@@ -1884,6 +1884,46 @@ fn dropped(pipeline: usize) {
     }
 }
 
+/// Counts completed direct/indirect compute recording attempts, including
+/// unsuccessful ones. Excludes explicitly skipped shaders and the
+/// console's replaced structure builder. These count recording, not GPU
+/// execution; a device loss can still invalidate recorded work.
+static COMPUTE_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+static COMPUTE_UNRECORDED: AtomicU64 = AtomicU64::new(0);
+static COMPUTE_NO_PSO: AtomicU64 = AtomicU64::new(0);
+
+struct ComputeAttempt {
+    recorded: bool,
+}
+impl ComputeAttempt {
+    fn new() -> Self {
+        Self { recorded: false }
+    }
+    fn recorded(&mut self) {
+        self.recorded = true;
+    }
+    fn missing_pso(&self) {
+        COMPUTE_NO_PSO.fetch_add(1, Ordering::Relaxed);
+    }
+}
+impl Drop for ComputeAttempt {
+    fn drop(&mut self) {
+        COMPUTE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+        if !self.recorded {
+            COMPUTE_UNRECORDED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) fn compute_recording_report() {
+    tracing::info!(
+        attempts = COMPUTE_ATTEMPTS.load(Ordering::Relaxed),
+        unrecorded = COMPUTE_UNRECORDED.load(Ordering::Relaxed),
+        missing_pso = COMPUTE_NO_PSO.load(Ordering::Relaxed),
+        "compute recording counters (excluding explicitly skipped shaders and replaced builder)"
+    );
+}
+
 /// Dispatches run on the host so far.
 static DISPATCHED: AtomicU64 = AtomicU64::new(0);
 
@@ -4205,7 +4245,11 @@ impl State {
             );
             return;
         }
+        let mut attempt = crate::pipeline::compute_measurement_requested().then(ComputeAttempt::new);
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            if let Some(attempt) = &attempt {
+                attempt.missing_pso();
+            }
             once!(
                 pipeline = format_args!("{:#x}", self.pipeline),
                 "dispatch: dropped, no host pipeline"
@@ -4263,6 +4307,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if let Some(attempt) = &mut attempt {
+            attempt.recorded();
+        }
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -6812,7 +6859,13 @@ impl State {
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
         let why = |_: &str| {};
+        let mut compute_attempt = (kind == DISPATCH && crate::pipeline::compute_measurement_requested())
+            .then(ComputeAttempt::new);
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            if let Some(attempt) = &compute_attempt {
+                attempt.missing_pso();
+                once!("indirect dispatch: no host pipeline");
+            }
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
@@ -6999,6 +7052,9 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            if let Some(attempt) = &mut compute_attempt {
+                attempt.recorded();
+            }
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }

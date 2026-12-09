@@ -1803,6 +1803,10 @@ pub(crate) fn memory_line() {
 
 /// Logs the allocation route and padded-size distribution of owned copies once a minute.
 pub(crate) fn owned_copy_stats_line() {
+    // Off: one cached read and out, before the clock or any counter is touched.
+    if !owned_copy_stats_enabled() {
+        return;
+    }
     const EVERY_MS: u64 = 60_000;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let now = crate::host::now_ms();
@@ -5353,6 +5357,24 @@ mod owned_copy_stats_tests {
         OWNED_COPY_POOL_BUFFER_NONE, OWNED_COPY_POOL_FAILED, OWNED_COPY_POOL_HIT, OWNED_COPY_ROUTES,
         OWNED_COPY_SLAB, OWNED_COPY_WINDOW, owned_copy_route, owned_copy_size_bucket,
     };
+
+    /// What one call of the counter costs an owned copy, in whichever state
+    /// `LARP_OWNED_COPY_STATS` puts this process: run once without it (the
+    /// cached branch alone) and once with it at 1 (two relaxed adds).
+    /// `cargo test -p larp-gpu --lib benchmark_record_owned_copy_stats -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_record_owned_copy_stats() {
+        const CALLS: u64 = 50_000_000;
+        let on = super::owned_copy_stats_enabled();
+        let started = std::time::Instant::now();
+        for i in 0..CALLS {
+            let size = std::hint::black_box(4096 + (i & 0xffff) * 64);
+            super::record_owned_copy_stats(std::hint::black_box((i % OWNED_COPY_ROUTES as u64) as usize), size);
+        }
+        let ns = started.elapsed().as_nanos() as f64 / CALLS as f64;
+        println!("record_owned_copy_stats, LARP_OWNED_COPY_STATS {}: {ns:.2} ns a call", if on { "on" } else { "off" });
+    }
 
     /// Each way `Shadow::owned_copy` can get its buffer, and the one route
     /// it is counted under.

@@ -413,6 +413,20 @@ fn env_values(s: &Setting) -> String {
         Target::FirstPerson => format!("{}, or 0 or 1", names()),
         Target::NvapiCvv => "on, off, 1, 0, true, false, yes, no".to_owned(),
         Target::Language => format!("auto, system, {}", names()),
+        Target::DlssNr | Target::DlssNrAutoMask => "on, off, 1, 0, true, false, yes, no".to_owned(),
+        Target::DlssNrIntensity | Target::DlssNrLocalTone | Target::DlssNrLocalStructure => {
+            "a number from 0 to 2, or a percentage".to_owned()
+        }
+        Target::DlssNrMix => "a number from 0 to 1, or a percentage".to_owned(),
+        Target::DlssNrSplit => "off, a number from 0 to 1, or a percentage".to_owned(),
+        Target::DlssNrSkinStructure => "follow, auto, or a number from 0 to 1".to_owned(),
+        Target::DlssNrPasses => "1 or 2".to_owned(),
+        Target::DlssNrPreset
+        | Target::DlssNrStyle
+        | Target::DlssNrMaskBlend
+        | Target::DlssNrBlend
+        | Target::DlssNrDepth
+        | Target::DlssNrMvec => names(),
     }
 }
 

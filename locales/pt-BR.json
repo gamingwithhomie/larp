@@ -277,7 +277,7 @@
         "recommend.hints": "Esq./Dir.: escolher   Enter/A: confirmar   Cima/Baixo: rolar   Esc/B: agora não",
         "recommend.none": "Suas configurações já correspondem à recomendação para este PC.",
         "recommend.row.about": "Examina este PC (placa de vídeo e sua memória, memória do sistema, processador, tela) e mostra as configurações que funcionam melhor, cada uma com o motivo, ao lado das atuais. Nada muda até você escolher Aplicar.",
-        "recommend.row.label": "Recomendar configurações para o meu PC",
+        "recommend.row.label": "Recomendar ajustes para o PC",
         "recommend.row.value": "Revisar",
         "recommend.title": "Configurações recomendadas para este PC",
         "recommend.why.card_default": "A VRAM limit above the card's memory limits nothing; the default follows the card.",

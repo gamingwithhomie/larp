@@ -565,6 +565,27 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// An old log merged into one that already exists replaces it in one
+    /// rename: old lines first, then the new ones, the old file gone and no
+    /// `.tmp` left. On Windows the rename goes over an existing file, so the
+    /// next start finds nothing more to move.
+    #[test]
+    fn an_old_log_merges_into_an_existing_one() {
+        let root = scratch("mergelog");
+        let (old, new) = (root.join("data").join("stalls.log"), root.join("logs").join("stalls.log"));
+        write(&old, "old 1\nold 2\n");
+        write(&new, "new 1\nnew 2\n");
+
+        let said = move_log(&old, &new).unwrap();
+        assert!(said.is_some_and(|l| l.contains("added to the start of")));
+        assert_eq!(fs::read_to_string(&new).unwrap(), "old 1\nold 2\nnew 1\nnew 2\n");
+        assert!(!old.exists());
+        assert_eq!(names(&root.join("logs")), ["stalls.log"]);
+        assert_eq!(move_log(&old, &new).unwrap(), None);
+        assert_eq!(fs::read_to_string(&new).unwrap(), "old 1\nold 2\nnew 1\nnew 2\n");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     /// A file that cannot be moved leaves the old folder in place, said, for
     /// the next start.
     #[cfg(windows)]

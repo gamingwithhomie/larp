@@ -112,10 +112,10 @@ pub(crate) fn translator_stamp() -> Option<[u8; 32]> {
 
 fn pack_enabled(on_wine: bool, setting: Option<&str>) -> bool {
     !on_wine
-        && !setting.is_some_and(|value| {
+        && setting.is_some_and(|value| {
             matches!(
                 value.to_ascii_lowercase().as_str(),
-                "0" | "false" | "off" | "no"
+                "1" | "true" | "on" | "yes"
             )
         })
 }
@@ -129,7 +129,7 @@ fn pack_on() -> bool {
         if on_wine {
             tracing::info!("shader pack: disabled under Wine until its file behavior is validated");
         } else if !on {
-            tracing::info!("shader pack: disabled by LARP_SHADER_PACK");
+            tracing::info!("shader pack: disabled by default; set LARP_SHADER_PACK=1 to enable");
         }
         on
     })
@@ -1243,8 +1243,9 @@ mod tests {
 
     #[test]
     fn disabled_pack_writes_nothing_and_wine_is_gated() {
-        assert!(pack_enabled(false, None));
+        assert!(!pack_enabled(false, None));
         assert!(pack_enabled(false, Some("1")));
+        assert!(pack_enabled(false, Some("YES")));
         assert!(!pack_enabled(false, Some("0")));
         assert!(!pack_enabled(false, Some("OFF")));
         assert!(!pack_enabled(true, None));

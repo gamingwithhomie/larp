@@ -319,10 +319,42 @@ fn encode(identity: &[u8; IDENTITY], mut entries: Vec<([u8; 16], [u8; 16])>) -> 
     bytes
 }
 
+/// Whether `name` is that of a file this module writes in the blobs'
+/// folder: the manifest, or the temporary file of a write ([`tmp_name`])
+/// that a killed run left. Its contents tell whether it is one ([`is_own`]).
+pub(super) fn is_own_file(name: &str) -> bool {
+    name == FILE
+        || name
+            .strip_prefix("warm-manifest-v1.")
+            .and_then(|rest| rest.strip_suffix(".tmp"))
+            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether a file named `name` in the blobs' folder, `len` bytes long and
+/// beginning with `head`, is one this module writes there: the manifest,
+/// [`MAGIC`] first and at least the identity after it, or the temporary
+/// file of a write ([`tmp_name`]) that a killed run left, [`MAGIC`] first.
+/// What `blobs` may delete with an older driver's blobs.
+pub(super) fn is_own(name: &str, head: &[u8], len: u64) -> bool {
+    is_own_file(name) && head.starts_with(MAGIC) && (name != FILE || len >= HEADER as u64)
+}
+
+/// A manifest's file as [`flush`] writes it, of one record, for the tests
+/// of what `blobs` takes for the store's.
+#[cfg(test)]
+pub(super) fn sample_file() -> Vec<u8> {
+    encode(&[0x5A; IDENTITY], vec![([1; 16], [2; 16])])
+}
+
+/// The temporary file's name that process `pid` writes the manifest to.
+fn tmp_name(pid: u32) -> String {
+    format!("warm-manifest-v1.{pid}.tmp")
+}
+
 /// Writes `bytes` to a temporary name beside `path`, renamed over it when
 /// whole: the file under `path` is always a whole one.
 fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_file_name(format!("warm-manifest-v1.{}.tmp", std::process::id()));
+    let tmp = path.with_file_name(tmp_name(std::process::id()));
     let written = File::create(&tmp)
         .and_then(|mut file| {
             file.write_all(bytes)?;
@@ -573,6 +605,39 @@ fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_files_are_the_manifest_and_its_temporary_file() {
+        assert!(is_own_file(FILE));
+        assert!(is_own_file(&tmp_name(std::process::id())));
+        for other in [
+            "warm-manifest-v2.bin",
+            "warm-manifest-v1.bin.bak",
+            "warm-manifest-v1.x.tmp",
+            "warm-manifest-v1..tmp",
+            "warm-manifest-v1.tmp",
+            "notes.txt",
+        ] {
+            assert!(!is_own_file(other), "{other} is not the manifest's");
+        }
+    }
+
+    #[test]
+    fn own_files_hold_what_this_module_writes() {
+        let file = sample_file();
+        let len = file.len() as u64;
+        let head = &file[..16];
+        let tmp = tmp_name(std::process::id());
+        assert!(is_own(FILE, head, len));
+        assert!(is_own(FILE, head, HEADER as u64), "a manifest of no records");
+        assert!(is_own(&tmp, head, len), "a temporary file written whole");
+        assert!(is_own(&tmp, &file[..8], 8), "a temporary file cut short");
+        assert!(!is_own(FILE, head, HEADER as u64 - 1), "shorter than the identity");
+        assert!(!is_own(&tmp, &file[..7], 7), "too short to tell");
+        assert!(!is_own(FILE, b"VICMAN02 and so on", len), "another tag");
+        assert!(!is_own(FILE, b"not a manifest at all", len));
+        assert!(!is_own("notes.txt", head, len), "another name");
+    }
 
     fn parts() -> Parts {
         Parts {

@@ -1249,8 +1249,10 @@ mod clwb_loop_tests {
         // SAFETY: as above, `code.len()` bytes to the page's end.
         unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), start, code.len()) };
 
+        // SAFETY: plain data, for which all zeros is a value.
         let mut record: EXCEPTION_RECORD = unsafe { std::mem::zeroed() };
         record.ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION;
+        // SAFETY: as above.
         let mut ctx = AlignedContext(unsafe { std::mem::zeroed() });
         ctx.0.Rip = start as u64;
         ctx.0.Rax = 0x1000;
@@ -1258,6 +1260,9 @@ mod clwb_loop_tests {
             ExceptionRecord: &mut record,
             ContextRecord: &mut ctx.0,
         };
+        // SAFETY: valid exception pointers, and `Rip` at readable bytes
+        // that run to the end of their page, which is what the handler is
+        // given by the system.
         let done = unsafe { emulate_amd_only(&mut ptrs) };
         let stepped = ctx.0.Rip - start as u64;
         // SAFETY: the reservation made above.

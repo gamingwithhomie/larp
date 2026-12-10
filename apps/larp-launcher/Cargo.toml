@@ -1,0 +1,21 @@
+[package]
+name = "larp-launcher"
+description = "A desktop launcher for LarpCity: picks the game folder, starts larp.exe, and edits every F10 setting before the game starts."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The option table the F10 menu is built from, so both always offer the same settings.
+larp-game.workspace = true
+# The F10 menu's own text and its translations.
+larp-core.workspace = true
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "glow", "persistence", "x11", "wayland"] }
+rfd = "0.18.0"
+# The icon glyphs (▶ ⚙ 📂 ✔) the pages use.
+egui = { version = "0.38.0", default-features = false, features = ["monochrome_emoji_fonts"] }
+
+[lints]
+workspace = true

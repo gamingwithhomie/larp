@@ -130,6 +130,12 @@ Saves are **100% compatible** across Darner, VIctory, FoxHound, and Larp because
 
 ---
 
+## 4b. LarpCity Launcher: Settings Outside the Game (Optional)
+
+`apps/larp-launcher` is a desktop launcher for the `Larp\` folder. It starts the game the way `series-s.cmd` / `series-x.cmd` do. It also shows **every F10 setting** (all tabs, the Untested ones, and the key bindings), so you can change them before the game starts. It writes the same `settings.ini`, `menu_style.ini` and `controls.ini` that F10 writes. Build it with `cargo build --release -p larp-launcher` and put `larp-launcher.exe` in your `Larp\` folder. See [apps/larp-launcher/README.md](../apps/larp-launcher/README.md).
+
+---
+
 ## 5. Using `larp` Inside AmericasLauncher (Optional)
 
 Larp does not require an external launcher, but if you want to build and launch LarpCity from **AmericasLauncher** (credit to `u/xI_AM_AFRICAx`):

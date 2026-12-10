@@ -117,6 +117,7 @@ enum Command {
     },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
+    #[command(after_help = translate::ENV_HELP)]
     Translate {
         paths: Vec<PathBuf>,
         /// Check emitted DXIL with dxil.dll's validator (`LARP_DXIL`,
@@ -520,6 +521,15 @@ fn translate_requires_a_positive_worker_count() {
     assert_eq!(zero.err().unwrap().kind(), clap::error::ErrorKind::ValueValidation);
     assert!(Cli::try_parse_from(["larp", "translate", "--jobs", "1"]).is_ok());
     assert!(Cli::try_parse_from(["larp", "translate"]).is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn translate_help_names_the_rdna4_switches() {
+    use clap::CommandFactory;
+    let help = Cli::command().find_subcommand_mut("translate").unwrap().render_long_help().to_string();
+    assert!(help.contains("LARP_RDNA4=1"), "{help}");
+    assert!(help.contains("LARP_RDNA4_F16"), "{help}");
 }
 
 /// Paths given on the command line, or the game directory (`LARP_GAME_DIR`).

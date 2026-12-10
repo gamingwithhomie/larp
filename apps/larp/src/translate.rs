@@ -18,6 +18,19 @@ use larp_shader::{io, resource};
 use crate::shader::{MAX_FILE, Source, sources};
 use larp_hle::modules::d3d12x::shader_replace;
 
+/// The RDNA4 switches `larp translate` reads, for its `--help`
+/// (`docs/environment-variables.md` has the full text and the other switches).
+pub(crate) const ENV_HELP: &str = "\
+RDNA4 environment switches:
+  LARP_RDNA4=1         Translate for an AMD RDNA4 (gfx12) host, for the whole run. Unset,
+                       or any value but 1 (0 included), translates for the general target,
+                       whatever GPU this machine has. Only this command acts on it: it
+                       does not change the runtime's adapter detection.
+  LARP_RDNA4_F16=0     With LARP_RDNA4=1: leaves out the RDNA4 f32 to f16 narrowing form
+                       and translates it as the general target does. `1`, unset or any
+                       other value changes nothing, and never turns the form on without
+                       LARP_RDNA4=1.";
+
 #[derive(Default)]
 struct Tally {
     containers: usize,
@@ -182,6 +195,14 @@ pub fn run(
     if let Some(n) = host_max_wave_from_env(std::env::var("LARP_HOST_MAX_WAVE").ok().as_deref()) {
         larp_shader::emit::set_host_max_wave(n);
     }
+    // `LARP_RDNA4=1` (exactly `1`, surrounding whitespace ignored): target an RDNA4 host
+    // offline, whatever GPU or OS this runs on; unset or any other value, the general
+    // lowering, even on an RDNA4 machine. Pinned, so a host device made later in this run
+    // (`Host::note_rdna4`) cannot switch the target partway through. `LARP_RDNA4_F16=0`
+    // still turns the f16 form off on that target. In game the runtime decides by its
+    // adapter alone (an exact AMD device-ID list, never under Wine); only this command acts
+    // on this switch.
+    larp_shader::emit::pin_host_rdna4(std::env::var("LARP_RDNA4").is_ok_and(|v| v.trim() == "1"));
     let nvidia = std::env::var("LARP_HOST_NVIDIA").ok().is_some_and(|v| {
         let s = v.trim();
         s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")

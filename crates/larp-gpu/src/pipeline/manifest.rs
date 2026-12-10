@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 27] = [
+const RUNTIME_ONLY: [&str; 28] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -92,6 +92,7 @@ const RUNTIME_ONLY: [&str; 27] = [
     "LARP_MOUSE_CAMERA",
     "LARP_KEYBOARD_DRIVING",
     "LARP_VEHICLE_AUTO_CENTER",
+    "LARP_SMOOTH_STEERING",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];

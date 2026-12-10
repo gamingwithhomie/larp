@@ -1673,7 +1673,7 @@ pub(crate) fn host_waits(this: This) -> bool {
 /// superseded alias pool heap (`1 <= placement < before`) into fresh committed
 /// textures, preserving their contents via `CopyResource`, so the old ~600 MB
 /// alias pool heap is no longer pinned in VRAM after a renderer reset.
-pub(crate) fn migrate_stale_pool_textures(before: u64) -> (usize, u64, bool) {
+pub(crate) fn migrate_stale_pool_textures(before: u64, submitted: &mut [u64; 2]) -> (usize, u64, bool) {
     use std::sync::atomic::Ordering::Relaxed;
     let Some(host_dev) = crate::host::host() else {
         return (0, 0, true);
@@ -1740,7 +1740,7 @@ pub(crate) fn migrate_stale_pool_textures(before: u64) -> (usize, u64, bool) {
         return (0, 0, alloc_failed);
     }
     let (migrated, bytes, copy_ok) = commit_migrated_entries(
-        || host_dev.copy_migrated_textures(&copy_pairs),
+        || host_dev.copy_migrated_textures(submitted, &copy_pairs),
         retired,
         |at, old_arc, new_arc, new_twin| {
             let all = textures();

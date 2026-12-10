@@ -1282,26 +1282,6 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
-    let stale_before = crate::poolheap::take_stale_before_at(now);
-    if stale_before > 0 {
-        let (tex_n, tex_bytes, incomplete) = crate::resource::migrate_stale_pool_textures(stale_before);
-        let buf_n = crate::shadow::evict_pool_before(stale_before);
-        let slot_n = crate::descriptor::unmake_stale_pool(stale_before);
-        if incomplete {
-            crate::poolheap::requeue_stale_before(stale_before, now);
-        } else {
-            crate::poolheap::clear_stale_backoff();
-        }
-        tracing::info!(
-            before = stale_before,
-            migrated_textures = tex_n,
-            migrated_mb = tex_bytes >> 20,
-            evicted_shadows = buf_n,
-            unmade_pool_slots = slot_n,
-            requeued = incomplete,
-            "alias pool: evicted stale references to superseded pool heap(s)"
-        );
-    }
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
@@ -8447,15 +8427,18 @@ impl Host {
 
     /// Copies surviving textures out of a superseded alias pool heap into
     /// their fresh committed replacements on the graphics queue. Returns `true`
-    /// only when the copy command list was actually submitted to the queue.
+    /// Copies each migrated alias-pool texture into its committed replacement on
+    /// `GRAPHICS` under the caller's held `self.submitted` lock (after all prior
+    /// flights have settled), signals the graphics fence, and waits for the copy
+    /// to complete before returning `true`.
     pub(crate) fn copy_migrated_textures(
         &self,
+        submitted: &mut [u64; 2],
         pairs: &[(std::sync::Arc<crate::resource::HostTexture>, ID3D12Resource, Vec<([u32; 6], u32)>)],
     ) -> bool {
         if pairs.is_empty() {
             return true;
         }
-        let number = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         let Some((lease, list)) = self.small_list() else {
             return false;
         };
@@ -8473,11 +8456,11 @@ impl Host {
                 }
             }
         }
-        self.graphics_send(crate::queues::SEND_EVENT_TEXTURES, |_| false);
         self.behind_copies(crate::queues::GRAPHICS);
-        // SAFETY: `list` is fresh from `small_list()`; all source/destination
-        // textures are kept alive until `number` finishes via `keep_small` / `retire`.
-        let sent = unsafe {
+        // SAFETY: `self.submitted` is held and all prior flights have settled;
+        // `list` is fresh from `small_list()`, and we signal and wait on the
+        // `GRAPHICS` fence before dropping `lease`, `list`, or returning.
+        let ran = unsafe {
             (|| -> windows::core::Result<()> {
                 crate::barriers::record_textures(&list, &to_copy);
                 for (old_host, new_tex, _) in pairs {
@@ -8486,19 +8469,21 @@ impl Host {
                 crate::barriers::record_textures(&list, &after_copy);
                 list.Close()?;
                 self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
+                self.card_sent(crate::queues::GRAPHICS);
+                let value = self.signal(submitted, crate::queues::GRAPHICS)?;
+                self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)?;
+                let was_working = working(false);
+                wait_card(self.event, "alias pool texture migration");
+                working(was_working);
                 Ok(())
             })()
         };
-        if let Err(e) = sent {
+        drop(list);
+        drop(lease);
+        if let Err(e) = ran {
             tracing::warn!(error = %e, "alias pool: failed to copy migrated textures");
             return false;
         }
-        keep_small(number, (lease, list), Vec::new());
-        for (old_host, new_tex, _) in pairs {
-            retire(old_host.texture.clone());
-            retire(new_tex.clone());
-        }
-        self.card_sent(crate::queues::GRAPHICS);
         true
     }
 
@@ -10925,6 +10910,7 @@ impl Host {
         self.sweep(true);
         let active = enter_submit_guard();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        self.sweep_stale_pool(&mut submitted);
         let was_working = working(true);
         submitting(1, 1);
         let number = active.advance_started();
@@ -11000,6 +10986,37 @@ impl Host {
         }
     }
 
+    /// Migrates surviving alias-pool textures and evicts stale pool shadows and
+    /// shader-visible descriptor slots under the caller's held `self.submitted`
+    /// lock. Fast-paths in O(1) when no reset is pending; when one is pending,
+    /// settles all in-flight GPU submissions first so no GPU reader can touch
+    /// superseded pool heaps or rewritten shader-visible descriptor slots.
+    fn sweep_stale_pool(&self, submitted: &mut [u64; 2]) {
+        let now = now_ms();
+        let stale_before = crate::poolheap::take_stale_before_at(now);
+        if stale_before == 0 {
+            return;
+        }
+        self.settle(submitted, WHY_STALE);
+        let (tex_n, tex_bytes, incomplete) = crate::resource::migrate_stale_pool_textures(stale_before, submitted);
+        let buf_n = crate::shadow::evict_pool_before(stale_before);
+        let slot_n = crate::descriptor::unmake_stale_pool(stale_before);
+        if incomplete {
+            crate::poolheap::requeue_stale_before(stale_before, now);
+        } else {
+            crate::poolheap::clear_stale_backoff();
+        }
+        tracing::info!(
+            before = stale_before,
+            migrated_textures = tex_n,
+            migrated_mb = tex_bytes >> 20,
+            evicted_shadows = buf_n,
+            unmade_pool_slots = slot_n,
+            requeued = incomplete,
+            "alias pool: evicted stale references to superseded pool heap(s)"
+        );
+    }
+
     /// Waits until the thread that lands flights ([`relay_worker`]) has
     /// landed everything in the air ([`late`]) and nothing is being landed.
     /// Every point that settled the flights comes here, so each still sees
@@ -11049,6 +11066,7 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        self.sweep_stale_pool(&mut submitted);
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);

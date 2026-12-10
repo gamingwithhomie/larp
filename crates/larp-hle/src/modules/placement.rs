@@ -401,22 +401,86 @@ pub extern "system" fn CreateThread(
     thread
 }
 
-/// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
-/// module's text; the answer is the mask the thread is taken to have, the
-/// better cores); in the other modes the host's call as it is.
+/// What [`SetThreadAffinityMask`] does with a mask asked by a title image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AffinityAction {
+    /// Keep [`bound_to`]'s mask (`Mode::Fast` when bound) and report it as the previous mask.
+    KeepBound(usize),
+    /// Drop the console mask without calling the host (`Mode::Free`, unbound `Mode::Fast`, or
+    /// `Mode::Title` when the host lacks one fast core per console processor) and report the
+    /// thread's existing mask.
+    DropMask { title_mode: bool },
+    /// Translate console processors to the host's mapped core mask (`Mode::Title`).
+    Translate(u64),
+    /// Pass through to `kernel32!SetThreadAffinityMask` (`mask == 0`, or non-console masks in
+    /// `Mode::Title`).
+    PassThrough,
+}
+
+fn decide_affinity_mask(
+    mode: Mode,
+    bound: Option<usize>,
+    mask: usize,
+    place_title: impl FnOnce(u64) -> Placed,
+) -> AffinityAction {
+    if mask == 0 {
+        return AffinityAction::PassThrough;
+    }
+    match mode {
+        Mode::Title => match place_title(mask as u64) {
+            Placed::AsItIs => AffinityAction::PassThrough,
+            Placed::Host(host) => AffinityAction::Translate(host),
+            Placed::Dropped => AffinityAction::DropMask { title_mode: true },
+        },
+        Mode::Fast | Mode::Free => match bound {
+            Some(bound) => AffinityAction::KeepBound(bound),
+            None => AffinityAction::DropMask { title_mode: false },
+        },
+    }
+}
+
+/// The mask `thread` currently runs on, as `SetThreadAffinityMask` would have returned had it
+/// changed it (`0` if `thread` is not a valid thread handle).
+fn current_thread_mask(thread: *mut c_void) -> usize {
+    let get = host!("kernel32.dll", "GetThreadGroupAffinity": extern "system" fn(*mut c_void, *mut GroupAffinity) -> i32);
+    let mut previous = GroupAffinity { mask: 0, group: 0, reserved: [0; 3] };
+    if get(thread, &mut previous) == 0 { 0 } else { previous.mask }
+}
+
+/// A title image's mask for a thread: in [`Mode::Fast`] and [`Mode::Free`] not
+/// passed on (the module's text; the answer is the mask the thread already
+/// has); in [`Mode::Title`] translated from console processors to host cores
+/// just like [`SetThreadGroupAffinity`].
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
-    match bound_to() {
-        Some(bound) => {
-            SAID.call_once(|| {
-                tracing::debug!(
-                    asked = listed(mask as u64),
-                    "thread placement: a title image places a thread with SetThreadAffinityMask; not passed on"
-                )
-            });
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let log_dropped = || {
+        SAID.call_once(|| {
+            tracing::debug!(
+                asked = listed(mask as u64),
+                "thread placement: a title image places a thread with SetThreadAffinityMask; not passed on"
+            )
+        });
+    };
+    match decide_affinity_mask(mode(), bound_to(), mask, placed) {
+        AffinityAction::KeepBound(bound) => {
+            log_dropped();
             bound
         }
-        None => host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask),
+        AffinityAction::DropMask { title_mode } => {
+            if title_mode {
+                said(mask as u64, None, true);
+            } else {
+                log_dropped();
+            }
+            current_thread_mask(thread)
+        }
+        AffinityAction::Translate(host_mask) => {
+            let previous = set(thread, host_mask as usize);
+            said(mask as u64, Some(host_mask), previous != 0);
+            previous
+        }
+        AffinityAction::PassThrough => set(thread, mask),
     }
 }
 
@@ -548,7 +612,10 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, Mode, largest_cache_mask, parse_mode};
+    use super::{
+        AffinityAction, CONSOLE_PROCESSORS, Mode, Placed, current_thread, current_thread_mask,
+        decide_affinity_mask, largest_cache_mask, parse_mode,
+    };
     use std::ffi::OsStr;
 
     #[test]
@@ -646,5 +713,52 @@ mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    #[test]
+    fn set_thread_affinity_mask_drops_console_masks_in_fast_and_free_even_when_unbound() {
+        // Bound `Mode::Fast` keeps returning the bound mask.
+        assert_eq!(
+            decide_affinity_mask(Mode::Fast, Some(0x303c03), 1 << 4, |_| unreachable!()),
+            AffinityAction::KeepBound(0x303c03)
+        );
+        // Unbound `Mode::Fast` (uniform CPUs or small/non-SMT hybrids) and `Mode::Free`
+        // must drop console single-processor masks instead of pinning onto raw logical CPUs.
+        for mode in [Mode::Fast, Mode::Free] {
+            assert_eq!(
+                decide_affinity_mask(mode, None, 1 << 4, |_| unreachable!()),
+                AffinityAction::DropMask { title_mode: false },
+                "{mode:?}"
+            );
+        }
+        // `mask == 0` still passes through so Win32 reports ERROR_INVALID_PARAMETER.
+        for (mode, bound) in [(Mode::Fast, Some(0xff)), (Mode::Fast, None), (Mode::Free, None), (Mode::Title, None)] {
+            assert_eq!(
+                decide_affinity_mask(mode, bound, 0, |_| unreachable!()),
+                AffinityAction::PassThrough
+            );
+        }
+    }
+
+    #[test]
+    fn set_thread_affinity_mask_translates_or_drops_in_title_mode() {
+        assert_eq!(
+            decide_affinity_mask(Mode::Title, None, 1 << 2, |_| Placed::Host(0x30)),
+            AffinityAction::Translate(0x30)
+        );
+        assert_eq!(
+            decide_affinity_mask(Mode::Title, None, 1 << 2, |_| Placed::Dropped),
+            AffinityAction::DropMask { title_mode: true }
+        );
+        assert_eq!(
+            decide_affinity_mask(Mode::Title, None, 1 << CONSOLE_PROCESSORS, |_| Placed::AsItIs),
+            AffinityAction::PassThrough
+        );
+    }
+
+    #[test]
+    fn current_thread_mask_reports_live_non_zero_affinity_and_rejects_null() {
+        assert_ne!(current_thread_mask(current_thread()), 0);
+        assert_eq!(current_thread_mask(std::ptr::null_mut()), 0);
     }
 }

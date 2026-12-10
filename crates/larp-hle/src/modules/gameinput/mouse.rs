@@ -1313,7 +1313,7 @@ fn store() -> &'static Mutex<LiveStore> {
         LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
         ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
-        SMOOTH_STEERING_MS_BITS.store(smooth_steering_ms.map_or(0, f32::to_bits), Ordering::Relaxed);
+        set_smooth_steering_ms(smooth_steering_ms);
 
         let bindings = Arc::new(build_bindings(&custom));
         if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() || smooth_steering_ms.is_some() {
@@ -3538,9 +3538,16 @@ fn parse_smooth_steering_ms(raw: &str) -> Option<f32> {
 }
 
 fn smooth_steering_ms() -> Option<f32> {
-    match SMOOTH_STEERING_MS_BITS.load(Ordering::Relaxed) {
+    match SMOOTH_STEERING_MS_BITS.load(Ordering::Acquire) {
         0 => None,
         bits => Some(f32::from_bits(bits)),
+    }
+}
+
+fn set_smooth_steering_ms(ms: Option<f32>) {
+    SMOOTH_STEERING_MS_BITS.store(ms.map_or(0, f32::to_bits), Ordering::Release);
+    if ms.is_none() {
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState::default();
     }
 }
 
@@ -6697,5 +6704,30 @@ mod tests {
         let prev = SMOOTH_STEERING_MS_BITS.swap(0, Ordering::Relaxed);
         assert_eq!(smooth_steering_ms(), None);
         SMOOTH_STEERING_MS_BITS.store(prev, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn smooth_steering_disable_clears_stale_filter_state() {
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_bits = SMOOTH_STEERING_MS_BITS.load(Ordering::Relaxed);
+        let prev_steer = *STEER.lock().unwrap_or_else(|e| e.into_inner());
+
+        set_smooth_steering_ms(Some(DEFAULT_STEERING_RAMP_MS));
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState { raw: 0.85, last_us: 1_000_000 };
+
+        // Disabling on config reload clears STEER so re-enabling within STEER_GAP_RESET_US starts fresh.
+        set_smooth_steering_ms(None);
+        assert_eq!(smooth_steering_ms(), None);
+        assert_eq!(*STEER.lock().unwrap_or_else(|e| e.into_inner()), SteerState::default());
+
+        set_smooth_steering_ms(Some(DEFAULT_STEERING_RAMP_MS));
+        let mut s = STEER.lock().unwrap_or_else(|e| e.into_inner());
+        let out = apply_smooth_steering_gate(&mut s, 0.0, 1_016_000, DEFAULT_STEERING_RAMP_MS, true, false, false, false);
+        assert_eq!(out, 0.0);
+        assert_eq!(s.raw, 0.0);
+
+        *s = prev_steer;
+        drop(s);
+        SMOOTH_STEERING_MS_BITS.store(prev_bits, Ordering::Release);
     }
 }

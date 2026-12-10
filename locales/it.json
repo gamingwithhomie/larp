@@ -140,6 +140,8 @@
         "look.start.graphics_preset.label": "Preset prestazioni",
         "look.start.haptics_gain.about": "Guadagno subito attivo (in dB) degli attuatori per la vibrazione PadHaptics del DualSense USB. Il valore predefinito è +8 dB.",
         "look.start.haptics_gain.label": "Guadagno vibrazione DualSense",
+        "look.start.heap_scatter.about": "Sostituisce migliaia di chiamate CPU CopyBufferRegion sull'heap grafico con un singolo dispatch compute scatter su GPU per invio (LARP_OPT_HEAP_SCATTER). Sperimentale e limitato a Wine/Proton; richiede il riavvio.",
+        "look.start.heap_scatter.label": "Compute scatter dell'heap (Proton, sperimentale)",
         "look.start.invert_y.about": "Muovendo il mouse in avanti si guarda in basso.",
         "look.start.invert_y.label": "Inverti asse Y del mouse",
         "look.start.mfg_unlocker.about": "Attiva lo sblocco integrato della generazione multi-frame (da 2x a 6x su RTX 40/50) e carica una DLL mfg\\ esterna se presente (RTX 30/20, richiede i file di NVIDIA Streamline nella cartella streamline).",

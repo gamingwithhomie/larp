@@ -1531,9 +1531,12 @@ extern "system" fn global_table_bound_compute(context: u64, block: u64) -> u64 {
 
 /// Places a group of detours of the title's functions (`names` with their
 /// table entries, hooks and originals) all or none
-/// (`larp_loader::detour_all`); whether all are. A group that could be
-/// placed only in part, and not taken out again, stops the process: the
-/// title would run with some of its functions detoured and others not.
+/// (`larp_loader::detour_all`); whether all are. For a group whose
+/// detours do nothing until the caller turns them on (the ray tracing
+/// pair, which runs the functions as they were until the builder's imports
+/// are hooked): one that could be placed only in part, and not taken out
+/// again, is said as an error and the group counts as not placed; the
+/// detours left in the title's code pass through.
 fn place_all(base: usize, what: &str, group: &[(&str, &larp_game::hooks::Function, usize, &AtomicUsize)]) -> bool {
     let detours: Vec<larp_loader::Detour<'_>> = group
         .iter()
@@ -1561,23 +1564,23 @@ fn place_all(base: usize, what: &str, group: &[(&str, &larp_game::hooks::Functio
         }
         larp_loader::Placed::Broken { index, error, broken } => {
             let ((name, f, ..), (undone, g, ..)) = (group[index], group[broken]);
-            let text = format!(
+            tracing::error!(
                 "hook: {name} at title+{:#x} not placed ({error}), and {undone} at title+{:#x}, placed before it, \
-                 could not be taken out: the title's code holds part of a group ({what}); stopping",
-                f.rva, g.rva
+                 could not be taken out: it stays in the title's code and runs the function as it was; the group \
+                 counts as not placed ({what})",
+                f.rva,
+                g.rva
             );
-            tracing::error!("{text}");
-            larp_loader::log_crash(&format!("larp: {text}"));
-            std::process::abort()
+            false
         }
     }
 }
 
 /// Detours the two functions that bind a global block's shared table in
-/// the image at `base`, if it is a build we have them for, both or neither,
-/// so that one thread rewrites a block's table in a frame and no other
-/// thread records from it meanwhile (one lock for both: with one detoured,
-/// a graphics and a compute bind could still rewrite a table together).
+/// the image at `base`, if it is a build we have them for, so that one
+/// thread rewrites a block's table in a frame and no other thread records
+/// from it meanwhile. Each is placed by itself: one detoured still keeps
+/// the first binds of its kind apart, which is better than neither.
 /// Call before the title runs.
 pub fn global_tables(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "threads that record may rewrite a shared table of views while another reads it";
@@ -1587,13 +1590,17 @@ pub fn global_tables(blake3_hex: &str, base: usize) {
     };
     GLOBAL_TABLE_WRITTEN[0].store(base + tables.written, Ordering::Relaxed);
     GLOBAL_TABLE_WRITTEN[1].store(tables.blocks, Ordering::Relaxed);
-    let [gfx, compute] = &tables.binds;
-    let group = [
-        ("desc_global_table_bind_gfx_q", gfx, global_table_bound_gfx as *const () as usize, &GLOBAL_TABLE_BINDS[0]),
-        ("desc_global_table_bind_compute_q", compute, global_table_bound_compute as *const () as usize, &GLOBAL_TABLE_BINDS[1]),
+    let binds = [
+        ("desc_global_table_bind_gfx_q", global_table_bound_gfx as *const () as usize),
+        ("desc_global_table_bind_compute_q", global_table_bound_compute as *const () as usize),
     ];
-    if !place_all(base, "global tables", &group) {
-        tracing::warn!("hook: global tables: {WITHOUT}");
+    for (((name, hook), f), original) in binds.into_iter().zip(&tables.binds).zip(&GLOBAL_TABLE_BINDS) {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, and no title code runs yet.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (global tables)", f.rva),
+            Err(e) => tracing::warn!("hook: {name} at title+{:#x} not placed: {e}; {WITHOUT} (global tables)", f.rva),
+        }
     }
 }
 

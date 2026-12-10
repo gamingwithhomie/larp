@@ -415,7 +415,13 @@ pub enum Placed {
 /// then they are placed in order, and when one is refused all placed
 /// before it are taken out, the last first, each read back
 /// ([`Placed::Broken`] if one does not read as it was). For detours that
-/// only work together: a part of the group in place is worse than none.
+/// only work together.
+///
+/// The check before the first write ends in the same state the taking out
+/// does, so no test tells them apart. What it saves is the moment between:
+/// a group that is going to be refused never has a jump written into the
+/// title's code and removed again, which taking out cannot undo for a
+/// thread that ran it meanwhile.
 /// A detour taken out keeps its relay's room in our page (a few dozen
 /// bytes, never used again).
 ///

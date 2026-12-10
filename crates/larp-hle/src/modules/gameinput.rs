@@ -25,6 +25,7 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+mod drop_pause;
 mod haptics;
 mod taps;
 mod playstation;
@@ -917,6 +918,9 @@ struct Slot {
 
 struct State {
     mapped: bool,
+    drop_pause: drop_pause::DropPause,
+    /// Key and mouse button presses since the last poll.
+    presses: drop_pause::Presses,
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
@@ -973,6 +977,8 @@ impl Hub {
             source: Mutex::new(source),
             state: Mutex::new(State {
                 mapped: true,
+                drop_pause: Default::default(),
+                presses: drop_pause::Presses::new(mouse::mouse_presses()),
                 taps: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -1107,6 +1113,15 @@ impl State {
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        let seen = drop_pause::Seen {
+            any_pad: pads.iter().any(Option::is_some),
+            pad_pressed: pads.iter().flatten().any(PadState::pressed),
+            key_pressed: self.presses.poll(mouse::mouse_presses(), keys.iter().map(|k| k.virtual_key)),
+            blocked,
+        };
+        // While the pad in use is gone, no stand-in: the title shows its own
+        // "controller disconnected" screen.
+        let held_back = self.drop_pause.poll(seen, now);
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
@@ -1123,7 +1138,7 @@ impl State {
         }
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
-        let fallback = (!any_pad).then(PadState::default);
+        let fallback = (!any_pad && !held_back).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick

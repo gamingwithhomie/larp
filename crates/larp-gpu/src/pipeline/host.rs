@@ -1798,18 +1798,23 @@ fn cached_root(
         .get(&raw)
         .and_then(|roots| roots.get(&key))
         .map(|root| (root.0.clone(), root.1.clone()));
-    // Made outside the lock: the driver may take a while.
-    let (made, bytes) = cache_hit_or_make(cached, make)?;
-    let candidate = SharedRoot(made, bytes);
-    let mut roots = ROOTS.write().unwrap_or_else(|e| e.into_inner());
-    // Another thread may have made the same one meanwhile: every caller
-    // takes the one kept first.
-    let kept = roots.entry(raw).or_default().entry(key).or_insert(candidate);
-    Ok((kept.0.clone(), kept.1.clone()))
+    cache_hit_or_make(cached, || {
+        // Made outside the lock: the driver may take a while.
+        let (made, bytes) = make()?;
+        let candidate = SharedRoot(made, bytes);
+        let mut roots = ROOTS.write().unwrap_or_else(|e| e.into_inner());
+        // Another thread may have made the same one meanwhile: every caller
+        // takes the one kept first.
+        let kept = roots.entry(raw).or_default().entry(key).or_insert(candidate);
+        Ok((kept.0.clone(), kept.1.clone()))
+    })
 }
 
-fn cache_hit_or_make<T: Clone, E>(cached: Option<T>, make: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
-    cached.map_or_else(make, Ok)
+fn cache_hit_or_make<T, E>(cached: Option<T>, make: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    if let Some(hit) = cached {
+        return Ok(hit);
+    }
+    make()
 }
 
 #[cfg(test)]
@@ -1817,7 +1822,7 @@ mod cache_tests {
     use super::*;
 
     #[test]
-    fn cached_root_hit_does_not_create_another_root_signature() {
+    fn cache_hit_does_not_run_the_miss_closure() {
         use std::cell::Cell;
 
         let creations = Cell::new(0);

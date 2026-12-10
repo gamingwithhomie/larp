@@ -30,7 +30,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, BinaryHeap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -69,6 +69,9 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
+    /// Number of times this PSO has been deferred while one of its shaders
+    /// is actively translating on another thread.
+    translation_defers: AtomicU8,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -105,6 +108,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            translation_defers: AtomicU8::new(0),
             base: None,
         }
     }
@@ -126,6 +130,7 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            translation_defers: AtomicU8::new(0),
             base: Some(base.clone()),
         }
     }
@@ -303,6 +308,14 @@ impl Pending {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
+    fn compute_size(&self) -> usize {
+        self.shaders.first().map_or(0, |s| s.container.len())
+    }
+
+    fn is_heavy_compute(&self) -> bool {
+        self.computes() && self.compute_size() >= HEAVY_COMPUTE_MIN_BYTES
+    }
+
     /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
     /// the shared container (never freed), and the low bit for a quad mask
     /// variant's pixel stage, which is a program of its own.
@@ -311,6 +324,32 @@ impl Pending {
         self.shaders
             .iter()
             .map(move |s| Arc::as_ptr(s) as usize | usize::from(quad && s.stage == "pixel"))
+    }
+
+    fn is_resident_candidate(&self) -> bool {
+        !self.computes() && (self.base.is_some() || self.world.load(Ordering::Relaxed) || keep_drawn_pipeline(&self.key))
+    }
+
+    fn has_translating_shader(&self) -> bool {
+        self.shaders.iter().any(|s| s.translation_state() == super::TRANSLATION_TRANSLATING)
+    }
+
+    fn try_defer(&self) -> bool {
+        let mut cur = self.translation_defers.load(Ordering::Relaxed);
+        loop {
+            if cur >= MAX_TRANSLATION_DEFERS {
+                return false;
+            }
+            match self.translation_defers.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
 
@@ -453,24 +492,53 @@ fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
     headroom_bytes < DRAWN_LOW_COMMIT_HEADROOM_BYTES
 }
 
+fn apply_drawn_commit_sample(
+    sample: Option<&SystemCommit>,
+    low: &AtomicBool,
+    warned: &AtomicBool,
+) -> bool {
+    if low.load(Ordering::Relaxed) {
+        return true;
+    }
+    match sample {
+        Some(commit) => {
+            if !drawn_commit_headroom_low(commit.headroom()) {
+                return false;
+            }
+            low.store(true, Ordering::Relaxed);
+            if !warned.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    used_mib = commit.used >> 20,
+                    limit_mib = commit.limit >> 20,
+                    headroom_mib = commit.headroom() >> 20,
+                    floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
+                    "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
+                );
+            }
+            true
+        }
+        None => {
+            low.store(true, Ordering::Relaxed);
+            if !warned.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
+                    "pipelines: Windows commit headroom query unavailable; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
+                );
+            }
+            true
+        }
+    }
+}
+
 fn refresh_drawn_commit_guard() {
     if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
         return;
     }
-    if let Some(commit) = SystemCommit::sample()
-        && drawn_commit_headroom_low(commit.headroom())
-    {
-        DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
-        if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                used_mib = commit.used >> 20,
-                limit_mib = commit.limit >> 20,
-                headroom_mib = commit.headroom() >> 20,
-                floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
-                "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM"
-            );
-        }
-    }
+    let _ = apply_drawn_commit_sample(
+        SystemCommit::sample().as_ref(),
+        &DRAWN_COMMIT_LOW,
+        &DRAWN_COMMIT_WARNED,
+    );
 }
 
 fn drawn_before(key: &str) -> bool {
@@ -1306,7 +1374,15 @@ fn queue(p: &Arc<Pending>) {
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
-        start(p, QUEUED);
+        let resident = p.is_resident_candidate();
+        if start_classified(p, QUEUED, resident)
+            && LISTED_QUEUED.load(Ordering::Relaxed)
+            && left_out(&p.shaders).is_none()
+            && !manifest_would_skip(p, resident)
+        {
+            let shaders: Vec<Arc<Shader>> = p.shaders.iter().filter(|s| s.claim_prequeue()).cloned().collect();
+            enqueue_shader_translations(shaders);
+        }
     }
 }
 
@@ -1457,6 +1533,105 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
 /// variant is handled by [`ready`], including its usual cache lookup.
 /// `LARP_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
 /// pipeline that can take the mask.
+const LISTED_BATCH_SIZE: usize = 512;
+
+fn manifest_would_skip(p: &Pending, resident: bool) -> bool {
+    if p.computes()
+        || resident
+        || keep_graphics_pipelines()
+        || p.asked.load(Ordering::Relaxed) != u64::MAX
+        || super::manifest::mode() != super::manifest::Mode::On
+    {
+        return false;
+    }
+    super::manifest::expected(p.key()).is_some()
+}
+
+fn collect_pretranslate_shaders_with(
+    pipelines: &[(Arc<Pending>, bool)],
+    manifest_on: bool,
+    keep_all_gfx: bool,
+    mut in_manifest_fn: impl FnMut(&[&str], &mut [bool]),
+) -> Vec<Arc<Shader>> {
+    let mut skip_pretranslate = vec![false; pipelines.len()];
+    for (idx, (p, _)) in pipelines.iter().enumerate() {
+        if left_out(&p.shaders).is_some() {
+            skip_pretranslate[idx] = true;
+        }
+    }
+    if manifest_on && !keep_all_gfx {
+        let mut check_indices = Vec::new();
+        let mut check_keys = Vec::new();
+        for (idx, (p, resident)) in pipelines.iter().enumerate() {
+            if !skip_pretranslate[idx]
+                && !*resident
+                && !p.computes()
+                && p.asked.load(Ordering::Relaxed) == u64::MAX
+            {
+                check_indices.push(idx);
+                check_keys.push(p.key());
+            }
+        }
+        if !check_keys.is_empty() {
+            let mut in_manifest = vec![false; check_keys.len()];
+            in_manifest_fn(&check_keys, &mut in_manifest);
+            for (idx, present) in check_indices.into_iter().zip(in_manifest) {
+                if present {
+                    skip_pretranslate[idx] = true;
+                }
+            }
+        }
+    }
+    let mut shaders = Vec::new();
+    for ((p, _), skip) in pipelines.iter().zip(skip_pretranslate) {
+        if skip {
+            continue;
+        }
+        for s in &p.shaders {
+            if s.claim_prequeue() {
+                shaders.push(Arc::clone(s));
+            }
+        }
+    }
+    shaders
+}
+
+fn collect_pretranslate_shaders(
+    pipelines: &[(Arc<Pending>, bool)],
+    manifest_on: bool,
+    keep_all_gfx: bool,
+) -> Vec<Arc<Shader>> {
+    collect_pretranslate_shaders_with(pipelines, manifest_on, keep_all_gfx, |keys, out| {
+        for (key, slot) in keys.iter().zip(out.iter_mut()) {
+            *slot = super::manifest::expected(key).is_some();
+        }
+    })
+}
+
+fn flush_listed_batch(
+    batch: Vec<Arc<Pending>>,
+    manifest_on: bool,
+    keep_all_gfx: bool,
+) {
+    if batch.is_empty() {
+        return;
+    }
+    let mut to_queue = Vec::with_capacity(batch.len());
+    for p in batch {
+        if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
+            continue;
+        }
+        if super::skipped_shader(&p.shaders).is_some() || p.shaders.is_empty() {
+            continue;
+        }
+        let resident = p.is_resident_candidate();
+        to_queue.push((p, resident));
+    }
+    let shaders = collect_pretranslate_shaders(&to_queue, manifest_on, keep_all_gfx);
+    enqueue_shader_translations(shaders);
+    queue_batch(to_queue);
+}
+
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
@@ -1465,35 +1640,35 @@ fn listed() {
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
         let with_variant = super::created::quads();
+        let prewarm_quads = quad_prewarm();
+        let manifest_on = super::manifest::mode() == super::manifest::Mode::On;
+        let keep_all_gfx = keep_graphics_pipelines();
         let [mut queued, mut variants] = [0u64; 2];
+        let mut batch = Vec::with_capacity(LISTED_BATCH_SIZE);
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
-        let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
-            let p = shared(pending);
-            queue(&p);
-            queued += 1;
-            // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
-            // quad sample mask (the title's dithered fade-in), not only those
-            // an earlier run's draw asked a variant of. An unseen variant is
-            // not ready at its first fade-in draw: since v1.2.1 that draw is
-            // drawn whole with the base pipeline until the workers have made
-            // it (by default), or waits for it to be compiled on the draw
-            // thread, 0.3-1.8 s each (83 of one run's 93 in-play compiles),
-            // with `LARP_QUAD_VARIANT_WAIT=1`. Prewarmed, it is made here and
-            // kept (`keeps_quad_variant`), so it is ready. Guessing is why it
-            // is opt-in: #109 narrowed the startup prewarm to the variants
-            // used before, as guessed ones caused real creations on warm
-            // starts. `takes_quad_mask` keeps the guess to pipelines that can
-            // take the mask at all.
-            if let Some(g) = p.graphics.as_deref()
-                && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
-            {
-                queue(&shared(Pending::quad_of(&p)));
-                variants += 1;
-            }
-            p
-        }));
+        let read = super::blobs::dir().map(|dir| {
+            super::created::read_listed(dir, |pending| {
+                let p = shared(pending);
+                batch.push(Arc::clone(&p));
+                queued += 1;
+                if let Some(g) = p.graphics.as_deref()
+                    && (with_variant.contains(p.key()) || (prewarm_quads && g.takes_quad_mask()))
+                {
+                    batch.push(shared(Pending::quad_of(&p)));
+                    variants += 1;
+                }
+                if batch.len() >= LISTED_BATCH_SIZE {
+                    let full = std::mem::replace(&mut batch, Vec::with_capacity(LISTED_BATCH_SIZE));
+                    flush_listed_batch(full, manifest_on, keep_all_gfx);
+                }
+                p
+            })
+        });
+        if !batch.is_empty() {
+            flush_listed_batch(batch, manifest_on, keep_all_gfx);
+        }
         let without_shader = match read {
             Some(Ok(read)) => {
                 let n = read.without_shader;
@@ -1650,17 +1825,22 @@ fn progress() {
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
                 last_commit_sample = Instant::now();
-                if let Some(commit) = SystemCommit::sample() {
-                    if keep_graphics_pipelines() {
-                        let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
-                        if low && !commit_warning_active {
-                            commit.report(LOW_COMMIT_HEADROOM_BYTES, "running");
-                        }
-                        commit_warning_active = low;
+                let sample = SystemCommit::sample();
+                if keep_drawn_pipelines_enabled() {
+                    let _ = apply_drawn_commit_sample(
+                        sample.as_ref(),
+                        &DRAWN_COMMIT_LOW,
+                        &DRAWN_COMMIT_WARNED,
+                    );
+                }
+                if let Some(commit) = sample
+                    && keep_graphics_pipelines()
+                {
+                    let low = commit.headroom() < LOW_COMMIT_HEADROOM_BYTES;
+                    if low && !commit_warning_active {
+                        commit.report(LOW_COMMIT_HEADROOM_BYTES, "running");
                     }
-                    if keep_drawn_pipelines_enabled() && drawn_commit_headroom_low(commit.headroom()) {
-                        refresh_drawn_commit_guard();
-                    }
+                    commit_warning_active = low;
                 }
             }
             let waiting = WAITING.load(Ordering::Relaxed);
@@ -1839,20 +2019,73 @@ const QUEUED: u8 = 1;
 const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
 
-/// How far into the graphics lane [`Queue::pop`] looks for a pipeline
-/// whose new shaders no other worker is compiling: a material's variants
-/// run to more than 64 in the world's load (a model of the queue over its
-/// 22,882 pipelines left 441 such starts at 64, 4 at 256).
-const GRAPHICS_SCAN: usize = 256;
+const HEAVY_COMPUTE_MIN_BYTES: usize = 16 * 1024;
+const MAX_TRANSLATION_DEFERS: u8 = 8;
+const MAX_TRANSLATION_QUEUE_BYTES: usize = 64 << 20;
+
+fn heavy_compute_cap(workers: usize) -> usize {
+    (workers / 3).max(2)
+}
+
+fn translation_worker_count(logical: usize, ram_gib: Option<u64>) -> usize {
+    logical.clamp(1, 8).min(memory_cap(ram_gib)).max(1)
+}
+
+struct HeavyComputeItem {
+    len: usize,
+    seq: u64,
+    pending: Arc<Pending>,
+}
+
+impl PartialEq for HeavyComputeItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.seq == other.seq
+    }
+}
+
+impl Eq for HeavyComputeItem {}
+
+impl PartialOrd for HeavyComputeItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HeavyComputeItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.len.cmp(&other.len).then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+struct DeferredItem {
+    pending: Arc<Pending>,
+    heavy_compute: bool,
+    resident: bool,
+}
+
+struct Popped {
+    pending: Arc<Pending>,
+    requested: bool,
+    heavy_compute: bool,
+    resident: bool,
+}
 
 struct Queue {
-    /// Compute pipelines, made ahead of the graphics variants: the slowest
-    /// to make start with every worker free, not as the last few. (Each
-    /// lane in the order queued: largest shaders first took a quarter
-    /// longer, 2,164 s against 1,731 s for the whole set made anew.)
-    compute_queued: VecDeque<Arc<Pending>>,
+    /// Heavy compute pipelines (`container.len() >= 16 KiB`), ordered LPT
+    /// (largest container first) and concurrency-capped so RT/volumetric
+    /// compiles start at t=0 without 24-way L3/RAM thrashing.
+    heavy_compute: BinaryHeap<HeavyComputeItem>,
+    normal_compute: VecDeque<Arc<Pending>>,
+    /// Previously drawn (`drawn-pipelines.txt`) and quad mask variants, kept
+    /// ahead of cold graphics PSOs.
+    resident_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// Non-requested PSOs temporarily deferred while a shader is translating.
+    deferred: VecDeque<DeferredItem>,
+    heavy_in_flight: usize,
+    next_seq: u64,
+    last_deferred_seq: u64,
     /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
     /// first pipeline with one has the driver compile it.
     started: BTreeSet<usize>,
@@ -1861,12 +2094,24 @@ struct Queue {
     compiling: Vec<(usize, usize)>,
 }
 
+/// How far into the graphics lane [`Queue::pop`] looks for a pipeline
+/// whose new shaders no other worker is compiling: a material's variants
+/// run to more than 64 in the world's load (a model of the queue over its
+/// 22,882 pipelines left 441 such starts at 64, 4 at 256).
+const GRAPHICS_SCAN: usize = 256;
+
 impl Queue {
     const fn new() -> Self {
         Self {
-            compute_queued: VecDeque::new(),
+            heavy_compute: BinaryHeap::new(),
+            normal_compute: VecDeque::new(),
+            resident_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            deferred: VecDeque::new(),
+            heavy_in_flight: 0,
+            next_seq: 0,
+            last_deferred_seq: 0,
             started: BTreeSet::new(),
             compiling: Vec::new(),
         }
@@ -1879,7 +2124,12 @@ impl Queue {
 
     /// Queues a pipeline, or puts a queued one among those asked for.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
+        self.push_classified(p, priority, p.is_resident_candidate())
+    }
+
+    fn push_classified(&mut self, p: &Arc<Pending>, priority: u8, resident: bool) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
         if prev >= priority {
             return None;
@@ -1888,35 +2138,73 @@ impl Queue {
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
         } else if p.computes() {
-            self.compute_queued.push_back(p.clone());
+            let len = p.compute_size();
+            if len >= HEAVY_COMPUTE_MIN_BYTES {
+                let seq = self.next_seq;
+                self.next_seq = self.next_seq.wrapping_add(1);
+                self.heavy_compute.push(HeavyComputeItem { len, seq, pending: p.clone() });
+            } else {
+                self.normal_compute.push_back(p.clone());
+            }
+        } else if resident {
+            self.resident_queued.push_back(p.clone());
         } else {
             self.queued.push_back(p.clone());
         }
         Some(prev == NOT_QUEUED)
     }
 
+    fn promote_ready_deferred(&mut self) {
+        let cur_seq = super::TRANSLATION_DONE_SEQ.load(Ordering::Acquire);
+        if self.deferred.is_empty() || cur_seq == self.last_deferred_seq {
+            return;
+        }
+        self.last_deferred_seq = cur_seq;
+        let count = self.deferred.len();
+        for _ in 0..count {
+            let Some(item) = self.deferred.pop_front() else { break };
+            if item.pending.queue_state.load(Ordering::Relaxed) != QUEUED {
+                continue;
+            }
+            if item.pending.has_translating_shader() {
+                self.deferred.push_back(item);
+                continue;
+            }
+            if item.heavy_compute {
+                let seq = self.next_seq;
+                self.next_seq = self.next_seq.wrapping_add(1);
+                self.heavy_compute.push(HeavyComputeItem {
+                    len: item.pending.compute_size(),
+                    seq,
+                    pending: item.pending,
+                });
+            } else if item.pending.computes() {
+                self.normal_compute.push_back(item.pending);
+            } else if item.resident {
+                self.resident_queued.push_front(item.pending);
+            } else {
+                self.queued.push_front(item.pending);
+            }
+        }
+    }
+
     /// The next pipeline for worker `worker` to make, marked as being made
     /// by it ([`Pending::maker`]) under the queue's lock.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        let cap = heavy_compute_cap(WORKERS.load(Ordering::Relaxed) as usize);
+        self.pop_with_cap(worker, cap).map(|j| j.pending)
+    }
+
+    fn pop_with_cap(&mut self, worker: usize, heavy_cap: usize) -> Option<Popped> {
         self.done(worker);
-        // A requested entry can have been claimed by a title thread ([`claim`]).
-        let requested = std::iter::from_fn(|| self.requested.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
-        // A queued entry can have been asked for since, and claimed.
-        let p = requested
-            .or_else(|| {
-                std::iter::from_fn(|| self.compute_queued.pop_front())
-                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-            })
-            .or_else(|| self.pop_graphics())?;
-        for key in p.stage_keys() {
+        let popped = self.pop_lanes(worker, heavy_cap)?;
+        for key in popped.pending.stage_keys() {
             if self.started.insert(key) {
                 self.compiling.push((worker, key));
             }
         }
-        p.queue_state.store(MAKING, Ordering::Relaxed);
-        p.maker.store(worker_id(worker), Ordering::Release);
-        Some(p)
+        Some(popped)
     }
 
     /// The first queued graphics pipeline none of whose shaders another
@@ -1951,39 +2239,311 @@ impl Queue {
         };
         self.queued.remove(at)
     }
+
+    fn pop_lanes(&mut self, worker: usize, heavy_cap: usize) -> Option<Popped> {
+        self.promote_ready_deferred();
+        // A requested entry can have been claimed by a title thread ([`claim`]).
+        if let Some(p) = std::iter::from_fn(|| self.requested.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)
+        {
+            let heavy = p.is_heavy_compute();
+            if heavy {
+                self.heavy_in_flight += 1;
+            }
+            let resident = p.base.is_some();
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            p.maker.store(worker_id(worker), Ordering::Release);
+            return Some(Popped { pending: p, requested: true, heavy_compute: heavy, resident });
+        }
+        if self.heavy_in_flight < heavy_cap {
+            while let Some(item) = self.heavy_compute.pop() {
+                if item.pending.queue_state.load(Ordering::Relaxed) == QUEUED {
+                    self.heavy_in_flight += 1;
+                    item.pending.queue_state.store(MAKING, Ordering::Relaxed);
+                    item.pending.maker.store(worker_id(worker), Ordering::Release);
+                    return Some(Popped {
+                        pending: item.pending,
+                        requested: false,
+                        heavy_compute: true,
+                        resident: false,
+                    });
+                }
+            }
+        }
+        if let Some(p) = std::iter::from_fn(|| self.normal_compute.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+        {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            p.maker.store(worker_id(worker), Ordering::Release);
+            return Some(Popped { pending: p, requested: false, heavy_compute: false, resident: false });
+        }
+        if let Some(p) = std::iter::from_fn(|| self.resident_queued.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+        {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            p.maker.store(worker_id(worker), Ordering::Release);
+            return Some(Popped { pending: p, requested: false, heavy_compute: false, resident: true });
+        }
+        if let Some(p) = self.pop_graphics() {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            p.maker.store(worker_id(worker), Ordering::Release);
+            return Some(Popped { pending: p, requested: false, heavy_compute: false, resident: false });
+        }
+        // Fallback: drain deferred items when all non-deferred lanes have no work.
+        let count = self.deferred.len();
+        for _ in 0..count {
+            let Some(item) = self.deferred.pop_front() else { break };
+            if item.pending.queue_state.load(Ordering::Relaxed) != QUEUED {
+                continue;
+            }
+            if item.heavy_compute && self.heavy_in_flight >= heavy_cap {
+                self.deferred.push_back(item);
+                continue;
+            }
+            if item.heavy_compute {
+                self.heavy_in_flight += 1;
+            }
+            item.pending.queue_state.store(MAKING, Ordering::Relaxed);
+            item.pending.maker.store(worker_id(worker), Ordering::Release);
+            return Some(Popped {
+                pending: item.pending,
+                requested: false,
+                heavy_compute: item.heavy_compute,
+                resident: item.resident,
+            });
+        }
+        None
+    }
+
+    fn requeue_deferred(&mut self, popped: Popped, worker: usize) -> Option<Popped> {
+        if popped.pending.asked.load(Ordering::Relaxed) != u64::MAX
+            || popped.pending.queue_state.load(Ordering::Relaxed) != MAKING
+        {
+            return Some(popped);
+        }
+        let _ = popped.pending.maker.compare_exchange(
+            worker_id(worker),
+            0,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        if popped.heavy_compute {
+            self.heavy_in_flight = self.heavy_in_flight.saturating_sub(1);
+        }
+        // Not made now: its new shaders are left for the next pipeline with
+        // them to start ([`Queue::pop_with_cap`]).
+        let compiling = &self.compiling;
+        self.started.retain(|k| !compiling.iter().any(|&(w, c)| w == worker && c == *k));
+        self.done(worker);
+        popped.pending.queue_state.store(QUEUED, Ordering::Relaxed);
+        self.deferred.push_back(DeferredItem {
+            pending: popped.pending,
+            heavy_compute: popped.heavy_compute,
+            resident: popped.resident,
+        });
+        None
+    }
+
+    fn finish_heavy(&mut self) {
+        self.heavy_in_flight = self.heavy_in_flight.saturating_sub(1);
+    }
 }
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
 static AVAILABLE: Condvar = Condvar::new();
 
+struct TranslationItem {
+    len: usize,
+    seq: u64,
+    shader: Arc<Shader>,
+}
+
+impl PartialEq for TranslationItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.seq == other.seq
+    }
+}
+
+impl Eq for TranslationItem {}
+
+impl PartialOrd for TranslationItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TranslationItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.len.cmp(&other.len).then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+struct TranslationQueue {
+    heap: BinaryHeap<TranslationItem>,
+    queued_bytes: usize,
+    next_seq: u64,
+}
+
+impl TranslationQueue {
+    const fn new() -> Self {
+        Self { heap: BinaryHeap::new(), queued_bytes: 0, next_seq: 0 }
+    }
+
+    fn push_batch_bounded(&mut self, shaders: Vec<Arc<Shader>>, max_bytes: usize) -> Vec<Arc<Shader>> {
+        let mut overflow = Vec::new();
+        for shader in shaders {
+            let len = shader.container.len();
+            if self.queued_bytes.saturating_add(len) > max_bytes {
+                overflow.push(shader);
+                continue;
+            }
+            self.queued_bytes = self.queued_bytes.saturating_add(len);
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
+            self.heap.push(TranslationItem { len, seq, shader });
+        }
+        overflow
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn push_batch(&mut self, shaders: Vec<Arc<Shader>>) {
+        let _ = self.push_batch_bounded(shaders, usize::MAX);
+    }
+
+    fn pop(&mut self) -> Option<Arc<Shader>> {
+        let item = self.heap.pop()?;
+        self.queued_bytes = self.queued_bytes.saturating_sub(item.len);
+        Some(item.shader)
+    }
+}
+
+static TRANSLATION_QUEUE: Mutex<TranslationQueue> = Mutex::new(TranslationQueue::new());
+static TRANSLATION_AVAILABLE: Condvar = Condvar::new();
+
+fn translation_workers() -> bool {
+    static RUNNING: OnceLock<bool> = OnceLock::new();
+    *RUNNING.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let ram_gib = total_ram_gib();
+        let count = translation_worker_count(logical, ram_gib);
+        let mut started = 0usize;
+        for i in 0..count {
+            let spawned = std::thread::Builder::new()
+                .name(format!("larp-shader-translate-{i}"))
+                .spawn(|| {
+                    set_own_thread_priority(false);
+                    loop {
+                        let shader = {
+                            let mut q = TRANSLATION_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if let Some(shader) = q.pop() {
+                                    break shader;
+                                }
+                                q = TRANSLATION_AVAILABLE.wait(q).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        if shader.translation_state() == super::TRANSLATION_UNTRANSLATED {
+                            let _ = shader.translated();
+                        }
+                    }
+                });
+            if spawned.is_ok() {
+                started += 1;
+            }
+        }
+        if started > 0 {
+            tracing::info!(workers = started, logical, ram_gib = ?ram_gib, "shader translation workers: started");
+        }
+        started > 0
+    })
+}
+
+fn enqueue_shader_translations(shaders: Vec<Arc<Shader>>) {
+    if shaders.is_empty() || !translation_workers() {
+        return;
+    }
+    let total = shaders.len();
+    let overflow = {
+        let mut q = TRANSLATION_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let overflow = q.push_batch_bounded(shaders, MAX_TRANSLATION_QUEUE_BYTES);
+        if overflow.len() < total {
+            TRANSLATION_AVAILABLE.notify_all();
+        }
+        overflow
+    };
+    for shader in overflow {
+        if shader.translation_state() == super::TRANSLATION_UNTRANSLATED {
+            let _ = shader.translated();
+        }
+    }
+}
+
 /// Queues `p`, or puts it ahead of the queued for a draw that asks. Queue
 /// changes and worker claims happen under the same lock.
 fn start(p: &Arc<Pending>, priority: u8) {
+    let _ = start_classified(p, priority, p.is_resident_candidate());
+}
+
+fn start_classified(p: &Arc<Pending>, priority: u8, resident: bool) -> bool {
     // An ask looks under the lock ([`Queue::push`]): a worker may be about
     // to release the pipeline it is making ([`Pending::make`]).
     if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
-        return;
+        return false;
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
             p.make();
+            return true;
         }
-        return;
+        return false;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(new) = queue.push(p, priority) {
+    if let Some(new) = queue.push_classified(p, priority, resident) {
         if new {
             let waiting = WAITING.fetch_add(1, Ordering::Relaxed) + 1;
             PEAK.fetch_max(waiting, Ordering::Relaxed);
             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
         }
         AVAILABLE.notify_one();
+        return new;
+    }
+    false
+}
+
+fn queue_batch(items: Vec<(Arc<Pending>, bool)>) {
+    if items.is_empty() {
+        return;
+    }
+    if !workers() {
+        for (p, _) in items {
+            if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+                p.make();
+            }
+        }
+        return;
+    }
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut added = 0u64;
+    for (p, resident) in items {
+        if p.queue_state.load(Ordering::Relaxed) >= QUEUED {
+            continue;
+        }
+        if queue.push_classified(&p, QUEUED, resident) == Some(true) {
+            added += 1;
+        }
+    }
+    if added > 0 {
+        let waiting = WAITING.fetch_add(added, Ordering::Relaxed) + added;
+        PEAK.fetch_max(waiting, Ordering::Relaxed);
+        HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
+        AVAILABLE.notify_all();
     }
 }
 
-fn next(worker: usize) -> Arc<Pending> {
+fn next(worker: usize) -> Popped {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(worker) {
+        let cap = heavy_compute_cap(WORKERS.load(Ordering::Relaxed).max(1) as usize);
+        if let Some(p) = queue.pop_with_cap(worker, cap) {
             return p;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
@@ -2131,7 +2691,40 @@ fn workers() -> bool {
                             return;
                         }
                         let asked = Instant::now();
-                        let p = next(i);
+                        let mut popped = next(i);
+                        if !popped.requested
+                            && popped.pending.asked.load(Ordering::Relaxed) == u64::MAX
+                            && popped.pending.has_translating_shader()
+                            && popped.pending.try_defer()
+                        {
+                            let kept = {
+                                let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                                let res = queue.requeue_deferred(popped, i);
+                                if res.is_none() && !queue.heavy_compute.is_empty() {
+                                    AVAILABLE.notify_all();
+                                }
+                                res
+                            };
+                            raised = after_made(lock, mark, raised);
+                            match kept {
+                                None => continue,
+                                Some(kept) => popped = kept,
+                            }
+                        }
+                        struct HeavySlot(bool);
+                        impl Drop for HeavySlot {
+                            fn drop(&mut self) {
+                                if self.0 {
+                                    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                                    queue.finish_heavy();
+                                    if !queue.heavy_compute.is_empty() || !queue.deferred.is_empty() {
+                                        AVAILABLE.notify_all();
+                                    }
+                                }
+                            }
+                        }
+                        let heavy_slot = popped.heavy_compute;
+                        let p = popped.pending;
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then
@@ -2152,6 +2745,7 @@ fn workers() -> bool {
                         let began = Instant::now();
                         BUSY.fetch_add(1, Ordering::Relaxed);
                         {
+                            let _heavy = HeavySlot(heavy_slot);
                             // Cleared however `make` ends: no stale maker
                             // for a waiter to raise.
                             let _making = Making::new(&p.maker, worker_id(i));
@@ -2729,15 +3323,21 @@ mod tests {
         assert_eq!(default_workers_for(4, Some(127)), 3);
     }
 
-    fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
+    fn pending_with_size(stage: &'static str, name: &str, bytes: usize) -> Arc<Pending> {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
-            container: Default::default(),
+            container: vec![0xab; bytes],
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            translation_state: AtomicU8::new(super::super::TRANSLATION_UNTRANSLATED),
+            prequeued: AtomicBool::new(false),
         });
         Arc::new(Pending::new(vec![shader], None))
+    }
+
+    fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
+        pending_with_size(stage, name, 0)
     }
 
     fn drained(queue: &mut Queue) -> Vec<String> {
@@ -2766,6 +3366,8 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            translation_state: Default::default(),
+            prequeued: Default::default(),
         })
     }
 
@@ -2894,6 +3496,41 @@ mod tests {
         assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         assert!(!drawn_commit_headroom_low(16 << 30));
+    }
+
+    #[test]
+    fn unavailable_commit_sample_fails_closed_for_drawn_retention() {
+        let low = AtomicBool::new(false);
+        let warned = AtomicBool::new(false);
+        let healthy = SystemCommit {
+            used: 8 << 30,
+            limit: (8 << 30) + DRAWN_LOW_COMMIT_HEADROOM_BYTES,
+        };
+        assert!(!apply_drawn_commit_sample(Some(&healthy), &low, &warned));
+        assert!(!low.load(Ordering::Relaxed));
+        assert!(!warned.load(Ordering::Relaxed));
+        assert!(kept_under_commit_guard(true, low.load(Ordering::Relaxed)));
+        assert!(keeps_quad_variant(true, low.load(Ordering::Relaxed)));
+
+        assert!(apply_drawn_commit_sample(None, &low, &warned));
+        assert!(low.load(Ordering::Relaxed));
+        assert!(warned.load(Ordering::Relaxed));
+        assert!(!kept_under_commit_guard(true, low.load(Ordering::Relaxed)));
+        assert!(!keeps_quad_variant(true, low.load(Ordering::Relaxed)));
+
+        let low_headroom_flag = AtomicBool::new(false);
+        let low_headroom_warned = AtomicBool::new(false);
+        let constrained = SystemCommit {
+            used: 8 << 30,
+            limit: (8 << 30) + DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1,
+        };
+        assert!(apply_drawn_commit_sample(
+            Some(&constrained),
+            &low_headroom_flag,
+            &low_headroom_warned,
+        ));
+        assert!(low_headroom_flag.load(Ordering::Relaxed));
+        assert!(low_headroom_warned.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -3470,6 +4107,301 @@ mod tests {
         // The successor's own guard clears it.
         drop(Making::new(&taken.maker, worker_id(5)));
         assert_eq!(taken.maker.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn queue_orders_requested_capped_lpt_compute_resident_and_cold_graphics() {
+        assert_eq!(heavy_compute_cap(2), 2);
+        assert_eq!(heavy_compute_cap(6), 2);
+        assert_eq!(heavy_compute_cap(9), 3);
+        assert_eq!(heavy_compute_cap(12), 4);
+        assert_eq!(heavy_compute_cap(24), 8);
+
+        let mut queue = Queue::new();
+        let cold = pending("vertex", "cold");
+        let base_for_quad = pending("vertex", "base-for-quad");
+        let quad_resident = Arc::new(Pending::quad_of(&base_for_quad));
+        let drawn_resident = pending("pixel", "drawn-resident");
+        let c_small = pending_with_size("compute", "c-small", 4 * 1024);
+        let c_heavy_1 = pending_with_size("compute", "c-h1", 20 * 1024);
+        let c_heavy_2 = pending_with_size("compute", "c-h2", 64 * 1024);
+        let c_heavy_3 = pending_with_size("compute", "c-h3", 40 * 1024);
+        let req = pending("pixel", "req");
+
+        queue.push_classified(&cold, QUEUED, false);
+        queue.push_classified(&quad_resident, QUEUED, true);
+        queue.push_classified(&drawn_resident, QUEUED, true);
+        queue.push_classified(&c_small, QUEUED, false);
+        queue.push_classified(&c_heavy_1, QUEUED, false);
+        queue.push_classified(&c_heavy_2, QUEUED, false);
+        queue.push_classified(&c_heavy_3, QUEUED, false);
+        queue.push_classified(&req, REQUESTED, false);
+
+        // Cap = 2: requested first, then 2 largest heavy compute (64K, 40K).
+        let cap = 2;
+        let first = queue.pop_with_cap(0, cap).unwrap();
+        assert_eq!(first.pending.shaders[0].hash, "req");
+        assert!(first.requested);
+
+        let second = queue.pop_with_cap(1, cap).unwrap();
+        assert_eq!(second.pending.shaders[0].hash, "c-h2");
+        assert!(second.heavy_compute);
+
+        let third = queue.pop_with_cap(2, cap).unwrap();
+        assert_eq!(third.pending.shaders[0].hash, "c-h3");
+        assert!(third.heavy_compute);
+
+        // Heavy cap reached (2 in-flight): skips 20K heavy compute and runs normal compute, then resident_queued, then cold.
+        let fourth = queue.pop_with_cap(3, cap).unwrap();
+        assert_eq!(fourth.pending.shaders[0].hash, "c-small");
+        assert!(!fourth.heavy_compute);
+
+        let fifth = queue.pop_with_cap(4, cap).unwrap();
+        assert_eq!(fifth.pending.key(), quad_resident.key());
+        assert!(fifth.resident);
+
+        let sixth = queue.pop_with_cap(5, cap).unwrap();
+        assert_eq!(sixth.pending.shaders[0].hash, "drawn-resident");
+        assert!(sixth.resident);
+
+        let seventh = queue.pop_with_cap(6, cap).unwrap();
+        assert_eq!(seventh.pending.shaders[0].hash, "cold");
+        assert!(!seventh.resident);
+
+        // With 2 heavy still in-flight and no other work, cap blocks popping the 3rd heavy.
+        assert!(queue.pop_with_cap(7, cap).is_none());
+
+        // Finishing one heavy compile frees a slot for c-h1.
+        queue.finish_heavy();
+        let eighth = queue.pop_with_cap(0, cap).unwrap();
+        assert_eq!(eighth.pending.shaders[0].hash, "c-h1");
+        assert!(eighth.heavy_compute);
+        queue.finish_heavy();
+        queue.finish_heavy();
+        assert!(queue.pop_with_cap(0, cap).is_none());
+    }
+
+    #[test]
+    fn queue_defers_non_requested_translating_psos_with_bounded_retries_and_promotes_on_done() {
+        let mut queue = Queue::new();
+        let slow = pending_with_size("pixel", "slow", 1024);
+        slow.shaders[0].set_translation_state_for_test(super::super::TRANSLATION_TRANSLATING);
+        let ready_p = pending_with_size("pixel", "ready", 1024);
+        let req_slow = pending_with_size("pixel", "req-slow", 1024);
+        req_slow.shaders[0].set_translation_state_for_test(super::super::TRANSLATION_TRANSLATING);
+
+        queue.push_classified(&slow, QUEUED, false);
+        queue.push_classified(&ready_p, QUEUED, false);
+        queue.push_classified(&req_slow, REQUESTED, false);
+
+        // Requested PSO is never deferred even while its shader is TRANSLATING.
+        let j_req = queue.pop_with_cap(0, 2).unwrap();
+        assert!(j_req.requested);
+        assert_eq!(j_req.pending.shaders[0].hash, "req-slow");
+
+        // Non-requested `slow` is popped, deferred, and `ready` leapfrogs it.
+        let j_slow = queue.pop_with_cap(0, 2).unwrap();
+        assert!(!j_slow.requested);
+        assert!(j_slow.pending.has_translating_shader());
+        assert!(j_slow.pending.try_defer());
+        assert!(queue.requeue_deferred(j_slow, 0).is_none());
+
+        let j_ready = queue.pop_with_cap(0, 2).unwrap();
+        assert_eq!(j_ready.pending.shaders[0].hash, "ready");
+
+        // Once the shader finishes translating, `slow` promotes cleanly back and finishes.
+        slow.shaders[0].set_translation_state_for_test(super::super::TRANSLATION_DONE);
+        let j_promoted = queue.pop_with_cap(0, 2).unwrap();
+        assert_eq!(j_promoted.pending.shaders[0].hash, "slow");
+        assert!(!j_promoted.pending.has_translating_shader());
+
+        // Bounded deferral: after MAX_TRANSLATION_DEFERS, `try_defer` refuses further deferrals.
+        let stuck = pending_with_size("pixel", "stuck", 1024);
+        stuck.shaders[0].set_translation_state_for_test(super::super::TRANSLATION_TRANSLATING);
+        queue.push_classified(&stuck, QUEUED, false);
+        for _ in 0..MAX_TRANSLATION_DEFERS {
+            let popped = queue.pop_with_cap(0, 2).unwrap();
+            assert!(popped.pending.has_translating_shader());
+            assert!(popped.pending.try_defer());
+            assert!(queue.requeue_deferred(popped, 0).is_none());
+        }
+        let final_pop = queue.pop_with_cap(0, 2).unwrap();
+        assert!(!final_pop.pending.try_defer(), "deferral bound must prevent spinning forever");
+    }
+
+    #[test]
+    fn translation_queue_orders_unique_shaders_lpt_and_deduplicates_prequeue() {
+        let make_shader = |name: &str, bytes: usize| {
+            Arc::new(Shader {
+                stage: "compute",
+                hash: name.to_owned(),
+                container: vec![1u8; bytes],
+                translated: OnceLock::new(),
+                quad: OnceLock::new(),
+                translation_state: AtomicU8::new(super::super::TRANSLATION_UNTRANSLATED),
+                prequeued: AtomicBool::new(false),
+            })
+        };
+        let s_small = make_shader("small", 2048);
+        let s_big_a = make_shader("big-a", 65536);
+        let s_big_b = make_shader("big-b", 65536);
+        let s_mid = make_shader("mid", 16384);
+
+        let mut fed = Vec::new();
+        for s in [&s_small, &s_big_a, &s_mid, &s_big_a, &s_big_b, &s_small] {
+            if s.claim_prequeue() {
+                fed.push(Arc::clone(s));
+            }
+        }
+        assert_eq!(fed.len(), 4);
+
+        let mut tq = TranslationQueue::new();
+        tq.push_batch(fed);
+        let order: Vec<String> = std::iter::from_fn(|| tq.pop()).map(|s| s.hash.clone()).collect();
+        assert_eq!(order, ["big-a", "big-b", "mid", "small"]);
+        assert_eq!(tq.queued_bytes, 0);
+    }
+
+    #[test]
+    fn translation_worker_count_respects_memory_cap_and_upper_bound() {
+        assert_eq!(translation_worker_count(1, Some(8)), 1);
+        assert_eq!(translation_worker_count(16, Some(16)), 4);
+        assert_eq!(translation_worker_count(16, Some(24)), 6);
+        assert_eq!(translation_worker_count(64, Some(128)), 8);
+        assert_eq!(translation_worker_count(24, None), 8);
+    }
+
+    #[test]
+    fn translation_queue_enforces_byte_cap_with_inline_fallback() {
+        let make_shader = |name: &str, bytes: usize| {
+            Arc::new(Shader {
+                stage: "compute",
+                hash: name.to_owned(),
+                container: vec![0x5a; bytes],
+                translated: OnceLock::new(),
+                quad: OnceLock::new(),
+                translation_state: AtomicU8::new(super::super::TRANSLATION_UNTRANSLATED),
+                prequeued: AtomicBool::new(false),
+            })
+        };
+        assert_eq!(MAX_TRANSLATION_QUEUE_BYTES, 64 << 20);
+        let mut tq = TranslationQueue::new();
+        let a = make_shader("a", 512);
+        let b = make_shader("b", 512);
+        let c = make_shader("c", 512);
+        let overflow = tq.push_batch_bounded(vec![a, b, c], 1024);
+        assert_eq!(tq.queued_bytes, 1024);
+        assert_eq!(overflow.len(), 1);
+        assert_eq!(overflow[0].hash, "c");
+
+        let popped = tq.pop().unwrap();
+        assert_eq!(tq.queued_bytes, 512);
+        drop(popped);
+        assert!(tq.push_batch_bounded(overflow, 1024).is_empty());
+        assert_eq!(tq.queued_bytes, 1024);
+        while tq.pop().is_some() {}
+        assert_eq!(tq.queued_bytes, 0);
+    }
+
+    #[test]
+    fn pretranslate_skips_manifest_hits_and_keeps_resident_and_compute() {
+        let cold_skip = pending_with_size("pixel", "cold-skip", 4096);
+        let cold_miss = pending_with_size("pixel", "cold-miss", 4096);
+        let resident = pending_with_size("pixel", "resident", 4096);
+        let compute = pending_with_size("compute", "compute", 4096);
+        // Share `shared_shader` between a manifest-skipped cold PSO and a resident PSO:
+        // skipped PSO must NOT claim or suppress `shared_shader` for the resident PSO.
+        let shared_shader = Arc::new(Shader {
+            stage: "vertex",
+            hash: "shared-vs".to_owned(),
+            container: vec![0xcd; 2048],
+            translated: OnceLock::new(),
+            quad: OnceLock::new(),
+            translation_state: AtomicU8::new(super::super::TRANSLATION_UNTRANSLATED),
+            prequeued: AtomicBool::new(false),
+        });
+        let cold_sharing = Arc::new(Pending::new(vec![Arc::clone(&shared_shader)], None));
+        let resident_sharing = Arc::new(Pending::new(vec![Arc::clone(&shared_shader)], None));
+
+        let skip_key = cold_skip.key().to_owned();
+        let share_skip_key = cold_sharing.key().to_owned();
+        let batch = vec![
+            (Arc::clone(&cold_skip), false),
+            (Arc::clone(&cold_sharing), false),
+            (Arc::clone(&cold_miss), false),
+            (Arc::clone(&resident), true),
+            (Arc::clone(&resident_sharing), true),
+            (Arc::clone(&compute), false),
+        ];
+
+        let shaders = collect_pretranslate_shaders_with(&batch, true, false, |keys, out| {
+            // Only cold non-resident graphics pipelines are queried against the manifest.
+            assert_eq!(keys, [skip_key.as_str(), share_skip_key.as_str(), cold_miss.key()]);
+            out[0] = true;
+            out[1] = true;
+            out[2] = false;
+        });
+        let hashes: Vec<&str> = shaders.iter().map(|s| s.hash.as_str()).collect();
+        assert_eq!(hashes, ["cold-miss", "resident", "shared-vs", "compute"]);
+    }
+
+    #[ignore = "benchmark"]
+    #[test]
+    fn queue_and_translation_pool_benchmark() {
+        const HEAVY: usize = 500;
+        const SMALL_COMPUTE: usize = 500;
+        const RESIDENT: usize = 2_000;
+        const COLD: usize = 7_000;
+
+        let mut items: Vec<(Arc<Pending>, bool)> = Vec::with_capacity(HEAVY + SMALL_COMPUTE + RESIDENT + COLD);
+        for i in 0..HEAVY {
+            let p = pending_with_size("compute", &format!("h-{i}"), 20 * 1024 + (i % 64) * 512);
+            items.push((p, false));
+        }
+        for i in 0..SMALL_COMPUTE {
+            let p = pending_with_size("compute", &format!("s-{i}"), 2048);
+            items.push((p, false));
+        }
+        for i in 0..RESIDENT {
+            let p = pending_with_size("pixel", &format!("r-{i}"), 1024);
+            items.push((p, true));
+        }
+        for i in 0..COLD {
+            let p = pending_with_size("pixel", &format!("c-{i}"), 1024);
+            items.push((p, false));
+        }
+
+        let t_queue = Instant::now();
+        let mut q = Queue::new();
+        for (p, res) in &items {
+            assert_eq!(q.push_classified(p, QUEUED, *res), Some(true));
+        }
+        let mut popped = 0usize;
+        while let Some(job) = q.pop_with_cap(0, 8) {
+            if job.heavy_compute {
+                q.finish_heavy();
+            }
+            popped += 1;
+        }
+        let queue_ms = t_queue.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(popped, items.len());
+
+        let shaders: Vec<Arc<Shader>> = items.iter().map(|(p, _)| Arc::clone(&p.shaders[0])).collect();
+        let t_tq = Instant::now();
+        let mut tq = TranslationQueue::new();
+        let overflow = tq.push_batch_bounded(shaders, MAX_TRANSLATION_QUEUE_BYTES);
+        let mut tq_popped = 0usize;
+        while tq.pop().is_some() {
+            tq_popped += 1;
+        }
+        let tq_ms = t_tq.elapsed().as_secs_f64() * 1000.0;
+        assert!(overflow.is_empty());
+        assert_eq!(tq_popped, items.len());
+
+        println!(
+            "BENCH_PR_2885_SPLIT_B items={} queue_push_pop_ms={queue_ms:.2} translation_queue_push_pop_ms={tq_ms:.2} cap_bytes={MAX_TRANSLATION_QUEUE_BYTES}",
+            items.len(),
+        );
     }
 }
 

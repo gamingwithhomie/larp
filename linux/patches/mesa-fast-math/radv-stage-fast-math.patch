@@ -1,0 +1,23 @@
+diff --git a/src/amd/vulkan/radv_shader.c b/src/amd/vulkan/radv_shader.c
+index 7f28f49..48e15c2 100644
+--- a/src/amd/vulkan/radv_shader.c
++++ b/src/amd/vulkan/radv_shader.c
+@@ -597,6 +597,18 @@ radv_shader_spirv_to_nir(const struct radv_compiler_info *compiler_info, struct
+          nir->info.name = ralloc_strdup(nir, nir->info.name);
+       }
+ 
++      if (!is_internal && getenv("NEO_RADV_RELAX_FP") && strcmp(getenv("NEO_RADV_RELAX_FP"), "1") == 0 &&
++          !(getenv("NEO_RADV_RELAX_FP_NO_FRAGMENT") && strcmp(getenv("NEO_RADV_RELAX_FP_NO_FRAGMENT"), "1") == 0 && nir->info.stage == MESA_SHADER_FRAGMENT) &&
++          !(getenv("NEO_RADV_RELAX_FP_NO_COMPUTE") && strcmp(getenv("NEO_RADV_RELAX_FP_NO_COMPUTE"), "1") == 0 && nir->info.stage == MESA_SHADER_COMPUTE)) {
++         nir_foreach_function_impl(impl, nir) {
++            nir_foreach_block(block, impl) {
++               nir_foreach_instr(instr, block) {
++                  if (instr->type == nir_instr_type_alu)
++                     nir_instr_as_alu(instr)->fp_math_ctrl = nir_fp_fast_math;
++               }
++            }
++         }
++      }
+       nir_validate_shader(nir, "after spirv_to_nir");
+ 
+       vtn_free_specialization(spec);

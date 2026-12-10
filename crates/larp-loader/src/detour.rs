@@ -406,7 +406,9 @@ pub enum Placed {
     None { index: usize, error: DetourError },
     /// The `index`-th was refused (`error`) and the `broken`-th, placed
     /// before it, could not be taken out: the image holds part of the
-    /// group. The title must not run.
+    /// group. What that means is the caller's to say: a detour left behind
+    /// still runs its hook, so the caller must know that hook passes
+    /// through to the function as it was while the group is not in use.
     Broken { index: usize, error: DetourError, broken: usize },
 }
 

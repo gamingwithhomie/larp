@@ -91,3 +91,22 @@ test('non-pull-request events always run the Windows build and tests', t => {
   t.after(() => rmSync(repo.cwd, { recursive: true, force: true }));
   assert.match(runFilter(repo, { eventName: 'push' }).output, /^code_changed=true\n$/);
 });
+
+for (const [from, to, expected] of [
+  ['crates/larp/src/lib.rs', 'docs/lib.rs', true],
+  ['docs/lib.rs', 'crates/larp/src/lib.rs', true],
+  ['docs/old.md', 'docs/new.md', false],
+]) {
+  test(`rename ${from} -> ${to}: code_changed=${expected}`, t => {
+    const repo = makeRepo(from);
+    t.after(() => rmSync(repo.cwd, { recursive: true, force: true }));
+    const git = (...args) => execFileSync('git', args, { cwd: repo.cwd, stdio: 'pipe' });
+    git('config', 'diff.renames', 'true');
+    mkdirSync(dirname(join(repo.cwd, to)), { recursive: true });
+    git('mv', from, to);
+    git('commit', '-qm', 'rename');
+    const headSha = git('rev-parse', 'HEAD').toString().trim();
+    const result = runFilter(repo, { baseSha: repo.headSha, headSha });
+    assert.equal(result.output, `code_changed=${expected}\n`);
+  });
+}

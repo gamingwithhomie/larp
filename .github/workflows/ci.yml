@@ -137,7 +137,7 @@ jobs:
           fi
           BASE="${{ github.event.pull_request.base.sha }}"
           HEAD="${{ github.event.pull_request.head.sha }}"
-          if ! CHANGED_FILES="$(git diff --name-only "$BASE" "$HEAD")"; then
+          if ! CHANGED_FILES="$(git diff --no-renames --name-only "$BASE" "$HEAD")"; then
             echo "::warning::Could not determine changed files; running full Rust build and tests."
             echo "code_changed=true" >> "$GITHUB_OUTPUT"
             exit 0

@@ -48,6 +48,9 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_MOUSE_PROMPTS` | `1` (any other value is off) | off | Draws the right stick's direction prompts as a mouse with four arrows, and the `LMB` / `RMB` key caps as a mouse with that button lit. Only with key-cap prompts (`LARP_PROMPTS` showing keys) and mouse & keyboard. |
 | `LARP_MOUSE_PROMPT_ICONS` | comma-separated icon numbers (e.g. `17`) | unset | Draws more prompt icons, by number, as the mouse with arrows; `17` is the stick picture of the door lockpick. Same conditions as `LARP_MOUSE_PROMPTS`; numbers that are not icons are ignored. |
 | `LARP_CONTEXT_PROBE` | `1` (any other value is off) | off | Diagnostic, log only: logs each slot's top input context when it changes, with its group, its actions by name, and whether a stick minigame reads position or motion (build 1.0.2.1). Sends nothing to the title. |
+| `LARP_ITEM_WHEEL_KEYS` | `1` (any other value is off) | off | Drives the item wheel (held open with Tab) from mouse and keyboard: a scroll tap switches the panel (RB once), and the key bound to cover (`Q` by default) and the enter-vehicle key (`E` first when bound) pick the slot's previous / next weapon (LT / RT), only while the wheel is open. Needs mouse & keyboard. |
+| `LARP_WHEEL_ICONS` | `1` (any other value is off) | off | The item wheel's three prompts get icons of their own: a mouse with its scroll wheel lit, and the key caps of the two keys above (build 1.0.2.1). Every other prompt is unchanged. Meant to go with `LARP_ITEM_WHEEL_KEYS`; same conditions as `LARP_MOUSE_PROMPTS`. |
+| `LARP_ICON_PROBE` | `1` (any other value is off) | off | Diagnostic, log only: logs each prompt token once with its icon numbers, the icon movie's classes, and which UI movies name those icons (build 1.0.2.1). |
 
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |

@@ -6631,6 +6631,7 @@ impl State {
         // vertices as they are; any other gets its rectangles expanded.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
         let ran = ready && (!rects || self.rectangles(list, vertices, first));
+        let mut rebound = true;
         if rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
@@ -6660,9 +6661,16 @@ impl State {
                     .any(|s| s.shader.renodx == Some(crate::renodx::Role::BlitHdrAces))
                 && crate::renodx::sync_lut(list)
             {
+                // The rebake's dispatch set a compute pipeline, root signature
+                // and descriptor heap on this list. The blit draw below would
+                // be issued with them, and D3D12 drops it (the debug layer
+                // reports a compute pipeline state on DrawInstanced); bind the
+                // graphics state again.
+                let p = self.quad_pipeline(p);
                 self.after_foreign(list);
+                rebound = self.bind(list, p, false);
             }
-            {
+            if rebound {
                 let hud = self.hud_viewport();
                 let frontend = hud.or_else(|| if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None });
                 if let Some(viewport) = hud { self.set_hud_scissors(list, viewport); }
@@ -6678,17 +6686,17 @@ impl State {
                 if frontend.is_some() {
                     viewports(list, &self.viewports);
                 }
+                #[cfg(feature = "diagnostics")]
+                crate::passrec::after(list, recorded);
+                #[cfg(feature = "diagnostics")]
+                self.cells_after(list, cells);
+                #[cfg(feature = "diagnostics")]
+                self.note_views(list, false, None);
+                DRAWN.fetch_add(1, Ordering::Relaxed);
             }
-            #[cfg(feature = "diagnostics")]
-            crate::passrec::after(list, recorded);
-            #[cfg(feature = "diagnostics")]
-            self.cells_after(list, cells);
-            #[cfg(feature = "diagnostics")]
-            self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
         }
-        self.queried(list, ran);
-        if !ran {
+        self.queried(list, ran && rebound);
+        if !(ran && rebound) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);

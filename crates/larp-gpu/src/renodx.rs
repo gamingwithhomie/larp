@@ -35,8 +35,8 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
 use crate::barriers::{
-    ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE,
-    LAYOUT_UNORDERED_ACCESS, around, record_textures, uav_texture_barrier,
+    ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS, around,
+    record_textures, uav_texture_barrier,
 };
 use crate::host::{HostList, host, transition};
 use crate::object::This;
@@ -558,17 +558,20 @@ pub(crate) fn sync_lut(list: &HostList) -> bool {
         let Some(state) = lut_guard.take() else {
             return false;
         };
-        if !crate::resource::host_resource(state.title_res)
-            .is_some_and(|r| r.as_raw() == state.host_res.as_raw())
-        {
+        let Some(host_texture) = crate::resource::host_copy(state.title_res) else {
+            return false;
+        };
+        if host_texture.texture.as_raw() != state.host_res.as_raw() {
             return false;
         }
-        let [there, back] = around(
-            &state.host_res,
-            sub_all,
-            LAYOUT_SHADER_RESOURCE,
-            ACCESS_COPY_DEST,
-        );
+        // The LUT's layout where this list has it now: the title's own barriers
+        // leave it in GENERIC_READ (a shader resource its shaders write
+        // through the bake), not in the SHADER_RESOURCE this layer would pick,
+        // and a barrier from a layout it is not in is a validation error.
+        let Some(layout) = list.layout_now(&host_texture) else {
+            return false;
+        };
+        let [there, back] = around(&state.host_res, sub_all, layout, ACCESS_COPY_DEST);
         list.keep(&state.host_res);
         list.keep(&state.orig_backup);
         // SAFETY: live resources; orig_backup stays in COPY_SOURCE | NON_PIXEL_SHADER_RESOURCE.
@@ -593,11 +596,18 @@ pub(crate) fn sync_lut(list: &HostList) -> bool {
     if state.baked_gen == cur_gen && state.baked_paper_white == cur_paper_white {
         return false;
     }
-    if !crate::resource::host_resource(state.title_res)
-        .is_some_and(|r| r.as_raw() == state.host_res.as_raw())
-    {
+    let Some(host_texture) = crate::resource::host_copy(state.title_res) else {
+        return false;
+    };
+    if host_texture.texture.as_raw() != state.host_res.as_raw() {
         return false;
     }
+    // The layout the list has the LUT in now (the title leaves it in
+    // GENERIC_READ): a rebake takes it from there to unordered access and
+    // back, where the title's next barrier expects it.
+    let Some(layout) = list.layout_now(&host_texture) else {
+        return false;
+    };
 
     let mut passes = PASSES.lock().unwrap_or_else(|e| e.into_inner());
     if !passes.failed && passes.bake.is_none() {
@@ -610,12 +620,7 @@ pub(crate) fn sync_lut(list: &HostList) -> bool {
     let Some(bake) = &passes.bake else {
         return false;
     };
-    let [there, back] = around(
-        &state.host_res,
-        sub_all,
-        LAYOUT_SHADER_RESOURCE,
-        ACCESS_UNORDERED_ACCESS,
-    );
+    let [there, back] = around(&state.host_res, sub_all, layout, ACCESS_UNORDERED_ACCESS);
     list.keep(&state.host_res);
     record_textures(&list.list, &[there]);
     dispatch_bake(

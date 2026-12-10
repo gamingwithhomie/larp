@@ -807,7 +807,30 @@ fn client_norm(hwnd: HWND, x: i32, y: i32) -> Option<[f32; 2]> {
         return None;
     }
     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-    (w > 0 && h > 0).then(|| [(x as f32 / w as f32).clamp(0.0, 1.0), (y as f32 / h as f32).clamp(0.0, 1.0)])
+    let rows = larp_core::NATIVE_OUTPUT
+        .get()
+        .and_then(|&output| letterbox_for(output));
+    (w > 0 && h > 0).then(|| plane_norm(x, y, w, h, rows))
+}
+
+/// What [`client_norm`] letterboxes the cursor into on `output`: the HUD
+/// plane's rows on an output taller than 16:9, else `None`.
+fn letterbox_for(output: (u32, u32)) -> Option<((f32, f32), u32)> {
+    Some((larp_gpu::hud_layout::hud_plane_rows(output)?, output.1))
+}
+
+/// The cursor's place on the title's 16:9 HUD plane: the whole client, or on
+/// an output taller than 16:9 only the rows the plane is letterboxed into
+/// (`rows`: `(top, height)` and the output's height, in output pixels).
+fn plane_norm(x: i32, y: i32, w: i32, h: i32, rows: Option<((f32, f32), u32)>) -> [f32; 2] {
+    let mut ny = y as f32 / h as f32;
+    if let Some(((top, shown), out_h)) = rows
+        && out_h > 0
+        && shown > 0.0
+    {
+        ny = (ny * out_h as f32 - top) / shown;
+    }
+    [(x as f32 / w as f32).clamp(0.0, 1.0), ny.clamp(0.0, 1.0)]
 }
 
 fn queue_drag(dx: i32, dy: i32, prev_norm: [f32; 2], cur_norm: [f32; 2]) {
@@ -1047,7 +1070,10 @@ pub unsafe fn install(base: usize) {
         tracing::info!("mouse and keyboard: not build 1.0.2.1's map: no mouse on the map");
         return;
     }
-    if larp_gpu::hud_layout::virtual_hud() && larp_core::NATIVE_OUTPUT.get().is_some() {
+    if larp_core::NATIVE_OUTPUT
+        .get()
+        .is_some_and(|&output| larp_gpu::hud_layout::virtual_hud_enabled(output))
+    {
         // SAFETY: this is a checked call site in the mapped image, before title threads start.
         if let Err(e) = unsafe { callhook::redirect_call(base + 0x0232_3009, base + 0x0232_4d50, map_hover_coordinates) } {
             tracing::warn!(error = %e, "virtual HUD: map hover coordinate hook not placed");
@@ -1129,6 +1155,74 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
+    /// 16:10 outputs map the cursor through the letterbox in `client_norm`
+    /// (every map mouse message); the virtual-HUD hover hook is for outputs
+    /// wider than 16:9 only. No output gets both, every 16:10 one gets the
+    /// letterbox, whatever the HUD switch.
+    #[test]
+    fn each_native_output_maps_the_map_cursor_one_way() {
+        use super::letterbox_for;
+        use larp_gpu::hud_layout::virtual_hud_applies;
+        for switch_on in [false, true] {
+            for taller in [(1920, 1200), (2560, 1600), (2880, 1800)] {
+                assert!(letterbox_for(taller).is_some(), "{taller:?}");
+                assert!(!virtual_hud_applies(switch_on, taller), "{taller:?}");
+            }
+            for wider in [(2560, 1080), (3440, 1440), (3840, 1600), (5120, 1440)] {
+                assert_eq!(letterbox_for(wider), None, "{wider:?}");
+                assert_eq!(
+                    virtual_hud_applies(switch_on, wider),
+                    switch_on,
+                    "{wider:?}"
+                );
+            }
+            for stock in [(1920, 1080), (2560, 1440), (3840, 2160)] {
+                assert_eq!(letterbox_for(stock), None, "{stock:?}");
+                assert!(!virtual_hud_applies(switch_on, stock), "{stock:?}");
+            }
+        }
+    }
+
+    /// The production rows on 1920x1200: the plane's top, centre and bottom
+    /// edges, and the bars above and below it.
+    #[test]
+    fn a_1920x1200_cursor_reaches_the_plane_edges_through_the_letterbox() {
+        use super::{letterbox_for, plane_norm};
+        let rows = letterbox_for((1920, 1200));
+        assert_eq!(plane_norm(0, 60, 1920, 1200, rows), [0.0, 0.0]);
+        assert_eq!(plane_norm(960, 600, 1920, 1200, rows), [0.5, 0.5]);
+        assert_eq!(plane_norm(1920, 1140, 1920, 1200, rows), [1.0, 1.0]);
+        assert_eq!(plane_norm(0, 30, 1920, 1200, rows)[1], 0.0, "top bar");
+        assert_eq!(plane_norm(0, 1170, 1920, 1200, rows)[1], 1.0, "bottom bar");
+        assert_eq!(
+            plane_norm(480, 30, 960, 600, rows),
+            [0.5, 0.0],
+            "half-size window"
+        );
+    }
+
+    #[test]
+    fn the_map_cursor_follows_the_letterboxed_hud_plane_on_16_10() {
+        use super::plane_norm;
+        // 1920x1200: the plane is shown in rows 60..1140.
+        let wuxga = Some(((60.0, 1080.0), 1200));
+        assert_eq!(plane_norm(0, 60, 1920, 1200, wuxga), [0.0, 0.0]);
+        assert_eq!(plane_norm(960, 600, 1920, 1200, wuxga), [0.5, 0.5]);
+        assert_eq!(plane_norm(1920, 1140, 1920, 1200, wuxga), [1.0, 1.0]);
+        assert_eq!(plane_norm(0, 0, 1920, 1200, wuxga)[1], 0.0, "top bar clamps to the plane's edge");
+        assert_eq!(plane_norm(0, 1199, 1920, 1200, wuxga)[1], 1.0, "bottom bar clamps to the plane's edge");
+        // 2560x1600: rows 80..1520.
+        let qhd_plus = Some(((80.0, 1440.0), 1600));
+        assert_eq!(plane_norm(0, 80, 2560, 1600, qhd_plus)[1], 0.0);
+        assert_eq!(plane_norm(0, 440, 2560, 1600, qhd_plus)[1], 0.25);
+        assert_eq!(plane_norm(0, 1520, 2560, 1600, qhd_plus)[1], 1.0);
+        // A windowed client of another size keeps the same proportions.
+        assert_eq!(plane_norm(480, 300, 960, 600, wuxga), [0.5, 0.5]);
+        // 16:9 and ultrawide: no letterbox, the whole client.
+        assert_eq!(plane_norm(640, 360, 2560, 1440, None), [0.25, 0.25]);
+        assert_eq!(plane_norm(3440, 0, 3440, 1440, None), [1.0, 0.0]);
+    }
+
     use super::*;
 
     #[test]

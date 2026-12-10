@@ -219,8 +219,8 @@ pub fn run(
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
-        if matches!(res, (3440, 1440) | (5120, 1440)) {
-            let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
+        if takes_native_output(res) {
+            let legacy = if larp_hle::modules::d3d12x::virtual_hud_enabled(res) {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
                     .context("HUD dimensions exceed supported texture limits")?;
@@ -268,7 +268,7 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     dlss(&hash, &image)?;
-    if larp_hle::modules::d3d12x::virtual_hud()
+    if crate::hud_virtual::stage_address().is_some()
         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = larp_core::NATIVE_OUTPUT.get()
         && crate::hooks::frame_reset_for_hud(image.base(), &mode)
@@ -322,6 +322,19 @@ pub fn run(
     Ok(())
 }
 
+/// The title's own 16:9 output sizes; every other listed size takes the native output path.
+const STOCK_MODES: [(u32, u32); 5] = [
+    (1280, 720),
+    (1664, 936),
+    (1920, 1080),
+    (2560, 1440),
+    (3840, 2160),
+];
+
+pub(crate) fn takes_native_output(res: (u32, u32)) -> bool {
+    !STOCK_MODES.contains(&res)
+}
+
 /// The folder compiled pipelines are kept in: `LARP_PIPELINE_CACHE_DIR`,
 /// else `pipeline_cache_dir` of the title's settings file (read here, before
 /// the title starts), else the cache's `pipelines`. A folder asked for that
@@ -373,6 +386,65 @@ fn keep_graphics_pipelines(env: Option<&std::ffi::OsStr>, setting: Option<&str>)
                 "LARP_KEEP_GRAPHICS_PIPELINES: not 0 or 1, graphics pipelines are not kept resident"
             );
             false
+        }
+    }
+}
+
+#[cfg(test)]
+mod native_output_tests {
+    use super::takes_native_output;
+    use larp_game::settings::{SETTINGS, Target, size_of};
+
+    fn resolution_choices() -> Vec<(u32, u32)> {
+        let res = SETTINGS
+            .iter()
+            .find(|s| matches!(s.target, Target::OutputSize { .. }))
+            .expect("resolution setting exists");
+        res.choices.iter().map(|c| size_of(c.value)).collect()
+    }
+
+    #[test]
+    fn stock_16_9_choices_never_take_the_native_path() {
+        let stock: Vec<_> = resolution_choices()
+            .into_iter()
+            .filter(|&s| !takes_native_output(s))
+            .collect();
+        assert_eq!(
+            stock,
+            [
+                (3840, 2160),
+                (2560, 1440),
+                (1920, 1080),
+                (1664, 936),
+                (1280, 720),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_the_listed_non_16_9_choices_take_the_native_path() {
+        let native: Vec<_> = resolution_choices()
+            .into_iter()
+            .filter(|&s| takes_native_output(s))
+            .collect();
+        assert_eq!(
+            native,
+            [
+                (5120, 1440),
+                (3840, 1600),
+                (3440, 1440),
+                (2880, 1800),
+                (2560, 1600),
+                (2560, 1080),
+                (1920, 1200),
+            ]
+        );
+        for (w, h) in native {
+            assert_ne!(
+                u64::from(w) * 9,
+                u64::from(h) * 16,
+                "{w}x{h} is 16:9 but takes the native path"
+            );
         }
     }
 }

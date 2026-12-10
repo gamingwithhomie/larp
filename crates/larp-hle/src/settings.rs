@@ -75,7 +75,9 @@ impl Opt {
     fn when(&self, live: bool) -> When {
         match self.def.when {
             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
-                && larp_gpu::hud_layout::virtual_hud() =>
+                && larp_core::NATIVE_OUTPUT
+                    .get()
+                    .is_some_and(|&output| larp_gpu::hud_layout::virtual_hud_enabled(output)) =>
             {
                 if larp_gpu::hud_layout::live() {
                     When::Reset
@@ -1050,7 +1052,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
                 // HUD/menus scale properly and match the patched UI memory pool (Issues #7, #14).
                 if (w, h) != (3840, 2160) {
                     write(block, 0x638, Kind::Bool, 1.0);
-                    let active = if larp_gpu::hud_layout::virtual_hud() {
+                    let active = if larp_core::NATIVE_OUTPUT.get() == Some(&(w, h))
+                        && larp_gpu::hud_layout::virtual_hud_enabled((w, h))
+                    {
                         larp_gpu::hud_layout::active_virtual_size()
                     } else {
                         None
@@ -1304,6 +1308,38 @@ mod tests {
         assert_eq!(parsed_dims("2160p"), Some((3840, 2160)));
         assert_eq!(parse(res, "default"), Some(None));
         assert_eq!(parse(res, "800x600"), None);
+    }
+
+    #[test]
+    fn output_size_rejects_sizes_not_in_the_list() {
+        // Only listed sizes reach the native output patch: an arbitrary
+        // wide, tall, portrait or zero size is refused at the parser.
+        let res = SETTINGS
+            .iter()
+            .find(|s| matches!(s.target, Target::OutputSize { .. }))
+            .expect("resolution setting exists");
+        for raw in [
+            "3841x2160",
+            // Over the indirect clamp's group capacity at a native render size.
+            "7680x2160",
+            "5120x2160",
+            "3840x2400",
+            "7000x1000",
+            "65535x1",
+            "1920x1201",
+            "1080x1920",
+            "2160x3840",
+            "3840x0",
+            "0x2160",
+            "0x0",
+            "x",
+            "5120x",
+        ] {
+            assert_eq!(parse(res, raw), None, "{raw}");
+        }
+        for listed in ["5120x1440", "2560x1080", "1920x1200", "2560x1600"] {
+            assert!(parse(res, listed).flatten().is_some(), "{listed}");
+        }
     }
 
     #[test]

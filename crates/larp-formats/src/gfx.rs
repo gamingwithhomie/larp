@@ -1032,14 +1032,17 @@ mod tests {
     }
 
     #[test]
-    fn a_sprite_copy_reads_no_character_past_its_placement() {
-        // Each placement's body ends before its character, so the two bytes
-        // read for it would be the END tag's header (0), which names shape 0.
+    fn a_short_placement_does_not_take_a_shape_from_the_tag_after_it() {
+        // Each placement's body ends before its character. The next tag's
+        // header (DefineShape3, length 8) reads as shape 2056, which the movie
+        // defines, so reading past the placement would copy that shape and
+        // write the new id over the next tag's header.
+        let next = tag(DEFINE_SHAPE_3, &[0x08, 0x08, 0, 0, 0, 0, 0, 0]);
         for placement in [tag(PLACE_OBJECT, &[]), tag(PLACE_OBJECT_2, &[0b10, 1, 0])] {
-            let own = [placement, tag(END, &[])].concat();
+            let own = [placement, next.clone(), tag(END, &[])].concat();
             let sprite = [&[5, 0, 1, 0][..], &own].concat();
             let bytes = movie(&[
-                tag(DEFINE_SHAPE_3, &[0, 0, 0]),
+                tag(DEFINE_SHAPE_3, &[0x08, 0x08, 0, 0, 0, 0, 0, 0]),
                 tag(DEFINE_SPRITE, &sprite),
                 tag(END, &[]),
             ]);

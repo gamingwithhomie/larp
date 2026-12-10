@@ -87,14 +87,36 @@ pub struct SpaceInfo {
 
 /// Bytes under `dir`, or the first path that could not be read: an
 /// unreadable entry must not shrink the usage and overstate the quota left.
+///
+/// An entry below `dir` that is gone by the time it is read (the title
+/// removed it while the scan ran) uses no bytes any more and counts as
+/// none. `dir` itself missing, and every other failure, fails the scan.
 fn used_bytes(dir: &Path) -> Result<u64, (PathBuf, io::Error)> {
+    used_bytes_seen(dir, &mut |_| {})
+}
+
+/// [`used_bytes`], with `before` called for each subfolder listed, before
+/// it is read (the moment a title's delete can fall in).
+fn used_bytes_seen(dir: &Path, before: &mut dyn FnMut(&Path)) -> Result<u64, (PathBuf, io::Error)> {
     let at_dir = |error| (dir.to_owned(), error);
+    let gone = |error: &io::Error| error.kind() == io::ErrorKind::NotFound;
     let mut used = 0u64;
     for entry in std::fs::read_dir(dir).map_err(at_dir)? {
         let entry = entry.map_err(at_dir)?;
-        let metadata = entry.metadata().map_err(|error| (entry.path(), error))?;
+        let path = entry.path();
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if gone(&error) => continue,
+            Err(error) => return Err((path, error)),
+        };
         let size = if metadata.is_dir() {
-            used_bytes(&entry.path())?
+            before(&path);
+            match used_bytes_seen(&path, before) {
+                Ok(size) => size,
+                // The subfolder itself, listed a moment ago, is gone.
+                Err((failed, error)) if failed == path && gone(&error) => 0,
+                Err(failed) => return Err(failed),
+            }
         } else {
             metadata.len()
         };
@@ -230,6 +252,32 @@ mod tests {
         let (path, error) = used_bytes(&missing).unwrap_err();
         assert_eq!(path, missing);
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The title removes a subfolder after it was listed and before it is
+    /// read: its bytes are not in use any more, and the scan goes on. Made
+    /// to happen at exactly that moment, at either depth.
+    #[test]
+    fn a_subdirectory_removed_during_the_scan_counts_as_none() {
+        let dir = scratch("vanished");
+        let deep = dir.join("kept").join("going");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir(dir.join("slot")).unwrap();
+        std::fs::write(dir.join("index"), b"abc").unwrap();
+        std::fs::write(dir.join("kept").join("save"), [0u8; 10]).unwrap();
+        std::fs::write(dir.join("slot").join("save"), [0u8; 100]).unwrap();
+        std::fs::write(deep.join("save"), [0u8; 1000]).unwrap();
+        assert_eq!(used_bytes(&dir).unwrap(), 1113);
+        let mut removed = 0;
+        let used = used_bytes_seen(&dir, &mut |child| {
+            if child.ends_with("slot") || child.ends_with("going") {
+                std::fs::remove_dir_all(child).unwrap();
+                removed += 1;
+            }
+        });
+        assert_eq!(removed, 2);
+        assert_eq!(used.unwrap(), 13);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

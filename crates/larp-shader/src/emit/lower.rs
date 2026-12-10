@@ -2289,19 +2289,29 @@ pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
     TEST_HOST_FLOAT_BITS.replace(bits)
 }
 
-pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
-    if is_nvidia { raw_bits & 0b111 } else { 0 }
+pub(crate) fn resolve_host_float_bits(raw_bits: Option<u32>, is_nvidia: bool, is_amd: bool) -> u32 {
+    if is_nvidia {
+        raw_bits.unwrap_or(0) & 0b111
+    } else if is_amd {
+        // On AMD RDNA 2/3/4, native FMax/FMin (bit 0) and med3 const-clamp (bit 2)
+        // match the console's RDNA 2 ISA (excluding the degenerate (-0.0, +0.0) med3
+        // constant pair). Bit 1 (legacy_mul) stays off on AMD.
+        raw_bits.unwrap_or(0b101) & 0b101
+    } else {
+        0
+    }
 }
 
 /// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
-/// bit 2: med3 clamp). Opt-in on NVIDIA via `LARP_HOST_FLOAT=1` (or bitmask `1..7`);
-/// defaults to `0` (off) so existing shader caches and default lowering stay unchanged.
+/// bit 2: med3 clamp). On AMD, defaults to `0b101` (bits 0 & 2; bit 1 stays off;
+/// `LARP_HOST_FLOAT=0` rolls back); opt-in on NVIDIA via `LARP_HOST_FLOAT=1` (or
+/// bitmask `1..7`), defaulting to `0` so NVIDIA/other caches and lowering stay unchanged.
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
         return bits & 0b111;
     }
-    static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     let bits = *ASKED.get_or_init(|| {
         std::env::var("LARP_HOST_FLOAT").ok().and_then(|v| {
             let s = v.trim();
@@ -2312,9 +2322,9 @@ pub fn host_float_bits() -> u32 {
             } else {
                 s.parse::<u32>().ok().map(|b| b & 0b111)
             }
-        }).unwrap_or(0)
+        })
     });
-    resolve_host_float_bits(bits, host_nvidia())
+    resolve_host_float_bits(bits, host_nvidia(), host_is_amd())
 }
 
 #[cfg(test)]
@@ -5442,6 +5452,7 @@ impl<'a> Lower<'a> {
             if let Some((v, k1, k2, x, y)) = ordered
                 && !x.is_nan()
                 && !y.is_nan()
+                && !(x == 0.0 && y == 0.0 && x.to_bits() != y.to_bits())
             {
                 let (lo, hi) = if x.total_cmp(&y).is_le() { (k1, k2) } else { (k2, k1) };
                 let raised = self.binary(35, v, lo);

@@ -2244,35 +2244,6 @@ mod tests {
         assert_eq!(registry.lock().unwrap().get(&42), Some(&layout));
     }
 
-    #[test]
-    fn tmp_bench_alloc_free_pair() {
-        let n = 200_000u32;
-        let raw_layout = layout(1000, 0).unwrap();
-        let t = std::time::Instant::now();
-        for _ in 0..n {
-            // SAFETY: raw allocation loop for A/B measurement.
-            let b = unsafe { alloc(raw_layout) };
-            assert!(!b.is_null());
-            // SAFETY: as above.
-            unsafe { dealloc(b, raw_layout) };
-        }
-        let raw = t.elapsed();
-        let t = std::time::Instant::now();
-        for _ in 0..n {
-            let b = XMemAllocDefault(1000, 0);
-            assert!(!b.is_null());
-            XMemFreeDefault(b, 0);
-        }
-        let xmem = t.elapsed();
-        println!(
-            "BENCH raw alloc/dealloc: {:?} ({:.0} ns/op); XMemAllocDefault+FreeDefault (registry): {:?} ({:.0} ns/op)",
-            raw,
-            raw.as_nanos() as f64 / n as f64,
-            xmem,
-            xmem.as_nanos() as f64 / n as f64
-        );
-    }
-
     /// When registration fails, the allocation comes back null and the
     /// block is given back uncounted: the same answer a failed `alloc`
     /// gives, instead of an abort from growing the registry under memory

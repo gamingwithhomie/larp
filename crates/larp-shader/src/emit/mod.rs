@@ -123,7 +123,10 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{host_float_bits, host_nvidia, host_uses_wave32, set_host_max_wave, set_host_nvidia};
+pub use lower::{
+    host_float_bits, host_is_amd, host_nvidia, host_uses_wave32, set_host_amd, set_host_max_wave,
+    set_host_nvidia,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
@@ -172,6 +175,51 @@ pub fn loop_report() -> bool {
     *ON.get_or_init(|| {
         cfg!(feature = "diagnostics") && std::env::var_os("LARP_LOOP_REPORT").is_some_and(|v| v != "0")
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_ON_WINE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether this process runs under Wine (`ntdll.dll` exports `wine_get_version`),
+/// matching `larp-gpu`'s `host::on_wine`.
+pub fn on_wine() -> bool {
+    #[cfg(test)]
+    if let Some(wine) = TEST_ON_WINE.get() {
+        return wine;
+    }
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+            // SAFETY: plain lookups in ntdll, always loaded.
+            unsafe {
+                let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+                !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
+/// Whether the NVIDIA/vkd3d-proton buffer-offset `umin` clamp can be skipped on
+/// bounded descriptor-heap views (`createHandleFromHeap`), while strictly keeping
+/// it on unbounded root descriptors (`createHandleFromBinding`).
+///
+/// Active only on native Windows AMD (`host_is_amd() && !on_wine()`).
+pub fn skip_heap_umin_clamp_enabled() -> bool {
+    skip_heap_umin_clamp_for(lower::host_is_amd(), on_wine())
+}
+
+/// Pure predicate for [`skip_heap_umin_clamp_enabled`].
+#[inline]
+pub(crate) fn skip_heap_umin_clamp_for(is_amd: bool, on_wine: bool) -> bool {
+    is_amd && !on_wine
 }
 
 /// The clean-up passes that run over a translated program before it is

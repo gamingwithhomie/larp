@@ -44,6 +44,10 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_HAPTICS_GAIN_DB` | float dB | `8.0` | Gain in dB applied to the `PadHaptics` USB actuator stream. Also adjustable live (`0` to `+14 dB`) in `F10 → Controls`. |
 | `LARP_HAPTICS_LOG` | `0`, `1` | `0` | Logs `PadHaptics` mixer frame rates, drops, and peak levels every 5 seconds. |
 | `LARP_PAD_EFFECTS_LOG` | `0`, `1` | `0` | Logs PS5 R2 vehicle throttle notch state transitions. |
+| `LARP_PUZZLE_MOUSE` | `1` (any other value is off) | off | While a stick minigame that reads the stick's position is on screen (the three lockpicks of build 1.0.2.1), the mouse places that stick without holding `right_stick_drag` / `left_stick_drag`. The minigames that read how far the stick moved are not covered. Needs mouse & keyboard. |
+| `LARP_MOUSE_PROMPTS` | `1` (any other value is off) | off | Draws the right stick's direction prompts as a mouse with four arrows, and the `LMB` / `RMB` key caps as a mouse with that button lit. Only with key-cap prompts (`LARP_PROMPTS` showing keys) and mouse & keyboard. |
+| `LARP_MOUSE_PROMPT_ICONS` | comma-separated icon numbers (e.g. `17`) | unset | Draws more prompt icons, by number, as the mouse with arrows; `17` is the stick picture of the door lockpick. Same conditions as `LARP_MOUSE_PROMPTS`; numbers that are not icons are ignored. |
+| `LARP_CONTEXT_PROBE` | `1` (any other value is off) | off | Diagnostic, log only: logs each slot's top input context when it changes, with its group, its actions by name, and whether a stick minigame reads position or motion (build 1.0.2.1). Sends nothing to the title. |
 
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |

@@ -201,15 +201,17 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
     let weapon_read = mouse::weapon_read_wanted();
     let flight_keys = mouse::flight_keys_wanted();
-    if !driving && !hook_auto_center && !weapon_read && !flight_keys {
-        return;
-    }
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
-        tracing::warn!(
-            "vehicle controls: not for this build, keyboard driving and the auto-center switch stay off"
-        );
+        if driving || hook_auto_center || weapon_read || flight_keys {
+            tracing::warn!(
+                "vehicle controls: not for this build, keyboard driving and the auto-center switch stay off"
+            );
+        }
         return;
     }
+    // Always record `BASE` for build 1.0.2.1 so live profile changes in F10
+    // (e.g., switching from Modern PC to Classic PC flight binds) can read seats
+    // without requiring a restart; hooks are still only patched when requested.
     BASE.store(base, Ordering::Release);
     AUTO_CENTER_MODE.store(ac_mode as u8, Ordering::Release);
     if driving {
@@ -356,41 +358,54 @@ fn in_play(base: usize) -> bool {
     }
 }
 
-/// Where the local player sits: none on foot, out of play, or when neither
-/// feature is on.
-pub fn seat() -> Seat {
-    static LAST: AtomicU8 = AtomicU8::new(0);
-    let base = BASE.load(Ordering::Acquire);
-    let seat = if base == 0 || !in_play(base) {
-        Seat::None
-    } else {
-        // SAFETY: the 1.0.2.1 image's local player, then its entity state,
-        // each pointer checked before it is read through.
-        unsafe {
-            let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
-            if !ptr_ok(player) {
-                Seat::None
-            } else {
-                let handle = ((player + 0x9c) as *const u32).read_unaligned();
-                match vehicle_ped_is_in(base, player, handle) {
-                    None => Seat::None,
-                    Some(veh) if is_driver_of(base, veh, player) => {
-                        if is_aircraft(veh) {
-                            Seat::AircraftPilot
-                        } else {
-                            Seat::Driver
-                        }
-                    }
-                    Some(_) => Seat::Passenger,
+/// Reads the local player's seat from an in-play `base` image.
+/// Returns `None` when the local-player pointer is invalid so callers never
+/// mistake a transient invalid read for confirmed on-foot (`Some(Seat::None)`).
+unsafe fn seat_in_play_in(base: usize) -> Option<Seat> {
+    // SAFETY: the 1.0.2.1 image's local player, then its entity state,
+    // each pointer checked before it is read through.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+            return None;
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        let seat = match vehicle_ped_is_in(base, player, handle) {
+            None => Seat::None,
+            Some(veh) if is_driver_of(base, veh, player) => {
+                if is_aircraft(veh) {
+                    Seat::AircraftPilot
+                } else {
+                    Seat::Driver
                 }
             }
-        }
-    };
+            Some(_) => Seat::Passenger,
+        };
+        Some(seat)
+    }
+}
+
+/// Where the local player sits while in active gameplay: `None` when out of
+/// play (map, pause, front end, unsupported build, or invalid player pointer),
+/// or `Some(seat)` when a valid player read confirms the seat.
+pub fn seat_in_play() -> Option<Seat> {
+    static LAST: AtomicU8 = AtomicU8::new(0);
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    // SAFETY: `BASE` is set only for build 1.0.2.1; `in_play` verified gameplay.
+    let seat = unsafe { seat_in_play_in(base)? };
     let code = seat as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {
         tracing::debug!(?seat, "vehicle controls: seat changed");
     }
-    seat
+    Some(seat)
+}
+
+/// Where the local player sits: none on foot, out of play, or when unsupported.
+pub fn seat() -> Seat {
+    seat_in_play().unwrap_or(Seat::None)
 }
 
 unsafe fn director_rendering(dir: u64, dominant: u64) -> bool {
@@ -828,5 +843,40 @@ mod tests {
             write_u32(&mut comp_pool, PED_WEAPON_HASH_OFF as usize, 0xd5dc_4865);
             assert_eq!(equipped_weapon_hash_in(base), Some(0xd5dc_4865));
         }
+    }
+
+    #[test]
+    fn invalid_player_pointer_returns_none_and_preserves_f5_latch() {
+        let mut arena = vec![0u8; PED_COMP_POOLS + 16];
+        let mut player = vec![0u64; 0x20];
+        let player_bytes = unsafe {
+            std::slice::from_raw_parts_mut(player.as_mut_ptr().cast::<u8>(), player.len() * 8)
+        };
+        player_bytes[0x30] = ENTITY_TYPE_PED;
+        let valid_player = player.as_ptr() as u64;
+        let base = arena.as_ptr() as usize;
+
+        let mut was_in = true;
+        let mut force = true;
+
+        // Invalid pointers (null, low non-zero, unaligned) must return `None`
+        // (unknown/out-of-play) and must NOT clear `FORCE_ON_FOOT_MODE`.
+        for bad_ptr in [0u64, 0x1000, valid_player | 1] {
+            write_u64(&mut arena, LOCAL_PLAYER, bad_ptr);
+            // SAFETY: `arena` covers `LOCAL_PLAYER` and `seat_in_play_in` checks `ptr_ok` first.
+            let sample = unsafe { seat_in_play_in(base) };
+            assert_eq!(sample, None, "bad_ptr={bad_ptr:#x}");
+            assert!(!mouse::step_force_on_foot(sample, &mut was_in, &mut force));
+            assert!(force && was_in);
+        }
+
+        // Only a valid local-player read confirming no vehicle emits `Some(Seat::None)`
+        // and auto-clears the F5 latch.
+        write_u64(&mut arena, LOCAL_PLAYER, valid_player);
+        // SAFETY: `arena` covers all `.data` globals read by `seat_in_play_in` and `valid_player` is aligned.
+        let sample = unsafe { seat_in_play_in(base) };
+        assert_eq!(sample, Some(Seat::None));
+        assert!(mouse::step_force_on_foot(sample, &mut was_in, &mut force));
+        assert!(!force && !was_in);
     }
 }

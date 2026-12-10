@@ -2607,9 +2607,9 @@ pub fn handle_window_message(
         false
     };
     if !mnk_enabled() {
+        MAP_RELEASED.store(false, Ordering::Relaxed);
+        MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
         if owns_capture(target) {
-            MAP_RELEASED.store(false, Ordering::Relaxed);
-            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             set_capture(hwnd, false);
         }
         let foreground = !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd };
@@ -2703,7 +2703,7 @@ pub fn handle_window_message(
             }
             false
         }
-        wm::WM_KILLFOCUS => {
+        wm::WM_KILLFOCUS | wm::WM_CANCELMODE => {
             if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
@@ -2751,6 +2751,7 @@ pub fn handle_window_message(
             }
             if !owns_capture(target) {
                 if super::maps_keys() && set_capture(hwnd, true) {
+                    MAP_RELEASED.store(false, Ordering::Relaxed);
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     return true;
                 }
@@ -2866,11 +2867,13 @@ pub fn handle_window_message(
                 } else if wparam == 0x75 /* VK_F6 */ {
                     if is_captured() {
                         if owns_capture(target) {
+                            MAP_RELEASED.store(false, Ordering::Relaxed);
                             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                             set_capture(hwnd, false);
                             return true;
                         }
                     } else if set_capture(hwnd, true) {
+                        MAP_RELEASED.store(false, Ordering::Relaxed);
                         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                         return true;
                     }
@@ -2902,15 +2905,17 @@ pub fn handle_window_message(
                 // Relative motion
                 RAW_DX.fetch_add(dx, Ordering::Relaxed);
                 RAW_DY.fetch_add(dy, Ordering::Relaxed);
-                if dx != 0 || dy != 0 {
-                    crate::vehicle::note_mouse_motion();
-                }
                 if deliberate_motion(dx, dy) {
                     super::note_input(super::LastInput::KeyboardMouse);
                 }
-                // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
-                if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
-                    crate::mousehook::add_motion(dx, dy);
+                if super::maps_keys() {
+                    if dx != 0 || dy != 0 {
+                        crate::vehicle::note_mouse_motion();
+                    }
+                    // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
+                    if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
+                        crate::mousehook::add_motion(dx, dy);
+                    }
                 }
             }
             false
@@ -3001,7 +3006,28 @@ fn is_mouse_vk(vk: u8) -> bool {
 
 /// `F5` temporarily overrides `keyboard_driving` back to on-foot bindings
 /// (useful in scripted vehicle seats where the game expects normal prompts).
+/// Auto-clears when exiting a vehicle back to on foot in active play.
 static FORCE_ON_FOOT_MODE: AtomicBool = AtomicBool::new(false);
+static WAS_IN_VEHICLE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn step_force_on_foot(
+    seat_in_play: Option<crate::vehicle::Seat>,
+    was_in_vehicle: &mut bool,
+    force_on_foot: &mut bool,
+) -> bool {
+    let Some(seat) = seat_in_play else {
+        // Out of play or unknown (world map, pause, frontend, invalid player
+        // pointer): preserve F5 state and vehicle latch.
+        return false;
+    };
+    let in_vehicle = seat != crate::vehicle::Seat::None;
+    let prev = std::mem::replace(was_in_vehicle, in_vehicle);
+    if prev && !in_vehicle && *force_on_foot {
+        *force_on_foot = false;
+        return true;
+    }
+    false
+}
 
 fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     let len = x.hypot(y);
@@ -3315,10 +3341,26 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         }
     };
 
-    // Where the player sits, read only when a seat feature is on.
-    let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
+    // Where the player sits, polled once per tick and reused for weapon extras and F5 auto-reset.
+    let weapon_extras = LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0;
+    let seat_needed = crate::vehicle::keyboard_driving()
+        || cfg.flight.any()
+        || weapon_extras
+        || FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
+    let actual_seat = if seat_needed {
+        crate::vehicle::seat_in_play()
+    } else {
+        None
+    };
+    let mut was_in_veh = WAS_IN_VEHICLE.load(Ordering::Relaxed);
+    let mut force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
+    if step_force_on_foot(actual_seat, &mut was_in_veh, &mut force_on_foot) {
+        FORCE_ON_FOOT_MODE.store(false, Ordering::SeqCst);
+        tracing::info!("mouse: force on-foot mode (F5) auto-cleared after exiting vehicle");
+    }
+    WAS_IN_VEHICLE.store(was_in_veh, Ordering::Relaxed);
     let seat = if !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any()) {
-        crate::vehicle::seat()
+        actual_seat.unwrap_or(crate::vehicle::Seat::None)
     } else {
         crate::vehicle::Seat::None
     };
@@ -3418,9 +3460,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
 
     // Weapon-aware extras (off unless asked): unarmed LMB melee, and the
-    // aiming sensitivity. The weapon is read only when one of them is on.
-    let weapon_extras = LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0;
-    let on_foot = weapon_extras && crate::vehicle::seat() == crate::vehicle::Seat::None;
+    // aiming sensitivity. Reuses `actual_seat` polled above.
+    let on_foot = weapon_extras && actual_seat == Some(crate::vehicle::Seat::None);
     let unarmed = if weapon_extras && on_foot { crate::vehicle::is_unarmed() } else { None };
     apply_lmb_melee(on_foot, wheel_open, mb, LMB_MELEE.load(Ordering::Relaxed), unarmed, &mut buttons);
     ARMED_AIMING.store(
@@ -5438,5 +5479,53 @@ mod tests {
         assert_eq!(ijkl_right_stick(&[ks(b'J')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'K')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'L')], true, &cfg.flight), (0.0, 0.0));
+    }
+
+    #[test]
+    fn force_on_foot_mode_auto_clears_on_vehicle_exit_but_not_on_pause_or_pre_entry() {
+        use crate::vehicle::Seat;
+        let mut was_in = false;
+        let mut force = true;
+        // Toggled on foot before entering a vehicle -> stays enabled.
+        assert!(!step_force_on_foot(Some(Seat::None), &mut was_in, &mut force));
+        assert!(force && !was_in);
+        // Entering a vehicle latches `was_in` while keeping F5 active.
+        assert!(!step_force_on_foot(Some(Seat::Driver), &mut was_in, &mut force));
+        assert!(force && was_in);
+        // Opening world map / pause / frontend (`None` = out of play) preserves F5 and latch.
+        assert!(!step_force_on_foot(None, &mut was_in, &mut force));
+        assert!(force && was_in);
+        // Returning to driver seat preserves F5.
+        assert!(!step_force_on_foot(Some(Seat::Driver), &mut was_in, &mut force));
+        assert!(force && was_in);
+        // Exiting vehicle back to on foot in play auto-clears F5.
+        assert!(step_force_on_foot(Some(Seat::None), &mut was_in, &mut force));
+        assert!(!force && !was_in);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn f6_and_cancelmode_clear_map_released_and_release_capture() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        const HWND_A: usize = 0x1000;
+        let _lock = MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _mock = MockOsGuard::install();
+        let hwnd = HWND_A as windows_sys::Win32::Foundation::HWND;
+
+        assert!(set_capture(hwnd, true));
+        MAP_RELEASED.store(true, Ordering::Relaxed);
+        // F6 release clears MAP_RELEASED so a subsequent WM_MOUSEMOVE does not re-capture.
+        assert!(handle_window_message(hwnd, wm::WM_KEYDOWN, 0x75, 0));
+        assert!(!mouse_captured());
+        assert!(!MAP_RELEASED.load(Ordering::Relaxed));
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
+
+        // WM_CANCELMODE releases capture and clears MAP_RELEASED just like WM_KILLFOCUS.
+        assert!(set_capture(hwnd, true));
+        MAP_RELEASED.store(true, Ordering::Relaxed);
+        assert!(!handle_window_message(hwnd, wm::WM_CANCELMODE, 0, 0));
+        assert!(!mouse_captured());
+        assert!(!MAP_RELEASED.load(Ordering::Relaxed));
     }
 }

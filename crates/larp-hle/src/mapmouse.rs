@@ -774,6 +774,26 @@ impl Ui {
         on_map
     }
 
+    /// Clears stuck drag / swallow state if a mouse button was released outside
+    /// the game window (no `WM_*BUTTONUP` arrives), using `WM_MOUSEMOVE`'s `wparam`
+    /// (`MK_LBUTTON`, `MK_RBUTTON`, `MK_MBUTTON`).
+    fn sync_move_buttons(&mut self, wparam: usize) {
+        const MK_LBUTTON: usize = 0x0001;
+        const MK_RBUTTON: usize = 0x0002;
+        const MK_MBUTTON: usize = 0x0010;
+        if (wparam & MK_LBUTTON) == 0 {
+            self.lmb = None;
+            self.swallow_lmb = false;
+        }
+        if (wparam & MK_RBUTTON) == 0 {
+            self.swallow_rmb = false;
+        }
+        if (wparam & MK_MBUTTON) == 0 {
+            self.mmb = None;
+            self.swallow_mmb = false;
+        }
+    }
+
     /// A move to `(x, y)`: the drag it makes, if any, from `prev_norm`.
     fn moved(&mut self, x: i32, y: i32, norm: [f32; 2]) -> Option<(i32, i32, [f32; 2])> {
         let mut out = None;
@@ -896,6 +916,7 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
     let now = now_us();
     match message {
         wm::WM_MOUSEMOVE => {
+            ui.sync_move_buttons(wparam);
             let Some(norm) = client_norm(hwnd, x, y) else {
                 return;
             };
@@ -1237,5 +1258,39 @@ mod tests {
         // Non-finite or zero deltas are ignored.
         accumulate_touchpad_drag(&mut slot, f32::NAN, 0.1);
         assert_eq!(slot.unwrap().cur_norm, [0.95, 0.15]);
+    }
+
+    #[test]
+    fn mousemove_with_cleared_button_bits_releases_stuck_drag() {
+        let mut ui = Ui::new();
+        ui.lmb = Some(Held {
+            origin: (100, 100),
+            last: (120, 100),
+            last_norm: [0.5, 0.5],
+            dragged: true,
+        });
+        ui.mmb = Some(Held {
+            origin: (100, 100),
+            last: (120, 100),
+            last_norm: [0.5, 0.5],
+            dragged: true,
+        });
+        ui.swallow_lmb = true;
+        ui.swallow_rmb = true;
+        ui.swallow_mmb = true;
+
+        // While MK_LBUTTON (0x0001) is still set, LMB stays active while MMB/RMB clear.
+        ui.sync_move_buttons(0x0001);
+        assert!(ui.lmb.is_some());
+        assert!(ui.swallow_lmb);
+        assert!(ui.mmb.is_none());
+        assert!(!ui.swallow_mmb);
+        assert!(!ui.swallow_rmb);
+
+        // Once MK_LBUTTON is 0 (released outside window), stuck LMB drag clears cleanly.
+        ui.sync_move_buttons(0);
+        assert!(ui.lmb.is_none());
+        assert!(!ui.swallow_lmb);
+        assert_eq!(ui.moved(140, 100, [0.6, 0.5]), None);
     }
 }

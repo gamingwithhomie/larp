@@ -553,6 +553,8 @@ struct Lower<'a> {
     /// View shifts read from the host's table by heap slot
     /// ([`super::shader::SLOT_SHIFTS`]), by block and descriptor load.
     shifts: HashMap<(usize, Site, u8), V>,
+    /// Values loaded directly from `SLOT_SHIFTS` (always `0 | 4 | 8 | 12`, i.e. `0 mod 4`).
+    shift_vals: HashSet<V>,
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
@@ -3107,6 +3109,7 @@ impl<'a> Lower<'a> {
             handles: HashMap::new(),
             strides: HashMap::new(),
             shifts: HashMap::new(),
+            shift_vals: HashSet::new(),
             constants: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -10131,7 +10134,9 @@ impl<'a> Lower<'a> {
             &[h, byte, iu, mask, align],
         );
         let f = self.s.m.extract(c, r, 0);
-        self.as_int(f)
+        let v = self.as_int(f);
+        self.shift_vals.insert(v);
+        v
     }
 
     /// The byte offset `off` through a raw view that begins `shift` bytes
@@ -14264,12 +14269,11 @@ impl<'a> Lower<'a> {
             let within = self.s.m.bin(c, Bin::And, byte, k3);
             let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
             let shift = self.s.m.bin(c, Bin::Shl, within, k3);
-            let four = self.s.m.i32(4);
-            let next = self.s.m.bin(c, Bin::Add, aligned, four);
             let ones = self.s.m.i32(if bits == 8 { 0xff } else { 0xffff });
-            let zero = self.s.m.i32(0);
-            let k8 = self.s.m.i32(8);
-            let straddles = self.s.m.cmp(c, pred::EQ, within, k3);
+            // For 16-bit accesses, only byte offsets congruent to 3 (mod 4) can
+            // cross a 4-byte boundary into the next dword.
+            let may_straddle =
+                bits == 16 && (self.s.m.mod4_mask(byte, &self.shift_vals) & (1 << 3)) != 0;
             if !store {
                 let mask = self.s.m.i8(1);
                 let align = self.s.m.i32(4);
@@ -14287,7 +14291,12 @@ impl<'a> Lower<'a> {
                 };
                 let low = dword(self, aligned);
                 let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
-                if bits == 16 {
+                if may_straddle {
+                    let four = self.s.m.i32(4);
+                    let next = self.s.m.bin(c, Bin::Add, aligned, four);
+                    let zero = self.s.m.i32(0);
+                    let k8 = self.s.m.i32(8);
+                    let straddles = self.s.m.cmp(c, pred::EQ, within, k3);
                     let high = dword(self, next);
                     let high = self.s.m.bin(c, Bin::Shl, high, k8);
                     let high = self.s.m.select(c, straddles, high, zero);
@@ -14312,8 +14321,6 @@ impl<'a> Lower<'a> {
             let clear = self.s.m.bin(c, Bin::Shl, ones, shift);
             let keep = self.s.m.bin(c, Bin::Xor, clear, all);
             let set = self.s.m.bin(c, Bin::Shl, v, shift);
-            let keep_next = self.s.m.i32(0xffff_ff00);
-            let set_next = self.s.m.bin(c, Bin::LShr, v, k8);
             let (and, or) = (self.s.m.i32(1), self.s.m.i32(2));
             let i32t = self.s.t.i32;
             let at = self.begin_guarded(guard);
@@ -14322,7 +14329,13 @@ impl<'a> Lower<'a> {
                 self.s
                     .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
             }
-            if bits == 16 {
+            if may_straddle {
+                let four = self.s.m.i32(4);
+                let next = self.s.m.bin(self.cur, Bin::Add, aligned, four);
+                let k8 = self.s.m.i32(8);
+                let keep_next = self.s.m.i32(0xffff_ff00);
+                let set_next = self.s.m.bin(self.cur, Bin::LShr, v, k8);
+                let straddles = self.s.m.cmp(self.cur, pred::EQ, within, k3);
                 let second = self.begin_guarded(Some(straddles));
                 for (op, x) in [(and, keep_next), (or, set_next)] {
                     let args = [h, op, next, iu, iu, x];

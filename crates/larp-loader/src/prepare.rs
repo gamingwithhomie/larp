@@ -115,11 +115,17 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
 
 /// Size of an IMAGE_IMPORT_DESCRIPTOR in the PE file.
 const IMPORT_DESCRIPTOR_SIZE: u32 = 20;
+const DIR64: u16 = 10;
+
+fn dir64_target(page: u32, entry: u16) -> Option<u32> {
+    (entry >> 12 == DIR64)
+        .then(|| page.checked_add(u32::from(entry & 0xFFF)))
+        .flatten()
+}
 
 /// Every `IMAGE_REL_BASED_DIR64` base relocation: (file offset of its entry,
 /// RVA it patches). Empty if the image has no readable relocation table.
 fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
-    const DIR64: u16 = 10;
     let mut out = Vec::new();
     let Some(d) = layout::data_directory_offset(bytes, dir::BASERELOC) else {
         return out;
@@ -147,8 +153,8 @@ fn dir64_relocations(bytes: &[u8], info: &ImageInfo) -> Vec<(usize, u32)> {
                 break;
             };
             let e = u16::from_le_bytes([e[0], e[1]]);
-            if e >> 12 == DIR64 {
-                out.push((entry, page + u32::from(e & 0xFFF)));
+            if let Some(target) = dir64_target(page, e) {
+                out.push((entry, target));
             }
         }
         at += block;
@@ -171,4 +177,16 @@ fn write(bytes: &mut [u8], at: usize, v: &[u8]) -> Result<(), PrepareError> {
         .ok_or(PrepareError::Patch("header field outside of file"))?
         .copy_from_slice(v);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dir64_target;
+
+    #[test]
+    fn dir64_target_rejects_page_offset_overflow() {
+        assert_eq!(dir64_target(u32::MAX - 0x7FF, 0xA800), None);
+        assert_eq!(dir64_target(0x2000, 0xA123), Some(0x2123));
+        assert_eq!(dir64_target(u32::MAX, 0x9800), None);
+    }
 }

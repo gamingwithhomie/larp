@@ -33,7 +33,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Look Behind** | `C` | Right Stick Click (`R3`) |
 | **Focus / Special** | `CapsLock` *(default; configurable as `focus` in `controls.ini`)* | Left + Right Stick Click (`LS+RS`) |
 | **Phone / D-Pad** | `T` for phone, arrow keys for D-pad | D-Pad Up / Down / Left / Right |
-| **Map** | `M` or `V` | View |
+| **Map** | Hold `M` or `V` | Hold View |
 | **Pause** | `Esc` or `P` | Menu |
 | **Larp Settings Menu** | **`F10`** | `View` + `Menu` (`Create` + `Options` on PlayStation), or `LB` + `RB` + `View` |
 | **First-person view** *(build 1.0.2.1)* | **`F7`** | — |
@@ -43,13 +43,17 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 ### Controls profiles
 `F10` → Controls starts with a **Controls profile** row. **Classic PC** is the default above and uses the game's **Default** controller scheme. **Modern PC** is the previous built-in layout. Picking a preset replaces the bindings and keeps the mouse options. Editing a binding saves the layout as **Custom**.
 
-Use `profile = classic`, `profile = modern` or `profile = custom` in `controls.ini`. A file with an older or unknown profile name is recognised by its layout: the Classic PC layout loads as Classic PC, anything else as Custom. Existing Classic PC preset files pick up the inventory and puzzle shortcuts automatically. Edited layouts retain their bindings. Some INI names predate the game's Default layout. For example, `sprint` sends Xbox A, `crouch` sends L3, and `reload` sends Xbox B. The table above lists what those buttons do in the game.
+Use `profile = classic`, `profile = modern`, `profile = western` or `profile = custom` in `controls.ini`. A file with an older or unknown profile name is recognised by its layout: the Classic PC layout loads as Classic PC, anything else as Custom. Existing Classic PC preset files pick up the inventory and puzzle shortcuts automatically. Edited layouts retain their bindings. Some INI names predate the game's Default layout. For example, `sprint` sends Xbox A, `crouch` sends L3, and `reload` sends Xbox B. The table above lists what those buttons do in the game.
+
+**Western PC** keeps Classic movement and flight controls: `Space` jumps, `Shift` runs and `Ctrl` crouches on foot. `E` interacts or enters a vehicle, `F` is melee, `Q` takes cover, and `CapsLock` or middle click sends Focus. Tap `M` to open the map, or hold `Tab` and press `R` to advance a selection-wheel panel. `O` toggles headlights when keyboard driving is enabled. `Enter` is not a gameplay action in this profile. The optional `Z`/`X` trigger alternatives are unbound.
+
+On the supported 1.0.2.1 image, Classic and Western use `Q`/`PgUp` and `E`/`PgDn` for tabs in game menus and the map; `Esc` or `Backspace` goes back and `Enter` confirms in menus, shops and the phone. Phone tab keys keep their gameplay actions. Change these keys, the wheel-panel key and the map shortcut in F10. Menu bindings use keyboard keys because the map handles mouse clicks. A pre-existing Custom layout is not changed; when Classic is edited, its menu bindings are kept in the resulting Custom layout. Context bindings, including Western's map shortcut, are unavailable on other images. Keyboard prompts for Confirm, Back and the shoulder buttons follow the current bindings, including the tab labels above the map.
 
 ### Sharing `F10` settings (export / import)
 `F10` → Picture → **Export settings** writes every `F10` setting to `larp-settings-export.ini` beside `settings.ini` and shows it in Explorer; **Import settings** (same tab; `F10` → Display → Menu in the new look) reads such a file chosen in the Windows file dialog and applies it through the menu's own save. The file has `[larp-settings]` (`format`, `version = 1`), `[settings]` (the `settings.ini` options), `[menu]` (the menu's own options and start options) and `[controls]` (profile, mouse options, keyboard driving and, for a Custom profile, every binding). Unknown keys are ignored; invalid values are skipped, and the result line says how many were applied, skipped and ignored and whether some wait for the next start. Never exported or imported: folders and paths (`pipeline_cache_dir`, anything `*_dir` / path / DLL / device-like), and the memory budgets (`stream_budget`, `card_budget`), which depend on the machine. An option fixed by an environment variable or the command line is skipped.
 
 ### Vehicle Controls
-- **Keyboard driving** (on by default in Classic PC, configurable with `keyboard_driving` in `controls.ini`). At the wheel, `W` / `S` are gas / brake, `A` / `D` steer, `Space` is the handbrake, and `Shift` / `Ctrl` lean.
+- **Keyboard driving** (on by default in Classic PC and Western PC, configurable with `keyboard_driving` in `controls.ini`). At the wheel, `W` / `S` are gas / brake, `A` / `D` steer, `Space` is the handbrake, and `Shift` / `Ctrl` lean. An existing setting is kept when changing profiles.
 - **No vehicle camera auto-center** (`vehicle_auto_center = 0`, or `LARP_VEHICLE_AUTO_CENTER=0`): in a vehicle the camera stays where you left it.
 
 - **Horn / radio / headlights** (Classic PC binds `G`, `Q` and `H`). With keyboard driving enabled, these keys sound the horn, open the radio / vehicle menu, and toggle headlights. For NOS in a boost-equipped vehicle, try the horn key (`G` by default in Classic PC). It sends left-stick click (`LS`) at the wheel; rebind `horn` in `controls.ini` to change it.

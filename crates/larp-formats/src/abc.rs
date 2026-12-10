@@ -260,6 +260,17 @@ impl Code {
     pub fn strictequals(self) -> Self {
         self.op(0xAC)
     }
+    /// Runs `body` only when the condition on the stack is true.
+    pub fn when(mut self, body: Self) -> Option<Self> {
+        let length = u32::try_from(body.0.len()).ok()?;
+        if length > 0x7f_ffff {
+            return None;
+        }
+        self.0.push(0x12); // iffalse, with a signed 24-bit relative offset
+        self.0.extend(&length.to_le_bytes()[..3]);
+        self.0.extend(body.0);
+        Some(self)
+    }
     #[must_use]
     pub fn returnvoid(self) -> Self {
         self.op(0x47)

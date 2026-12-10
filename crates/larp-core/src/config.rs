@@ -274,6 +274,24 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_default_base_uses_only_absolute_values_in_priority_order() {
+        let home = env(r"C:\Users\u");
+        assert_eq!(
+            default_base(None, env("cache"), home),
+            Some(PathBuf::from(r"C:\Users\u\.cache"))
+        );
+        assert_eq!(
+            default_base(None, env(r"E:\xdg"), home),
+            Some(PathBuf::from(r"E:\xdg"))
+        );
+        assert_eq!(
+            default_base(env(r"D:\local"), env(r"E:\xdg"), home),
+            Some(PathBuf::from(r"D:\local"))
+        );
+    }
+
     #[test]
     fn a_cache_folder_inside_the_source_tree_is_refused() {
         let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("pipelines-never-made");

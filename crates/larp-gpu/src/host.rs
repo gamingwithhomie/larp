@@ -3213,16 +3213,20 @@ fn create() -> windows::core::Result<Host> {
             .ok();
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen;
-        // `LARP_HOST_FLOAT` only acts there too.
-        let nvidia = adapter
+        // `LARP_HOST_FLOAT` defaults to `0b101` on AMD and is opt-in on NVIDIA.
+        let vendor_id = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x10de);
+            .map(|d| d.VendorId);
+        let nvidia = vendor_id == Some(0x10de);
+        let amd = vendor_id == Some(0x1002);
         larp_shader::emit::set_host_nvidia(nvidia);
-        if nvidia && larp_shader::emit::host_float_bits() != 0 {
+        larp_shader::emit::set_host_amd(amd);
+        if (nvidia || amd) && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
+                vendor = if nvidia { "NVIDIA" } else { "AMD" },
                 bits = larp_shader::emit::host_float_bits(),
-                "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
+                "host float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
             );
         }
         if native {

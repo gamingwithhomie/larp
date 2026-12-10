@@ -1463,9 +1463,10 @@ static OWNED_LIVE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 // Opt-in allocation-route counters for Issue #1500. Each route stores counts
 // for seven padded-size buckets followed by total padded bytes. A copy is
 // counted once, by where its buffer came from: the title's alias pool, the
-// shared heap of small copies (`crate::ownedslab`), or a committed buffer of
-// its own, which is counted by why it was not pooled (a window, no pool
-// buffer, or a pool buffer that could not be made or held).
+// shared heap of small copies (`crate::ownedslab`), a shared copy heap
+// (`crate::copyheaps`), or a committed buffer of its own, which is counted by
+// why it was not pooled (a window, no pool buffer, or a pool buffer that could
+// not be made or held). The route is known only once the buffer is made.
 const OWNED_COPY_SIZE_BUCKETS: usize = 7;
 const OWNED_COPY_STAT_FIELDS: usize = OWNED_COPY_SIZE_BUCKETS + 1;
 const OWNED_COPY_WINDOW: usize = 0;
@@ -1475,7 +1476,9 @@ const OWNED_COPY_POOL_FAILED: usize = 2;
 const OWNED_COPY_POOL_HIT: usize = 3;
 // Placed with other small copies after the pool did not take it.
 const OWNED_COPY_SLAB: usize = 4;
-const OWNED_COPY_ROUTES: usize = 5;
+// Packed into a shared copy heap (`crate::copyheaps::buffer`): not committed.
+const OWNED_COPY_PACKED: usize = 5;
+const OWNED_COPY_ROUTES: usize = 6;
 static OWNED_COPY_STATS_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 static OWNED_COPY_STATS: [[AtomicU64; OWNED_COPY_STAT_FIELDS]; OWNED_COPY_ROUTES] =
     [const { [const { AtomicU64::new(0) }; OWNED_COPY_STAT_FIELDS] }; OWNED_COPY_ROUTES];
@@ -1507,16 +1510,20 @@ fn owned_copy_size_bucket(size: u64) -> usize {
 /// `asked` is what asking the alias pool came to, before anything else was
 /// tried ([`OWNED_COPY_WINDOW`] for a window, which never asks it);
 /// `placed` whether the copy got a buffer placed in a heap at all, and
-/// `slab` whether that heap is the shared one of small copies.
+/// `slab` whether that heap is the shared one of small copies, and `packed`
+/// whether a copy neither of them placed went into a shared copy heap
+/// (`crate::copyheaps::buffer`) instead of a committed buffer.
 ///
 /// A placed buffer counts as the heap it is in: the slab's, else the
-/// pool's. A committed buffer counts as `asked`, the reason the pool did
-/// not give one, whether or not the slab was then tried and refused.
-fn owned_copy_route(asked: usize, placed: bool, slab: bool) -> usize {
-    match (placed, slab) {
-        (true, true) => OWNED_COPY_SLAB,
-        (true, false) => OWNED_COPY_POOL_HIT,
-        (false, _) => asked,
+/// pool's. A packed one counts as packed. Only a committed buffer counts as
+/// `asked`, the reason the pool did not give one, whether or not the slab
+/// was then tried and refused.
+fn owned_copy_route(asked: usize, placed: bool, slab: bool, packed: bool) -> usize {
+    match (placed, slab, packed) {
+        (true, true, _) => OWNED_COPY_SLAB,
+        (true, false, _) => OWNED_COPY_POOL_HIT,
+        (false, _, true) => OWNED_COPY_PACKED,
+        (false, _, false) => asked,
     }
 }
 
@@ -1867,12 +1874,13 @@ pub(crate) fn owned_copy_stats_line() {
         .any(|route| route.iter().any(|value| *value != 0))
     {
         tracing::info!(
-            "owned-copy allocations in last minute (counts by padded size <=64 KiB, <=256 KiB, <=1 MiB, <=4 MiB, <=16 MiB, <=64 MiB, >64 MiB; final value is total bytes): window={:?}, pool_buffer_none={:?}, pool_create_or_hold_failed={:?}, pool_hit={:?}, slab={:?}",
+            "owned-copy allocations in last minute (counts by padded size <=64 KiB, <=256 KiB, <=1 MiB, <=4 MiB, <=16 MiB, <=64 MiB, >64 MiB; final value is total bytes): window={:?}, pool_buffer_none={:?}, pool_create_or_hold_failed={:?}, pool_hit={:?}, slab={:?}, packed={:?}",
             stats[OWNED_COPY_WINDOW],
             stats[OWNED_COPY_POOL_BUFFER_NONE],
             stats[OWNED_COPY_POOL_FAILED],
             stats[OWNED_COPY_POOL_HIT],
             stats[OWNED_COPY_SLAB],
+            stats[OWNED_COPY_PACKED],
         );
     }
 }
@@ -2221,14 +2229,21 @@ impl Shadow {
             slab = Some(placed);
             Some(buffer)
         });
-        let route = owned_copy_route(fallback_route, pooled.is_some(), slab.is_some());
+        let placed = pooled.is_some();
+        let mut packed = false;
         let buffer = match pooled {
             Some(buffer) => buffer,
-            None => crate::copyheaps::buffer(size, |heap, offset| host()?.owned_title_buffer(size, Some((heap, offset))))
-                .or_else(|| host()?.owned_title_buffer(size, None))?,
+            None => match crate::copyheaps::buffer(size, |heap, offset| host()?.owned_title_buffer(size, Some((heap, offset)))) {
+                Some(buffer) => {
+                    packed = true;
+                    buffer
+                }
+                None => host()?.owned_title_buffer(size, None)?,
+            },
         };
-        // Counted once the copy has its buffer, never for one not made.
-        record_owned_copy_stats(route, size);
+        // Counted once the copy has its buffer, never for one not made, and
+        // by the buffer it got: a packed copy is not a committed one.
+        record_owned_copy_stats(owned_copy_route(fallback_route, placed, slab.is_some(), packed), size);
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -5544,7 +5559,7 @@ mod grid_start_tests {
 #[cfg(test)]
 mod owned_copy_stats_tests {
     use super::{
-        OWNED_COPY_POOL_BUFFER_NONE, OWNED_COPY_POOL_FAILED, OWNED_COPY_POOL_HIT, OWNED_COPY_ROUTES,
+        OWNED_COPY_PACKED, OWNED_COPY_POOL_BUFFER_NONE, OWNED_COPY_POOL_FAILED, OWNED_COPY_POOL_HIT, OWNED_COPY_ROUTES,
         OWNED_COPY_SLAB, OWNED_COPY_WINDOW, owned_copy_route, owned_copy_size_bucket,
     };
 
@@ -5571,22 +5586,32 @@ mod owned_copy_stats_tests {
     #[test]
     fn a_copy_is_counted_by_where_its_buffer_came_from() {
         // The alias pool gave the buffer.
-        assert_eq!(owned_copy_route(OWNED_COPY_POOL_HIT, true, false), OWNED_COPY_POOL_HIT);
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_HIT, true, false, false), OWNED_COPY_POOL_HIT);
         // The pool had none, or its buffer could not be made or held, and
         // the shared heap of small copies took the copy: the slab's, not
         // the pool's (what the rebase of #1671 added).
-        assert_eq!(owned_copy_route(OWNED_COPY_POOL_BUFFER_NONE, true, true), OWNED_COPY_SLAB);
-        assert_eq!(owned_copy_route(OWNED_COPY_POOL_FAILED, true, true), OWNED_COPY_SLAB);
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_BUFFER_NONE, true, true, false), OWNED_COPY_SLAB);
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_FAILED, true, true, false), OWNED_COPY_SLAB);
         // A window never asks the pool; small ones go to the slab too.
-        assert_eq!(owned_copy_route(OWNED_COPY_WINDOW, true, true), OWNED_COPY_SLAB);
+        assert_eq!(owned_copy_route(OWNED_COPY_WINDOW, true, true, false), OWNED_COPY_SLAB);
         // The slab refused as well (too large, or no room): a committed
         // buffer, counted by why the pool did not give one.
-        assert_eq!(owned_copy_route(OWNED_COPY_WINDOW, false, false), OWNED_COPY_WINDOW);
+        assert_eq!(owned_copy_route(OWNED_COPY_WINDOW, false, false, false), OWNED_COPY_WINDOW);
         assert_eq!(
-            owned_copy_route(OWNED_COPY_POOL_BUFFER_NONE, false, false),
+            owned_copy_route(OWNED_COPY_POOL_BUFFER_NONE, false, false, false),
             OWNED_COPY_POOL_BUFFER_NONE
         );
-        assert_eq!(owned_copy_route(OWNED_COPY_POOL_FAILED, false, false), OWNED_COPY_POOL_FAILED);
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_FAILED, false, false, false), OWNED_COPY_POOL_FAILED);
+        // Neither placed it, but the shared copy heap took it
+        // (`crate::copyheaps::buffer`): packed, whatever the pool's reason,
+        // and never under a reason that stands for a committed buffer.
+        for asked in [OWNED_COPY_WINDOW, OWNED_COPY_POOL_BUFFER_NONE, OWNED_COPY_POOL_FAILED] {
+            assert_eq!(owned_copy_route(asked, false, false, true), OWNED_COPY_PACKED, "asked {asked}");
+        }
+        // A placed buffer is never also packed (`copyheaps` is tried only
+        // when nothing was placed), but if it were, the placement wins.
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_HIT, true, false, true), OWNED_COPY_POOL_HIT);
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_FAILED, true, true, true), OWNED_COPY_SLAB);
         // Every route is a row of the table.
         for route in [
             OWNED_COPY_WINDOW,
@@ -5594,6 +5619,7 @@ mod owned_copy_stats_tests {
             OWNED_COPY_POOL_FAILED,
             OWNED_COPY_POOL_HIT,
             OWNED_COPY_SLAB,
+            OWNED_COPY_PACKED,
         ] {
             assert!(route < OWNED_COPY_ROUTES);
         }

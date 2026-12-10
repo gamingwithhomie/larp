@@ -7,15 +7,18 @@ runs. Nothing here changes larp's code, settings or caches. For log parsing and 
 
 | Tool | What it does |
 |---|---|
-| `profile-larp-cpu.ps1` | Records a CPU sampling profile of the running `larp.exe` with [samply](https://github.com/mstange/samply) for a fixed time, then converts it with `samply import`. Asks for one administrator prompt (ETW). |
+| `profile-larp-cpu.ps1` | Records a CPU sampling profile of the running `larp.exe` with [samply](https://github.com/mstange/samply) for a fixed time, then converts it with `samply import`. Asks for one administrator prompt (ETW), which runs `profile-larp-cpu-elevated.ps1`. |
 | `profile-summary/` | Standalone Rust crate: the busiest threads of a samply profile and their hottest functions by self and inclusive CPU time, weighted by `threadCPUDelta`, filtered by process name. |
 | `capture-larp-metrics.ps1` | While the game runs, every second: `nvidia-smi`, GPU engine utilisation of `larp.exe` by engine type (3D / Compute / Copy), commit and hard faults, per-core CPU and per-thread CPU of `larp.exe`, into CSV. |
 
 ## CPU profile
 
+Tested with samply 0.13.1. `samply import --unstable-presymbolicate` is, by its name, not a stable
+interface: if a newer samply changes it, install that version.
+
 ```powershell
-cargo install samply --locked
-cargo build --release --manifest-path tools\perf\profile-summary\Cargo.toml
+cargo install samply --version 0.13.1 --locked
+cargo build --release --locked --manifest-path tools\perf\profile-summary\Cargo.toml
 # in the world, in a heavy scene:
 powershell -File tools\perf\profile-larp-cpu.ps1 -DurationS 60 -OutDir .\larp-profile\candidate
 tools\perf\profile-summary\target\release\profile-summary.exe .\larp-profile\candidate\larp-cpu.json.gz 6 25 larp
@@ -23,11 +26,19 @@ tools\perf\profile-summary\target\release\profile-summary.exe .\larp-profile\can
 
 - `samply record -p <pid>` on Windows ignores its duration and waits for Ctrl+C, and keeps the
   "NT Kernel Logger" session and its `.kernel.etl` growing until then (7 GB in 6 minutes here). The
-  script therefore stops samply and the kernel session itself after `-DurationS` and converts the
-  trace with `samply import`.
+  elevated script therefore stops, after `-DurationS`, the samply it started (by process id, no
+  other) and the kernel session, then the trace is converted with `samply import`.
+- **The "NT Kernel Logger" is one session for the whole system.** If another tool already holds it
+  (WPR/xperf, another profiler, a vendor or anti-cheat tool), the script does not record and says
+  so in `samply-record.log`, rather than stopping that tool's session.
+- The elevated script is a file of this repository and gets its paths as `-File` parameters: no
+  path is pasted into script text, so a folder name with an apostrophe is only a name.
 - An ETW import samples every thread of the system, sleeping ones too. `profile-summary` weights by
   `threadCPUDelta` (CPU time actually used) and filters by process name, so idle threads do not
   dominate.
+- `profile-summary` decodes one thread at a time from the file, so its memory is about the file's
+  size plus one thread, not the whole profile expanded (see the PR for measurements). Its tests
+  (`cargo test --locked`) pin the self/inclusive accounting on a small fixture.
 - Function names need the build's `larp.pdb` next to its `larp.exe` (a local `cargo build` has it;
   packaged builds do not, and show `larp.exe+0x...`).
 
@@ -35,11 +46,15 @@ tools\perf\profile-summary\target\release\profile-summary.exe .\larp-profile\can
 
 ```powershell
 powershell -File tools\perf\capture-larp-metrics.ps1 -DurationS 90 -OutDir .\larp-capture\baseline
+# a second card, or PresentMon outside PATH:
+powershell -File tools\perf\capture-larp-metrics.ps1 -GpuIndex 1 -PresentMon C:\Tools\PresentMon-2.3.0-x64.exe
 ```
 
 - Task Manager's "GPU %" is the busiest single engine. The per-engine split shows whether the 3D
   engine is really saturated, and `nvidia-smi` power and clocks next to it show whether it is
   computing or waiting (e.g. 3D engine 92% busy at 100 W of a 170 W limit, no throttle reason).
+- `nvidia-smi` reads the card `-GpuIndex` (default 0; `nvidia-smi -L` lists them).
 - Memory and CPU come from the locale-independent WMI performance classes, because
   `Get-Counter` paths are localized on non-English Windows.
-- If a console PresentMon is on `PATH` it is started alongside; it is not downloaded.
+- PresentMon (a 2.x console build, which takes `--process_id` / `--output_file`) runs alongside
+  when given with `-PresentMon` or when `PresentMon.exe` is on `PATH`; it is not downloaded.

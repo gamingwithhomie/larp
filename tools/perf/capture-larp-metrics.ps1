@@ -14,8 +14,9 @@
   and one row per busy thread to <OutDir>\threads.csv (CPU % of ONE core per thread, so a
   value near 100 means that thread alone is saturated - the usual reason a "24% CPU"
   process can still be CPU-bound).
-  If PresentMon (console build) is already on PATH it is started alongside, writing
-  <OutDir>\presentmon.csv; it is not downloaded.
+  nvidia-smi reads only the card -GpuIndex (default 0), so a second adapter cannot shift the
+  columns. If a PresentMon 2.x console build is given with -PresentMon, or PresentMon.exe is
+  on PATH, it is started alongside, writing <OutDir>\presentmon.csv; it is not downloaded.
 
 .EXAMPLE
   # start the game, get into the world, then:
@@ -26,7 +27,11 @@ param(
     [double]$IntervalS = 1,
     [string]$OutDir = (Join-Path (Get-Location) ("larp-capture-" + (Get-Date -Format 'yyyyMMdd-HHmmss'))),
     [string]$ProcessName = 'larp',
-    [int]$TopThreads = 12
+    [int]$TopThreads = 12,
+    # nvidia-smi index of the card larp runs on (`nvidia-smi -L` lists them).
+    [int]$GpuIndex = 0,
+    # A PresentMon 2.x console executable; default: PresentMon.exe if it is on PATH.
+    [string]$PresentMon = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -41,12 +46,12 @@ $smi = (Get-Command nvidia-smi -ErrorAction SilentlyContinue).Source
 $smiFields = 'utilization.gpu,utilization.memory,clocks.sm,clocks.mem,power.draw,temperature.gpu,memory.used,pcie.link.gen.current,pcie.link.width.current,clocks_event_reasons.active'
 
 $pm = $null
-$pmExe = (Get-Command PresentMon*.exe -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+$pmExe = if ($PresentMon) { (Resolve-Path -LiteralPath $PresentMon).ProviderPath } else { (Get-Command PresentMon.exe -ErrorAction SilentlyContinue).Source }
 if ($pmExe) {
     $pm = Start-Process -FilePath $pmExe -PassThru -WindowStyle Hidden -ArgumentList @(
         '--process_id', $larpPid, '--output_file', (Join-Path $OutDir 'presentmon.csv'), '--timed', $DurationS, '--terminate_after_timed', '--no_console_stats')
     "PresentMon started: $pmExe"
-} else { "PresentMon not on PATH: skipped (frame times still come from play.log)" }
+} else { "PresentMon.exe not given and not on PATH: skipped (frame times still come from play.log)" }
 
 $gpuPattern = "\GPU Engine(pid_$($larpPid)_*)\Utilization Percentage"
 
@@ -63,7 +68,7 @@ while ((Get-Date) -lt $end) {
     $row = [ordered]@{ time = $now.ToString('o') }
 
     if ($smi) {
-        $v = (& $smi --query-gpu=$smiFields --format=csv,noheader,nounits) -split ',\s*'
+        $v = (& $smi -i $GpuIndex --query-gpu=$smiFields --format=csv,noheader,nounits | Select-Object -First 1) -split ',\s*'
         $names = $smiFields -split ','
         for ($i = 0; $i -lt $names.Count; $i++) { $row["smi_" + ($names[$i] -replace '\.', '_')] = $v[$i] }
     }

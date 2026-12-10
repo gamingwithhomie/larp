@@ -7,8 +7,10 @@
 .DESCRIPTION
   On Windows, `samply record -p <pid>` ignores its duration and waits for Ctrl+C, and it keeps
   the "NT Kernel Logger" session (and a growing <out>.kernel.etl) alive until then. So the
-  elevated part starts samply, waits -DurationS, stops samply and the kernel session itself,
-  and the trace is then converted with `samply import`, which needs no elevation.
+  elevated part (profile-larp-cpu-elevated.ps1) starts samply, waits -DurationS, and stops
+  that samply and the kernel session it opened: it refuses to record if another tool already
+  holds the "NT Kernel Logger" session, and it stops no other samply. The trace is then
+  converted with `samply import`, which needs no elevation. Tested with samply 0.13.1.
 
   Output in -OutDir: larp-cpu.kernel.etl (raw trace, deleted unless -KeepEtl),
   larp-cpu.json.gz (profile), larp-cpu.json.syms.json (symbols, where samply finds PDBs:
@@ -30,30 +32,28 @@ if (-not $samply) { throw "samply is not on PATH (cargo install samply --locked)
 $p = Get-Process larp -ErrorAction SilentlyContinue | Sort-Object WorkingSet64 -Descending | Select-Object -First 1
 if (-not $p) { throw "larp.exe is not running" }
 New-Item -ItemType Directory -Force $OutDir | Out-Null
+# Full path: the elevated process starts in another working directory.
+$OutDir = (Resolve-Path -LiteralPath $OutDir).ProviderPath
 $out = Join-Path $OutDir 'larp-cpu.json.gz'
 $etl = Join-Path $OutDir 'larp-cpu.kernel.etl'
 $log = Join-Path $OutDir 'samply-record.log'
 
-# The elevated part: record, wait, stop. Written to a file so quoting stays simple.
-$elevated = Join-Path $OutDir 'record-elevated.ps1'
-@"
-`$ErrorActionPreference = 'Continue'
-Start-Transcript -Path '$log' -Force | Out-Null
-`$s = Start-Process -FilePath '$samply' -PassThru -WindowStyle Hidden -ArgumentList @('record', '-p', '$($p.Id)', '-r', '$RateHz', '-s', '-o', '$out')
-"samply pid `$(`$s.Id) recording pid $($p.Id) for $DurationS s"
-Start-Sleep -Seconds $DurationS
-Get-Process samply -ErrorAction SilentlyContinue | Stop-Process -Force
-Start-Sleep -Seconds 2
-logman stop 'NT Kernel Logger' -ets
-Get-ChildItem '$OutDir' | ForEach-Object { "`$(`$_.Name) `$(`$_.Length)" }
-Stop-Transcript | Out-Null
-"@ | Set-Content -Encoding UTF8 $elevated
+# The elevated part (record, wait, stop what it started) is a script of the repository; the
+# values reach it as -File parameters, each quoted for the command line, so no path is ever
+# parsed as PowerShell in the administrator session. Windows paths cannot contain '"'.
+$elevated = Join-Path $PSScriptRoot 'profile-larp-cpu-elevated.ps1'
+$quote = { param($v) '"' + $v + '"' }
+$argv = @(
+    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (& $quote $elevated),
+    '-Samply', (& $quote $samply), '-ProcessId', $p.Id, '-RateHz', $RateHz, '-DurationS', $DurationS,
+    '-Out', (& $quote $out), '-Log', (& $quote $log)
+)
 
 "recording pid $($p.Id) for $DurationS s (an administrator prompt opens once)"
-Start-Process powershell -Verb RunAs -Wait -WindowStyle Minimized -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $elevated) | Out-Null
-if (-not (Test-Path $etl)) { throw "no trace at $etl; see $log" }
+Start-Process powershell -Verb RunAs -Wait -WindowStyle Minimized -ArgumentList $argv | Out-Null
+if (-not (Test-Path -LiteralPath $etl)) { throw "no trace at $etl; see $log" }
 
-"converting $etl ($([int]((Get-Item $etl).Length / 1MB)) MB) with samply import"
+"converting $etl ($([int]((Get-Item -LiteralPath $etl).Length / 1MB)) MB) with samply import"
 & $samply import $etl -s -n --unstable-presymbolicate -o $out 2>&1 | Select-Object -Last 3
-if (-not $KeepEtl -and (Test-Path $out)) { Remove-Item $etl -Force }
-Get-ChildItem $OutDir | Select-Object Name, Length | Format-Table -AutoSize | Out-String
+if (-not $KeepEtl -and (Test-Path -LiteralPath $out)) { Remove-Item -LiteralPath $etl -Force }
+Get-ChildItem -LiteralPath $OutDir | Select-Object Name, Length | Format-Table -AutoSize | Out-String

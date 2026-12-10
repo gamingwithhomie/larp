@@ -2050,14 +2050,23 @@ fn in_play_workers_for(steady: usize) -> usize {
 
 /// How many workers make pipelines: `(steady, while_held, in_play)`.
 ///
-/// `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU` set the startup/hold worker
-/// count with `low`, `medium`, `high`, `max` or a number; the in-play count is
-/// independently capped to at most 2 so bundled launchers with
-/// `LARP_PRELOAD_THREADS=high` also retire excess compiler workers in play.
+/// An explicit `LARP_PRELOAD_THREADS` / `LARP_PRELOAD_CPU` override (`asked`)
+/// sets one count for every phase (preserving its documented meaning); when
+/// unset, the default auto-selected pool caps in-play workers to at most 2 once
+/// world loading finishes (`PHASES_DONE`).
+fn resolve_worker_counts(asked: Option<usize>, logical: usize, ram_gib: Option<u64>) -> (usize, usize, usize) {
+    match asked {
+        Some(n) => (n, n, n),
+        None => {
+            let default = default_workers_for(logical, ram_gib);
+            (default, hold_workers_for(logical, ram_gib), in_play_workers_for(default))
+        }
+    }
+}
+
 fn worker_count() -> (usize, usize, usize) {
     let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
     let ram_gib = total_ram_gib();
-    let default = default_workers_for(logical, ram_gib);
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
@@ -2069,10 +2078,7 @@ fn worker_count() -> (usize, usize, usize) {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
-    let (workers, while_held, in_play) = match asked {
-        Some(n) => (n, n, in_play_workers_for(n)),
-        None => (default, hold_workers_for(logical, ram_gib), in_play_workers_for(default)),
-    };
+    let (workers, while_held, in_play) = resolve_worker_counts(asked, logical, ram_gib);
     tracing::info!(workers, while_held, in_play, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held, in_play)
 }
@@ -2166,27 +2172,28 @@ fn worker_stack() -> Option<usize> {
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
-        let mut running = false;
+        let mut started = 0usize;
         let (steady, while_held, in_play) = worker_count();
-        for i in 0..while_held {
-            let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
+        for _ in 0..while_held {
+            let slot = started;
+            let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{slot}"));
             if let Some(stack) = worker_stack() {
                 builder = builder.stack_size(stack);
             }
             let spawned = builder.spawn(move || {
-                    register_worker(i);
+                    register_worker(slot);
                     // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a
                     // worker past them has its own, which no waiter raises by.
                     let spare = (Mutex::new(()), AtomicU8::new(BOOST_NONE));
-                    let (lock, mark) = match (PRIORITY_LOCKS.get(i), BOOSTED.get(i)) {
+                    let (lock, mark) = match (PRIORITY_LOCKS.get(slot), BOOSTED.get(slot)) {
                         (Some(lock), Some(mark)) => (lock, mark),
                         _ => (&spare.0, &spare.1),
                     };
                     let mut raised: Option<bool> = None;
                     loop {
                         let asked = Instant::now();
-                        let Some(p) = next(i, steady, in_play) else {
-                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
+                        let Some(p) = next(slot, steady, in_play) else {
+                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(slot);
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
                         };
@@ -2212,7 +2219,7 @@ fn workers() -> bool {
                         {
                             // Cleared however `make` ends: no stale maker
                             // for a waiter to raise.
-                            let _making = Making::new(&p.maker, worker_id(i));
+                            let _making = Making::new(&p.maker, worker_id(slot));
                             p.make();
                         }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
@@ -2229,10 +2236,10 @@ fn workers() -> bool {
                 tracing::warn!(error = %e, "host pipeline workers: one not started");
             } else {
                 WORKERS.fetch_add(1, Ordering::Relaxed);
-                running = true;
+                started += 1;
             }
         }
-        running
+        started > 0
     })
 }
 
@@ -2930,12 +2937,16 @@ mod tests {
     }
 
     #[test]
-    fn in_play_cap_applies_even_with_an_explicit_startup_override() {
-        // Bundled launchers set LARP_PRELOAD_THREADS=high; the in-play count
-        // must be capped independently of that startup override.
-        assert_eq!(in_play_workers_for(12), 2);
-        assert_eq!(in_play_workers_for(24), 2);
-        assert_eq!(in_play_workers_for(1), 1);
+    fn explicit_preload_override_keeps_one_count_for_all_phases_while_default_caps_in_play() {
+        // Explicit LARP_PRELOAD_THREADS / LARP_PRELOAD_CPU keeps one count for every phase.
+        assert_eq!(resolve_worker_counts(Some(12), 16, Some(32)), (12, 12, 12));
+        assert_eq!(resolve_worker_counts(Some(1), 16, Some(32)), (1, 1, 1));
+        // Unset default caps in-play workers to at most 2 once PHASES_DONE is set.
+        let (steady, while_held, in_play) = resolve_worker_counts(None, 16, Some(32));
+        assert!(steady > 2 && while_held >= steady);
+        assert_eq!(in_play, 2);
+        // Compact slot assignment (0..started) guarantees a surviving worker stays active in play.
+        assert!(!leaves_for_phase(0, steady, in_play, false, true));
     }
 
     #[test]

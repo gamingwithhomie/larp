@@ -28,6 +28,7 @@ use larp_loader::callhook::{self, Regs};
 use crate::modules::gameinput::mouse;
 
 const PREFERRED: usize = 0x1_4000_0000;
+const ACCOUNT_HUD_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const LOOK_PULL: usize = 0x00e4_e3d0;
 const LOOK_PULL_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
 
@@ -43,6 +44,7 @@ const HUD_STD_STATE_VFN: usize = 0x04df_8430;
 const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon / equipment / radio wheel
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
+const HUD_ACCOUNT_SELECTION: u32 = 0xbaab_6434;
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
@@ -55,6 +57,7 @@ const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
+static ACCOUNT_HUD_BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// Cached radial-wheel flag refreshed on the 8 ms poll so `look_returned` avoids
 /// walking the HUD table on the camera thread.
@@ -300,6 +303,27 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
         let entries = ((mgr + 0x20) as *const u64).read_unaligned();
         let count = ((mgr + 0x28) as *const u16).read_unaligned() as usize;
         ((1..=4096).contains(&count) && ptr_ok(entries)).then_some((entries, count))
+    }
+}
+
+/// Arms the account-selection check independently of the direct camera setting.
+///
+/// # Safety
+/// `base` must be the mapped title image with this hash, kept alive while the title runs.
+pub unsafe fn install_account_hud(blake3_hex: &str, base: usize) {
+    if blake3_hex == ACCOUNT_HUD_BUILD {
+        ACCOUNT_HUD_BASE.store(base, Ordering::Release);
+    }
+}
+
+/// Whether the title currently shows the Player selection prompt.
+pub fn account_selection_visible() -> bool {
+    let base = ACCOUNT_HUD_BASE.load(Ordering::Acquire);
+    // SAFETY: the title image and HUD offsets were checked at install.
+    base != 0 && unsafe {
+        hud_table(base).is_some_and(|(entries, count)| {
+            hud_comp_visible(base, entries, count, HUD_ACCOUNT_SELECTION)
+        })
     }
 }
 

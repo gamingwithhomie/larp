@@ -444,9 +444,13 @@ trait Source: Send {
 
 type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
 
-fn fallback(keys: &[KeyState]) -> PadState {
+fn fallback(
+    keys: &[KeyState],
+    account_confirm: &mut mouse::AccountConfirm,
+    pending_confirm: bool,
+) -> PadState {
     if mouse::mnk_enabled() {
-        return mouse::mnk_pad(keys);
+        return mouse::mnk_pad(keys, account_confirm, pending_confirm);
     }
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
@@ -916,6 +920,7 @@ struct Slot {
 }
 
 struct State {
+    account_confirm: mouse::AccountConfirm,
     mapped: bool,
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
@@ -972,6 +977,7 @@ impl Hub {
             rumble: [const { AtomicU64::new(0) }; PADS],
             source: Mutex::new(source),
             state: Mutex::new(State {
+                account_confirm: mouse::AccountConfirm::default(),
                 mapped: true,
                 taps: Default::default(),
                 slots: Default::default(),
@@ -1121,7 +1127,17 @@ impl State {
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
-        let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        let was_selecting_account = self.account_confirm.visible;
+        let typed = if mapped {
+            let pending = self.taps.iter().any(|taps| taps.has_pending_button(A));
+            fallback(&keys, &mut self.account_confirm, pending)
+        } else {
+            if !blocked {
+                self.account_confirm.observe_release(&keys);
+            }
+            PadState::default()
+        };
+        let account_changed = was_selecting_account != self.account_confirm.visible;
         let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
@@ -1130,6 +1146,9 @@ impl State {
             // interface, a virtual copy of a pad), and with one listed the
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
+            if account_changed {
+                self.taps[slot].discard_buttons(A);
+            }
             let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
             let pad = pad.map(|p| with_keys(p, &keys));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);

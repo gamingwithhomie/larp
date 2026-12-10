@@ -20,6 +20,7 @@ mod nvprofile;
 mod pieces;
 mod run;
 mod shader;
+mod startup_report;
 mod subrender;
 mod translate;
 mod ziplogs;
@@ -169,6 +170,12 @@ enum Command {
     Config,
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
+    /// Report startup timings from the latest play.log without starting the game.
+    StartupReport {
+        /// Use a specific log instead of looking in the usual logs folders.
+        #[arg(long, value_name = "FILE")]
+        log: Option<PathBuf>,
+    },
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
     /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
     #[cfg(windows)]
@@ -270,6 +277,14 @@ fn main() -> Result<()> {
             // be in place by then, or a patch gated on that name stays off.
             #[cfg(windows)]
             let own = nvprofile::own_path();
+            #[cfg(windows)]
+            let own_exe = own
+                .as_ref()
+                .ok()
+                .map(std::path::PathBuf::from)
+                .or_else(|| std::env::current_exe().ok());
+            #[cfg(not(windows))]
+            let own_exe: Option<std::path::PathBuf> = None;
             let host = execute.then(host_name::apply);
             #[cfg(windows)]
             let read = nvprofile::startup_heap(own);
@@ -280,7 +295,10 @@ fn main() -> Result<()> {
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
             if let Some(host) = host {
-                advisor::check(read.and_then(|(mb, same_profile)| same_profile.then_some(mb)));
+                advisor::check(
+                    read.and_then(|(mb, same_profile)| same_profile.then_some(mb)),
+                    own_exe.as_deref(),
+                );
                 mods::load_all(host);
             }
             run::run(
@@ -296,6 +314,7 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
+        Command::StartupReport { log } => startup_report::run(log),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
             if remove {

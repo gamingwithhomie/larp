@@ -24,6 +24,8 @@ use std::sync::atomic::{
 };
 use std::time::Instant;
 
+use larp_core::pad::VK_RETURN;
+
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK,
     UP, VIEW, X, Y, KeyState,
@@ -528,6 +530,8 @@ const MB_X2: u32 = 1 << 4;
 struct Bindings {
     // Map of virtual key code -> button bit
     buttons: Vec<(u8, u32)>,
+    /// Alternate keys explicitly bound to Confirm, in addition to Enter on the account screen.
+    confirm_vks: Vec<u8>,
     /// Keys or side mouse buttons that press LS + RS simultaneously (Focus / Special).
     focus_vks: Vec<u8>,
     left_trigger_vk: u8,
@@ -968,6 +972,10 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
 
     Bindings {
         buttons,
+        confirm_vks: key_for(&["confirm"], VK_RETURN)
+            .into_iter()
+            .filter(|&vk| vk != 0 && vk != VK_RETURN && vk != 0x20)
+            .collect(),
         focus_vks: key_for(&["focus"], 0x14),
         left_trigger_vk: single_key(&["lt", "aim_key"], b'Z'),
         right_trigger_vk: single_key(&["rt", "shoot_key"], b'X'),
@@ -2994,6 +3002,48 @@ fn any_bound_vk_held(keys: &[KeyState], mb: u32, vks: &[u8]) -> bool {
     vks.iter().any(|&vk| bound_vk_held(keys, mb, vk))
 }
 
+#[derive(Default)]
+pub(super) struct AccountConfirm {
+    pub(super) visible: bool,
+    was_held: bool,
+    blocked: bool,
+}
+
+impl AccountConfirm {
+    pub(super) fn observe_release(&mut self, keys: &[KeyState]) {
+        if !self.was_held {
+            return;
+        }
+        let mouse_buttons = MOUSE_BUTTONS.load(Ordering::Relaxed);
+        if keys.is_empty() && mouse_buttons == 0 || !confirm_held(&load_config(), keys, mouse_buttons) {
+            self.was_held = false;
+            self.blocked = false;
+        }
+    }
+
+    fn route(&mut self, visible: bool, held: bool, buttons: u32) -> u32 {
+        if !held {
+            self.blocked = false;
+        } else if self.was_held && self.visible != visible {
+            // A press belongs to its original screen until released.
+            self.blocked = true;
+        }
+        self.visible = visible;
+        self.was_held = held;
+        if visible {
+            (buttons & !A) | if held && !self.blocked { A } else { 0 }
+        } else if self.blocked {
+            buttons & !A
+        } else {
+            buttons
+        }
+    }
+}
+
+fn confirm_held(cfg: &Bindings, keys: &[KeyState], mouse_buttons: u32) -> bool {
+    key_held(keys, VK_RETURN) || any_bound_vk_held(keys, mouse_buttons, &cfg.confirm_vks)
+}
+
 /// Whether `vk` names a mouse button (Mouse1..Mouse5), not a keyboard key.
 fn is_mouse_vk(vk: u8) -> bool {
     matches!(vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06)
@@ -3292,7 +3342,11 @@ fn ijkl_right_stick(keys: &[KeyState], flying: bool, flight: &FlightBinds) -> (f
 }
 
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
-pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
+pub(super) fn mnk_pad(
+    keys: &[KeyState],
+    account_confirm: &mut AccountConfirm,
+    pending_confirm: bool,
+) -> PadState {
     let cfg = load_config();
 
     let direct_active = crate::mousehook::active();
@@ -3417,6 +3471,12 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         right_trigger = 1.0;
     }
 
+    let confirm_held = confirm_held(&cfg, keys, mb);
+    let account_visible = (account_confirm.visible || pending_confirm || confirm_held || buttons & A != 0)
+        && !crate::settings::is_open()
+        && crate::mousehook::account_selection_visible();
+    buttons = account_confirm.route(account_visible, confirm_held, buttons);
+
     // Weapon-aware extras (off unless asked): unarmed LMB melee, and the
     // aiming sensitivity. The weapon is read only when one of them is on.
     let weapon_extras = LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0;
@@ -3511,6 +3571,30 @@ mod tests {
             virtual_key: vk,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn account_uses_enter_instead_of_space_and_drops_the_held_press_on_exit() {
+        let bindings = build_bindings(&parse_ini_text("sprint = Space\nconfirm = Space, H\n"));
+        assert_eq!(bindings.confirm_vks, [b'H']);
+        let mut confirm = AccountConfirm::default();
+        assert_eq!(confirm.route(true, false, A | B), B); // Space must not confirm.
+        let picked = confirm.route(true, true, B); // Enter also works when rebound in play.
+        assert_eq!(picked, A | B);
+        // A connected controller may still have the old keyboard tap buffered.
+        let mut taps = super::super::taps::Taps::default();
+        taps.poll(PadState { buttons: picked, ..PadState::default() }, true, 0);
+        assert!(taps.has_pending_button(A));
+        let next = confirm.route(false, true, A | B);
+        taps.discard_buttons(A);
+        let next = taps.poll(PadState { buttons: next, ..PadState::default() }, true, 8_000);
+        assert_eq!(next.buttons, B);
+        assert_eq!(confirm.route(false, true, A), 0);
+        assert_eq!(confirm.route(false, false, B), B);
+        assert_eq!(confirm.route(false, true, A), A);
+        assert_eq!(confirm.route(true, true, A), 0);
+        confirm.observe_release(&[]);
+        assert_eq!(confirm.route(false, true, A), A);
     }
 
     #[test]
@@ -3917,6 +4001,7 @@ mod tests {
                 (0x11, LEFT_STICK),
                 (b'C', RIGHT_STICK),
             ],
+            confirm_vks: Vec::new(),
             focus_vks: vec![0x14],
             left_trigger_vk: b'Z',
             right_trigger_vk: b'X',

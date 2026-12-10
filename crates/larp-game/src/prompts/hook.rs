@@ -102,6 +102,7 @@ pub type Pick = Box<dyn Fn() -> Option<Style> + Send + Sync>;
 struct Choice {
     styles: Vec<Style>,
     pick: Pick,
+    account_selected: fn() -> bool,
 }
 
 static CHOICE: OnceLock<Choice> = OnceLock::new();
@@ -238,6 +239,7 @@ pub unsafe fn install(
     offsets: HookOffsets,
     styles: Vec<Style>,
     pick: Pick,
+    account_selected: fn() -> bool,
 ) -> Result<(), Refused> {
     let assign_string = image.code_address(offsets.string_assign.0)?;
     let slot = offsets.movie_address_builder.0;
@@ -261,7 +263,7 @@ pub unsafe fn install(
     };
     TITLE.set(title).map_err(|_| Refused::AlreadyPlaced)?;
     CHOICE
-        .set(Choice { styles, pick })
+        .set(Choice { styles, pick, account_selected })
         .map_err(|_| Refused::AlreadyPlaced)?;
     let hook: BuildAddress = movie_address;
     // SAFETY: no title thread runs, per the caller.
@@ -474,6 +476,7 @@ fn combined(
     base: Option<Style>,
     base_movie: &'static [u8],
     looks: &[(Option<Style>, &[u8])],
+    account: Option<&[u8]>,
 ) -> &'static [u8] {
     let made_before = |kept: &Kept| {
         kept.combined
@@ -490,7 +493,7 @@ fn combined(
             return base_movie;
         }
     }
-    let (movie, exported) = match with_alternates(base_movie, looks) {
+    let (movie, exported) = match with_alternates(base_movie, looks, account) {
         Ok(made) => made,
         Err(_) => {
             warn_once(Warning::NoAlternates);
@@ -542,8 +545,14 @@ unsafe fn keep(memory: &InMemory) {
             let own: &'static [u8] = own_movie(original);
             let mut looks: Vec<(Option<Style>, &'static [u8])> = vec![(None, own)];
             looks.extend(redrawn.iter().map(|&(style, movie)| (Some(style), movie)));
+            let account = if redrawn.iter().any(|&(style, _)| style == Style::KeyCaps) {
+                let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
+                super::account_cap(original, &glyph).ok()
+            } else {
+                None
+            };
             for &(base, base_movie) in &looks {
-                served.push((base, combined(original, base, base_movie, &looks)));
+                served.push((base, combined(original, base, base_movie, &looks, account.as_deref())));
             }
         }
     }
@@ -689,6 +698,16 @@ fn redirected(name: &[u8]) -> Option<&'static [u8]> {
     if name == LOOK_PROBE {
         return Some(LOOK_MARKERS[look_index(pick())]);
     }
+    if name == super::CONFIRM_LOOK_PROBE {
+        let style = pick();
+        return Some(if style == Some(Style::KeyCaps)
+            && CHOICE.get().is_some_and(|choice| (choice.account_selected)())
+        {
+            super::ACCOUNT_LOOK_MARKER
+        } else {
+            LOOK_MARKERS[look_index(style)]
+        });
+    }
     name.strip_prefix(ICON_CLASS)?;
     let number = icon_number(name).filter(|&number| number < u64::BITS)?;
     let exported = EXPORTED.iter().fold(0, |all, look| all | look.load(Ordering::Relaxed));
@@ -754,10 +773,13 @@ mod tests {
     use std::ffi::{CStr, c_char, c_void};
     use std::sync::Mutex;
 
-    use std::sync::atomic::{AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
     use super::super::playstation::tests::title_like;
-    use super::super::{ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, Style, icon_class};
+    use super::super::{
+        ACCOUNT_LOOK_MARKER, CONFIRM_LOOK_PROBE, ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS,
+        LOOK_PROBE, Style, icon_class,
+    };
     use super::{
         CLASS_LOOKUP, EXPORTED, VALUE_OBJECT, VALUE_OBJECT_OFFSET_WORDS, class_lookup, holds_object,
         redirected,
@@ -919,6 +941,7 @@ mod tests {
     /// What the test's pick gives: 0 the title's own, 1 key caps, 2
     /// PlayStation symbols.
     static WANTED: AtomicU8 = AtomicU8::new(1);
+    static ACCOUNT_VISIBLE: AtomicBool = AtomicBool::new(false);
 
     fn want(style: Option<Style>) {
         let code = match style {
@@ -943,6 +966,7 @@ mod tests {
             CHOICE
                 .set(Choice {
                     styles: vec![Style::KeyCaps, Style::PlayStation],
+                    account_selected: || ACCOUNT_VISIBLE.load(Ordering::Relaxed),
                     pick: Box::new(|| match WANTED.load(Ordering::Relaxed) {
                         1 => Some(Style::KeyCaps),
                         2 => Some(Style::PlayStation),
@@ -1016,6 +1040,13 @@ mod tests {
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[2]));
         want(Some(Style::KeyCaps));
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[1]));
+        assert_eq!(redirected(CONFIRM_LOOK_PROBE), Some(LOOK_MARKERS[1]));
+        ACCOUNT_VISIBLE.store(true, Ordering::Relaxed);
+        assert_eq!(redirected(CONFIRM_LOOK_PROBE), Some(ACCOUNT_LOOK_MARKER));
+        assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[1]));
+        want(Some(Style::PlayStation));
+        assert_eq!(redirected(CONFIRM_LOOK_PROBE), Some(LOOK_MARKERS[2]));
+        ACCOUNT_VISIBLE.store(false, Ordering::Relaxed);
         want(None);
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[0]));
         // Other classes, and icons no copy exports, are looked up as asked.

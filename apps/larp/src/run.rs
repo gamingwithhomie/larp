@@ -155,6 +155,8 @@ pub fn run(
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
     {
         use larp_game::prompts::Style;
+        // SAFETY: this is the mapped image and its original hash; the title hasn't started.
+        unsafe { larp_hle::mousehook::install_account_hud(&hash, image.base()) };
         let asked = prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref());
         let at_start = match asked {
             PromptsAsked::Auto => auto_prompt_style(),
@@ -192,7 +194,16 @@ pub fn run(
             }
 
             if let Some(b) = build {
-                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, styles, pick) } {
+                match unsafe {
+                    larp_game::prompts::hook::install(
+                        &image,
+                        b.key_prompts,
+                        styles,
+                        pick,
+                        || larp_hle::modules::gameinput::mouse::mnk_enabled()
+                            && larp_hle::mousehook::account_selection_visible(),
+                    )
+                } {
                     Ok(()) => println!("prompts        {label}: hook placed"),
                     Err(refused) => println!("prompts        {label}: {refused}"),
                 }

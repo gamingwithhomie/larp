@@ -30,7 +30,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -69,6 +69,12 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
+    /// Queued by the background fill ([`start_fill`]): made only for the
+    /// driver's cache and its blob, not counted among the queued the hold
+    /// and the render phases wait for.
+    fill: AtomicBool,
+    /// Its place in the listed creations ([`listed`]), `u32::MAX` if none.
+    listed_at: AtomicU32,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -105,6 +111,8 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            fill: AtomicBool::new(false),
+            listed_at: AtomicU32::new(u32::MAX),
             base: None,
         }
     }
@@ -126,6 +134,8 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            fill: AtomicBool::new(false),
+            listed_at: AtomicU32::new(u32::MAX),
             base: Some(base.clone()),
         }
     }
@@ -193,14 +203,17 @@ impl Pending {
             && kept_under_commit_guard(self.world.load(Ordering::Relaxed), DRAWN_COMMIT_LOW.load(Ordering::Relaxed));
         let keep_resident = compute || keep_quad || keep_graphics_pipelines() || keep_drawn || world;
         let warming = self.needs_blob_only(keep_resident);
-        let amd_skip = skips_blob_only_on_amd(amd_host() && !crate::host::on_wine(), compute, self.base.is_some(), warming);
+        let fill = self.fill.load(Ordering::Relaxed);
+        let passes_over_blobs = passes_over_for_blob(warming, fill);
+        let amd_skip =
+            skips_blob_only_on_amd(amd_host() && !crate::host::on_wine(), compute, self.base.is_some(), warming) && !fill;
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature.
-        let expected = if warming && !amd_skip { super::manifest::expected(&self.key) } else { None };
+        let expected = if passes_over_blobs && !amd_skip { super::manifest::expected(&self.key) } else { None };
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
-            warming,
+            passes_over_blobs,
             expected.is_some(),
             expected.as_deref().is_some_and(super::blobs::on_disk),
         );
@@ -209,7 +222,7 @@ impl Pending {
             skip || amd_skip,
             || {
                 forget_described();
-                let (made, passed) = super::blobs::unless_on_disk(warming, host);
+                let (made, passed) = super::blobs::unless_on_disk(passes_over_blobs, host);
                 let name = super::blobs::take_last_name();
                 let checked = match (decision, expected.as_deref()) {
                     (super::manifest::Warm::Verify, Some(expected)) => {
@@ -669,6 +682,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if !p.computes() {
             // The next start keeps it resident once made ([`drawn_before`]).
             super::created::note_drawn(&p.key);
+            fill_after(p);
         }
     }
     if p.made.get().is_none() {
@@ -1490,8 +1504,11 @@ fn listed() {
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
+        let mut order = Vec::new();
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
             let p = shared(pending);
+            let _ = p.listed_at.compare_exchange(u32::MAX, order.len() as u32, Ordering::Relaxed, Ordering::Relaxed);
+            order.push(p.clone());
             queue(&p);
             queued += 1;
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
@@ -1535,6 +1552,7 @@ fn listed() {
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
+        *LISTED_ORDER.lock().unwrap_or_else(|e| e.into_inner()) = order;
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     });
     if let Err(e) = spawned {
@@ -1696,6 +1714,7 @@ fn progress() {
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     note_hold_ended();
                     HOLD.store(false, Ordering::Relaxed);
+                    start_fill();
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
                     // thread since the start, as in the "host pipelines: all
@@ -1853,6 +1872,170 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
     });
 }
 
+/// The listed creations in the title's order ([`listed`]), for the fill.
+static LISTED_ORDER: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
+
+/// How far after a drawn pipeline, in the title's order of creation, the
+/// background fill reaches. The title creates a place's pipelines side by
+/// side: in two runs 96-98% of the pipelines compiled at their first draw
+/// in play were within 36 after one drawn before (`tools/stutter/predict.py`),
+/// some 10,000 of the 83,500 listed; sharing a shader with a drawn one
+/// caught 15-40%.
+const FILL_AFTER: usize = 36;
+
+/// Workers making fill pipelines now, and at most at once (half of them):
+/// the others stay free for what draws ask.
+static FILLING: AtomicUsize = AtomicUsize::new(0);
+static FILL_LIMIT: AtomicUsize = AtomicUsize::new(0);
+static FILL_MADE: AtomicU64 = AtomicU64::new(0);
+static FILL_SINCE: OnceLock<Instant> = OnceLock::new();
+
+/// Whether a pipeline made only for its blob (`warming`) is passed over
+/// when its blob is on disk. Not a fill entry: its blob on disk is no sign
+/// the driver has its code (AMD keeps that in its own cache, the blob is a
+/// key to it), so it is created from the blob. With the driver's cache warm
+/// that is under a millisecond (32 in 3 ms on 8 workers); after the cache
+/// was wiped the driver compiles it, which is what the fill is for.
+fn passes_over_for_blob(warming: bool, fill: bool) -> bool {
+    warming && !fill
+}
+
+/// Whether the background fill runs: native Windows on AMD, where the blob
+/// is a key to the driver's own cache. Not under Wine (vkd3d-proton keeps
+/// its own caches), nor on other vendors.
+fn fills_on(amd: bool, wine: bool) -> bool {
+    amd && !wine
+}
+
+/// Whether one more worker may take a fill pipeline: at most `limit`
+/// (half) at once, also before the world, so that the others stay free for
+/// what draws ask and the title's loading keeps its share of the CPU (with
+/// every worker on a cold fill, the world showed 1-3 s later).
+fn fill_may_take(filling: usize, limit: usize) -> bool {
+    filling < limit
+}
+
+/// The places in `drawn` (the title's order) the fill makes: those within
+/// [`FILL_AFTER`] after a drawn one, not drawn. Those whose graphics state
+/// no drawn one has (`seen` false) go last, then the nearest to a drawn one
+/// on either side first. Replayed over the A/B logs
+/// (`tools/stutter/order.py`), this ranks the pipelines first drawn in play
+/// earlier than nearest-after alone: 2-7% of them have an unseen state
+/// against 18-22% of the places, and those just before a drawn one are 2-3x
+/// likelier.
+fn fill_order(drawn: &[bool], seen: &[bool]) -> Vec<usize> {
+    let mut next = vec![usize::MAX; drawn.len()];
+    let mut ahead = None;
+    for i in (0..drawn.len()).rev() {
+        if drawn[i] {
+            ahead = Some(i);
+        } else if let Some(a) = ahead {
+            next[i] = a - i;
+        }
+    }
+    let mut last = None;
+    let mut keyed: Vec<(bool, usize, usize, usize)> = Vec::new();
+    for (i, &d) in drawn.iter().enumerate() {
+        if d {
+            last = Some(i);
+        } else if let Some(l) = last
+            && i - l <= FILL_AFTER
+        {
+            let gap = i - l;
+            keyed.push((!seen[i], gap.min(next[i]), gap, i));
+        }
+    }
+    keyed.sort_unstable();
+    keyed.into_iter().map(|(.., i)| i).collect()
+}
+
+/// When the menu's hold ends, on AMD, where the warm-up leaves unasked
+/// graphics pipelines unmade ([`skips_blob_only_on_amd`]) and each compiles
+/// at its first draw in play (0.1-2 s, the title's thread waiting for an
+/// indirect one): queues those created after a drawn one ([`fill_order`])
+/// for the workers to make in the background, once, for the driver's cache
+/// and their blobs. Released when made, so their first draw creates them
+/// from the cache in about a millisecond; one with its blob on disk is
+/// passed over (`super::blobs::unless_on_disk`). The hold and the render
+/// phases do not wait for them: the start is as long as without.
+fn start_fill() {
+    if !fills_on(amd_host(), crate::host::on_wine()) || !workers() {
+        return;
+    }
+    let order = LISTED_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let drawn: Vec<bool> = order
+        .iter()
+        .map(|p| p.asked.load(Ordering::Relaxed) != u64::MAX || drawn_before(p.key()))
+        .collect();
+    // The catalog shares one state per distinct one (`super::created::GraphicsStates`):
+    // compared by address. One missed only sorts later.
+    let drawn_states: HashSet<*const GraphicsState> = order
+        .iter()
+        .zip(&drawn)
+        .filter_map(|(p, &d)| d.then(|| p.graphics.as_ref().map(Arc::as_ptr)).flatten())
+        .collect();
+    let seen: Vec<bool> =
+        order.iter().map(|p| p.graphics.as_ref().is_some_and(|g| drawn_states.contains(&Arc::as_ptr(g)))).collect();
+    let _ = FILL_SINCE.set(Instant::now());
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let queued = fill_order(&drawn, &seen).into_iter().filter(|&i| queue.push_fill(&order[i], false)).count();
+    tracing::info!(
+        queued,
+        after = FILL_AFTER,
+        workers = FILL_LIMIT.load(Ordering::Relaxed),
+        "pipelines (AMD): those created after drawn ones are made in the background for the driver's cache"
+    );
+    AVAILABLE.notify_all();
+}
+
+/// A graphics pipeline's first draw, after the hold: the ones created
+/// after it go to the front of the fill, nearest first.
+fn fill_after(p: &Pending) {
+    if FILL_SINCE.get().is_none() {
+        return;
+    }
+    let at = p.listed_at.load(Ordering::Relaxed) as usize;
+    let order = LISTED_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(next) = order.get(at + 1..) else {
+        return;
+    };
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pushed = false;
+    for q in next.iter().take(FILL_AFTER).rev() {
+        pushed |= queue.push_fill(q, true);
+    }
+    if pushed {
+        AVAILABLE.notify_one();
+    }
+}
+
+/// The fill's lane ran empty the first time: says how many were made (or
+/// passed over for their blob) and in how long. Not again: each first draw
+/// in play refills it ([`fill_after`]).
+fn fill_drained() {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if SAID.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    tracing::info!(
+        made = FILL_MADE.load(Ordering::Relaxed),
+        s = FILL_SINCE.get().map_or(0, |t| t.elapsed().as_secs()),
+        "pipelines (AMD): the background fill took its last queued one (later first draws queue more)"
+    );
+}
+
+/// A worker is done with `p`: a fill one frees its fill slot, any other
+/// leaves the count the hold and the render phases wait on.
+fn done_making(p: &Pending) {
+    if p.fill.swap(false, Ordering::Relaxed) {
+        FILLING.fetch_sub(1, Ordering::Relaxed);
+        FILL_MADE.fetch_add(1, Ordering::Relaxed);
+        AVAILABLE.notify_one();
+    } else {
+        finished();
+    }
+}
+
 /// Where a pipeline stands with the makers.
 const NOT_QUEUED: u8 = 0;
 /// Listed, or created by the title, and asked for by nothing yet.
@@ -1875,6 +2058,9 @@ struct Queue {
     compute_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// The background fill ([`start_fill`]), after every other lane and
+    /// by at most [`FILL_LIMIT`] workers at once.
+    fill: VecDeque<Arc<Pending>>,
     /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
     /// first pipeline with one has the driver compile it.
     started: BTreeSet<usize>,
@@ -1889,6 +2075,7 @@ impl Queue {
             compute_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            fill: VecDeque::new(),
             started: BTreeSet::new(),
             compiling: Vec::new(),
         }
@@ -1914,7 +2101,25 @@ impl Queue {
         } else {
             self.queued.push_back(p.clone());
         }
-        Some(prev == NOT_QUEUED)
+        // A fill entry asked for is counted from now, as a queued one.
+        Some(prev == NOT_QUEUED || (prev == QUEUED && p.fill.swap(false, Ordering::Relaxed)))
+    }
+
+    /// Puts `p` in the fill lane, at the front for one nearer a draw;
+    /// whether it was put there (unqueued, unmade, a graphics pipeline).
+    fn push_fill(&mut self, p: &Arc<Pending>, front: bool) -> bool {
+        if p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+            || p.made.get().is_some()
+            || p.computes()
+            || p.base.is_some()
+            || p.asked.load(Ordering::Relaxed) != u64::MAX
+        {
+            return false;
+        }
+        p.fill.store(true, Ordering::Relaxed);
+        p.queue_state.store(QUEUED, Ordering::Relaxed);
+        if front { self.fill.push_front(p.clone()) } else { self.fill.push_back(p.clone()) }
+        true
     }
 
     /// The next pipeline for worker `worker` to make, marked as being made
@@ -1930,7 +2135,8 @@ impl Queue {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })
-            .or_else(|| self.pop_graphics())?;
+            .or_else(|| self.pop_graphics())
+            .or_else(|| self.pop_fill())?;
         for key in p.stage_keys() {
             if self.started.insert(key) {
                 self.compiling.push((worker, key));
@@ -1938,6 +2144,20 @@ impl Queue {
         }
         p.queue_state.store(MAKING, Ordering::Relaxed);
         p.maker.store(worker_id(worker), Ordering::Release);
+        Some(p)
+    }
+
+    /// The next fill entry, if fewer than [`FILL_LIMIT`] workers make one.
+    fn pop_fill(&mut self) -> Option<Arc<Pending>> {
+        if !fill_may_take(FILLING.load(Ordering::Relaxed), FILL_LIMIT.load(Ordering::Relaxed)) {
+            return None;
+        }
+        let p = std::iter::from_fn(|| self.fill.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED && p.fill.load(Ordering::Relaxed))?;
+        FILLING.fetch_add(1, Ordering::Relaxed);
+        if self.fill.is_empty() {
+            fill_drained();
+        }
         Some(p)
     }
 
@@ -2131,6 +2351,7 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let (steady, while_held) = worker_count();
+        FILL_LIMIT.store((steady / 2).max(1), Ordering::Relaxed);
         for i in 0..while_held {
             let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
             if let Some(stack) = worker_stack() {
@@ -2186,7 +2407,7 @@ fn workers() -> bool {
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
+                        done_making(&p);
                     }
                 });
             if let Err(e) = spawned {
@@ -2768,6 +2989,76 @@ mod tests {
 
     fn drained(queue: &mut Queue) -> Vec<String> {
         std::iter::from_fn(|| queue.pop(0)).map(|p| p.shaders[0].hash.clone()).collect()
+    }
+
+    #[test]
+    fn fill_runs_only_on_native_amd() {
+        assert!(fills_on(true, false));
+        assert!(!fills_on(true, true));
+        assert!(!fills_on(false, false));
+    }
+
+    #[test]
+    fn fill_entries_are_created_from_their_blob_not_passed_over() {
+        // A cold driver cache with larp's blobs on disk: the fill once passed
+        // all 10,988 over in 3 s and compiled none.
+        assert!(!passes_over_for_blob(true, true));
+        assert!(passes_over_for_blob(true, false));
+        assert!(!passes_over_for_blob(false, false));
+    }
+
+    #[test]
+    fn fill_puts_unseen_states_last_and_counts_nearness_both_ways() {
+        let mut drawn = vec![false; 60];
+        drawn[10] = true;
+        drawn[40] = true;
+        let mut seen = vec![true; 60];
+        seen[11] = false;
+        let order = fill_order(&drawn, &seen);
+        // 39 is 29 after 10 but 1 before 40: after 41 (1 after 40), ahead of 12 (2 after 10).
+        assert_eq!(order[..3], [41, 39, 12]);
+        // 11 is nearest, but its state no drawn one has: last.
+        assert_eq!(order.last(), Some(&11));
+    }
+
+    #[test]
+    fn fill_takes_the_ones_created_just_after_a_drawn_one_nearest_first() {
+        let mut drawn = vec![false; 200];
+        drawn[10] = true;
+        drawn[100] = true;
+        let order = fill_order(&drawn, &[true; 200]);
+        // Nothing before the first drawn one; none past FILL_AFTER after one.
+        assert_eq!(order.len(), 2 * FILL_AFTER);
+        assert_eq!(order[..2], [11, 101]);
+        assert!(order.iter().all(|&i| (11..=10 + FILL_AFTER).contains(&i) || (101..=100 + FILL_AFTER).contains(&i)));
+        assert!(fill_order(&[false; 50], &[true; 50]).is_empty());
+    }
+
+    #[test]
+    fn fill_takes_at_most_half_the_workers() {
+        assert!(fill_may_take(3, 4));
+        assert!(!fill_may_take(4, 4));
+    }
+
+    #[test]
+    fn fill_goes_last_and_is_counted_only_once_asked() {
+        let mut queue = Queue::new();
+        let [f1, f2, g] = [pending("vertex", "f1"), pending("vertex", "f2"), pending("vertex", "g")];
+        assert!(queue.push_fill(&f1, false));
+        assert!(queue.push_fill(&f2, false));
+        assert!(!queue.push_fill(&f1, true), "queued once");
+        assert_eq!(queue.push(&g, QUEUED), Some(true));
+        // Asked for, a fill entry is new to the count the hold waits on.
+        assert_eq!(queue.push(&f2, REQUESTED), Some(true));
+        assert!(!f2.fill.load(Ordering::Relaxed));
+        // Workers not started: the fill's share as one of two.
+        FILL_LIMIT.store(1, Ordering::Relaxed);
+        assert_eq!(drained(&mut queue), ["f2", "g", "f1"]);
+        // A fill entry done frees its slot; any other is counted done.
+        assert_eq!(FILLING.load(Ordering::Relaxed), 1);
+        done_making(&f1);
+        assert_eq!(FILLING.load(Ordering::Relaxed), 0);
+        assert!(!f1.fill.load(Ordering::Relaxed));
     }
 
     #[test]

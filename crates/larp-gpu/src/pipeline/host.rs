@@ -312,7 +312,6 @@ impl GraphicsState {
         )
     }
 
-
     fn depth1(&self) -> D3D12_DEPTH_STENCIL_DESC1 {
         let d = &self.depth;
         D3D12_DEPTH_STENCIL_DESC1 {
@@ -1611,14 +1610,19 @@ fn root_signature(
             params, samplers, compute, deny,
         ));
         cached_root(&host.device, key, || {
-            serialize_root_signature(&host.device, params, samplers, compute, deny)
+            let bytes = serialize_root_signature(params, samplers, compute, deny)?;
+            let root = create_root_signature(&host.device, &bytes)?;
+            Ok((root, Arc::from(bytes)))
         })
     } else {
         // Preserve main's serialized-byte cache when the semantic fast path is
         // off, without keeping a second permanent root-signature cache.
-        let (root, bytes) = serialize_root_signature(&host.device, params, samplers, compute, deny)?;
+        let bytes = serialize_root_signature(params, samplers, compute, deny)?;
         let key = RootCacheKey::Serialized(bytes.clone());
-        cached_root(&host.device, key, || Ok((root, bytes)))
+        cached_root(&host.device, key, || {
+            let root = create_root_signature(&host.device, &bytes)?;
+            Ok((root, Arc::from(bytes)))
+        })
     }
 }
 
@@ -1700,12 +1704,11 @@ fn encode_root_signature_key(
 }
 
 fn serialize_root_signature(
-    device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
     deny: D3D12_ROOT_SIGNATURE_FLAGS,
-) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+) -> windows::core::Result<Vec<u8>> {
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1744,9 +1747,16 @@ fn serialize_root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        let root = device.CreateRootSignature(0, bytes)?;
-        Ok((root, bytes.to_vec()))
+        Ok(bytes.to_vec())
     }
+}
+
+fn create_root_signature(
+    device: &ID3D12Device,
+    bytes: &[u8],
+) -> windows::core::Result<ID3D12RootSignature> {
+    // SAFETY: `bytes` contains a complete serialized root signature.
+    unsafe { device.CreateRootSignature(0, bytes) }
 }
 
 /// A root signature shared by every host pipeline whose serialized root
@@ -1776,23 +1786,21 @@ enum RootCacheKey {
 fn cached_root(
     device: &ID3D12Device,
     key: RootCacheKey,
-    make: impl FnOnce() -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)>,
+    make: impl FnOnce() -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)>,
 ) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
     use windows::core::Interface;
     type Roots = HashMap<usize, HashMap<RootCacheKey, SharedRoot>>;
     static ROOTS: LazyLock<RwLock<Roots>> = LazyLock::new(Default::default);
     let raw = device.as_raw() as usize;
-    if let Some(root) = ROOTS
+    let cached = ROOTS
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .get(&raw)
         .and_then(|roots| roots.get(&key))
-    {
-        return Ok((root.0.clone(), root.1.clone()));
-    }
+        .map(|root| (root.0.clone(), root.1.clone()));
     // Made outside the lock: the driver may take a while.
-    let (made, bytes) = make()?;
-    let candidate = SharedRoot(made, Arc::from(bytes));
+    let (made, bytes) = cache_hit_or_make(cached, make)?;
+    let candidate = SharedRoot(made, bytes);
     let mut roots = ROOTS.write().unwrap_or_else(|e| e.into_inner());
     // Another thread may have made the same one meanwhile: every caller
     // takes the one kept first.
@@ -1800,9 +1808,28 @@ fn cached_root(
     Ok((kept.0.clone(), kept.1.clone()))
 }
 
+fn cache_hit_or_make<T: Clone, E>(cached: Option<T>, make: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    cached.map_or_else(make, Ok)
+}
+
 #[cfg(test)]
 mod cache_tests {
     use super::*;
+
+    #[test]
+    fn cached_root_hit_does_not_create_another_root_signature() {
+        use std::cell::Cell;
+
+        let creations = Cell::new(0);
+        let cached = cache_hit_or_make(Some(7), || {
+            creations.set(creations.get() + 1);
+            Ok::<_, ()>(8)
+        })
+        .expect("cached value");
+
+        assert_eq!(cached, 7);
+        assert_eq!(creations.get(), 0);
+    }
 
     #[test]
     fn borrowed_code_names_blobs_as_copied_code_did() {
@@ -1902,7 +1929,7 @@ mod cache_tests {
             cached_root(device, RootCacheKey::Serialized(key.to_vec()), || {
                 // SAFETY: `bytes` is a whole serialized root signature.
                 let root = unsafe { device.CreateRootSignature(0, bytes)? };
-                Ok((root, bytes.to_vec()))
+                Ok((root, Arc::from(bytes)))
             })
         };
         let a = cached(&hardware, b"four", &four).expect("made");

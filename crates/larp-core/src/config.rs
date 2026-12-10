@@ -274,13 +274,18 @@ mod tests {
         );
     }
 
+    /// Relative and drive-relative Windows paths are as unset, so defaults
+    /// never depend on the current folder.
     #[cfg(windows)]
     #[test]
-    fn windows_default_base_uses_only_absolute_values_in_priority_order() {
+    fn windows_default_base_ignores_relative_paths_and_uses_priority_order() {
         let home = env(r"C:\Users\u");
+        let home_cache = Some(PathBuf::from(r"C:\Users\u\.cache"));
+        assert_eq!(default_base(None, env("cache"), home), home_cache);
+        assert_eq!(default_base(None, env(r"E:xdg"), home), home_cache);
         assert_eq!(
-            default_base(None, env("cache"), home),
-            Some(PathBuf::from(r"C:\Users\u\.cache"))
+            default_base(env("cache"), env(r"E:\xdg"), home),
+            Some(PathBuf::from(r"E:\xdg"))
         );
         assert_eq!(
             default_base(None, env(r"E:\xdg"), home),

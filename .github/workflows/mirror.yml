@@ -9,6 +9,14 @@ on:
 permissions:
   contents: read
 
+# One mirror run at a time, never cancelled: every run force-pushes branch
+# refs from its own checkout, so two overlapping runs could land out of
+# order and move a mirrored branch backwards. Queueing (not cancelling)
+# means each run checks out fresh refs when it actually starts.
+concurrency:
+  group: mirror
+  cancel-in-progress: false
+
 jobs:
   mirror-git:
     name: Mirror branches & tags (MIRROR2_URL)

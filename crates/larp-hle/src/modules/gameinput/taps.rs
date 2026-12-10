@@ -16,6 +16,17 @@ fn bits(p: PadState) -> u16 {
 }
 
 impl Taps {
+    pub(super) fn has_pending_button(&self, button: u32) -> bool {
+        self.pending & button as u16 != 0
+    }
+
+    /// Do not replay a key sampled for a screen that has stopped receiving input.
+    pub(super) fn discard_buttons(&mut self, buttons: u32) {
+        let keep = !(buttons as u16 & 0x3fff);
+        self.pending &= keep;
+        self.previous &= keep;
+    }
+
     pub(super) fn poll(&mut self, mut keys: PadState, active: bool, now: u64) -> PadState {
         if !active {
             self.previous = 0;

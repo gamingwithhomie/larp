@@ -28,6 +28,7 @@ use larp_loader::callhook::{self, Regs};
 use crate::modules::gameinput::mouse;
 
 const PREFERRED: usize = 0x1_4000_0000;
+const BUILD_1_0_2_1: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 const LOOK_PULL: usize = 0x00e4_e3d0;
 const LOOK_PULL_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
 
@@ -38,6 +39,13 @@ const MENU_PAUSE: usize = 0x0abb_e2e1;
 const SYS_PAUSE: usize = 0x0744_6278;
 const LOCAL_PLAYER: usize = 0x0ab5_6e38;
 const UI_HUD_MGR: usize = 0x0999_abd8;
+const UI_APP_MGR: usize = 0x09e2_4e10;
+const UI_APP_ACTIVE: usize = 0x0006_e5d0;
+const UI_APP_ACTIVE_PROLOGUE: [u8; 8] = [0x56, 0x66, 0x85, 0xd2, 0x74, 0x57, 0x0f, 0xb7];
+const UI_APP_STATE: usize = 0x006a_ffb0;
+const UI_APP_STATE_PROLOGUE: [u8; 9] = [0x56, 0x57, 0x66, 0x85, 0xd2, 0x74, 0x5b, 0x0f, 0xb7];
+const CELLPHONE: u32 = 0xc44a_10d7;
+const APP_CLOSED: u32 = 0x4aa6_7983;
 const HUD_STD_STATE_VFN: usize = 0x04df_8430;
 
 const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon / equipment / radio wheel
@@ -55,6 +63,9 @@ const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 
 /// The image, once the look hook is in (0: not hooked).
 static BASE: AtomicUsize = AtomicUsize::new(0);
+/// Checked UI image and phone functions, independent of the camera hook.
+static UI_BASE: AtomicUsize = AtomicUsize::new(0);
+static UI_PHONE_BASE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// Cached radial-wheel flag refreshed on the 8 ms poll so `look_returned` avoids
 /// walking the HUD table on the camera thread.
@@ -129,10 +140,19 @@ pub fn active() -> bool {
 
 /// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
 pub fn refresh_radial_wheel_cache() -> bool {
-    let open = is_radial_wheel_active();
+    refresh_input_context(false).0
+}
+
+/// Refreshes the wheel and, only when needed, the title's menu/phone context.
+pub(crate) fn refresh_input_context(want_context: bool) -> (bool, bool, bool) {
+    let direct = BASE.load(Ordering::Acquire);
+    let ui = UI_BASE.load(Ordering::Acquire);
+    let base = if direct != 0 { direct } else if want_context { ui } else { 0 };
+    let (open, menu) = ui_state_at(base, want_context && ui != 0);
+    let phone = want_context && ui != 0 && !menu && !open && phone_active();
     RADIAL_WHEEL_CACHED.store(open, Ordering::Relaxed);
     RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
-    open
+    (open, menu, phone)
 }
 
 fn cached_radial_wheel_active() -> bool {
@@ -250,7 +270,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
 
 /// Whether the HUD component `hash` is shown, from the HUD manager's sorted
 /// table (`count` entries at `entries`).
-unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> bool {
+unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32, gate: u16) -> bool {
     let (mut lo, mut hi) = (0usize, count);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
@@ -275,7 +295,7 @@ unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -
                         return false;
                     }
                     if ((comp + 0x3a) as *const u8).read() != 2
-                        || ((comp + 0x38) as *const u16).read_unaligned() != 0
+                        || ((comp + 0x38) as *const u16).read_unaligned() != gate
                     {
                         return false;
                     }
@@ -306,30 +326,98 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
 /// Whether the title shows its weapon / equipment / radio wheel
 /// (`hud_quick_select`), and no pause or shop menu.
 pub fn is_radial_wheel_active() -> bool {
-    let base = BASE.load(Ordering::Acquire);
+    ui_state_at(BASE.load(Ordering::Acquire), false).0
+}
+
+fn modal_menu_active(paused: bool, pause_visible: bool, shop_visible: bool) -> bool {
+    paused && pause_visible || shop_visible
+}
+
+fn ui_state_at(base: usize, want_menu: bool) -> (bool, bool) {
+    if base == 0 {
+        return (false, false);
+    }
+    // SAFETY: callers pass only an image checked at install; the RVAs lie in `.data`.
+    unsafe {
+        let frontend = *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0;
+        let menu_pause = *((base + MENU_PAUSE) as *const u8) != 0;
+        if frontend || menu_pause {
+            return (false, want_menu);
+        }
+        let paused = *((base + USER_PAUSE) as *const u8) != 0
+            || *((base + SYS_PAUSE) as *const u8) != 0;
+        let can_wheel = !paused && ((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0;
+        if !can_wheel && !want_menu {
+            return (false, false);
+        }
+
+        if let Some((entries, count)) = hud_table(base) {
+            let pause = hud_comp_visible(base, entries, count, HUD_PAUSE_MENU, 0);
+            let shop = hud_comp_visible(base, entries, count, HUD_SHOP_MENU, 0);
+            let wheel = can_wheel && !pause && !shop
+                && hud_comp_visible(base, entries, count, HUD_QUICK_SELECT, 0);
+            let pause_for_menu = want_menu && paused && (pause
+                || hud_comp_visible(base, entries, count, HUD_PAUSE_MENU, 1));
+            let menu = want_menu && modal_menu_active(paused, pause_for_menu, shop);
+            return (wheel, menu);
+        }
+    }
+    (false, false)
+}
+
+pub(crate) fn ui_contexts_supported() -> bool {
+    UI_BASE.load(Ordering::Acquire) != 0
+}
+
+fn phone_has_input(active: bool, state: impl FnOnce() -> u32) -> bool {
+    active && !matches!(state(), 0 | APP_CLOSED)
+}
+
+fn phone_active() -> bool {
+    let base = UI_PHONE_BASE.load(Ordering::Acquire);
     if base == 0 {
         return false;
     }
-    // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
+    // SAFETY: the exact image and both function prologues were checked at install.
     unsafe {
-        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0
-            || *((base + USER_PAUSE) as *const u8) != 0
-            || *((base + MENU_PAUSE) as *const u8) != 0
-            || *((base + SYS_PAUSE) as *const u8) != 0
-            || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
-        {
+        let manager = ((base + UI_APP_MGR) as *const u64).read_unaligned();
+        if !ptr_ok(manager) {
             return false;
         }
-        if let Some((entries, count)) = hud_table(base) {
-            if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
-                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
-            {
-                return false;
-            }
-            return hud_comp_visible(base, entries, count, HUD_QUICK_SELECT);
+        let entries = ((manager + 0x20) as *const u64).read_unaligned();
+        let count = ((manager + 0x28) as *const u16).read_unaligned();
+        if !ptr_ok(entries) || !(1..=256).contains(&count) {
+            return false;
         }
+        type IsAppActive = unsafe extern "system" fn(*const u8, u16, u32) -> bool;
+        type GetAppState = unsafe extern "system" fn(*const u8, u16, *mut u32, u32);
+        let active: IsAppActive = std::mem::transmute(base + UI_APP_ACTIVE);
+        let get: GetAppState = std::mem::transmute(base + UI_APP_STATE);
+        let entries = entries as *const u8;
+        phone_has_input(active(entries, count, CELLPHONE), || {
+            let mut state = 0;
+            get(entries, count, &mut state, CELLPHONE);
+            state
+        })
     }
-    false
+}
+
+/// Enables input contexts only on the exact image and checked functions.
+///
+/// # Safety
+/// `base` is the mapped title image and no title thread runs yet.
+pub unsafe fn configure_ui_contexts(blake3_hex: &str, base: usize) {
+    if !blake3_hex.eq_ignore_ascii_case(BUILD_1_0_2_1)
+        || bytes(base, LOOK_PULL, LOOK_PULL_PROLOGUE.len()) != LOOK_PULL_PROLOGUE
+    {
+        return;
+    }
+    if bytes(base, UI_APP_ACTIVE, UI_APP_ACTIVE_PROLOGUE.len()) == UI_APP_ACTIVE_PROLOGUE
+        && bytes(base, UI_APP_STATE, UI_APP_STATE_PROLOGUE.len()) == UI_APP_STATE_PROLOGUE
+    {
+        UI_PHONE_BASE.store(base, Ordering::Release);
+    }
+    UI_BASE.store(base, Ordering::Release);
 }
 
 /// Places the look hook when `LARP_MOUSE_CAMERA=direct` and the image is
@@ -374,7 +462,18 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::{APP_CLOSED, modal_menu_active, parse_direct_camera, phone_has_input};
+
+    #[test]
+    fn retained_phone_and_pause_states_do_not_claim_gameplay() {
+        assert!(!phone_has_input(false, || panic!("inactive apps must not be queried")));
+        assert!(!phone_has_input(true, || APP_CLOSED));
+        assert!(!phone_has_input(true, || 0));
+        assert!(phone_has_input(true, || 1));
+        assert!(!modal_menu_active(false, true, false));
+        assert!(modal_menu_active(true, true, false));
+        assert!(modal_menu_active(false, false, true));
+    }
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {

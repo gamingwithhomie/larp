@@ -16,6 +16,7 @@
 //!   With `LARP_MAP_MOUSE=wheel` it stays captured there (no cursor): the wheel
 //!   zooms and the buttons press what they press in play
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -226,6 +227,13 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         default_text: "Shift",
     },
     ControlMeta {
+        key: "confirm",
+        aliases: &[],
+        label: "Extra Confirm (A)",
+        about: "Additional A binding, including in gameplay.",
+        default_text: "Enter",
+    },
+    ControlMeta {
         key: "jump",
         aliases: &["x"],
         label: "Melee (X)",
@@ -238,6 +246,13 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         label: "Reload / Crouch / Back (B)",
         about: "Default game layout: reload, crouch on foot, and go back in menus (Classic PC binds this to Ctrl; R is puzzle drag).",
         default_text: "R",
+    },
+    ControlMeta {
+        key: "cancel",
+        aliases: &[],
+        label: "Extra Back (B)",
+        about: "Additional B binding, including in gameplay.",
+        default_text: "Backspace",
     },
     ControlMeta {
         key: "enter_vehicle",
@@ -296,11 +311,60 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         default_text: "Esc",
     },
     ControlMeta {
+        key: "menu_previous_tab",
+        aliases: &[],
+        label: "Game menu: Previous tab",
+        about: "Replaces the left bumper's keyboard bindings in the game's menus.",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "menu_next_tab",
+        aliases: &[],
+        label: "Game menu: Next tab",
+        about: "Replaces the right bumper's keyboard bindings in the game's menus.",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "menu_back",
+        aliases: &[],
+        label: "Game menu: Back",
+        about: "Replaces the keyboard Back action in the game's menus.",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "menu_confirm",
+        aliases: &[],
+        label: "Game menu: Confirm",
+        about: "Replaces the keyboard Confirm action in the game's menus.",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "wheel_next_panel",
+        aliases: &[],
+        label: "Selection wheel: Next panel",
+        about: "Switches panels while the selection wheel is open.",
+        default_text: "none",
+    },
+    ControlMeta {
         key: "view",
         aliases: &["back", "select"],
         label: "Camera / View (Back)",
         about: "Cycle camera distance or view mode.",
         default_text: "V",
+    },
+    ControlMeta {
+        key: "map_shortcut",
+        aliases: &[],
+        label: "Open world map",
+        about: "In play, holds View to open the map without a short View tap.",
+        default_text: "none",
+    },
+    ControlMeta {
+        key: "map",
+        aliases: &[],
+        label: "Legacy map / Pause (Start)",
+        about: "Legacy map binding: sends the Menu button, not View.",
+        default_text: "M",
     },
     ControlMeta {
         key: "dpad_up",
@@ -524,6 +588,38 @@ const MB_MIDDLE: u32 = 1 << 2;
 const MB_X1: u32 = 1 << 3;
 const MB_X2: u32 = 1 << 4;
 
+const MENU_ACTIONS: [(&str, &str, u32); 4] = [
+    ("menu_previous_tab", "Q, PGUP", LEFT_SHOULDER),
+    ("menu_next_tab", "E, PGDN", RIGHT_SHOULDER),
+    ("menu_back", "ESC, BACKSPACE", B),
+    ("menu_confirm", "ENTER", A),
+];
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ContextBindings {
+    menu: [Vec<u8>; MENU_ACTIONS.len()],
+    wheel_next: Vec<u8>,
+    map_shortcut: Vec<u8>,
+}
+
+impl ContextBindings {
+    fn enabled(&self) -> bool {
+        self.menu.iter().any(|keys| !keys.is_empty())
+            || !self.wheel_next.is_empty()
+            || !self.map_shortcut.is_empty()
+    }
+
+    fn actions(&self, context: KeyContext) -> impl Iterator<Item = (&[u8], u32)> {
+        let menu = self.menu.iter().zip(MENU_ACTIONS).filter_map(move |(keys, (_, _, bit))| {
+            (matches!(context, KeyContext::Menu | KeyContext::Map)
+                || context == KeyContext::Phone && matches!(bit, A | B))
+                .then_some((keys.as_slice(), bit))
+        });
+        let wheel = (context == KeyContext::Wheel).then_some((self.wheel_next.as_slice(), RIGHT_SHOULDER));
+        menu.chain(wheel)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Bindings {
     // Map of virtual key code -> button bit
@@ -556,6 +652,7 @@ struct Bindings {
     right_drag_vks: Vec<u8>,
     /// Pilot-seat keys. None by default.
     flight: FlightBinds,
+    context: ContextBindings,
 }
 
 fn parse_vk(name: &str) -> Option<u8> {
@@ -995,7 +1092,24 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
             fire: optional_keys(&["flight_fire", "flightfire"]),
             gear: optional_keys(&["flight_gear", "flightgear"]),
         },
+        context: ContextBindings {
+            menu: MENU_ACTIONS.map(|(key, _, _)| optional_keys(&[key])),
+            wheel_next: optional_keys(&["wheel_next_panel"]),
+            map_shortcut: optional_keys(&["map_shortcut"]),
+        },
     }
+}
+
+fn configured_bindings(entries: &HashMap<String, String>, profile: Profile) -> Bindings {
+    let mut bindings = build_bindings(entries);
+    if profile == Profile::Classic {
+        for (index, (key, default, _)) in MENU_ACTIONS.iter().enumerate() {
+            if !has_binding(entries, key) {
+                bindings.context.menu[index] = default.split(',').filter_map(parse_vk).collect();
+            }
+        }
+    }
+    bindings
 }
 
 /// Updates `key = value` inside an INI text in place while preserving comments,
@@ -1154,7 +1268,7 @@ fn store() -> &'static Mutex<LiveStore> {
             v.trim() == "1"
         } else {
             // Preserve the resolved option if the user later changes profile or rebinds a key.
-            let on = profile == Profile::Classic;
+            let on = matches!(profile, Profile::Classic | Profile::Western);
             let value = if on { "1" } else { "0" };
             custom.insert("keyboard_driving".to_owned(), value.to_owned());
             raw_text = upsert_ini_key(&raw_text, "keyboard_driving", &[], value);
@@ -1201,7 +1315,7 @@ fn store() -> &'static Mutex<LiveStore> {
         ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
 
-        let bindings = Arc::new(build_bindings(&custom));
+        let bindings = Arc::new(configured_bindings(&custom, profile));
         if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() {
             tracing::info!(
                 lmb_melee,
@@ -1278,7 +1392,8 @@ fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
     let (path, text) = {
         let mut guard = store().lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard);
-        guard.bindings = Arc::new(build_bindings(&guard.entries));
+        guard.bindings = Arc::new(configured_bindings(&guard.entries, guard.profile));
+        *CONTEXT_KEYS.lock().unwrap_or_else(|e| e.into_inner()) = ContextKeys::new();
         sync_atomics(&guard);
         (guard.path.clone(), guard.raw_text.clone())
     };
@@ -1389,7 +1504,12 @@ pub(crate) fn format_binding(control_key: &str) -> String {
     };
     let lookup = std::iter::once(meta.key)
         .chain(meta.aliases.iter().copied())
-        .find_map(|k| guard.entries.get(k));
+        .find_map(|k| guard.entries.get(k).map(String::as_str))
+        .or_else(|| {
+            (guard.profile == Profile::Classic)
+                .then(|| MENU_ACTIONS.iter().find(|(key, _, _)| *key == control_key).map(|(_, value, _)| *value))
+                .flatten()
+        });
     match lookup {
         Some(raw) => {
             let trimmed = raw.trim();
@@ -1422,6 +1542,9 @@ pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, P
         .find(|m| m.key == control_key)
         .ok_or_else(|| format!("unknown control: {control_key}"))?;
     let vk = normalize_rebind_vk(raw_vk);
+    if is_mouse_vk(vk) && MENU_ACTIONS.iter().any(|(key, _, _)| *key == control_key) {
+        return Err("use a keyboard key; the map owns mouse buttons".to_owned());
+    }
     let name = vk_name(vk);
     let path = mutate_and_save(|s| {
         for &alias in meta.aliases {
@@ -1563,30 +1686,31 @@ pub(crate) fn import_controls(c: &ControlsImport) -> Result<PathBuf, String> {
             s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, value);
         }
         if !c.binds.is_empty() {
-            mark_custom(s);
+            set_profile_entry(s, Profile::Custom);
         }
     })
 }
 
 /// A set of key & mouse bindings the F10 Controls tab can switch between.
 ///
-/// `Modern` is the built-in layout (a file without binding keys); `Classic` is the
-/// classic PC action-game layout (`CLASSIC_PRESET`); `Custom` is whatever the file
-/// says, and is what any single rebind, clear or hand-edit turns the profile into.
+/// `Modern` is the built-in layout; `Classic` and `Western` are PC presets.
+/// Any single rebind, clear or hand-edit turns a preset into `Custom`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Profile {
     Modern,
     Classic,
+    Western,
     Custom,
 }
 
 impl Profile {
-    pub(crate) const ALL: [Profile; 3] = [Profile::Classic, Profile::Modern, Profile::Custom];
+    pub(crate) const ALL: [Profile; 4] = [Profile::Classic, Profile::Modern, Profile::Western, Profile::Custom];
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Profile::Modern => "modern",
             Profile::Classic => "classic",
+            Profile::Western => "western",
             Profile::Custom => "custom",
         }
     }
@@ -1595,6 +1719,7 @@ impl Profile {
         match self {
             Profile::Modern => "Modern PC",
             Profile::Classic => "Classic PC (default)",
+            Profile::Western => "Western PC",
             Profile::Custom => "Custom",
         }
     }
@@ -1603,6 +1728,7 @@ impl Profile {
         match text.trim().to_ascii_lowercase().as_str() {
             "modern" | "default" => Some(Profile::Modern),
             "classic" => Some(Profile::Classic),
+            "western" => Some(Profile::Western),
             "custom" => Some(Profile::Custom),
             _ => None,
         }
@@ -1610,11 +1736,17 @@ impl Profile {
 
     /// The `controls.ini` entries the profile sets (every binding key it does
     /// not list is unbound from the file, i.e. at the built-in default).
-    fn preset(self) -> &'static [(&'static str, &'static str)] {
-        match self {
-            Profile::Classic => CLASSIC_PRESET,
+    fn preset(self) -> impl Iterator<Item = (&'static str, &'static str)> {
+        let base = match self {
+            Profile::Classic | Profile::Western => CLASSIC_PRESET,
             Profile::Modern | Profile::Custom => &[],
-        }
+        };
+        let overrides = if self == Profile::Western { WESTERN_OVERRIDES } else { &[] };
+        base.iter()
+            .filter(move |(key, _)| !overrides.iter().any(|(own, _)| own == key))
+            .chain(overrides)
+            .copied()
+            .chain(MENU_ACTIONS.iter().filter(move |_| self == Profile::Western).map(|&(key, value, _)| (key, value)))
     }
 }
 
@@ -1682,6 +1814,21 @@ const CLASSIC_PRESET: &[(&str, &str)] = &[
     ("flight_gear", "G"),
 ];
 
+const WESTERN_OVERRIDES: &[(&str, &str)] = &[
+    ("enter_vehicle", "E"),
+    ("jump", "F"),
+    ("cover", "Q"),
+    ("focus", "CAPSLOCK, MOUSE3"),
+    ("confirm", "none"),
+    ("cancel", "none"),
+    ("view", "none"),
+    ("map_shortcut", "M"),
+    ("wheel_next_panel", "R"),
+    ("aim_key", "none"),
+    ("shoot_key", "none"),
+    ("headlights", "O"),
+];
+
 /// Preset keys added after `profile = classic` files were already written. A
 /// file that names the profile but not these keys is still that profile:
 /// the missing keys take the preset's value (filled in at load, so the
@@ -1709,7 +1856,7 @@ fn has_binding(entries: &HashMap<String, String>, key: &str) -> bool {
 /// `entries` with every [`PRESET_ADDITIONS`] key it lacks set to `p`'s value.
 fn with_preset_additions(entries: &HashMap<String, String>, p: Profile) -> HashMap<String, String> {
     let mut filled = entries.clone();
-    for &(k, v) in p.preset() {
+    for (k, v) in p.preset() {
         if PRESET_ADDITIONS.contains(&k) && !has_binding(entries, k) {
             filled.insert(k.to_owned(), v.to_owned());
         }
@@ -1724,7 +1871,7 @@ fn binding_key_names() -> Vec<&'static str> {
         names.push(m.key);
         names.extend(m.aliases.iter().copied());
     }
-    names.extend(["melee", "confirm", "cancel", "pause", "map"]);
+    names.extend(["melee", "pause"]);
     names
 }
 
@@ -1753,11 +1900,18 @@ fn remove_ini_keys(text: &str, names: &[&str]) -> String {
 }
 
 fn preset_entries(p: Profile) -> HashMap<String, String> {
-    p.preset().iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect()
+    p.preset().map(|(k, v)| (k.to_owned(), v.to_owned())).collect()
 }
 
 fn matches_preset(entries: &HashMap<String, String>, p: Profile) -> bool {
-    build_bindings(&preset_entries(p)) == build_bindings(&with_preset_additions(entries, p))
+    let filled;
+    let entries = if p == Profile::Classic {
+        filled = with_preset_additions(entries, p);
+        &filled
+    } else {
+        entries
+    };
+    build_bindings(&preset_entries(p)) == build_bindings(entries)
 }
 
 const PREVIOUS_CLASSIC_FLIGHT: &[(&str, &str)] = &[
@@ -1828,6 +1982,7 @@ fn infer_profile(entries: &HashMap<String, String>) -> Profile {
     match entries.get("profile").and_then(|v| Profile::parse(v)) {
         Some(Profile::Classic) | None if classic() => Profile::Classic,
         Some(Profile::Modern) | None if matches_preset(entries, Profile::Modern) => Profile::Modern,
+        Some(Profile::Western) if no_bindings() || matches_preset(entries, Profile::Western) => Profile::Western,
         _ => Profile::Custom,
     }
 }
@@ -1837,7 +1992,7 @@ fn load_profile(raw_text: &mut String, entries: &mut HashMap<String, String>) ->
     if profile == Profile::Classic {
         if matches_preset(entries, profile) {
             // Older Classic files may omit the puzzle and flight keys.
-            for &(key, value) in profile.preset() {
+            for (key, value) in profile.preset() {
                 if PRESET_ADDITIONS.contains(&key) && !has_binding(entries, key) {
                     entries.insert(key.to_owned(), value.to_owned());
                     *raw_text = upsert_ini_key(raw_text, key, &[], value);
@@ -1846,6 +2001,8 @@ fn load_profile(raw_text: &mut String, entries: &mut HashMap<String, String>) ->
         } else {
             apply_profile_to(raw_text, entries, profile);
         }
+    } else if profile == Profile::Western && !matches_preset(entries, profile) {
+        apply_profile_to(raw_text, entries, profile);
     }
     profile
 }
@@ -1856,8 +2013,20 @@ fn set_profile_entry(s: &mut LiveStore, p: Profile) {
     s.raw_text = upsert_ini_key(&s.raw_text, "profile", &[], p.as_str());
 }
 
+fn keep_classic_navigation(s: &mut LiveStore) {
+    if s.profile == Profile::Classic {
+        for (key, value, _) in MENU_ACTIONS {
+            if !has_binding(&s.entries, key) {
+                s.entries.insert(key.to_owned(), value.to_owned());
+                s.raw_text = upsert_ini_key(&s.raw_text, key, &[], value);
+            }
+        }
+    }
+}
+
 /// Any edit of a single binding makes the profile Custom.
 fn mark_custom(s: &mut LiveStore) {
+    keep_classic_navigation(s);
     set_profile_entry(s, Profile::Custom);
 }
 
@@ -1869,7 +2038,7 @@ fn apply_profile_to(raw_text: &mut String, entries: &mut HashMap<String, String>
         let names = binding_key_names();
         *raw_text = remove_ini_keys(raw_text, &names);
         entries.retain(|k, _| !names.contains(&k.as_str()));
-        for &(k, v) in p.preset() {
+        for (k, v) in p.preset() {
             entries.insert(k.to_owned(), v.to_owned());
             *raw_text = upsert_ini_key(raw_text, k, &[], v);
         }
@@ -1886,6 +2055,9 @@ pub(crate) fn profile() -> Profile {
 /// Switches to profile `p` and saves `controls.ini`.
 pub(crate) fn set_profile(p: Profile) -> Result<PathBuf, String> {
     mutate_and_save(|s| {
+        if p == Profile::Custom {
+            keep_classic_navigation(s);
+        }
         apply_profile_to(&mut s.raw_text, &mut s.entries, p);
         s.profile = p;
     })
@@ -2014,6 +2186,7 @@ pub(super) fn discard_motion() {
     // otherwise clears this. Leave it set and the F10 Controls row (and
     // `[` / `]` adjustment) would read the ADS-scaled sensitivity.
     ARMED_AIMING.store(false, Ordering::Relaxed);
+    CONTEXT_KEYS.lock().unwrap_or_else(|e| e.into_inner()).map_hold_until = 0;
     crate::mousehook::clear_motion();
     let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
     f.vx = 0.0;
@@ -2994,6 +3167,160 @@ fn any_bound_vk_held(keys: &[KeyState], mb: u32, vks: &[u8]) -> bool {
     vks.iter().any(|&vk| bound_vk_held(keys, mb, vk))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyContext {
+    Play,
+    Menu,
+    Map,
+    Wheel,
+    Phone,
+}
+
+impl KeyContext {
+    fn accepts(self, vk: u8) -> bool {
+        self != Self::Map || !is_mouse_vk(vk)
+    }
+}
+
+struct ContextKeys {
+    previous: KeyContext,
+    held: [bool; 256],
+    blocked: [bool; 256],
+    map_held: bool,
+    map_hold_until: u64,
+}
+
+struct RoutedKeys<'a> {
+    keys: Cow<'a, [KeyState]>,
+    mouse_buttons: u32,
+    replaced: u32,
+    buttons: u32,
+}
+
+impl RoutedKeys<'_> {
+    fn apply_buttons(&self, buttons: u32) -> u32 {
+        let contextual = if buttons & MENU != 0 { self.buttons & !VIEW } else { self.buttons };
+        (buttons & !self.replaced) | contextual
+    }
+}
+
+impl ContextKeys {
+    const fn new() -> Self {
+        Self {
+            previous: KeyContext::Play,
+            held: [false; 256],
+            blocked: [false; 256],
+            map_held: false,
+            map_hold_until: 0,
+        }
+    }
+
+    fn needs_context(&self, cfg: &Bindings, keys: &[KeyState], mb: u32, now: u64, driving: bool, flying: bool) -> bool {
+        let context = &cfg.context;
+        if now < self.map_hold_until
+            || context.menu.iter().chain([&context.wheel_next, &context.map_shortcut])
+                .any(|vks| any_bound_vk_held(keys, mb, vks))
+        {
+            return true;
+        }
+        context.menu.iter().any(|vks| !vks.is_empty())
+            && (cfg.buttons.iter().any(|&(vk, bit)| {
+                bit & (A | B | LEFT_SHOULDER | RIGHT_SHOULDER) != 0 && bound_vk_held(keys, mb, vk)
+            })
+                || mb & (MB_MIDDLE | MB_X1 | MB_X2) != 0
+                || driving && (mb & MB_LEFT != 0 || bound_vk_held(keys, mb, cfg.handbrake_vk))
+                || flying && (any_bound_vk_held(keys, mb, &cfg.flight.yaw_right)
+                    || any_bound_vk_held(keys, mb, &cfg.flight.fire)))
+    }
+
+    fn route<'a>(
+        &mut self, bindings: &Bindings, context: KeyContext, keys: &'a [KeyState], mouse_buttons: u32,
+        now: u64,
+    ) -> RoutedKeys<'a> {
+        let cfg = &bindings.context;
+        let previous = self.previous;
+        self.previous = context;
+        let mapping = |context, vk| cfg.actions(context)
+            .filter(|(keys, _)| context.accepts(vk) && keys.contains(&vk))
+            .fold(0, |mask, (_, bit)| mask | bit);
+        let mut held = [false; 256];
+        let mut blocked = [false; 256];
+        for &vk in cfg.menu.iter().chain([&cfg.wheel_next]).flatten() {
+            let down = bound_vk_held(keys, mouse_buttons, vk);
+            let index = usize::from(vk);
+            blocked[index] = down && (self.blocked[index]
+                || previous != context && self.held[index] && mapping(previous, vk) != mapping(context, vk));
+            held[index] = down;
+        }
+        let replaced_in = |context: KeyContext| {
+            cfg.actions(context)
+                .filter(|(vks, _)| context != KeyContext::Wheel && vks.iter().any(|&vk| context.accepts(vk)))
+                .fold(0, |mask, (_, bit)| mask | bit)
+        };
+        let replaced = replaced_in(context);
+        let replaced_changed = if previous == context { 0 } else { replaced ^ replaced_in(previous) };
+        for &(vk, bit) in &bindings.buttons {
+            if bit & (A | B | LEFT_SHOULDER | RIGHT_SHOULDER) == 0 {
+                continue;
+            }
+            let index = usize::from(vk);
+            let down = held[index] || bound_vk_held(keys, mouse_buttons, vk);
+            blocked[index] |= down && (self.blocked[index] || self.held[index] && replaced_changed & bit != 0);
+            held[index] = down;
+        }
+        self.held = held;
+        self.blocked = blocked;
+
+        let map_held = any_bound_vk_held(keys, mouse_buttons, &cfg.map_shortcut);
+        if context != KeyContext::Play || cfg.map_shortcut.is_empty() {
+            self.map_hold_until = 0;
+        } else if map_held && !self.map_held {
+            self.map_hold_until = now.saturating_add(1_500_000);
+        }
+        self.map_held = map_held;
+        let mut buttons = if now < self.map_hold_until { VIEW } else { 0 };
+        let mut claimed = self.blocked;
+        if context == KeyContext::Play {
+            for &vk in &cfg.map_shortcut {
+                claimed[usize::from(vk)] = true;
+            }
+        }
+        for (vks, bit) in cfg.actions(context) {
+            for vk in vks.iter().copied().filter(|&vk| context.accepts(vk)) {
+                let index = usize::from(vk);
+                if held[index] && !self.blocked[index] {
+                    buttons |= bit;
+                }
+                claimed[index] = true;
+            }
+        }
+        let keyboard_claimed = |key: &KeyState| {
+            let vk = key.virtual_key;
+            claimed[usize::from(vk)]
+                || match vk {
+                    0xA0 | 0xA1 => claimed[0x10],
+                    0xA2 | 0xA3 => claimed[0x11],
+                    0xA4 | 0xA5 => claimed[0x12],
+                    _ => false,
+                }
+        };
+        let keys = if keys.iter().any(keyboard_claimed) {
+            Cow::Owned(keys.iter().copied().filter(|key| !keyboard_claimed(key)).collect())
+        } else {
+            Cow::Borrowed(keys)
+        };
+        let mut mouse_buttons = mouse_buttons;
+        for (vk, button) in [(0x01, MB_LEFT), (0x02, MB_RIGHT), (0x04, MB_MIDDLE), (0x05, MB_X1), (0x06, MB_X2)] {
+            if claimed[vk] {
+                mouse_buttons &= !button;
+            }
+        }
+        RoutedKeys { keys, mouse_buttons, replaced, buttons }
+    }
+}
+
+static CONTEXT_KEYS: Mutex<ContextKeys> = Mutex::new(ContextKeys::new());
+
 /// Whether `vk` names a mouse button (Mouse1..Mouse5), not a keyboard key.
 fn is_mouse_vk(vk: u8) -> bool {
     matches!(vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06)
@@ -3299,22 +3626,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let captured = CAPTURED.load(Ordering::Relaxed);
     let map_open = crate::mapmouse::is_map_active();
     MAP_OPEN_HINT.store(map_open, Ordering::Relaxed);
-    LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
-    let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
+    let now = super::now();
+    LAST_MAP_POLL_US.store(now, Ordering::Release);
 
     let mb = if captured {
         MOUSE_BUTTONS.load(Ordering::Relaxed)
     } else {
         0
     };
-    let on_any = |vks: &[u8]| -> f32 {
-        if any_bound_vk_held(keys, mb, vks) {
-            1.0
-        } else {
-            0.0
-        }
-    };
-
     // Where the player sits, read only when a seat feature is on.
     let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
     let seat = if !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any()) {
@@ -3325,6 +3644,39 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
+
+    let routed;
+    let wheel_open;
+    if cfg.context.enabled() && crate::mousehook::ui_contexts_supported() {
+        let mut state = CONTEXT_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        let scan = !map_open && state.needs_context(&cfg, keys, mb, now, driving, flying);
+        let (wheel, menu, phone) = crate::mousehook::refresh_input_context(scan);
+        wheel_open = wheel;
+        let context = if map_open {
+            KeyContext::Map
+        } else if menu {
+            KeyContext::Menu
+        } else if wheel {
+            KeyContext::Wheel
+        } else if phone {
+            KeyContext::Phone
+        } else {
+            KeyContext::Play
+        };
+        routed = state.route(&cfg, context, keys, mb, now);
+    } else {
+        wheel_open = crate::mousehook::refresh_radial_wheel_cache();
+        routed = RoutedKeys { keys: Cow::Borrowed(keys), mouse_buttons: mb, replaced: 0, buttons: 0 };
+    }
+    let keys = routed.keys.as_ref();
+    let mb = routed.mouse_buttons;
+    let on_any = |vks: &[u8]| -> f32 {
+        if any_bound_vk_held(keys, mb, vks) {
+            1.0
+        } else {
+            0.0
+        }
+    };
 
     // Right-Stick mouse hold (default Alt) for carjacking / lockpicking / fishing
     // under `LARP_MOUSE_CAMERA=direct`: temporarily pauses direct camera look and
@@ -3395,6 +3747,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut left_y,
         );
     }
+    buttons = routed.apply_buttons(buttons);
 
     // The world map's clicks (`crate::mapmouse`): short presses of A, B, X,
     // LB, RB and the triggers.
@@ -3627,6 +3980,146 @@ mod tests {
         let mut custom = preset_entries(Profile::Classic);
         custom.insert("profile".to_owned(), "custom".to_owned());
         assert_eq!(infer_profile(&custom), Profile::Custom);
+    }
+
+    #[test]
+    fn western_profile_keeps_existing_files_and_custom_navigation() {
+        let classic = preset_entries(Profile::Classic);
+        assert_eq!(classic["enter_vehicle"], "F, E");
+        assert_eq!(classic["view"], "V, M");
+        assert_eq!(classic["confirm"], "ENTER");
+        assert_eq!(classic["cancel"], "BACKSPACE");
+        assert!(MENU_ACTIONS.iter().all(|(key, _, _)| !classic.contains_key(*key)));
+        let mut classic_text: String = classic.iter().map(|(key, value)| format!("{key} = {value}\n")).collect();
+        let classic_before = classic_text.clone();
+        let mut classic_entries = parse_ini_text(&classic_text);
+        assert_eq!(load_profile(&mut classic_text, &mut classic_entries), Profile::Classic);
+        assert_eq!(classic_text, classic_before);
+
+        let mut custom_text = "profile = custom\nenter_vehicle = H\nconfirm = J\n".to_owned();
+        let before = custom_text.clone();
+        let mut custom = parse_ini_text(&custom_text);
+        assert_eq!(load_profile(&mut custom_text, &mut custom), Profile::Custom);
+        assert_eq!(custom_text, before);
+        assert!(!configured_bindings(&custom, Profile::Custom).context.enabled());
+
+        let mut text = "profile = western\nsensitivity = 2.0\n".to_owned();
+        let mut entries = parse_ini_text(&text);
+        assert_eq!(load_profile(&mut text, &mut entries), Profile::Western);
+        assert_eq!(infer_profile(&parse_ini_text(&text)), Profile::Western);
+        assert_eq!(entries["sensitivity"], "2.0");
+        for key in ["confirm", "cancel", "map", "map_shortcut", "wheel_next_panel"] {
+            assert!(CONTROLS.iter().any(|meta| meta.key == key), "{key} must survive a Custom export");
+        }
+        assert!(rebind_control("menu_next_tab", 0x04).is_err());
+        entries.insert("jump".into(), "G".into());
+        assert_eq!(infer_profile(&entries), Profile::Custom);
+        assert!(configured_bindings(&entries, Profile::Custom).context.enabled());
+
+        let mut store = LiveStore {
+            path: PathBuf::new(),
+            raw_text: String::new(),
+            entries: classic.clone(),
+            bindings: Arc::new(configured_bindings(&classic, Profile::Classic)),
+            sens: 1.0,
+            invert_y: false,
+            wheel_invert: false,
+            vehicle_auto_center: AutoCenterMode::On,
+            keyboard_driving: true,
+            enabled: true,
+            profile: Profile::Classic,
+        };
+        mark_custom(&mut store);
+        assert_eq!(store.profile, Profile::Custom);
+        assert_eq!(configured_bindings(&store.entries, store.profile).context.menu, store.bindings.context.menu);
+        assert!(MENU_ACTIONS.iter().all(|(key, _, _)| store.entries.contains_key(*key)));
+    }
+
+    #[test]
+    fn western_and_classic_route_gameplay_and_context_keys() {
+        let press = |cfg: &Bindings, context, vk, mb, driving| {
+            let keys = [ks(vk)];
+            let routed = ContextKeys::new().route(cfg, context, &keys, mb, 0);
+            routed.apply_buttons(eval_buttons(cfg, &routed.keys, routed.mouse_buttons, driving, false, false))
+        };
+        for profile in [Profile::Classic, Profile::Western] {
+            let cfg = configured_bindings(&preset_entries(profile), profile);
+            for context in [KeyContext::Menu, KeyContext::Map] {
+                for (key, expected) in [
+                    (b'Q', LEFT_SHOULDER), (0x21, LEFT_SHOULDER),
+                    (b'E', RIGHT_SHOULDER), (0x22, RIGHT_SHOULDER),
+                    (0x1B, B), (0x08, B), (0x0D, A),
+                    (0x11, 0), (0x09, 0), (0x20, 0),
+                ] {
+                    assert_eq!(press(&cfg, context, key, 0, false), expected, "{profile:?} {context:?} {key:#x}");
+                }
+            }
+            assert_eq!(press(&cfg, KeyContext::Phone, 0x1B, 0, false), B);
+            assert_eq!(press(&cfg, KeyContext::Phone, 0x0D, 0, false), A);
+            assert_eq!(press(&cfg, KeyContext::Phone, b'Q', 0, false), RIGHT_SHOULDER);
+            assert_eq!(press(&cfg, KeyContext::Play, 0x20, 0, false), A);
+            assert_eq!(press(&cfg, KeyContext::Play, 0x10, 0, false), LEFT_STICK);
+            assert_eq!(press(&cfg, KeyContext::Play, 0x11, 0, false), B);
+            assert_eq!(press(&cfg, KeyContext::Play, 0x1B, 0, false), MENU);
+
+            let mut state = ContextKeys::new();
+            let esc = [ks(0x1B)];
+            assert_eq!(state.route(&cfg, KeyContext::Play, &esc, 0, 0).keys.len(), 1);
+            let held = state.route(&cfg, KeyContext::Menu, &esc, 0, 1);
+            assert!(held.keys.is_empty());
+            assert_eq!(held.buttons, 0);
+            state.route(&cfg, KeyContext::Menu, &[], 0, 2);
+            assert_eq!(state.route(&cfg, KeyContext::Menu, &esc, 0, 3).buttons, B);
+            assert!(state.route(&cfg, KeyContext::Play, &esc, 0, 4).keys.is_empty());
+            let space = [ks(0x20)];
+            state.route(&cfg, KeyContext::Menu, &space, 0, 5);
+            assert!(state.route(&cfg, KeyContext::Play, &space, 0, 6).keys.is_empty());
+            state.route(&cfg, KeyContext::Play, &[], 0, 7);
+            assert_eq!(state.route(&cfg, KeyContext::Play, &space, 0, 8).keys.as_ref(), &space);
+            for key in [b'W', b'D'] {
+                assert!(!ContextKeys::new().needs_context(&cfg, &[ks(key)], 0, 1, false, false));
+            }
+            assert!(ContextKeys::new().needs_context(&cfg, &[], MB_LEFT, 1, true, false));
+            assert!(ContextKeys::new().needs_context(&cfg, &[ks(b'D')], 0, 1, false, true));
+        }
+
+        let classic = configured_bindings(&preset_entries(Profile::Classic), Profile::Classic);
+        for (vk, expected) in [(b'F', Y), (b'E', Y), (b'V', VIEW), (b'M', VIEW), (0x0D, A), (0x08, B)] {
+            assert_eq!(press(&classic, KeyContext::Play, vk, 0, false), expected);
+        }
+        let western = configured_bindings(&preset_entries(Profile::Western), Profile::Western);
+        for (vk, expected) in [
+            (b'E', Y), (b'F', X), (b'Q', RIGHT_SHOULDER),
+            (0x0D, 0), (0x08, 0), (0x14, LEFT_STICK | RIGHT_STICK),
+        ] {
+            assert_eq!(press(&western, KeyContext::Play, vk, 0, false), expected);
+        }
+        assert_eq!(press(&western, KeyContext::Play, 0, MB_MIDDLE, false), LEFT_STICK | RIGHT_STICK);
+        assert_eq!(press(&western, KeyContext::Play, b'O', 0, true), X);
+        assert_eq!(press(&western, KeyContext::Wheel, b'R', 0, false), RIGHT_SHOULDER);
+        let r = [ks(b'R')];
+        let wheel = ContextKeys::new().route(&western, KeyContext::Wheel, &r, 0, 0);
+        assert!(!any_bound_vk_held(&wheel.keys, wheel.mouse_buttons, &western.right_drag_vks));
+
+        let mut custom = preset_entries(Profile::Western);
+        custom.insert("menu_previous_tab".into(), "CTRL".into());
+        let custom = build_bindings(&custom);
+        let ctrl = [ks(0xA2)];
+        let routed = ContextKeys::new().route(&custom, KeyContext::Menu, &ctrl, 0, 0);
+        assert!(routed.keys.is_empty());
+        assert_eq!(routed.buttons, LEFT_SHOULDER);
+
+        let mut state = ContextKeys::new();
+        let m = [ks(b'M')];
+        assert_eq!(state.route(&western, KeyContext::Play, &m, 0, 100).buttons, VIEW);
+        let released = state.route(&western, KeyContext::Play, &[], 0, 1_000_100);
+        assert_eq!(released.buttons, VIEW);
+        assert_eq!(released.apply_buttons(MENU), MENU);
+        assert_eq!(state.route(&western, KeyContext::Map, &m, 0, 1_001_100).buttons, 0);
+        assert_eq!(state.route(&western, KeyContext::Play, &m, 0, 1_002_100).buttons, 0);
+        state.route(&western, KeyContext::Play, &[], 0, 1_003_100);
+        assert_eq!(state.route(&western, KeyContext::Play, &m, 0, 1_004_100).buttons, VIEW);
+        assert_eq!(state.route(&western, KeyContext::Play, &m, 0, 2_504_100).buttons, 0);
     }
 
     #[test]
@@ -3933,6 +4426,7 @@ mod tests {
             left_drag_vks: Vec::new(),
             right_drag_vks: Vec::new(),
             flight: FlightBinds::default(),
+            context: ContextBindings::default(),
         }
     }
 

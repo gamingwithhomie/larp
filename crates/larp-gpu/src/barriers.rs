@@ -919,6 +919,11 @@ pub(crate) enum Wait {
     /// Before the byte dump's copies (`LARP_DUMP_DRAW_BYTES`).
     #[cfg(feature = "diagnostics")]
     Dump,
+    /// Fix for #1156 / #2246 on Windows Intel Arc: full wait before exposure
+    /// histogram/meter dispatches (`214cae4f6e1ef745`, `e622b718b6d9b057`,
+    /// `bf7d40e70aecfd3f`, `647d1f745d5a8a3a`) where the title's barrier
+    /// names `SHADER_RESOURCE` before and fails to flush prior UAV/RT writes.
+    ExposureBefore,
 }
 
 impl Wait {
@@ -946,6 +951,7 @@ impl Wait {
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
             #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
+            Wait::ExposureBefore => Global { sync: [SYNC_ALL, SYNC_COMPUTE_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] },
         }
     }
 
@@ -957,6 +963,7 @@ impl Wait {
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
             Wait::Dump => "before the dump's copies of the draw above",
+            Wait::ExposureBefore => "fix for #1156: before exposure histogram/meter dispatch",
         }
     }
 
@@ -968,6 +975,7 @@ impl Wait {
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
             Wait::Dump => stats::SITE_DUMP,
+            Wait::ExposureBefore => stats::SITE_COPY_BEFORE,
         }
     }
 }
@@ -990,6 +998,53 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
     record(&list.list7, &[wait.global()], &[]);
+}
+
+/// Auto-exposure histogram and average-luminance compute programs (#1156, #2246).
+pub(crate) const EXPOSURE_SUMS: &str = "214cae4f6e1ef745";
+pub(crate) const EXPOSURE_METER_DEPTH: &str = "e622b718b6d9b057";
+pub(crate) const EXPOSURE_HISTOGRAM: &str = "bf7d40e70aecfd3f";
+pub(crate) const EXPOSURE_METER: &str = "647d1f745d5a8a3a";
+
+/// Compute-to-compute UAV barrier ahead of [`EXPOSURE_SUMS`] on Intel adapters under Wine/ANV.
+pub(crate) const EXPOSURE_WAIT: Global = Global {
+    sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+    access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+};
+
+fn windows_intel_exposure_waits(windows_intel: bool, hash: &str) -> bool {
+    windows_intel
+        && [
+            EXPOSURE_SUMS,
+            EXPOSURE_METER_DEPTH,
+            EXPOSURE_HISTOGRAM,
+            EXPOSURE_METER,
+        ]
+        .iter()
+        .any(|h| hash.eq_ignore_ascii_case(h))
+}
+
+fn intel_vendor_exposure_waits(intel_vendor: bool, hash: &str) -> bool {
+    intel_vendor && hash.eq_ignore_ascii_case(EXPOSURE_SUMS)
+}
+
+/// Flushes prior writes ahead of auto-exposure dispatches on Intel adapters (#1156, #2246).
+/// No-op on NVIDIA and AMD.
+pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
+    if windows_intel_exposure_waits(crate::host::is_intel(), hash) {
+        wait(list, Wait::ExposureBefore);
+        return;
+    }
+    if !intel_vendor_exposure_waits(crate::host::is_intel_vendor(), hash) {
+        return;
+    }
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    {
+        list.note_op(|| format!("wait (ours, before the exposure histograms' sums): global {}", EXPOSURE_WAIT.text()));
+        other_barrier(list);
+    }
+    record(&list.list7, &[EXPOSURE_WAIT], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -1657,5 +1712,29 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    #[test]
+    fn intel_exposure_waits_cover_histogram_and_meter_programs() {
+        let g = Wait::ExposureBefore.global();
+        assert_eq!(g.sync, [SYNC_ALL, SYNC_COMPUTE_SHADING]);
+        assert_eq!(g.access, [ACCESS_COMMON, ACCESS_COMMON]);
+        assert!(g.global_takes());
+        assert!(g.known());
+        assert!(EXPOSURE_WAIT.global_takes());
+        assert!(EXPOSURE_WAIT.known());
+        for hash in [
+            EXPOSURE_SUMS,
+            EXPOSURE_METER_DEPTH,
+            EXPOSURE_HISTOGRAM,
+            EXPOSURE_METER,
+            "E622B718B6D9B057",
+        ] {
+            assert!(windows_intel_exposure_waits(true, hash));
+            assert!(!windows_intel_exposure_waits(false, hash));
+        }
+        assert!(intel_vendor_exposure_waits(true, EXPOSURE_SUMS));
+        assert!(!intel_vendor_exposure_waits(false, EXPOSURE_SUMS));
+        assert!(!windows_intel_exposure_waits(true, "d511f57ab09c0a90"));
     }
 }

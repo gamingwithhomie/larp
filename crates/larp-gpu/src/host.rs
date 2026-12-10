@@ -65,6 +65,19 @@ thread_local! {
     static TARGET_VIEWS: std::cell::OnceCell<TargetViews> = const { std::cell::OnceCell::new() };
 }
 
+static IS_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static IS_INTEL_VENDOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the host D3D12 device is running on an Intel GPU under native Windows.
+pub(crate) fn is_intel() -> bool {
+    IS_INTEL.load(Ordering::Relaxed)
+}
+
+/// Whether the host D3D12 device's PCI vendor ID is Intel (`0x8086`), under Windows or Wine.
+pub(crate) fn is_intel_vendor() -> bool {
+    IS_INTEL_VENDOR.load(Ordering::Relaxed)
+}
+
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
@@ -3213,11 +3226,17 @@ fn create() -> windows::core::Result<Host> {
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen;
         // `LARP_HOST_FLOAT` only acts there too.
-        let nvidia = adapter
+        let vendor = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x10de);
+            .map_or(0, |d| d.VendorId);
+        let nvidia = vendor == 0x10de;
+        let intel_vendor = vendor == 0x8086;
+        let intel_windows = native && intel_vendor;
+        IS_INTEL_VENDOR.store(intel_vendor, Ordering::Relaxed);
+        IS_INTEL.store(intel_windows, Ordering::Relaxed);
         larp_shader::emit::set_host_nvidia(nvidia);
+        larp_shader::emit::set_host_intel(intel_windows);
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = larp_shader::emit::host_float_bits(),

@@ -1275,7 +1275,7 @@ struct Presenting {
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
     /// Things lists of ours name, each until our fence passes its value.
-    retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
+    retiring: RetireQueue,
     /// The pictures still to show of the title's last frame, with their times.
     waiting: VecDeque<(Instant, Shown)>,
     /// The title's last present, and the time between its presents.
@@ -1309,6 +1309,60 @@ unsafe impl Sync for NgxFeature {}
 
 static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 
+/// Holds retired resources/leases whose GPU completion was unconfirmed or timed
+/// out during frame-generation teardown so their slots stay pinned until exit.
+static UNCONFIRMED_RETIRED: Mutex<Vec<Box<dyn std::any::Any + Send>>> = Mutex::new(Vec::new());
+
+/// Outcome of submitting one of `Presenting`'s own command lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunOutcome {
+    /// Executed on the graphics queue and signaled the fence at `self.sent`.
+    Signaled,
+    /// Failed before `ExecuteCommandLists` (nothing was queued on the GPU).
+    NotExecuted,
+    /// `ExecuteCommandLists` ran, but `Signal` failed: GPU completion is unconfirmed.
+    Unconfirmed,
+}
+
+/// Tracks objects kept alive until `Presenting`'s fence reaches their stamp.
+struct RetireQueue {
+    entries: Vec<(u64, Box<dyn std::any::Any + Send>)>,
+}
+
+impl RetireQueue {
+    const fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    fn push(&mut self, value: u64, item: Box<dyn std::any::Any + Send>) {
+        self.entries.push((value, item));
+    }
+
+    fn push_for(&mut self, sent: u64, outcome: RunOutcome, item: Box<dyn std::any::Any + Send>) {
+        match outcome {
+            RunOutcome::Signaled => self.entries.push((sent, item)),
+            RunOutcome::NotExecuted => drop(item),
+            // Pin until device removal (GetCompletedValue() == u64::MAX).
+            RunOutcome::Unconfirmed => self.entries.push((u64::MAX, item)),
+        }
+    }
+
+    fn reclaim(&mut self, completed: u64) {
+        self.entries.retain(|(value, _)| *value > completed);
+    }
+
+    fn drain_or_retain(
+        &mut self,
+        completed: u64,
+        retained: &mut Vec<Box<dyn std::any::Any + Send>>,
+    ) -> usize {
+        self.reclaim(completed);
+        let kept = self.entries.len();
+        retained.extend(self.entries.drain(..).map(|(_, item)| item));
+        kept
+    }
+}
+
 /// Told when [`Presenting::waiting`] gains a picture.
 static WAITING: Condvar = Condvar::new();
 
@@ -1325,7 +1379,7 @@ impl Presenting {
             pictures: None,
             feature: None,
             refused: None,
-            retiring: Vec::new(),
+            retiring: RetireQueue::new(),
             waiting: VecDeque::new(),
             last: None,
             interval: Duration::from_micros(33_333),
@@ -1361,10 +1415,10 @@ impl Presenting {
         host: &Host,
         name: &'static str,
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
-    ) -> bool {
+    ) -> RunOutcome {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
-        self.retiring.retain(|(value, _)| *value > finished);
+        self.retiring.reclaim(finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
@@ -1392,7 +1446,7 @@ impl Presenting {
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, "frame generation: no host list");
-                        return false;
+                        return RunOutcome::NotExecuted;
                     }
                 }
             }
@@ -1400,34 +1454,50 @@ impl Presenting {
         let own = &mut self.lists[index];
         // SAFETY: the list's last run has finished; `record` records into
         // an open list; the list is closed before it runs.
-        let ran = unsafe {
-            (|| -> windows::core::Result<()> {
+        let outcome = unsafe {
+            let prep = (|| -> windows::core::Result<()> {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
                 own.zones.begin(&own.list, name);
                 record(&own.list, &own.zones);
                 own.zones.close(host, &own.list);
                 own.list.Close()?;
-                host.run_own(&own.list, &self.fence, self.sent + 1)
-            })()
+                Ok(())
+            })();
+            match prep {
+                Ok(()) => host.run_own(&own.list, &self.fence, self.sent + 1),
+                Err(e) => crate::host::RunOwn::NotExecuted(e),
+            }
         };
-        match ran {
-            Ok(()) => {
+        match outcome {
+            crate::host::RunOwn::Signaled => {
                 self.sent += 1;
                 own.sent = self.sent;
-                true
+                RunOutcome::Signaled
             }
-            Err(e) => {
+            crate::host::RunOwn::NotExecuted(e) => {
                 own.zones.not_sent();
                 tracing::warn!(error = %e, "frame generation: a list of ours did not run");
-                false
+                RunOutcome::NotExecuted
+            }
+            crate::host::RunOwn::SignalFailed(e) => {
+                own.sent = u64::MAX;
+                own.zones.not_sent();
+                tracing::warn!(error = %e, "frame generation: a list of ours ran without signaling its fence");
+                RunOutcome::Unconfirmed
             }
         }
     }
 
     /// Keeps `thing` until the list of ours run last has finished.
     fn retire(&mut self, thing: Box<dyn std::any::Any + Send>) {
-        self.retiring.push((self.sent, thing));
+        self.retiring.push(self.sent, thing);
+    }
+
+    /// Keeps `thing` according to `outcome`: until `self.sent` if signaled,
+    /// dropped immediately if never queued, or pinned if fence signaling failed.
+    fn retire_for(&mut self, outcome: RunOutcome, thing: Box<dyn std::any::Any + Send>) {
+        self.retiring.push_for(self.sent, outcome, thing);
     }
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
@@ -1485,10 +1555,10 @@ impl Presenting {
             }
         });
         if let Some(panel) = panel {
-            // Until that list has run (or at once, if it did not).
-            self.retire(Box::new(panel));
+            // Until that list has run (or pinned if unconfirmed, dropped if never queued).
+            self.retire_for(ran, Box::new(panel));
         }
-        if ran {
+        if ran == RunOutcome::Signaled {
             self.present();
         }
     }
@@ -1519,12 +1589,30 @@ impl Presenting {
     }
 
     /// Waits until every list of ours has run (bounded: a removed device
-    /// never signals).
-    fn wait(&self) {
+    /// never signals), returning the final completed fence value.
+    fn wait(&self) -> u64 {
         let until = Instant::now() + Duration::from_secs(2);
         // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
+        let mut completed = unsafe { self.fence.GetCompletedValue() };
+        while completed < self.sent && Instant::now() < until {
             std::thread::sleep(Duration::from_micros(200));
+            // SAFETY: our fence.
+            completed = unsafe { self.fence.GetCompletedValue() };
+        }
+        completed
+    }
+
+    /// Reclaims finished entries and pins any remaining in-flight/unconfirmed
+    /// resources/leases when the bounded drain timed out or signaling failed.
+    fn teardown(&mut self, completed: u64) {
+        let retained = self.retiring.drain_or_retain(completed, &mut held(&UNCONFIRMED_RETIRED));
+        if retained > 0 {
+            tracing::warn!(
+                retained,
+                completed,
+                sent = self.sent,
+                "frame generation: retaining {retained} retired resource hold(s) after unconfirmed or timed-out drain"
+            );
         }
     }
 
@@ -2044,8 +2132,9 @@ fn switch(
             // The last frame's own picture before the caller presents this
             // one; then nothing of ours runs when all of it is released.
             p.catch_up(host);
-            p.wait();
+            let completed = p.wait();
             p.land();
+            p.teardown(completed);
         }
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
@@ -2254,7 +2343,7 @@ pub(crate) fn present(
                 // (ours, a copy's destination at rest).
                 if let Some(hudless) = &hudless {
                     list.ResourceBarrier(&[transition(
-                        hudless,
+                        &hudless.texture,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     )]);
@@ -2271,7 +2360,7 @@ pub(crate) fn present(
                             earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
                             reset,
                             count: each,
-                            hudless: hudless.as_ref(),
+                            hudless: hudless.as_ref().map(|h| &h.texture),
                         };
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
@@ -2286,7 +2375,7 @@ pub(crate) fn present(
                         // interface its configuration names, and moves all it is
                         // given: it is given that picture, and the interface is
                         // put back over its frame, unmoved ([`crate::mvfg::interface`]).
-                        let bare = hudless.as_ref().filter(|h| {
+                        let bare = hudless.as_ref().map(|h| &h.texture).filter(|h| {
                             context.library() == crate::ffx::Library::Ditto && crate::mvfg::interface_ready() && {
                                 let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
                                 (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
@@ -2312,7 +2401,7 @@ pub(crate) fn present(
                             up,
                             right,
                             forward,
-                            hudless: hudless.as_ref(),
+                            hudless: hudless.as_ref().map(|h| &h.texture),
                         };
                         failure = context.generate(list, &frame).err();
                         if let (None, Some(bare)) = (&failure, bare) {
@@ -2350,7 +2439,7 @@ pub(crate) fn present(
                 list.ResourceBarrier(&to_show);
                 if let Some(hudless) = &hudless {
                     list.ResourceBarrier(&[transition(
-                        hudless,
+                        &hudless.texture,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     )]);
@@ -2359,8 +2448,8 @@ pub(crate) fn present(
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
-    // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    // What the list names, until it has run (or pinned if fence signaling failed).
+    p.retire_for(ran, Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -2370,7 +2459,7 @@ pub(crate) fn present(
         Some(None) => p.refused = Some(wanted),
         None => {}
     }
-    if !ran {
+    if ran != RunOutcome::Signaled {
         // Nothing of ours ran: the caller's copy shows the frame.
         give_up(
             generator,
@@ -3064,5 +3153,66 @@ mod card_time_tests {
         assert_eq!(ran_in_order(sent.into_iter(), 6), [2, 4, 0]);
         assert_eq!(ran_in_order(sent.into_iter(), 7), [2, 4, 0, 3]);
         assert_eq!(ran_in_order(sent.into_iter(), 2), [0usize; 0]);
+    }
+}
+
+#[cfg(test)]
+mod retire_tests {
+    use std::sync::{Arc, Weak};
+
+    use super::{RetireQueue, RunOutcome};
+
+    #[test]
+    fn unconfirmed_submission_retains_hudless_lease_until_device_removal() {
+        let mut queue = RetireQueue::new();
+
+        let not_executed = Arc::new(());
+        let not_executed_weak: Weak<()> = Arc::downgrade(&not_executed);
+        queue.push_for(1, RunOutcome::NotExecuted, Box::new(not_executed));
+        assert_eq!(not_executed_weak.strong_count(), 0);
+
+        let lease = Arc::new(());
+        let lease_weak: Weak<()> = Arc::downgrade(&lease);
+        queue.push_for(1, RunOutcome::Unconfirmed, Box::new(lease));
+        assert_eq!(lease_weak.strong_count(), 1);
+
+        // Normal fence progress (including past prior `sent = 1`) never drops an unconfirmed lease.
+        for completed in [1, 100, u64::MAX - 1] {
+            queue.reclaim(completed);
+            assert_eq!(lease_weak.strong_count(), 1, "completed={completed}");
+        }
+
+        // Device removal reports completed == u64::MAX and releases it.
+        queue.reclaim(u64::MAX);
+        assert_eq!(lease_weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn timed_out_drain_retains_hudless_lease_across_teardown() {
+        let mut retained = Vec::new();
+
+        // Timed-out drain (completed = 4 < sent = 5) retains the lease after RetireQueue drops.
+        let lease = Arc::new(());
+        let lease_weak: Weak<()> = Arc::downgrade(&lease);
+        {
+            let mut queue = RetireQueue::new();
+            queue.push_for(5, RunOutcome::Signaled, Box::new(lease));
+            assert_eq!(queue.drain_or_retain(4, &mut retained), 1);
+        }
+        assert_eq!(retained.len(), 1);
+        assert_eq!(lease_weak.strong_count(), 1);
+        retained.clear();
+        assert_eq!(lease_weak.strong_count(), 0);
+
+        // Completed drain (completed = 5) releases the lease cleanly without retaining.
+        let done_lease = Arc::new(());
+        let done_weak: Weak<()> = Arc::downgrade(&done_lease);
+        {
+            let mut queue = RetireQueue::new();
+            queue.push_for(5, RunOutcome::Signaled, Box::new(done_lease));
+            assert_eq!(queue.drain_or_retain(5, &mut retained), 0);
+        }
+        assert!(retained.is_empty());
+        assert_eq!(done_weak.strong_count(), 0);
     }
 }

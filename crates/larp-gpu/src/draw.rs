@@ -503,6 +503,8 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// Cached `(list_id, HEAP_STRUCTURES_GEN)` for `rt::heap_structures_cached`.
+    rt_heap_ok: (u64, u64),
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -2516,6 +2518,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            rt_heap_ok,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -2586,6 +2589,7 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
+        *rt_heap_ok = (0, 0);
     }
 
     /// The list handed `[at, at + len)` out to the title (`list.rs`,
@@ -3514,7 +3518,9 @@ impl State {
             }
             // Structures it picks from the view heap: kept for the list, or the dispatch is
             // dropped before the host side is ready.
-            if stage.heap_structures && !crate::rt::heap_structures(list, &stage.shader.hash) {
+            if stage.heap_structures
+                && !crate::rt::heap_structures_cached(list, &stage.shader.hash, &mut self.rt_heap_ok)
+            {
                 return false;
             }
             // A program that reads title memory by address and traces no host structure walks

@@ -1055,20 +1055,36 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             },
             ..*b
         }),
-        2 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                // A depth texture's unordered access is its colour twin's
-                // (the host gives the depth texture none): the barrier is
-                // on the texture shaders write, one of the layer's own.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
-                    None => host(b.first)?,
+        2 => {
+            if !b.first.is_null()
+                && let Some((_, Some(twin))) = crate::resource::host_side(b.first)
+            {
+                list.holds_twin(&twin);
+                twin.note_uav();
+                if twin.enhanced {
+                    // Enhanced-barrier twin: emit scoped Enhanced Texture barriers
+                    // rather than mixing legacy ResourceBarrier on it.
+                    crate::barriers::record_twin_uav(list, &twin.colour.texture);
+                    if let Some(plane) = &twin.plane {
+                        crate::barriers::record_twin_uav(list, &plane.texture);
+                    }
+                    return None;
                 }
-            },
-            ..*b
-        }),
+                // Legacy twin fallback: barrier the colour twin texture.
+                return Some(Barrier {
+                    first: twin.colour.texture.as_raw().cast_const().cast(),
+                    ..*b
+                });
+            }
+            Some(Barrier {
+                first: if b.first.is_null() {
+                    b.first
+                } else {
+                    host(b.first)?
+                },
+                ..*b
+            })
+        }
         _ => None,
     }
 }

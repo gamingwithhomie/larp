@@ -110,16 +110,26 @@ pub(crate) fn translator_stamp() -> Option<[u8; 32]> {
     })
 }
 
-fn pack_enabled(on_wine: bool) -> bool {
+fn pack_enabled(on_wine: bool, setting: Option<&str>) -> bool {
     !on_wine
+        && !setting.is_some_and(|value| {
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        })
 }
 
 fn pack_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = pack_enabled(crate::host::on_wine());
-        if !on {
+        let on_wine = crate::host::on_wine();
+        let setting = std::env::var("LARP_SHADER_PACK").ok();
+        let on = pack_enabled(on_wine, setting.as_deref());
+        if on_wine {
             tracing::info!("shader pack: disabled under Wine until its file behavior is validated");
+        } else if !on {
+            tracing::info!("shader pack: disabled by LARP_SHADER_PACK");
         }
         on
     })
@@ -1233,8 +1243,12 @@ mod tests {
 
     #[test]
     fn disabled_pack_writes_nothing_and_wine_is_gated() {
-        assert!(pack_enabled(false));
-        assert!(!pack_enabled(true));
+        assert!(pack_enabled(false, None));
+        assert!(pack_enabled(false, Some("1")));
+        assert!(!pack_enabled(false, Some("0")));
+        assert!(!pack_enabled(false, Some("OFF")));
+        assert!(!pack_enabled(true, None));
+        assert!(!pack_enabled(true, Some("1")));
 
         let scratch = Scratch::new();
         let stamp = [0x44; 32];

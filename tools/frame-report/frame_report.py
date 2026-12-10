@@ -92,6 +92,7 @@ def windows(lines, start=None, end=None, *, start_tick=0, end_tick=0):
                 frames=int(count),
                 p50=number(line, r"median ([\d.]+)"),
                 p95=number(line, r"95th percentile ([\d.]+)"),
+                p99=number(line, r"99th ([\d.]+)"),
                 worst=number(line, r"longest ([\d.]+)"),
             )
         elif row and "dropped per frame:" in line and "ms" not in row:
@@ -130,6 +131,7 @@ def summarize(rows):
         return round(max(ratios), 2) if ratios else None
 
     metrics = {k: average(k) for k in (*HOST, *CARD)}
+    p99s = [r["p99"] for r in rows if r.get("p99") is not None]
     memory = dict(
         peak_vram_used_mb=peak("vram_used_mb"),
         peak_vram_budget_percent=peak_percent("vram_used_mb", "vram_budget_mb"),
@@ -143,6 +145,7 @@ def summarize(rows):
         frames=sum(r["frames"] for r in rows),
         fps=round(1000 / metrics["ms"], 2),
         median_window_p95=statistics.median(r["p95"] for r in rows),
+        median_window_p99=statistics.median(p99s) if p99s else None,
         worst=max(r["worst"] for r in rows),
         **metrics,
         **memory,

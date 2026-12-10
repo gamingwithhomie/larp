@@ -2317,14 +2317,32 @@ pub fn host_float_bits() -> u32 {
     resolve_host_float_bits(bits, host_nvidia())
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_LDS_MEET_ALL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// For tests on this thread: force [`lds_meet_all_enabled`] on (`Some(true)`) or off
+/// (`Some(false)`), or defer to the environment again (`None`); returns the previous override.
+#[cfg(test)]
+pub(crate) fn set_test_lds_meet_all(on: Option<bool>) -> Option<bool> {
+    TEST_LDS_MEET_ALL.replace(on)
+}
+
 /// Whether every host-wave meeting of a split wave64 program is kept, disabling the
 /// `lds_left_out` optimization that leaves out a meeting where its dataflow believes no LDS
 /// write lies since the halves last met. That drop is unsound when the analysis misses a
 /// cross-half dependency, which leaves one host wave reading stale LDS the other half should
 /// have supplied (RT-resolve dark-area glow and similar). Off by default (stock behaviour: the
 /// drop stays on); `LARP_LDS_MEET_ALL=1` forces every meeting, as the Darner translator does
-/// (it has no such drop). Slower but correct where the drop is wrong.
+/// (it has no such drop). Slower but correct where the drop is wrong. In [`crate::SWITCHES`], so
+/// a run with it set is never served the translations an earlier run cached without it (or vice
+/// versa): `shader_cache::build` and `pipeline::manifest::translation_settings` both hash it.
 pub fn lds_meet_all_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LDS_MEET_ALL.get() {
+        return on;
+    }
     static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ASKED.get_or_init(|| {
         std::env::var("LARP_LDS_MEET_ALL").ok().is_some_and(|v| {

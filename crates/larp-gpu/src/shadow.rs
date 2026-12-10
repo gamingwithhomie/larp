@@ -707,6 +707,12 @@ fn store_runs(start: usize, bytes: &[u8], runs: &[(usize, usize)], failed: &mut 
 /// at the piece (a later flight's relay while a flight declares the range,
 /// or a card copy's landing) stores them again. Once the range is done
 /// with, a PC copy's snapshot goes, and bytes still not stored are lost.
+///
+/// The cost where title memory stays unwritable (decommitted under us):
+/// every later relay of the range stores those runs again, each through
+/// the store's 64 KiB and then 4 KiB pieces, for as long as the range is
+/// relayed. The refusal is logged for its first few occurrences and
+/// counted after (`race`).
 fn take_stored(held: &mut [u8], now: &[u8], from: usize, failed: &[(usize, usize)]) {
     let end = from + held.len();
     let mut at = from;
@@ -5230,7 +5236,11 @@ mod tests {
             assert_eq!(std::slice::from_raw_parts(at, 64), &bytes);
             // Across the end of the committed page: its last 32 bytes are
             // written, the reserved page's are not, and it is not whole.
+            assert_eq!(std::slice::from_raw_parts(at.add(0x1000 - 32), 32), &[0u8; 32]);
             assert!(!crate::host::write_mapped(at.add(0x1000 - 32), bytes.as_ptr(), 64));
+            // What lies outside the piece that failed still lands, which
+            // `take_stored` rests on.
+            assert_eq!(std::slice::from_raw_parts(at.add(0x1000 - 32), 32), &bytes[..32]);
             assert!(!crate::host::write_mapped(at.add(0x1000), bytes.as_ptr(), 64));
             assert_ne!(VirtualFree(region, 0, MEM_RELEASE), 0);
         }

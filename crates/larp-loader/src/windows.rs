@@ -738,6 +738,13 @@ mod tests {
         assert_eq!(title_dll_file(&title, "absent.dll").expect("absent.dll"), None);
 
         if file_symlink(&outside.join("evil.dll"), &title.join("evil.dll")).is_none() {
+            // A green run that skipped the escape case proves nothing. Let
+            // local accounts without the privilege skip, but make CI fail
+            // rather than report a pass it did not exercise.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "CI could not create a symlink, so the escape case did not run"
+            );
             eprintln!("skipping the symlink cases: this account cannot create symlinks");
             return;
         }

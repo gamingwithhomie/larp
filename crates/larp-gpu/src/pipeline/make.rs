@@ -673,15 +673,12 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     // 1-frame miss (`dropped_once`, or repeated async skips when
                     // `LARP_ASYNC_PIPELINES=1`) so background workers compile them
                     // without multi-second driving stalls.
-                    let async_ok = should_skip_wait_in_play(
+                    if !claim_async_skip(
                         p.lasting(),
                         world_loaded(),
-                        p.dropped_once.load(Ordering::Relaxed),
+                        &p.dropped_once,
                         async_pipelines_opt_in(),
-                    );
-                    if async_ok {
-                        p.dropped_once.store(true, Ordering::Relaxed);
-                    } else {
+                    ) {
                         wait_for(p, frame);
                     }
                 } else {
@@ -799,17 +796,31 @@ fn async_pipelines_opt_in() -> bool {
     })
 }
 
-fn should_skip_wait_in_play(lasting: bool, loaded: bool, dropped_once: bool, repeat_opt_in: bool) -> bool {
-    !lasting && loaded && (repeat_opt_in || !dropped_once)
+/// Atomically claims a post-load async skip for a pending graphics pipeline.
+/// By default (`repeat_opt_in == false`), `dropped_once.swap(true, AcqRel)`
+/// guarantees at most one thread skips waiting per pending pipeline; when
+/// `LARP_ASYNC_PIPELINES=1` (`repeat_opt_in == true`), repeated skips are allowed.
+fn claim_async_skip(lasting: bool, loaded: bool, dropped_once: &AtomicBool, repeat_opt_in: bool) -> bool {
+    if lasting || !loaded {
+        return false;
+    }
+    if repeat_opt_in {
+        dropped_once.store(true, Ordering::Relaxed);
+        return true;
+    }
+    !dropped_once.swap(true, Ordering::AcqRel)
 }
 
 #[cfg(test)]
 mod world_load_tests {
     use super::{
-        GAMEPLAY_FRAMES, NON_GAMEPLAY_WINDOWS, PHASES_DONE, note_gameplay_frames, note_non_gameplay_window,
-        should_skip_wait_in_play, world_loaded,
+        GAMEPLAY_FRAMES, NON_GAMEPLAY_WINDOWS, PHASES_DONE, claim_async_skip, note_gameplay_frames,
+        note_non_gameplay_window, world_loaded,
     };
-    use std::sync::{Mutex, atomic::Ordering};
+    use std::sync::{
+        Arc, Barrier, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -857,13 +868,42 @@ mod world_load_tests {
 
     #[test]
     fn pending_non_lasting_pipeline_bounds_drops_unless_opted_in() {
-        assert!(!should_skip_wait_in_play(false, false, false, false));
-        assert!(!should_skip_wait_in_play(true, true, false, true));
+        let flag = AtomicBool::new(false);
+        assert!(!claim_async_skip(false, false, &flag, false));
+        assert!(!flag.load(Ordering::Relaxed));
+        assert!(!claim_async_skip(true, true, &flag, true));
+        assert!(!flag.load(Ordering::Relaxed));
         // Default: bounded to first miss (dropped_once == false), waits on second use.
-        assert!(should_skip_wait_in_play(false, true, false, false));
-        assert!(!should_skip_wait_in_play(false, true, true, false));
+        assert!(claim_async_skip(false, true, &flag, false));
+        assert!(!claim_async_skip(false, true, &flag, false));
         // Opt-in (LARP_ASYNC_PIPELINES=1): allows repeated async misses while pending.
-        assert!(should_skip_wait_in_play(false, true, true, true));
+        assert!(claim_async_skip(false, true, &flag, true));
+    }
+
+    #[test]
+    fn concurrent_claim_async_skip_allows_exactly_one_skip_by_default() {
+        const THREADS: usize = 8;
+        let flag = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let winners = Arc::new(AtomicUsize::new(0));
+        let handles: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let flag = Arc::clone(&flag);
+                let barrier = Arc::clone(&barrier);
+                let winners = Arc::clone(&winners);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    if claim_async_skip(false, true, &flag, false) {
+                        winners.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(winners.load(Ordering::Relaxed), 1);
+        assert!(flag.load(Ordering::Relaxed));
     }
 }
 

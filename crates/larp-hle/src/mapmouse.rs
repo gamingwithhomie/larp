@@ -185,12 +185,14 @@ fn on() -> bool {
     crate::modules::gameinput::mouse::mnk_enabled() && mode() != MapMouse::Off
 }
 
-/// Whether the `MapInputHandler` / `MapCam` hooks should be installed (mouse
-/// on map, or PlayStation capacitive touchpad map pan/pinch-zoom).
-static HOOKS_ON: LazyLock<bool> = LazyLock::new(|| {
-    mode() != MapMouse::Off
-        && (on() || crate::modules::gameinput::playstation_touchpad_map_enabled())
-});
+// The `MapInputHandler` / `MapCam` hooks are installed independently of
+// the mode in effect at install time (see `install`): Mouse & keyboard and
+// the F10 `map_mouse` row both change live, and `install` runs once before
+// any title thread exists, so an install-time snapshot of the mode would
+// stranded a later live enable with no hooks to enable. The handlers gate
+// themselves at runtime instead (`on()` in `on_message`/`pad`,
+// `CURSOR_ACTIVE` in `map_center_cursor_before`, `is_map_active()` for the
+// touchpad paths), so while the map mouse is off they only track the map.
 /// Virtual pixel scale used only when `RAYCAST_OK` is false for touchpad pan fallback.
 const TOUCHPAD_MAP_PX: f32 = 1280.0;
 
@@ -1092,9 +1094,10 @@ pub(crate) fn pad() -> MapPad {
 /// hook's prologue is checked inside the image first, so another build
 /// gets no hook.
 pub unsafe fn install(base: usize) {
-    if !*HOOKS_ON {
-        return;
-    }
+    // No mode gate here: the hooks go in whenever the build matches, even
+    // while Mouse & keyboard / the map mouse start off, because both can
+    // be turned on live later (F10) and there is no second install call.
+    // Inert while off: see the note at `LIVE`.
     if !bytes_match(base, MAP_UPDATE_ENTRY, &MAP_UPDATE_PROLOGUE)
         || !bytes_match(base, MAP_BIND_INPUT, &MAP_BIND_PROLOGUE)
         || !bytes_match(base, MAP_DTOR_ENTRY, &MAP_DTOR_PROLOGUE)
@@ -1218,6 +1221,22 @@ mod tests {
         assert_eq!(LIVE.load(Ordering::Relaxed), 2);
         set_live_map_mouse("1");
         assert_eq!(LIVE.load(Ordering::Relaxed), 3);
+        LIVE.store(before, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn mode_follows_the_live_override_when_chosen() {
+        // The F10 `map_mouse` row is a live override: `mode()` reports it
+        // ahead of the environment and Mouse & keyboard's state, so a
+        // runtime change takes effect without reinstalling the hooks
+        // (which `install` now places independently of the startup mode).
+        let before = LIVE.load(Ordering::Relaxed);
+        set_live_map_mouse("1");
+        assert_eq!(mode(), MapMouse::Full);
+        set_live_map_mouse("wheel");
+        assert_eq!(mode(), MapMouse::Wheel);
+        set_live_map_mouse("0");
+        assert_eq!(mode(), MapMouse::Off);
         LIVE.store(before, Ordering::Relaxed);
     }
 

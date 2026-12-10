@@ -702,7 +702,9 @@ fn delete(root: &Path, name: &str) -> HRESULT {
         Err(e) => return io_error(&dir, &e),
     }
     // A leftover that stays held is stepped past; `containers` removes it
-    // later, as it does any `.gone` folder.
+    // later, as it does any `.gone` folder. The waits are shared: a first
+    // leftover that stays held spends them all, so the names after it and
+    // the rename are tried once each.
     let mut patience = Patience::new();
     let gone = (0..SPARE_NAMES)
         .map(|k| match k {
@@ -737,33 +739,74 @@ fn only_a_held_file_is_waited_for() {
     assert_eq!(sharing_violation, if cfg!(windows) { WAITS.len() + 1 } else { 1 });
 }
 
-/// The rename that commits a version waits out a file in it that another
-/// program (a virus scanner, the indexer) holds open for a moment. Before,
-/// the first refusal failed the save.
+/// Holds, with no sharing, what `hold` opens inside a fresh `v1.new`, tries
+/// the plain rename to `v1`, then the retried one while the handle is let go
+/// 150 ms later. Returns the plain rename's result.
 #[cfg(all(test, windows))]
-#[test]
-fn the_rename_that_commits_a_save_waits_for_a_file_held_for_a_moment() {
-    use std::os::windows::fs::OpenOptionsExt as _;
+fn rename_while_held(hold: fn(&Path) -> std::fs::File) -> std::io::Result<()> {
     let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let root = std::env::temp_dir().join(format!("larp-held-rename-{}-{unique}", std::process::id()));
     let (staged, committed) = (root.join("v1.new"), root.join("v1"));
     std::fs::create_dir_all(&staged).unwrap();
     std::fs::write(staged.join("0"), b"data").unwrap();
-    // Open with no sharing, as a scanner or a backup tool may hold it.
-    let file = std::fs::OpenOptions::new().read(true).share_mode(0).open(staged.join("0")).unwrap();
+    let file = hold(&staged);
     let refused = std::fs::rename(&staged, &committed);
     let scanner = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(150));
         drop(file);
     });
-    let renamed = Patience::new().retry(|| std::fs::rename(&staged, &committed));
+    let renamed = match refused {
+        Ok(()) => Ok(()),
+        Err(_) => Patience::new().retry(|| std::fs::rename(&staged, &committed)),
+    };
     scanner.join().unwrap();
     let data = std::fs::read(committed.join("0"));
     let _ = std::fs::remove_dir_all(&root);
-    let refused = refused.expect_err("Windows refuses the rename while the file is open");
-    assert!(held(&refused), "{refused:?}");
     renamed.unwrap();
     assert_eq!(data.unwrap(), b"data");
+    refused
+}
+
+/// The rename that commits a version waits out its folder held open for a
+/// moment. Before, the first refusal failed the save. This hold is refused
+/// on Windows and under Wine alike.
+#[cfg(all(test, windows))]
+#[test]
+fn the_rename_that_commits_a_save_waits_for_a_folder_held_for_a_moment() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    // Lets `open` return a handle to a directory.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let refused = rename_while_held(|staged| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(staged)
+            .unwrap()
+    });
+    let refused = refused.expect_err("the rename is refused while the folder is open");
+    assert!(held(&refused), "{refused:?}");
+}
+
+/// The same for a file in the folder, as a virus scanner or the indexer
+/// holds one it has just seen written. Native Windows refuses that rename;
+/// Wine lets it through, so there it only has to succeed.
+#[cfg(all(test, windows))]
+#[test]
+fn the_rename_that_commits_a_save_waits_for_a_file_held_for_a_moment() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    // Open with no sharing, as a scanner or a backup tool may hold it.
+    let refused = rename_while_held(|staged| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(staged.join("0"))
+            .unwrap()
+    });
+    if !larp_gpu::on_wine() {
+        let refused = refused.expect_err("Windows refuses the rename while a file in it is open");
+        assert!(held(&refused), "{refused:?}");
+    }
 }
 
 /// A leftover version folder that can't be removed (a file in it stays

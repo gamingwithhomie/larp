@@ -17548,25 +17548,26 @@ impl Host {
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
-            let shown = {
+            {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
-                let shown = presented(self.present_swap_chain(&p.swap_chain));
+                presented(self.present_swap_chain(&p.swap_chain));
                 if streamline {
                     crate::slfg::after_present();
                 }
                 if flown != 0 {
                     present_ahead(flown, air, called.elapsed());
                 }
-                shown
-            };
-            // A frame the swap chain did not take is not counted.
-            if shown {
-                p.meter.frame(p.hwnd);
             }
+            // The meter counts the title's frames, whatever the swap chain
+            // said of this one: its per-second sums are of the work done
+            // for them, and under frame generation a frame is counted
+            // before its present is made at all. What follows the swap
+            // chain is the count of presents ([`presented`]).
+            p.meter.frame(p.hwnd);
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -17829,13 +17830,18 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
     }
 }
 
-/// The result of a swap chain's Present, and whether it took the picture
-/// (plain success): only such a present is counted (the overlay's
-/// presents, the caller's meter). One other than plain success is
-/// said once for each result, since a swap chain that shows nothing says
-/// why only there.
+/// The result of a swap chain's Present, and whether it took the picture:
+/// only `S_OK` does. Every other result is not a shown picture, the other
+/// success codes too (`DXGI_STATUS_OCCLUDED`,
+/// `DXGI_STATUS_MODE_CHANGE_IN_PROGRESS` and the like are positive and show
+/// nothing). Only a present that took the picture is counted as one: the
+/// overlay's presents here, frame generation's by what this returns. The
+/// meter's frames and `crate::queue`'s frame index are counts of the
+/// title's frames and do not follow it. A result other than `S_OK` is said
+/// once for each result, since a swap chain that shows nothing says why
+/// only there.
 pub(crate) fn presented(result: windows::core::HRESULT) -> bool {
-    if result.0 == 0 {
+    if took(result) {
         crate::overlay::perf::presented();
         return true;
     }
@@ -17852,20 +17858,27 @@ pub(crate) fn presented(result: windows::core::HRESULT) -> bool {
     false
 }
 
+/// Whether a Present with this result took the picture ([`presented`]).
+fn took(result: windows::core::HRESULT) -> bool {
+    result.0 == 0
+}
+
 #[cfg(test)]
 mod present_count_tests {
-    use super::presented;
+    use super::{presented, took};
     use windows::core::HRESULT;
 
     #[test]
     fn only_a_present_the_swap_chain_took_is_counted() {
-        // DXGI_STATUS_OCCLUDED (a success code that showed nothing) and
-        // DXGI_ERROR_DEVICE_REMOVED.
-        for failed in [HRESULT(0x087A_0001), HRESULT(0x887A_0005_u32 as i32)] {
-            let before = crate::overlay::perf::presents();
-            assert!(!presented(failed));
-            assert_eq!(crate::overlay::perf::presents(), before);
+        // DXGI_STATUS_OCCLUDED and DXGI_STATUS_MODE_CHANGE_IN_PROGRESS
+        // (success codes that showed nothing) and DXGI_ERROR_DEVICE_REMOVED.
+        // The count itself is the process's, which another test may raise:
+        // it is read only where it has to have grown.
+        for refused in [HRESULT(0x087A_0001), HRESULT(0x087A_0008), HRESULT(0x887A_0005_u32 as i32)] {
+            assert!(!took(refused));
+            assert!(!presented(refused));
         }
+        assert!(took(HRESULT(0)));
         let before = crate::overlay::perf::presents();
         assert!(presented(HRESULT(0)));
         assert!(crate::overlay::perf::presents() > before);

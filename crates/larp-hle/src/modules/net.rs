@@ -638,14 +638,21 @@ pub extern "system" fn WSAAsyncGetHostByName(
 }
 
 /// Name-space queries (DNS, also network lists and Bluetooth) are refused
-/// as a console without a network answers them.
+/// as a console without a network answers them. The caller's handle slot
+/// is cleared, as a blocked forward lookup's result is ([`blocked_lookup`]):
+/// a caller that ends the lookup whatever the begin returned does not end
+/// a stale handle.
 // shortcut: local name spaces are refused too; pass those through if a title
 // needs one.
 pub extern "system" fn WSALookupServiceBeginA(
     _restrictions: *const c_void,
     _flags: u32,
-    _lookup: *mut Handle,
+    lookup: *mut Handle,
 ) -> i32 {
+    if !lookup.is_null() {
+        // SAFETY: a non-null lookup points to the caller's handle slot.
+        unsafe { lookup.write(std::ptr::null_mut()) };
+    }
     once("name-space query blocked", "any".into());
     wsa_error(WSASERVICE_NOT_FOUND);
     SOCKET_ERROR
@@ -891,6 +898,18 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_name_space_queries_clear_the_handle() {
+        let begins: [extern "system" fn(*const c_void, u32, *mut Handle) -> i32; 2] =
+            [WSALookupServiceBeginA, WSALookupServiceBeginW];
+        for begin in begins {
+            let mut lookup: Handle = std::ptr::dangling_mut::<c_void>().cast();
+            assert_eq!(begin(std::ptr::null(), 0, &mut lookup), SOCKET_ERROR);
+            assert!(lookup.is_null());
+            assert_eq!(begin(std::ptr::null(), 0, std::ptr::null_mut()), SOCKET_ERROR);
+        }
+    }
 
     #[test]
     fn blocked_name_lookups_clear_the_result() {

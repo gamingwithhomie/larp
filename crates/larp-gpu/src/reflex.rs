@@ -171,7 +171,24 @@ pub fn status() -> String {
 /// which needs Reflex.
 fn wanted_now() -> u8 {
     let wanted = WANTED.load(Relaxed);
-    if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
+    let streamline = crate::slfg::live() || (crate::dlssfg::skodar_asked() && crate::skodar::ready());
+    if wanted == Mode::Off as u8 && streamline && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
+}
+
+// Streamline's Reflex and PCL: Skodar's where it loaded Streamline
+// (`crate::skodar`), else the Streamline backend's (`crate::slfg`); only one
+// of them is in.
+
+fn streamline_mode(mode: u32) -> i32 {
+    if crate::skodar::reflex_ready() { crate::skodar::reflex_mode(mode) } else { crate::slfg::reflex_set(mode) }
+}
+
+fn streamline_marker(frame: u64, kind: u32) -> i32 {
+    if crate::skodar::reflex_ready() { crate::skodar::reflex_marker(kind, frame) } else { crate::slfg::pcl_marker(frame, kind) }
+}
+
+fn streamline_sleep(frame: u64) -> i32 {
+    if crate::skodar::reflex_ready() { crate::skodar::reflex_sleep(frame) } else { crate::slfg::reflex_sleep(frame) }
 }
 
 fn api() -> Option<&'static Api> {
@@ -216,7 +233,7 @@ fn give(wanted: u8) {
             // names. The mode is the device's: a swap chain made later
             // takes it.
             let status = if api.streamline {
-                crate::slfg::reflex_set(u32::from(on) + u32::from(boost))
+                streamline_mode(u32::from(on) + u32::from(boost))
             } else {
                 unsafe { (api.set_sleep_mode)(api.device as *mut c_void, &mut mode) }
             };
@@ -242,7 +259,7 @@ fn give(wanted: u8) {
 fn load() -> Result<Api, String> {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let host = crate::host::host().ok_or("no host device")?;
-    if crate::slfg::reflex_ready() {
+    if crate::skodar::reflex_ready() || crate::slfg::reflex_ready() {
         unsafe extern "C" fn unused_mode(_: *mut c_void, _: *mut SleepMode) -> i32 {
             -1
         }
@@ -348,7 +365,7 @@ static REFUSED: AtomicU64 = AtomicU64::new(0);
 
 fn mark(api: &Api, frame: u64, kind: Kind) {
     if api.streamline {
-        if crate::slfg::pcl_marker(frame, kind as u32) != 0 {
+        if streamline_marker(frame, kind as u32) != 0 {
             REFUSED.fetch_add(1, Relaxed);
         }
         return;
@@ -391,7 +408,7 @@ pub fn tick_begin() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let refused = if api.streamline {
-            crate::slfg::reflex_sleep(frame) != 0
+            streamline_sleep(frame) != 0
         } else {
             // SAFETY: the host device.
             unsafe { (api.sleep)(api.device as *mut c_void) != 0 }
@@ -516,6 +533,11 @@ pub(crate) fn line() {
             slept as f64 / 1e3 / sleeps as f64,
             longest as f64 / 1e3,
         );
+    }
+    // Input latency from Reflex's frame reports (Skodar's Streamline), with the driver's
+    // sleep before the game ticks since the last line.
+    if crate::skodar::reflex_ready() {
+        crate::skodar::latency_soon(slept as f64 / 1e3 / sleeps.max(1) as f64, longest as f64 / 1e3);
     }
     tracing::debug!(
         "Reflex since the last line: {} sleeps before a game tick, {:.1} ms on average, the longest {:.1} ms; presents with a tick's frame number {} and with one of their own {}; built frames the render thread did not begin {} and posted ones the submit thread did not {}; calls refused {}",

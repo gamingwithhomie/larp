@@ -1,0 +1,103 @@
+name: Release integrity
+
+# Anyone with write access can edit a published MUTABLE release, including replacing its zips.
+# Releases published with immutable releases on (v1.2.4 and later) can't be changed, so only
+# the older mutable ones are checked: each asset's SHA-256 digest (from the GitHub API) is
+# compared with .github/release-checksums.txt on main, and an issue is opened when an asset
+# changed, appeared or disappeared.
+
+on:
+  schedule:
+    - cron: "17 */3 * * *"
+  release:
+    types: [published, edited, deleted, prereleased, released]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: release-integrity
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          sparse-checkout: .github/release-checksums.txt
+          sparse-checkout-cone-mode: false
+
+      - name: Compare release assets with the recorded digests
+        id: cmp
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # TAB-separated throughout, so an asset name with spaces stays one field.
+          grep -v '^#' .github/release-checksums.txt | grep -v '^[[:space:]]*$' | LC_ALL=C sort > expected.tsv
+          # Immutable releases (GitHub enforces that their assets never change) are skipped.
+          gh api --paginate "repos/$REPO/releases" \
+            --jq '.[] | select(.immutable != true) | . as $r | .assets[] | [$r.tag_name, .name, (.digest // ""), .uploader.login] | @tsv' \
+            | LC_ALL=C sort > live-all.tsv
+          # Assets the API gives no digest for cannot be compared: listed as a warning, never a failure.
+          awk -F'\t' '$3==""' live-all.tsv > no-digest.tsv
+          awk -F'\t' -v OFS='\t' '$3!=""{print $1,$2,$3}' live-all.tsv | LC_ALL=C sort > live.tsv
+          cut -f1 expected.tsv | LC_ALL=C sort -u > recorded-tags.txt
+          awk -F'\t' 'NR==FNR{t[$1]=1;next} ($1 in t)' recorded-tags.txt live.tsv | LC_ALL=C sort > live-recorded.tsv
+          LC_ALL=C comm -23 expected.tsv live-recorded.tsv > missing-or-changed.tsv
+          LC_ALL=C comm -13 expected.tsv live-recorded.tsv > new-or-changed.tsv
+          # Mutable releases with no recorded lines: reported, not a failure.
+          awk -F'\t' 'NR==FNR{t[$1]=1;next} !($1 in t){print $1}' recorded-tags.txt live-all.tsv | LC_ALL=C sort -u > unrecorded-tags.txt
+          {
+            echo "## Release integrity (mutable releases only)"
+            echo
+            if [ -s missing-or-changed.tsv ] || [ -s new-or-changed.tsv ]; then
+              echo "**Mismatch.** Recorded lines with no matching asset (removed or replaced):"
+              echo '```'; cat missing-or-changed.tsv; echo '```'
+              echo "Live assets with no matching recorded line (added or replaced), with uploader:"
+              echo '```'
+              awk -F'\t' 'NR==FNR{k[$1 FS $2 FS $3]=1;next} (($1 FS $2 FS $3) in k)' new-or-changed.tsv live-all.tsv
+              echo '```'
+            else
+              echo "All recorded release assets match."
+            fi
+            if [ -s no-digest.tsv ]; then
+              echo
+              echo "Assets the API returned no digest for (not compared):"
+              echo '```'; cat no-digest.tsv; echo '```'
+            fi
+            if [ -s unrecorded-tags.txt ]; then
+              echo
+              echo "Mutable releases with no recorded digests (add their lines to \`.github/release-checksums.txt\`):"
+              sed 's/^/- /' unrecorded-tags.txt
+            fi
+          } > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+          if [ -s missing-or-changed.tsv ] || [ -s new-or-changed.tsv ]; then
+            echo "mismatch=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "mismatch=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open or update an issue on mismatch
+        if: steps.cmp.outputs.mismatch == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="Release integrity: a release asset changed"
+          { cat report.md; echo; echo "Run: $RUN_URL"; echo; echo "If this was an intended re-upload by a release manager, update \`.github/release-checksums.txt\` on main and close this issue. Otherwise, restore the original files and review who uploaded the new ones."; } > body.md
+          existing=$(gh issue list -R "$REPO" --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" -R "$REPO" --body-file body.md
+          else
+            gh issue create -R "$REPO" --title "$title" --body-file body.md
+          fi
+          exit 1

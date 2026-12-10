@@ -1,6 +1,6 @@
 # Troubleshooting, Exit Codes & Crash Address Self-Diagnosis
 
-Use this guide to diagnose any startup error, exit code, or mid-game crash in seconds using `Larp\logs\play.log` and `Larp\data\7952987A\crashes.log`.
+Use this guide to diagnose any startup error, exit code, or mid-game crash in seconds using `Larp\logs\play.log` and `Larp\logs\crashes.log`. Older versions kept `crashes.log` in `Larp\data\7952987A\`; larp moves it to `Larp\logs\` at the next start. Crash dumps (`.dmp`) the game writes are moved to `Larp\logs\dumps\`, and the newest 3 are kept.
 
 ---
 
@@ -14,7 +14,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 | **`-1073740791`** | `0xC0000409` | Abort | Check the last diagnostic in `play.log` or `crashes.log` first. If it says `(WaterTarget): no host copy of the texture; stopping`, follow section 2C. |
 | **`-1073741515`** | `0xC0000135` | Windows could not find a DLL that `larp.exe` needs to start | Install the [Microsoft Visual C++ 2015-2022 Redistributable (x64)](https://aka.ms/vs/17/release/vc_redist.x64.exe), then start Larp again. Restart Windows only if the installer asks. Don't download single DLL files from other sites. If it still happens, start `series-s.cmd` or `series-x.cmd` from a complete FULL package instead of a third-party launcher, and say in your report whether that works. |
 | **`78`** | `0x4E` | larp's own stop: the GPU has no DirectX ray tracing (`host device: unsupported GPU` in `play.log`) | Not supported (see the GTX 10-Series entry in section 4). `LARP_ALLOW_NO_RT=1` runs anyway, expect a crash in 3D scenes. Under Wine/Proton, check `VKD3D_CONFIG` for `nodxr`. |
-| **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `Larp\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
+| **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `Larp\logs\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
 
 ---
 
@@ -77,7 +77,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 
 ## 3. Diagnosing `exit -2147483645` (`0x80000003`) by Exact Crash Offset
 
-Whenever the game exits with **`-2147483645`**, open **`Larp\data\7952987A\crashes.log`** in Notepad and look at `#0` at the end of the file:
+Whenever the game exits with **`-2147483645`**, open **`Larp\logs\crashes.log`** in Notepad and look at `#0` at the end of the file:
 ```text
 larp: unhandled exception 0x80000003 at larp-image-b99f876b74d4a77f.dll+0x3e42541
 ```
@@ -203,7 +203,7 @@ If your issue isn't solved above, bundle your logs with the following steps. The
 
 The `.bat` launchers from `docs/launchers` run `zip-logs` by themselves when the game ends with a code other than `0`, and print the zip's path before the window closes.
 
-**What the zip holds:** every `*.log` and `*.txt` in `logs\` and `bin\logs\`, `options.ini`, `BUILD.txt`, `controls.ini`, each title's `crashes.log` and `settings.ini`, and the text files beside the compiled pipelines (`static-samplers.txt`, `quad-pipelines.txt`, `drawn-pipelines.txt`, under `cache/pipelines/` in the zip). Compiled pipelines, saves and Aftermath dumps are not included.
+**What the zip holds:** every `*.log` and `*.txt` in `logs\` and `bin\logs\` (with `crashes.log` and `stalls.log`), the logs folder beside a custom `LARP_DATA_DIR` and `logs` in the cache, `options.ini`, `BUILD.txt`, `controls.ini`, each title's `settings.ini`, the `crashes.log` an older larp left in `data\`, and the text files beside the compiled pipelines (`static-samplers.txt`, `quad-pipelines.txt`, `drawn-pipelines.txt`, under `cache/pipelines/` in the zip). Compiled pipelines, saves, crash dumps (`logs\dumps\`) and Aftermath dumps are not included.
 
 ### What the first lines of `play.log` say
 

@@ -19,6 +19,7 @@ mod mods;
 mod nvprofile;
 mod pieces;
 mod run;
+mod scratch;
 mod shader;
 mod startup_report;
 mod subrender;

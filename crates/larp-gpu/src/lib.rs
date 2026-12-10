@@ -48,6 +48,8 @@ mod shows;
 /// Diagnostics: the slots a material's texture-index table names, by what each names.
 #[cfg(feature = "diagnostics")]
 pub mod tableslots;
+/// A stand-in for the title's traced indirect light below ray-tracing tier 1.1.
+mod ambient;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
@@ -109,6 +111,7 @@ pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
+pub use rt::{has_inline_rt, turn_off as turn_off_inline_rt};
 mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;

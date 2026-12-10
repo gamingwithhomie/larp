@@ -73,6 +73,9 @@ pub(crate) struct Pending {
     /// driver's cache and its blob, not counted among the queued the hold
     /// and the render phases wait for.
     fill: AtomicBool,
+    /// Taken by the fill once ([`Queue::pop_fill`]): not put in its lane
+    /// again, though released after it was made.
+    filled: AtomicBool,
     /// Its place in the listed creations ([`listed`]), `u32::MAX` if none.
     listed_at: AtomicU32,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
@@ -112,6 +115,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             fill: AtomicBool::new(false),
+            filled: AtomicBool::new(false),
             listed_at: AtomicU32::new(u32::MAX),
             base: None,
         }
@@ -135,6 +139,7 @@ impl Pending {
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
             fill: AtomicBool::new(false),
+            filled: AtomicBool::new(false),
             listed_at: AtomicU32::new(u32::MAX),
             base: Some(base.clone()),
         }
@@ -2090,7 +2095,8 @@ impl Queue {
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
-        if prev >= priority {
+        // A fill entry queued again (a world-load creation) moves to the queued lane.
+        if prev >= priority && !(prev == QUEUED && p.fill.load(Ordering::Relaxed)) {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
@@ -2101,14 +2107,19 @@ impl Queue {
         } else {
             self.queued.push_back(p.clone());
         }
-        // A fill entry asked for is counted from now, as a queued one.
+        // A fill entry asked for or queued again is counted from now, as a queued one.
         Some(prev == NOT_QUEUED || (prev == QUEUED && p.fill.swap(false, Ordering::Relaxed)))
     }
 
     /// Puts `p` in the fill lane, at the front for one nearer a draw;
-    /// whether it was put there (unqueued, unmade, a graphics pipeline).
+    /// whether it was put there (unqueued, unmade, a graphics pipeline, not
+    /// taken by the fill before). One already in the lane moves to the
+    /// front: its old place is passed over once it is taken.
     fn push_fill(&mut self, p: &Arc<Pending>, front: bool) -> bool {
-        if p.queue_state.load(Ordering::Relaxed) != NOT_QUEUED
+        let state = p.queue_state.load(Ordering::Relaxed);
+        let in_lane = state == QUEUED && p.fill.load(Ordering::Relaxed);
+        if !(state == NOT_QUEUED || front && in_lane)
+            || p.filled.load(Ordering::Relaxed)
             || p.made.get().is_some()
             || p.computes()
             || p.base.is_some()
@@ -2154,6 +2165,7 @@ impl Queue {
         }
         let p = std::iter::from_fn(|| self.fill.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED && p.fill.load(Ordering::Relaxed))?;
+        p.filled.store(true, Ordering::Relaxed);
         FILLING.fetch_add(1, Ordering::Relaxed);
         if self.fill.is_empty() {
             fill_drained();
@@ -2202,7 +2214,7 @@ static AVAILABLE: Condvar = Condvar::new();
 fn start(p: &Arc<Pending>, priority: u8) {
     // An ask looks under the lock ([`Queue::push`]): a worker may be about
     // to release the pipeline it is making ([`Pending::make`]).
-    if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
+    if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority && !p.fill.load(Ordering::Relaxed) {
         return;
     }
     if !workers() {
@@ -3043,22 +3055,35 @@ mod tests {
     #[test]
     fn fill_goes_last_and_is_counted_only_once_asked() {
         let mut queue = Queue::new();
-        let [f1, f2, g] = [pending("vertex", "f1"), pending("vertex", "f2"), pending("vertex", "g")];
-        assert!(queue.push_fill(&f1, false));
-        assert!(queue.push_fill(&f2, false));
-        assert!(!queue.push_fill(&f1, true), "queued once");
+        let [f1, f2, f3, w, g] = ["f1", "f2", "f3", "w", "g"].map(|h| pending("vertex", h));
+        for f in [&f1, &f2, &f3, &w] {
+            assert!(queue.push_fill(f, false));
+        }
+        assert!(!queue.push_fill(&f1, false), "queued once");
+        // A first draw nearby moves one already in the lane to the front.
+        assert!(queue.push_fill(&f3, true));
         assert_eq!(queue.push(&g, QUEUED), Some(true));
         // Asked for, a fill entry is new to the count the hold waits on.
         assert_eq!(queue.push(&f2, REQUESTED), Some(true));
         assert!(!f2.fill.load(Ordering::Relaxed));
+        // Queued again (a world-load creation): moved to the queued lane and counted.
+        assert_eq!(queue.push(&w, QUEUED), Some(true));
+        assert!(!w.fill.load(Ordering::Relaxed));
         // Workers not started: the fill's share as one of two.
         FILL_LIMIT.store(1, Ordering::Relaxed);
-        assert_eq!(drained(&mut queue), ["f2", "g", "f1"]);
+        assert_eq!(drained(&mut queue), ["f2", "g", "w", "f3"]);
         // A fill entry done frees its slot; any other is counted done.
         assert_eq!(FILLING.load(Ordering::Relaxed), 1);
-        done_making(&f1);
+        done_making(&f3);
         assert_eq!(FILLING.load(Ordering::Relaxed), 0);
-        assert!(!f1.fill.load(Ordering::Relaxed));
+        assert!(!f3.fill.load(Ordering::Relaxed));
+        // f3's old place is passed over.
+        assert_eq!(drained(&mut queue), ["f1"]);
+        done_making(&f1);
+        // Made and released (`release_if_unasked`): a later first draw nearby does not queue it again.
+        f3.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        assert!(!queue.push_fill(&f3, true));
+        assert_eq!(FILLING.load(Ordering::Relaxed), 0);
     }
 
     #[test]

@@ -833,7 +833,7 @@ fn vk_name(vk: u8) -> String {
     }
 }
 
-fn normalize_rebind_vk(vk: u8) -> u8 {
+fn generic_modifier_vk(vk: u8) -> u8 {
     match vk {
         0xA0 | 0xA1 => 0x10, // LShift / RShift -> Shift
         0xA2 | 0xA3 => 0x11, // LCtrl / RCtrl -> Ctrl
@@ -1580,7 +1580,7 @@ pub(crate) fn rebind_control(control_key: &str, raw_vk: u8) -> Result<(String, P
         .iter()
         .find(|m| m.key == control_key)
         .ok_or_else(|| format!("unknown control: {control_key}"))?;
-    let vk = normalize_rebind_vk(raw_vk);
+    let vk = generic_modifier_vk(raw_vk);
     if is_mouse_vk(vk) && MENU_ACTIONS.iter().any(|(key, _, _)| *key == control_key) {
         return Err("use a keyboard key; the map owns mouse buttons".to_owned());
     }
@@ -3258,9 +3258,11 @@ fn prompt_key_of(
         .filter(|(action, _)| *action == control)
         .flat_map(|(_, keys)| keys.iter().copied())
         .find(|&vk| {
+            let generic = generic_modifier_vk(vk);
+            let claims = |keys: &[u8]| keys.contains(&vk) || keys.contains(&generic);
             palette[usize::from(vk)]
-                && !cfg.actions(context).any(|(keys, _)| context.accepts(vk) && keys.contains(&vk))
-                && !(context == KeyContext::Play && cfg.map_shortcut.contains(&vk))
+                && !cfg.actions(context).any(|(keys, _)| context.accepts(vk) && claims(keys))
+                && !(context == KeyContext::Play && claims(&cfg.map_shortcut))
         })
 }
 
@@ -3421,13 +3423,7 @@ impl ContextKeys {
         }
         let keyboard_claimed = |key: &KeyState| {
             let vk = key.virtual_key;
-            claimed[usize::from(vk)]
-                || match vk {
-                    0xA0 | 0xA1 => claimed[0x10],
-                    0xA2 | 0xA3 => claimed[0x11],
-                    0xA4 | 0xA5 => claimed[0x12],
-                    _ => false,
-                }
+            claimed[usize::from(vk)] || claimed[usize::from(generic_modifier_vk(vk))]
         };
         let keys = if keys.iter().any(keyboard_claimed) {
             Cow::Owned(keys.iter().copied().filter(|key| !keyboard_claimed(key)).collect())
@@ -4202,14 +4198,23 @@ mod tests {
 
         let mut entries = preset_entries(Profile::Western);
         entries.insert("menu_previous_tab".into(), String::new());
-        entries.insert("menu_next_tab".into(), "TAB".into());
-        let cfg = configured_bindings(&entries, Profile::Custom);
-        assert_eq!(key(&cfg, KeyContext::Map, PadControl::LeftShoulder, &palette), None);
-        assert_eq!(key(&cfg, KeyContext::Map, PadControl::RightShoulder, &palette), Some(0x09));
-        let tab = [ks(0x09)];
-        let routed = ContextKeys::new().route(&cfg, KeyContext::Map, &tab, 0, 0);
-        let gameplay = eval_buttons(&cfg, &routed.keys, routed.mouse_buttons, false, false, false);
-        assert_eq!(routed.apply_buttons(gameplay) & (LEFT_SHOULDER | RIGHT_SHOULDER), RIGHT_SHOULDER);
+        for (gameplay, tab, pressed_vk, tab_vk) in [
+            ("TAB", "TAB", 0x09, 0x09),
+            ("RSHIFT", "SHIFT", 0xA1, 0x10),
+        ] {
+            entries.insert("weapon_wheel".into(), gameplay.into());
+            entries.insert("menu_next_tab".into(), tab.into());
+            let cfg = configured_bindings(&entries, Profile::Custom);
+            assert_eq!(key(&cfg, KeyContext::Map, PadControl::LeftShoulder, &palette), None);
+            assert_eq!(key(&cfg, KeyContext::Map, PadControl::RightShoulder, &palette), Some(tab_vk));
+            let pressed = [ks(pressed_vk)];
+            let routed = ContextKeys::new().route(&cfg, KeyContext::Map, &pressed, 0, 0);
+            let gameplay = eval_buttons(&cfg, &routed.keys, routed.mouse_buttons, false, false, false);
+            assert_eq!(
+                routed.apply_buttons(gameplay) & (LEFT_SHOULDER | RIGHT_SHOULDER),
+                RIGHT_SHOULDER,
+            );
+        }
     }
 
     #[test]

@@ -111,6 +111,9 @@ pub(crate) struct Figures {
     pub(crate) system: u64,
     /// The card's own memory in use, by the system's count.
     pub(crate) used: u64,
+    /// Whether the card is a small one ([`small_card`]): fixed for the
+    /// session, unlike the budget.
+    pub(crate) small: bool,
 }
 
 impl Figures {
@@ -123,11 +126,41 @@ impl Figures {
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`]; on a
+    /// small card ([`small_card`]), a thirty-second, from
+    /// [`RESERVE_LEAST_SMALL`]: there the sixteenth (326 MB of a 6 GB laptop
+    /// card's 5229 MB) stood free beside a stream pool that stood full.
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        reserve_for(self.budget, self.small)
     }
 }
+
+/// The free space the streamed textures' heaps are held at for a card's
+/// `budget` ([`Figures::reserve`]). Which fraction is taken goes by `small`,
+/// which does not move in a session: the budget does (other programs take
+/// and give back the card's memory), and a class taken from it would halve
+/// or double the reserve each time the budget crossed the line.
+fn reserve_for(budget: u64, small: bool) -> u64 {
+    if small {
+        (budget / 32).clamp(RESERVE_LEAST_SMALL, RESERVE_MOST)
+    } else {
+        (budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+    }
+}
+
+/// Whether a card of `physical` bytes of dedicated memory
+/// (`Host::adapter_memory`; 0: unknown) is a small one: one where the stream
+/// pool is what the card runs short of. Cards come with 4, 6 or 8 GB and up,
+/// reported as about that many GiB, so the line at 7 GiB has no card near
+/// it. `--card-budget` does not make a card small: the class is the card's.
+fn small_card(physical: u64) -> bool {
+    physical != 0 && physical < SMALL_CARD_MEMORY
+}
+
+/// The dedicated memory under which a card is a small one ([`small_card`]).
+const SMALL_CARD_MEMORY: u64 = 7 << 30;
+/// The least of [`Figures::reserve`] on a small card.
+const RESERVE_LEAST_SMALL: u64 = 128 << 20;
 
 /// The least margin between the budget and the target.
 const MARGIN_LEAST: u64 = 256 << 20;
@@ -147,6 +180,9 @@ struct Look {
     heaps: u64,
 }
 
+/// Whether the host's card is a small one ([`small_card`]), asked once.
+static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
 
 /// The figures of this frame and the streamed textures' heaps' bytes at the
@@ -165,10 +201,12 @@ fn look() -> (Option<Figures>, u64) {
         return (l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
+    let small = *SMALL.get_or_init(|| small_card(host.adapter_memory()));
     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
         budget: if asked == 0 { system } else { system.min(asked) },
         system,
         used,
+        small,
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     PLACED_SINCE.store(0, Relaxed);
@@ -363,4 +401,48 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod reserve_tests {
+    use super::*;
+
+    const MB: u64 = 1 << 20;
+
+    #[test]
+    fn a_small_card_holds_half_the_free_space_a_larger_one_does() {
+        // A 6 GB laptop card's budget: a thirty-second.
+        assert_eq!(reserve_for(5229 * MB, true), 5229 * MB / 32);
+        // Never under 128 MB on a small card, nor 256 MB on another.
+        assert_eq!(reserve_for(2048 * MB, true), 128 * MB);
+        assert_eq!(reserve_for(2048 * MB, false), 256 * MB);
+        assert_eq!(reserve_for(8 << 30, false), 512 * MB);
+        assert_eq!(reserve_for(32 << 30, false), 1 << 30);
+    }
+
+    #[test]
+    fn the_class_is_the_cards_and_does_not_move_with_its_budget() {
+        // Cards of 6 GB and less are small, whatever they report a little
+        // under or over; 8 GB and more, or an unknown size, are not.
+        for gib in [2u64, 4, 6] {
+            assert!(small_card(gib << 30), "{gib} GiB");
+            assert!(small_card((gib << 30) - 200 * MB), "under {gib} GiB");
+        }
+        for physical in [0, (8u64 << 30) - 200 * MB, 8 << 30, 12 << 30, 24 << 30] {
+            assert!(!small_card(physical), "{} MB", physical / MB);
+        }
+        // An 8 GB card whose budget dips under 6 GiB (a browser takes some
+        // of the card) and comes back: the reserve follows the budget by a
+        // sixteenth, with no step at any line.
+        let budgets = [7168 * MB, 6200 * MB, 6100 * MB, 6000 * MB, 5900 * MB, 6200 * MB, 7168 * MB];
+        let large = small_card(8 << 30);
+        for pair in budgets.windows(2) {
+            let (a, b) = (reserve_for(pair[0], large), reserve_for(pair[1], large));
+            assert!(a.abs_diff(b) <= pair[0].abs_diff(pair[1]) / 16 + 1, "{} -> {} MB", pair[0] / MB, pair[1] / MB);
+        }
+        // A 6 GB card's likewise stays at a thirty-second around 6 GiB.
+        let small = small_card(6 << 30);
+        assert_eq!(reserve_for(6200 * MB, small), 6200 * MB / 32);
+        assert_eq!(reserve_for(5900 * MB, small), 5900 * MB / 32);
+    }
 }

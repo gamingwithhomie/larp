@@ -43,6 +43,8 @@ pub enum Target {
     Exposure,
     HudPlacement,
     HudScale,
+    /// Whether the owned add-on durables' licences are valid (Ultimate).
+    LarpUnlock,
     /// The pictures frame generation makes to each of the title's frames
     /// (`larp_gpu::dlssfg`): 0 none, 1 to 5.
     FrameGeneration,
@@ -76,6 +78,7 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
+            Target::LarpUnlock => Some("on"),
             Target::Exposure => Some("0.0 EV"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
@@ -98,6 +101,7 @@ impl Target {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::LarpUnlock
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
@@ -373,6 +377,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_SHARPENING"),
+    },
+    Setting {
+        key: "larp_unlock",
+        page: Page::Picture,
+        label: "Larp unlock",
+        about: "The owned add-ons' (Ultimate, Vice City) licences read valid. Takes effect at once.",
+        target: Target::LarpUnlock,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_UNLOCK"),
     },
     Setting {
         key: "hud_placement",

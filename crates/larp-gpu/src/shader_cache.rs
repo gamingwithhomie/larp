@@ -57,41 +57,48 @@ fn build() -> &'static [u8; 32] {
                 "LARP_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        let mut hash = blake3::Hasher::new();
-        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            hash.update(&(source.len() as u64).to_le_bytes());
-            hash.update(source.as_bytes());
-        }
-        hash.update(&limit.to_le_bytes());
-        // So are the view heap's null slot (it differs by host GPU) and the
-        // null slot that ends the title's slots there (it follows from the
-        // host's own regions, `descriptor/host.rs`): a translation cached
-        // with another clamp must not be served.
-        crate::descriptor::host::probe_view_limit();
-        hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
-        hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
-        // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then): known once the host is made, as it is now.
-        hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
-        hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
-        // And whether the host is NVIDIA's, whose graphics stages read user
-        // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
-        hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
-        // So are the switches a translation reads: without them here a
-        // run with a translator switch set is served the translations an
-        // earlier run of the same executable cached with the switch unset.
-        for name in larp_shader::SWITCHES {
-            hash.update(name.as_bytes());
-            hash.update(b"=");
-            if let Some(value) = std::env::var_os(name) {
-                hash.update(value.as_encoded_bytes());
-            }
-            hash.update(&[0]);
-        }
-        // And which clean-up passes ran over the translated code.
-        hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
-        *hash.finalize().as_bytes()
+        build_for(limit, larp_shader::emit::host_is_amd())
     })
+}
+
+fn build_for(limit: u32, is_amd: bool) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
+        hash.update(&(source.len() as u64).to_le_bytes());
+        hash.update(source.as_bytes());
+    }
+    hash.update(&limit.to_le_bytes());
+    // So are the view heap's null slot (it differs by host GPU) and the
+    // null slot that ends the title's slots there (it follows from the
+    // host's own regions, `descriptor/host.rs`): a translation cached
+    // with another clamp must not be served.
+    crate::descriptor::host::probe_view_limit();
+    hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
+    hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
+    // And whether the host runs waves of 32 (wave64 programs are made
+    // for them then): known once the host is made, as it is now.
+    hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+    hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
+    // And whether the host is NVIDIA's, whose graphics stages read user
+    // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
+    hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+    // And whether the host is AMD's, where lane-independent compute shaders
+    // emit `WaveSize(32)`.
+    hash.update(&[u8::from(is_amd)]);
+    // So are the switches a translation reads: without them here a
+    // run with a translator switch set is served the translations an
+    // earlier run of the same executable cached with the switch unset.
+    for name in larp_shader::SWITCHES {
+        hash.update(name.as_bytes());
+        hash.update(b"=");
+        if let Some(value) = std::env::var_os(name) {
+            hash.update(value.as_encoded_bytes());
+        }
+        hash.update(&[0]);
+    }
+    // And which clean-up passes ran over the translated code.
+    hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+    *hash.finalize().as_bytes()
 }
 
 /// The translation of a console shader container, from the cache when
@@ -538,4 +545,15 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
     assert_eq!(run_pass(&base_rules), 0);
     std::fs::remove_dir_all(dir).expect("remove test scoped cache");
+}
+
+#[cfg(test)]
+#[test]
+fn amd_and_non_amd_have_distinct_shader_cache_keys() {
+    let limit = larp_shader::emit::DEFAULT_LOOP_LIMIT;
+    let non_amd = build_for(limit, false);
+    let amd = build_for(limit, true);
+    assert_ne!(non_amd, amd, "AMD Wave32 CS translations must not collide with non-AMD shader caches");
+    assert_eq!(non_amd, build_for(limit, false));
+    assert_eq!(amd, build_for(limit, true));
 }

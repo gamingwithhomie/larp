@@ -175,7 +175,7 @@ fn fg_warning(missing: Missing, streamline: Option<&larp_hle::slfg::MissingFile>
 }
 
 fn should_use_builtin_unlocker(has_dll: bool, explicit_dll: bool, arch: larp_hle::mfg::Arch) -> bool {
-    !has_dll && !explicit_dll && arch != larp_hle::mfg::Arch::AmpereTuring
+    !has_dll && !explicit_dll && matches!(arch, larp_hle::mfg::Arch::Ada | larp_hle::mfg::Arch::Blackwell)
 }
 
 /// Loads MFG Unlocker before D3D12 / Streamline initialization when
@@ -183,6 +183,13 @@ fn should_use_builtin_unlocker(has_dll: bool, explicit_dll: bool, arch: larp_hle
 /// ([`fg_choice`]).
 pub fn load_mfg() {
     if !mfg_asked() {
+        return;
+    }
+    if larp_hle::vendor::nvidia_locked() {
+        tracing::info!(
+            "ignored LARP_MFG_UNLOCKER: NVIDIA-only option on an {} GPU",
+            larp_hle::vendor::vendor().label()
+        );
         return;
     }
     let explicit_dll = std::env::var_os("LARP_MFG_UNLOCKER_DLL").is_some_and(|v| !v.is_empty());
@@ -765,6 +772,7 @@ mod fg_choice_tests {
         assert!(should_use_builtin_unlocker(false, false, Arch::Ada));
         assert!(should_use_builtin_unlocker(false, false, Arch::Blackwell));
         assert!(!should_use_builtin_unlocker(false, false, Arch::AmpereTuring));
+        assert!(!should_use_builtin_unlocker(false, false, Arch::Other));
         assert!(!should_use_builtin_unlocker(false, true, Arch::Ada));
         assert!(!should_use_builtin_unlocker(false, true, Arch::Blackwell));
         assert!(!should_use_builtin_unlocker(true, false, Arch::Ada));

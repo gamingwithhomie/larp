@@ -934,6 +934,11 @@ mod prompt_style_tests {
     }
 }
 
+/// Whether a menu start option should be exported to its `LARP_*` variable on `vendor`.
+fn should_export_menu_var(key: &str, vendor: larp_hle::vendor::GpuVendor) -> bool {
+    larp_hle::vendor::start_locked(key, vendor).is_none()
+}
+
 /// The start options chosen in the settings menu (its own file beside the
 /// title's settings file, `larp_hle::settings`): each variable the
 /// environment does not set (or sets blank) is set from it, each budget the command line
@@ -1043,11 +1048,23 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             _ => None,
         }),
     ];
+    let vendor = larp_hle::vendor::vendor();
     for (key, var, to) in vars {
         if larp_hle::settings::env_chooses(std::env::var_os(var).as_deref()) {
             continue;
         }
         if let Some(to) = value(key).as_deref().and_then(to) {
+            if !should_export_menu_var(key, vendor) {
+                println!(
+                    "settings       ignored {key}={to}: NVIDIA-only option on an {} GPU",
+                    vendor.label()
+                );
+                tracing::info!(
+                    "ignored {key}={to}: NVIDIA-only option on an {} GPU",
+                    vendor.label()
+                );
+                continue;
+            }
             // SAFETY: at the start, before any thread of ours reads the environment.
             unsafe { std::env::set_var(var, to) };
             larp_hle::settings::set_by_menu(var);
@@ -1147,5 +1164,30 @@ mod quiet_title_watchdog_tests {
             worker: Some(worker),
         });
         assert!(finished.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(test)]
+mod vendor_menu_export_tests {
+    use super::should_export_menu_var;
+    use larp_hle::vendor::GpuVendor;
+
+    #[test]
+    fn nvidia_only_start_vars_are_skipped_on_amd_and_intel() {
+        for key in ["fg_backend", "mfg_unlocker"] {
+            assert!(!should_export_menu_var(key, GpuVendor::Amd), "{key} on AMD");
+            assert!(!should_export_menu_var(key, GpuVendor::Intel), "{key} on Intel");
+            assert!(should_export_menu_var(key, GpuVendor::Nvidia), "{key} on NVIDIA");
+            assert!(should_export_menu_var(key, GpuVendor::Other), "{key} on Other");
+        }
+    }
+
+    #[test]
+    fn vendor_neutral_start_vars_export_on_every_vendor() {
+        for vendor in [GpuVendor::Nvidia, GpuVendor::Amd, GpuVendor::Intel, GpuVendor::Other] {
+            for key in ["perf_overlay", "display_mode", "controls", "prompts", "stretch"] {
+                assert!(should_export_menu_var(key, vendor), "{key} on {vendor:?}");
+            }
+        }
     }
 }

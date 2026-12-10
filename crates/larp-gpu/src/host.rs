@@ -3361,9 +3361,12 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                     Ok(()) => {
                         if let Some(ref d) = desc {
                             crate::mfg::set_device_adapter(d.AdapterLuid);
+                            crate::vendor::set_device_adapter(d.VendorId, name.clone());
                         } else {
                             // SAFETY: live D3D12 device.
-                            crate::mfg::set_device_adapter(unsafe { dev.GetAdapterLuid() });
+                            let luid = unsafe { dev.GetAdapterLuid() };
+                            crate::mfg::set_device_adapter(luid);
+                            crate::vendor::set_device_luid(luid);
                         }
                         tracing::info!(
                             adapter = %name,
@@ -3402,7 +3405,9 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     let device = device.ok_or_else(|| last_err.clone().unwrap_or_else(windows::core::Error::empty))?;
     enhanced_barriers(&device).map_err(|e| last_err.unwrap_or(e))?;
     // SAFETY: live D3D12 device.
-    crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
+    let luid = unsafe { device.GetAdapterLuid() };
+    crate::mfg::set_device_adapter(luid);
+    crate::vendor::set_device_luid(luid);
     Ok(device)
 }
 

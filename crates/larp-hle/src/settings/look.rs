@@ -236,15 +236,23 @@ fn t(key: &str) -> &str {
 /// How many values a row has and the index of the one it has, in the order
 /// the help lists them; none for a row whose value is not chosen here.
 fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
+    let vendor = larp_gpu::vendor::vendor();
     match *item {
-        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
+        Item::Opt(o) if s.opts[o].env.is_none() && super::opt_locked(&s.opts[o]).is_none() => {
+            Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted)))
+        }
         Item::Style => Some((2, usize::from(menu::classic(s)))),
         Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
-        Item::Heap => {
+        Item::Heap if !larp_gpu::vendor::nvidia_locked() => {
             let now = super::extra::asked().or(super::extra::heap().flatten());
             Some((super::extra::HEAPS.len(), super::extra::HEAPS.iter().position(|&mb| Some(mb) == now).unwrap_or(0)))
         }
-        Item::Start(i) if !super::extra::fixed(i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
+        Item::Start(i)
+            if !super::extra::fixed(i)
+                && larp_gpu::vendor::start_locked(super::extra::STARTS[i].key, vendor).is_none() =>
+        {
+            Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i)))
+        }
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
         Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
@@ -254,9 +262,12 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
 
 /// The row given its value `to`, an index as [`values_of`] counts.
 fn set_to(s: &mut State, item: Item, to: usize) {
+    let vendor = larp_gpu::vendor::vendor();
     match item {
         Item::Opt(o) => {
-            if menu::index(s.opts[o].wanted) != to {
+            if let Some(req) = super::opt_locked(&s.opts[o]).or_else(|| super::choice_locked(&s.opts[o], menu::pick(to))) {
+                s.menu.note = Some(t(super::vendor_status_key(req)).to_owned());
+            } else if menu::index(s.opts[o].wanted) != to {
                 menu::change(s, o, menu::pick(to));
             }
         }
@@ -267,6 +278,10 @@ fn set_to(s: &mut State, item: Item, to: usize) {
         }
         Item::Text => menu::set_value(s, "text", (to != 0).then_some(TEXTS[to].0)),
         Item::Heap => {
+            if larp_gpu::vendor::nvidia_locked() {
+                s.menu.note = Some(t("status.nvidia_only").to_owned());
+                return;
+            }
             let mb = super::extra::HEAPS[to];
             let now = super::extra::asked().or(super::extra::heap().flatten());
             if Some(mb) != now && !super::extra::set_heap(mb) {
@@ -274,7 +289,9 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::Start(i) => {
-            if super::extra::current(s, i) != to {
+            if let Some(req) = larp_gpu::vendor::start_locked(super::extra::STARTS[i].key, vendor) {
+                s.menu.note = Some(t(super::vendor_status_key(req)).to_owned());
+            } else if super::extra::current(s, i) != to {
                 super::extra::set(s, i, to);
             }
         }
@@ -306,6 +323,7 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             for item in &list {
                 if let Item::Opt(o) = *item
                     && s.opts[o].env.is_none()
+                    && super::opt_locked(&s.opts[o]).is_none()
                 {
                     menu::change(s, o, None);
                 }
@@ -322,10 +340,23 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             s.menu.look.choosing = None;
             return;
         };
+        let step_choice = |from: usize, forward: bool| -> usize {
+            let mut cur = from;
+            for _ in 0..n {
+                cur = if forward { (cur + 1) % n } else { (cur + n - 1) % n };
+                if let Some(Item::Opt(o)) = list.get(at)
+                    && super::choice_locked(&s.opts[*o], menu::pick(cur)).is_some()
+                {
+                    continue;
+                }
+                return cur;
+            }
+            from
+        };
         if act & UP != 0 {
-            s.menu.look.choosing = Some((k + n - 1) % n);
+            s.menu.look.choosing = Some(step_choice(k, false));
         } else if act & DOWN != 0 {
-            s.menu.look.choosing = Some((k + 1) % n);
+            s.menu.look.choosing = Some(step_choice(k, true));
         } else if act & CONFIRM != 0 {
             s.menu.look.choosing = None;
             set_to(s, list[at], k);
@@ -382,6 +413,9 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 let to = if act & RESET != 0 { 0 } else if back { (now + n - 1) % n } else { (now + 1) % n };
                 menu::set_value(s, "text", (to != 0).then_some(TEXTS[to].0));
             }
+            Some(Item::Heap) if larp_gpu::vendor::nvidia_locked() => {
+                s.menu.note = Some(t("status.nvidia_only").to_owned());
+            }
             Some(Item::Heap) => {
                 if act & RESET == 0 {
                     let now = super::extra::asked().or(super::extra::heap().flatten());
@@ -404,6 +438,20 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 } else if act & (RESET | LEFT) != 0 {
                     super::extra::restore_performance_preset(s);
                 }
+            }
+            Some(&Item::Start(i))
+                if larp_gpu::vendor::start_locked(
+                    super::extra::STARTS[i].key,
+                    larp_gpu::vendor::vendor(),
+                )
+                .is_some() =>
+            {
+                let req = larp_gpu::vendor::start_locked(
+                    super::extra::STARTS[i].key,
+                    larp_gpu::vendor::vendor(),
+                )
+                .expect("checked");
+                s.menu.note = Some(t(super::vendor_status_key(req)).to_owned());
             }
             Some(&Item::Start(i)) if super::extra::fixed(i) => {
                 s.menu.note = Some(t("look.start.fixed").to_owned());
@@ -439,13 +487,23 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     menu::set_keyboard_driving(s, to != 0);
                 }
             }
+            Some(&Item::Opt(o)) if super::opt_locked(&s.opts[o]).is_some() => {
+                let req = super::opt_locked(&s.opts[o]).expect("checked");
+                s.menu.note = Some(t(super::vendor_status_key(req)).to_owned());
+            }
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
                 Some(var) => s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var])),
                 None if act & RESET != 0 => menu::change(s, o, None),
                 None => {
                     let count = s.opts[o].def.choices.len() + 1;
                     let now = menu::index(s.opts[o].wanted);
-                    let next = if back { (now + count - 1) % count } else { (now + 1) % count };
+                    let mut next = now;
+                    for _ in 0..count {
+                        next = if back { (next + count - 1) % count } else { (next + 1) % count };
+                        if super::choice_locked(&s.opts[o], menu::pick(next)).is_none() {
+                            break;
+                        }
+                    }
                     menu::change(s, o, menu::pick(next));
                 }
             },
@@ -478,6 +536,7 @@ enum Line {
 struct View {
     chinese: bool,
     title: String,
+    vendor_banner: Option<String>,
     tabs: Vec<String>,
     tab: usize,
     lines: Vec<Line>,
@@ -617,7 +676,8 @@ fn view(s: &State) -> View {
                 },
                 Item::Heap => {
                     let read = super::extra::heap();
-                    let pending = super::extra::asked().is_some_and(|a| Some(Some(a)) != read);
+                    let nv_locked = larp_gpu::vendor::nvidia_locked();
+                    let pending = !nv_locked && super::extra::asked().is_some_and(|a| Some(Some(a)) != read);
                     pending_any |= pending;
                     let shown = super::extra::asked().map(Some).or(read);
                     Line::Row {
@@ -625,7 +685,7 @@ fn view(s: &State) -> View {
                         value: shown.map_or_else(|| t("look.heap.unknown").to_owned(), heap_name),
                         values: super::extra::HEAPS.iter().map(|&mb| heap_name(Some(mb))).collect(),
                         control: Control::Choice,
-                        dim: read.is_none(),
+                        dim: nv_locked || read.is_none(),
                         pending,
                     }
                 }
@@ -633,6 +693,7 @@ fn view(s: &State) -> View {
                     let o = &super::extra::STARTS[i];
                     let at = super::extra::current(s, i);
                     let fixed = super::extra::fixed(i);
+                    let locked = larp_gpu::vendor::start_locked(o.key, larp_gpu::vendor::vendor()).is_some();
                     let values: Vec<String> = o.values.iter().map(|v| super::extra::name(v.1).to_owned()).collect();
                     let off_on = o.values.len() == 2 && o.values.iter().all(|v| v.1.starts_with("menu.choice.o"));
                     Line::Row {
@@ -640,7 +701,7 @@ fn view(s: &State) -> View {
                         value: values[at].clone(),
                         control: if off_on { Control::Switch(o.values[at].0 == "1") } else { Control::Choice },
                         values,
-                        dim: fixed,
+                        dim: fixed || locked,
                         pending: false,
                     }
                 }
@@ -669,29 +730,47 @@ fn view(s: &State) -> View {
                 Item::Opt(o) => {
                     let opt = &s.opts[o];
                     let label = menu::setting_label(opt.def).to_owned();
-                    match &opt.env {
-                        Some((text, _)) => Line::Row {
+                    if super::opt_locked(opt).is_some() {
+                        let off = t("menu.choice.off").to_owned();
+                        let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
+                        let control = if texts == ["off", "on"] {
+                            Control::Switch(false)
+                        } else {
+                            Control::Choice
+                        };
+                        Line::Row {
                             label,
-                            value: text.clone(),
-                            values: vec![text.clone()],
-                            control: Control::Choice,
+                            value: off.clone(),
+                            values: vec![off],
+                            control,
                             dim: true,
                             pending: false,
-                        },
-                        None => {
-                            let values: Vec<String> = std::iter::once(opt.display_text(None))
-                                .chain((0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))))
-                                .collect();
-                            let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
-                            let control = match opt.wanted {
-                                Some(i) if texts == ["off", "on"] => Control::Switch(i == 1),
-                                _ => Control::Choice,
-                            };
-                            let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
-                            pending_any |= pending;
-                            let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
-                            let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
-                            Line::Row { label, value, values, control, dim: unused(s, opt), pending }
+                        }
+                    } else {
+                        match &opt.env {
+                            Some((text, _)) => Line::Row {
+                                label,
+                                value: text.clone(),
+                                values: vec![text.clone()],
+                                control: Control::Choice,
+                                dim: true,
+                                pending: false,
+                            },
+                            None => {
+                                let values: Vec<String> = std::iter::once(opt.display_text(None))
+                                    .chain((0..opt.def.choices.len()).map(|i| opt.display_text(Some(i))))
+                                    .collect();
+                                let texts: Vec<&str> = opt.def.choices.iter().map(|c| c.text).collect();
+                                let control = match opt.wanted {
+                                    Some(i) if texts == ["off", "on"] => Control::Switch(i == 1),
+                                    _ => Control::Choice,
+                                };
+                                let pending = opt.wanted != opt.running && matches!(opt.when(s.live), When::Start(_));
+                                pending_any |= pending;
+                                let values: Vec<String> = values.into_iter().enumerate().map(|(j, v)| with_size(s, opt, j.checked_sub(1), v)).collect();
+                                let value = with_size(s, opt, opt.wanted, opt.display_text(opt.wanted));
+                                Line::Row { label, value, values, control, dim: unused(s, opt), pending }
+                            }
                         }
                     }
                 }
@@ -740,13 +819,18 @@ fn view(s: &State) -> View {
         ),
         Some(Item::Heap) => {
             let read = super::extra::heap();
-            let mut notes = vec![t("look.heap.admin").to_owned()];
-            if read.is_none() {
-                notes.push(t("look.heap.unknown").to_owned());
-            }
-            if let Some(a) = super::extra::asked() {
-                notes.push(format!("\t{}", larp_core::i18n::format("look.heap.asked", &[&heap_name(Some(a))])));
-            }
+            let notes = if larp_gpu::vendor::nvidia_locked() {
+                vec![t("status.nvidia_only").to_owned()]
+            } else {
+                let mut n = vec![t("look.heap.admin").to_owned()];
+                if read.is_none() {
+                    n.push(t("look.heap.unknown").to_owned());
+                }
+                if let Some(a) = super::extra::asked() {
+                    n.push(format!("\t{}", larp_core::i18n::format("look.heap.asked", &[&heap_name(Some(a))])));
+                }
+                n
+            };
             (
                 t("look.heap.label").to_owned(),
                 t("look.heap.about").to_owned(),
@@ -757,22 +841,25 @@ fn view(s: &State) -> View {
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
-            let mut notes = if matches!(
-                o.key,
-                "display_mode"
-                    | "graphics_preset"
-                    | "ds_trigger_strength"
-                    | "ds_lightbar"
-                    | "haptics_gain"
-            ) || o.key.starts_with("panel_")
-                || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
-            {
-                Vec::new()
+            let mut notes = Vec::new();
+            if let Some(req) = larp_gpu::vendor::start_locked(o.key, larp_gpu::vendor::vendor()) {
+                notes.push(t(super::vendor_status_key(req)).to_owned());
             } else {
-                vec![t("look.console.next").to_owned()]
-            };
-            if super::extra::fixed(i) {
-                notes.push(larp_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
+                if !(matches!(
+                    o.key,
+                    "display_mode"
+                        | "graphics_preset"
+                        | "ds_trigger_strength"
+                        | "ds_lightbar"
+                        | "haptics_gain"
+                ) || o.key.starts_with("panel_")
+                    || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live()))
+                {
+                    notes.push(t("look.console.next").to_owned());
+                }
+                if super::extra::fixed(i) {
+                    notes.push(larp_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
+                }
             }
             (
                 t(&format!("look.start.{}.label", o.key)).to_owned(),
@@ -825,24 +912,28 @@ fn view(s: &State) -> View {
                     notes.push(t(if opt.def.key == "scaling_mode" { "look.res.unused_upscaler" } else { "look.res.needs_upscaler" }).to_owned());
                 }
             }
-            match (&opt.env, opt.def.env) {
-                (Some((text, _)), Some(var)) => notes.push(larp_core::i18n::format("menu.effect.env", &[&var, text])),
-                _ => {
-                    let when = opt.when(s.live);
-                    let soon = matches!(when, When::Now | When::Reset);
-                    let running = if opt.wanted != opt.running && !soon {
-                        larp_core::i18n::format("menu.status.this_run", &[&opt.display_text(opt.running)])
-                    } else {
-                        super::ours_status(opt.def.target)
-                    };
-                    // A line after a tab: plain help under the pink note, in white.
-                    notes.push(format!("{}\t{running}", super::file::when_localized(when)));
+            if let Some(req) = super::opt_locked(opt) {
+                notes.push(t(super::vendor_status_key(req)).to_owned());
+            } else {
+                match (&opt.env, opt.def.env) {
+                    (Some((text, _)), Some(var)) => notes.push(larp_core::i18n::format("menu.effect.env", &[&var, text])),
+                    _ => {
+                        let when = opt.when(s.live);
+                        let soon = matches!(when, When::Now | When::Reset);
+                        let running = if opt.wanted != opt.running && !soon {
+                            larp_core::i18n::format("menu.status.this_run", &[&opt.display_text(opt.running)])
+                        } else {
+                            super::ours_status(opt.def.target)
+                        };
+                        // A line after a tab: plain help under the pink note, in white.
+                        notes.push(format!("{}\t{running}", super::file::when_localized(when)));
+                    }
                 }
-            }
-            if opt.env.is_none() {
-                // What the first value, the default, is.
-                let key = if opt.def.target.layer_default().is_some() { "look.default.layer" } else { "look.default.title" };
-                notes.push(format!("	{}", t(key)));
+                if opt.env.is_none() {
+                    // What the first value, the default, is.
+                    let key = if opt.def.target.layer_default().is_some() { "look.default.layer" } else { "look.default.title" };
+                    notes.push(format!("	{}", t(key)));
+                }
             }
             if s.manager.is_none() && opt.def.target.in_block() {
                 notes.push(t("menu.status.no_hooks").to_owned());
@@ -862,6 +953,7 @@ fn view(s: &State) -> View {
     View {
         chinese,
         title: t("look.title").to_owned(),
+        vendor_banner: super::vendor_banner(),
         tabs: tabs.iter().map(|t_| upper(t(t_.name), chinese)).collect(),
         tab,
         lines,
@@ -1482,6 +1574,11 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 
     // The title and the tabs.
     c.text(geo.x(33.0), geo.y(45.0), &v.title, (TITLE_FACE, geo.px(37.0), 400), WHITE);
+    if let Some(banner) = &v.vendor_banner {
+        let bf = (BODY_FACE, geo.px(20.0), 400);
+        let fitted = c.fitted(banner, bf, geo.s(1380.0));
+        c.text_right(geo.x(1869.0), geo.y(45.0), &fitted, bf, LILAC);
+    }
     // As Darner's tab bar: a narrow strip over the list's width, each tab a light see-through
     // block as wide as its name, slanted at both sides, the tab shown white with dark letters.
     // What does not fit is hidden, faded out where it begins; the strip slides so the tab shown
@@ -1776,6 +1873,7 @@ mod tests {
         View {
             chinese: false,
             title: "LARP SETTINGS".into(),
+            vendor_banner: None,
             tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
             tab: 5,
             lines: vec![Line::Heading("H".into()), row("one", Control::Choice), row("two", Control::Switch(true))],
@@ -1811,6 +1909,12 @@ mod tests {
         // The background is see-through.
         let (_, _, px) = paint(&sample(false), 1280, 720).unwrap();
         assert!(px.iter().any(|p| p[3] == 204));
+        // Vendor banner paints cleanly.
+        let mut with_banner = sample(false);
+        with_banner.vendor_banner =
+            Some("GPU: AMD Radeon RX 6600. Marked options require an NVIDIA GPU and are disabled.".into());
+        let (w, h, px) = paint(&with_banner, 1280, 720).expect("painted with banner");
+        assert_eq!(px.len(), (w * h) as usize);
     }
 
     /// A picture of the look in `LARP_MENU_SHOT` (a .ppm file), to compare with Darner's.

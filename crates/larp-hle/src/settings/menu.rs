@@ -595,13 +595,27 @@ fn act_on(s: &mut State, act: u32) {
     }
     if let Some(e) = s.menu.edit.filter(|_| !special(o)) {
         let n = s.opts[o].def.choices.len() + 1;
+        let step = |from: usize, forward: bool| -> usize {
+            let mut cur = from;
+            for _ in 0..n {
+                cur = if forward { (cur + 1) % n } else { (cur + n - 1) % n };
+                if super::choice_locked(&s.opts[o], pick(cur)).is_none() {
+                    return cur;
+                }
+            }
+            from
+        };
         if act & (UP | LEFT) != 0 {
-            s.menu.edit = Some((e + n - 1) % n);
+            s.menu.edit = Some(step(e, false));
         } else if act & (DOWN | RIGHT) != 0 {
-            s.menu.edit = Some((e + 1) % n);
+            s.menu.edit = Some(step(e, true));
         } else if act & CONFIRM != 0 {
             s.menu.edit = None;
-            change(s, o, pick(e));
+            if let Some(req) = super::choice_locked(&s.opts[o], pick(e)) {
+                s.menu.note = Some(larp_core::i18n::text(super::vendor_status_key(req)).to_owned());
+            } else {
+                change(s, o, pick(e));
+            }
         } else if act & BACK != 0 {
             s.menu.edit = None;
         }
@@ -616,11 +630,15 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (page + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 && !special(o) {
-        match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
-            Some(var) => {
-                s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
+        if let Some(req) = super::opt_locked(&s.opts[o]) {
+            s.menu.note = Some(larp_core::i18n::text(super::vendor_status_key(req)).to_owned());
+        } else {
+            match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
+                Some(var) => {
+                    s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
+                }
+                None => s.menu.edit = Some(index(s.opts[o].wanted)),
             }
-            None => s.menu.edit = Some(index(s.opts[o].wanted)),
         }
     } else if act & BACK != 0 {
         close(s);
@@ -884,6 +902,21 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         Err(e) => format!("not written to {} ({e})", s.path.display()),
     };
     let opt = &mut s.opts[o];
+    if let Some(req) = super::opt_locked(opt).or_else(|| super::choice_locked(opt, to)) {
+        opt.running = None;
+        if !def.target.in_block() {
+            super::ours(def.target, None);
+        }
+        let vendor = larp_gpu::vendor::vendor();
+        println!(
+            "settings       ignored {}={}: {} option on an {} GPU; {saved}",
+            def.key,
+            opt.text(to),
+            super::requirement_label(req),
+            vendor.label()
+        );
+        return;
+    }
     let when = match opt.when(s.live) {
         w @ (When::Now | When::Reset) if !def.target.in_block() => {
             opt.running = to;
@@ -1265,6 +1298,11 @@ fn show_classic(s: &State) {
             span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
         ],
     ));
+    if page == TAB_PICTURE
+        && let Some(banner) = super::vendor_banner()
+    {
+        rows.push(row(Band::Plain, vec![span(1, banner, Tone::Later)]));
+    }
     rows.push(rule());
     for slot in 0..VISIBLE {
         let Some(&o) = list.get(top + slot) else {
@@ -1290,30 +1328,42 @@ fn show_classic(s: &State) {
             continue;
         }
         let opt = &s.opts[o];
-        let label_tone = if selected { Tone::Heading } else { Tone::Text };
+        let locked = super::opt_locked(opt);
+        let label_tone = if locked.is_some() {
+            Tone::Dim
+        } else if selected {
+            Tone::Heading
+        } else {
+            Tone::Text
+        };
         let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
-        match (&opt.env, s.menu.edit.filter(|_| selected)) {
-            (Some((text, _)), _) => {
-                spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
-                spans.push(span(
-                    WHEN_AT,
-                    larp_core::i18n::text("menu.when.env"),
-                    Tone::Fixed,
-                ));
-            }
-            (None, Some(e)) => {
-                spans.push(span(
-                    VALUE_AT,
-                    format!("< {} >", opt.display_text(pick(e))),
-                    Tone::Value,
-                ));
-                let (w, t) = when_text(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
-            }
-            (None, None) => {
-                spans.push(span(VALUE_AT, opt.display_text(opt.wanted), Tone::Value));
-                let (w, t) = when_text(opt.when(s.live));
-                spans.push(span(WHEN_AT, w, t));
+        if locked.is_some() {
+            spans.push(span(VALUE_AT, larp_core::i18n::text("menu.choice.off"), Tone::Dim));
+            spans.push(span(WHEN_AT, "--", Tone::Fixed));
+        } else {
+            match (&opt.env, s.menu.edit.filter(|_| selected)) {
+                (Some((text, _)), _) => {
+                    spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
+                    spans.push(span(
+                        WHEN_AT,
+                        larp_core::i18n::text("menu.when.env"),
+                        Tone::Fixed,
+                    ));
+                }
+                (None, Some(e)) => {
+                    spans.push(span(
+                        VALUE_AT,
+                        format!("< {} >", opt.display_text(pick(e))),
+                        Tone::Value,
+                    ));
+                    let (w, t) = when_text(opt.when(s.live));
+                    spans.push(span(WHEN_AT, w, t));
+                }
+                (None, None) => {
+                    spans.push(span(VALUE_AT, opt.display_text(opt.wanted), Tone::Value));
+                    let (w, t) = when_text(opt.when(s.live));
+                    spans.push(span(WHEN_AT, w, t));
+                }
             }
         }
         // A value longer than its column: the when-column gives way to it.
@@ -1344,6 +1394,14 @@ fn show_classic(s: &State) {
         rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
     }
     let (effect, effect_tone, state_line) = match selected {
+        Some(o) if super::opt_locked(o).is_some() => {
+            let req = super::opt_locked(o).expect("checked");
+            (
+                String::new(),
+                Tone::Fixed,
+                larp_core::i18n::text(super::vendor_status_key(req)).to_owned(),
+            )
+        }
         Some(o) => match (&o.env, o.def.env) {
             (Some((text, _)), Some(var)) => (
                 larp_core::i18n::format("menu.effect.env", &[&var, text]),

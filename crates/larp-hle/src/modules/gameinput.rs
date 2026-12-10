@@ -444,9 +444,9 @@ trait Source: Send {
 
 type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
 
-fn fallback(keys: &[KeyState]) -> PadState {
+fn fallback(keys: &[KeyState], inspect_route: &mut mouse::InspectRoute, pending_back: bool) -> PadState {
     if mouse::mnk_enabled() {
-        return mouse::mnk_pad(keys);
+        return mouse::mnk_pad(keys, inspect_route, pending_back);
     }
     let on = |vk: u8| {
         if keys.iter().any(|k| k.virtual_key == vk) {
@@ -866,6 +866,7 @@ struct Slot {
 }
 
 struct State {
+    inspect_route: mouse::InspectRoute,
     mapped: bool,
     taps: [taps::Taps; FALLBACK + 1],
     slots: [Slot; DEVICES],
@@ -922,6 +923,7 @@ impl Hub {
             rumble: [const { AtomicU64::new(0) }; PADS],
             source: Mutex::new(source),
             state: Mutex::new(State {
+                inspect_route: mouse::InspectRoute::default(),
                 mapped: true,
                 taps: Default::default(),
                 slots: Default::default(),
@@ -1071,7 +1073,17 @@ impl State {
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
-        let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        let was_inspecting = self.inspect_route.active;
+        let typed = if mapped {
+            let pending = self.taps.iter().any(|taps| taps.has_pending_button(B));
+            fallback(&keys, &mut self.inspect_route, pending)
+        } else {
+            if !blocked {
+                self.inspect_route.observe_release(&keys);
+            }
+            PadState::default()
+        };
+        let inspect_changed = was_inspecting != self.inspect_route.active;
         let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
@@ -1080,6 +1092,9 @@ impl State {
             // interface, a virtual copy of a pad), and with one listed the
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
+            if inspect_changed {
+                self.taps[slot].discard_buttons(B);
+            }
             let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
             let pad = pad.map(|p| with_keys(p, &keys));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);

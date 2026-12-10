@@ -16,6 +16,7 @@
 //!   With `LARP_MAP_MOUSE=wheel` it stays captured there (no cursor): the wheel
 //!   zooms and the buttons press what they press in play
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -2999,6 +3000,70 @@ fn is_mouse_vk(vk: u8) -> bool {
     matches!(vk, 0x01 | 0x02 | 0x04 | 0x05 | 0x06)
 }
 
+const INSPECT_KEYS: [u8; 3] = [larp_core::pad::VK_ESCAPE, larp_core::pad::VK_BACK, 0x11];
+
+/// Routes the Back keys while the in-hand item inspection takes input:
+/// Esc and Backspace press B, Ctrl is swallowed, and a key held across entering
+/// or leaving the screen belongs to the screen that was open until released.
+#[derive(Default)]
+pub(super) struct InspectRoute {
+    pub(super) active: bool,
+    held: [bool; 3],
+    blocked: [bool; 3],
+}
+
+impl InspectRoute {
+    pub(super) fn observe_release(&mut self, keys: &[KeyState]) {
+        for (index, &vk) in INSPECT_KEYS.iter().enumerate() {
+            if self.held[index] && !key_held(keys, vk) {
+                self.held[index] = false;
+                self.blocked[index] = false;
+            }
+        }
+    }
+
+    fn route<'a>(&mut self, keys: &'a [KeyState], inspect: bool) -> (Cow<'a, [KeyState]>, u32) {
+        let down = INSPECT_KEYS.map(|vk| key_held(keys, vk));
+        let previous = self.active;
+        let was_blocked = self.blocked;
+        for i in 0..INSPECT_KEYS.len() {
+            self.blocked[i] = down[i] && (was_blocked[i] || previous != inspect && self.held[i]);
+        }
+        self.held = down;
+        self.active = inspect;
+        if !inspect && !self.blocked.contains(&true) {
+            return (Cow::Borrowed(keys), 0);
+        }
+        let [escape, backspace, _] = down;
+        let presses_back = inspect && (escape && !self.blocked[0] || backspace && !self.blocked[1]);
+        let claimed = |vk: u8| {
+            let vk = if matches!(vk, 0xA2 | 0xA3) { 0x11 } else { vk };
+            INSPECT_KEYS.iter().position(|&key| key == vk)
+                .is_some_and(|index| inspect || self.blocked[index])
+        };
+        let keys = if keys.iter().any(|key| claimed(key.virtual_key)) {
+            Cow::Owned(keys.iter().copied().filter(|key| !claimed(key.virtual_key)).collect())
+        } else {
+            Cow::Borrowed(keys)
+        };
+        (keys, if presses_back { B } else { 0 })
+    }
+}
+
+/// Reads the detector for the inspected item or when a relevant key is held.
+fn inspect_active(keys: &[KeyState], map_open: bool, wheel_open: bool, was_inspecting: bool) -> bool {
+    let relevant = was_inspecting || INSPECT_KEYS.iter().any(|&vk| key_held(keys, vk));
+    if !relevant || map_open || crate::settings::is_open() {
+        return false;
+    }
+    let wheel = wheel_open
+        || (!crate::mousehook::active() && crate::mousehook::contextual_radial_wheel_active());
+    !wheel
+        && !crate::mousehook::title_menu_active()
+        && !crate::mousehook::phone_active()
+        && crate::mousehook::inspect::active()
+}
+
 /// `F5` temporarily overrides `keyboard_driving` back to on-foot bindings
 /// (useful in scripted vehicle seats where the game expects normal prompts).
 static FORCE_ON_FOOT_MODE: AtomicBool = AtomicBool::new(false);
@@ -3292,7 +3357,11 @@ fn ijkl_right_stick(keys: &[KeyState], flying: bool, flight: &FlightBinds) -> (f
 }
 
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
-pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
+pub(super) fn mnk_pad(
+    keys: &[KeyState],
+    inspect_route: &mut InspectRoute,
+    pending_back: bool,
+) -> PadState {
     let cfg = load_config();
 
     let direct_active = crate::mousehook::active();
@@ -3307,6 +3376,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         0
     };
+    let inspect = inspect_active(keys, map_open, wheel_open, inspect_route.active || pending_back);
+    let (routed_keys, inspect_buttons) = inspect_route.route(keys, inspect);
+    let keys = routed_keys.as_ref();
     let on_any = |vks: &[u8]| -> f32 {
         if any_bound_vk_held(keys, mb, vks) {
             1.0
@@ -3353,6 +3425,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
     };
+    buttons |= inspect_buttons;
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
     if wheel > 0 {
@@ -3845,6 +3918,43 @@ mod tests {
             assert_eq!(map_route(false, m), MapRoute { let_go: true, to_map }, "message {m:#x}");
         }
         assert_eq!(map_route(false, wm::WM_INPUT), MapRoute { let_go: true, to_map: false });
+    }
+
+    #[test]
+    fn inspect_routes_back_to_b_without_replacing_other_b_and_blocks_a_held_transition() {
+        let report = |state: &mut InspectRoute, vk, inspect| {
+            let input = [ks(vk)];
+            let (keys, buttons) = state.route(&input, inspect);
+            (keys.len(), buttons)
+        };
+        let mut state = InspectRoute::default();
+        for key in [larp_core::pad::VK_ESCAPE, larp_core::pad::VK_BACK] {
+            assert_eq!(report(&mut state, key, true), (0, B), "VK {key:#x}");
+            assert_eq!(state.route(&[], true).1, 0);
+        }
+        for key in [0x11, 0xA2, 0xA3] {
+            assert_eq!(report(&mut state, key, true), (0, 0), "VK {key:#x}");
+            assert_eq!(report(&mut state, key, false), (0, 0), "VK {key:#x}");
+            state.route(&[], false);
+            assert_eq!(report(&mut state, key, false), (1, 0), "VK {key:#x}");
+            state.route(&[], false);
+        }
+        assert_eq!(report(&mut state, b'R', true), (1, 0));
+
+        // Leaving the inspect screen with Esc still held must not pause; a new press does.
+        assert_eq!(report(&mut state, 0x1B, true), (0, B));
+        let mut taps = super::super::taps::Taps::default();
+        let back = PadState { buttons: B, ..PadState::default() };
+        taps.poll(back, true, 0);
+        assert!(taps.has_pending_button(B));
+        assert_eq!(report(&mut state, 0x1B, false), (0, 0));
+        taps.discard_buttons(B);
+        assert_eq!(taps.poll(PadState::default(), true, 8_000).buttons, 0);
+        state.route(&[], false);
+        assert_eq!(report(&mut state, 0x1B, false), (1, 0));
+        assert_eq!(report(&mut state, 0x1B, true), (0, 0));
+        state.observe_release(&[]);
+        assert_eq!(report(&mut state, 0x1B, false), (1, 0));
     }
 
     #[test]

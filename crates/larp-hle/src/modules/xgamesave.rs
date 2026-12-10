@@ -578,26 +578,49 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
 #[cfg(test)]
 #[test]
 fn a_newer_version_with_a_torn_manifest_does_not_displace_the_last_complete_save() {
-    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
     let base = std::env::temp_dir().join(format!("larp-torn-{}-{unique}", std::process::id()));
     let full = manifest("slot", "Slot", &["a", "b", "c"]);
     let mut displaced = Vec::new();
     for cut in 0..full.len() {
         let root = base.join(cut.to_string());
         let dir = container_dir(&root, "slot");
-        let old = [("a", Source::Data(b"old a")), ("b", Source::Data(b"old b")), ("c", Source::Data(b"old c"))];
+        let old = [
+            ("a", Source::Data(b"old a")),
+            ("b", Source::Data(b"old b")),
+            ("c", Source::Data(b"old c")),
+        ];
         commit(&dir, 1, "slot", "Slot", &old).unwrap();
-        let new = [("a", Source::Data(b"new a")), ("b", Source::Data(b"new b")), ("c", Source::Data(b"new c"))];
+        let new = [
+            ("a", Source::Data(b"new a")),
+            ("b", Source::Data(b"new b")),
+            ("c", Source::Data(b"new c")),
+        ];
         commit(&dir, 2, "slot", "Slot", &new).unwrap();
         std::fs::write(dir.join("v2").join(MANIFEST), &full[..cut]).unwrap();
-        let c = Container { dir: dir.clone(), name: "slot".into() };
+        let c = Container {
+            dir: dir.clone(),
+            name: "slot".into(),
+        };
         let read = read(&c, None);
-        if !dir.join("v1").is_dir() || read.as_ref().map_or(true, |b| b.len() != 3 || b[0].1 != b"old a") {
+        if !dir.join("v1").is_dir()
+            || read
+                .as_ref()
+                .map_or(true, |b| b.len() != 3 || b[0].1 != b"old a")
+        {
             displaced.push(cut);
         }
     }
     let _ = std::fs::remove_dir_all(&base);
-    assert_eq!(displaced, [0_usize; 0], "cuts of {} bytes that displaced v1", full.len());
+    assert_eq!(
+        displaced,
+        [0_usize; 0],
+        "cuts of {} bytes that displaced v1",
+        full.len()
+    );
 }
 
 /// The count sits beside the manifest, which keeps its bytes, so a build
@@ -607,18 +630,34 @@ fn a_newer_version_with_a_torn_manifest_does_not_displace_the_last_complete_save
 #[cfg(test)]
 #[test]
 fn the_blob_count_keeps_old_and_empty_saves_readable() {
-    assert_eq!(manifest("s", "", &["ab"]), b"\x01\0\0\0s\0\0\0\0\x02\0\0\0ab");
-    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    assert_eq!(
+        manifest("s", "", &["ab"]),
+        b"\x01\0\0\0s\0\0\0\0\x02\0\0\0ab"
+    );
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
     let root = std::env::temp_dir().join(format!("larp-count-{}-{unique}", std::process::id()));
     let names = |dir: &Path, name: &str| {
-        let c = Container { dir: dir.to_owned(), name: name.into() };
-        read(&c, None).unwrap().into_iter().map(|(n, d)| (n, String::from_utf8(d).unwrap())).collect::<Vec<_>>()
+        let c = Container {
+            dir: dir.to_owned(),
+            name: name.into(),
+        };
+        read(&c, None)
+            .unwrap()
+            .into_iter()
+            .map(|(n, d)| (n, String::from_utf8(d).unwrap()))
+            .collect::<Vec<_>>()
     };
 
     // Written before the count.
     let dir = container_dir(&root, "old");
     commit(&dir, 1, "old", "", &[("a", Source::Data(b"kept"))]).unwrap();
-    assert_eq!(std::fs::read(dir.join("v1").join(BLOB_COUNT)).unwrap(), 1_u32.to_le_bytes());
+    assert_eq!(
+        std::fs::read(dir.join("v1").join(BLOB_COUNT)).unwrap(),
+        1_u32.to_le_bytes()
+    );
     std::fs::remove_file(dir.join("v1").join(BLOB_COUNT)).unwrap();
     assert_eq!(names(&dir, "old"), [("a".to_owned(), "kept".to_owned())]);
 
@@ -635,7 +674,11 @@ fn the_blob_count_keeps_old_and_empty_saves_readable() {
         commit(&dir, 1, "bad", "", &[("a", Source::Data(b"good"))]).unwrap();
         commit(&dir, 2, "bad", "", &[("a", Source::Data(b"newer"))]).unwrap();
         std::fs::write(dir.join("v2").join(BLOB_COUNT), count).unwrap();
-        assert_eq!(names(&dir, "bad"), [("a".to_owned(), "good".to_owned())], "count {count:?}");
+        assert_eq!(
+            names(&dir, "bad"),
+            [("a".to_owned(), "good".to_owned())],
+            "count {count:?}"
+        );
         assert!(dir.join("v1").is_dir());
     }
     std::fs::remove_dir_all(root).unwrap();

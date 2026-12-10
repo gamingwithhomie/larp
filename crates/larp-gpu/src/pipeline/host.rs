@@ -1581,34 +1581,30 @@ fn root_signature(
     compute: bool,
     deny: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
-    let key = encode_root_signature_key(params, samplers, compute, deny);
-    if let Some(cached) = host
-        .root_signatures
-        .read()
-        .unwrap_or_else(|error| error.into_inner())
-        .get(&key)
-        .cloned()
-    {
-        return Ok(cached);
-    }
+    let key = root_signature_cache_key(params, samplers, compute, deny);
+    cached_root(&host.device, key, || {
+        serialize_root_signature(&host.device, params, samplers, compute, deny)
+    })
+}
 
-    // Serialize outside the lock. Concurrent first users can duplicate this
-    // small operation, but only the first signature is retained.
-    let (root, bytes) = serialize_root_signature(&host.device, params, samplers, compute, deny)?;
-    let candidate = (root, Arc::<[u8]>::from(bytes));
-    let mut cache = host.root_signatures.write().unwrap_or_else(|error| error.into_inner());
-    Ok(cache.entry(key).or_insert(candidate).clone())
+fn root_signature_cache_key(
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    compute: bool,
+    deny: D3D12_ROOT_SIGNATURE_FLAGS,
+) -> Vec<u8> {
+    let mut key = encode_root_signature_key(params, samplers, compute);
+    key.extend_from_slice(&deny.0.to_le_bytes());
+    key
 }
 
 fn encode_root_signature_key(
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
-    deny: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> Vec<u8> {
-    let mut key = Vec::with_capacity(13 + params.len() * 20 + samplers.len() * 52);
+    let mut key = Vec::with_capacity(9 + params.len() * 20 + samplers.len() * 52);
     key.push(u8::from(compute));
-    key.extend_from_slice(&deny.0.to_le_bytes());
     key.extend_from_slice(&(params.len() as u32).to_le_bytes());
     key.extend_from_slice(&(samplers.len() as u32).to_le_bytes());
     for parameter in params {
@@ -1713,7 +1709,8 @@ fn serialize_root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((cached_root(device, bytes)?, bytes.to_vec()))
+        let root = device.CreateRootSignature(0, bytes)?;
+        Ok((root, bytes.to_vec()))
     }
 }
 
@@ -1721,14 +1718,11 @@ fn serialize_root_signature(
 /// signature is the same. Made once, never changed after, and only read:
 /// D3D12 root signatures are free-threaded immutable objects (as `make`'s
 /// `Pending` relies on), and the binding marks the interface `Send + Sync`.
-struct SharedRoot(ID3D12RootSignature);
+struct SharedRoot(ID3D12RootSignature, Arc<[u8]>);
 
-/// The root signature `device` makes of the serialized `bytes`, made once
-/// per device and bytes: many title pipelines translate to the same few
-/// root signatures, and the host makes each anew otherwise. A failure is
-/// not kept. Keyed by the device's address as well, so a second device (a
-/// test's) never gets the first one's; the host itself makes one device for
-/// the run (`crate::host::host`).
+/// One semantic root signature per device. The cache stores both the root and
+/// serialized bytes used for pipeline blob naming; there is no second
+/// serialized-bytes cache. A failure is not kept.
 ///
 /// Keying by the raw address is sound although the map holds no reference
 /// to the device itself: every root signature kept under an address is a
@@ -1737,22 +1731,31 @@ struct SharedRoot(ID3D12RootSignature);
 /// entries are never removed, so a device with an entry here stays alive
 /// for the process, and its address can never be freed and reused by
 /// another device that would then be served the first one's root signatures.
-fn cached_root(device: &ID3D12Device, bytes: &[u8]) -> windows::core::Result<ID3D12RootSignature> {
+fn cached_root(
+    device: &ID3D12Device,
+    key: Vec<u8>,
+    make: impl FnOnce() -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)>,
+) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
     use windows::core::Interface;
     type Roots = HashMap<usize, HashMap<Vec<u8>, SharedRoot>>;
     static ROOTS: LazyLock<RwLock<Roots>> = LazyLock::new(Default::default);
     let raw = device.as_raw() as usize;
-    if let Some(root) = ROOTS.read().unwrap_or_else(|e| e.into_inner()).get(&raw).and_then(|roots| roots.get(bytes)) {
-        return Ok(root.0.clone());
+    if let Some(root) = ROOTS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&raw)
+        .and_then(|roots| roots.get(&key))
+    {
+        return Ok((root.0.clone(), root.1.clone()));
     }
     // Made outside the lock: the driver may take a while.
-    // SAFETY: `bytes` is a whole serialized root signature.
-    let made: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, bytes)? };
+    let (made, bytes) = make()?;
+    let candidate = SharedRoot(made, Arc::from(bytes));
     let mut roots = ROOTS.write().unwrap_or_else(|e| e.into_inner());
     // Another thread may have made the same one meanwhile: every caller
     // takes the one kept first.
-    let kept = roots.entry(raw).or_default().entry(bytes.to_vec()).or_insert(SharedRoot(made));
-    Ok(kept.0.clone())
+    let kept = roots.entry(raw).or_default().entry(key).or_insert(candidate);
+    Ok((kept.0.clone(), kept.1.clone()))
 }
 
 #[cfg(test)]
@@ -1853,20 +1856,37 @@ mod cache_tests {
         }
 
         let (four, eight) = (serialized_root(4), serialized_root(8));
-        let a = cached_root(&hardware, &four).expect("made");
-        let b = cached_root(&hardware, &four).expect("kept");
-        assert_eq!(a.as_raw(), b.as_raw(), "one root signature per device and bytes");
-        assert_ne!(a.as_raw(), cached_root(&hardware, &eight).expect("made").as_raw());
+        let cached = |device: &ID3D12Device, key: &[u8], bytes: &[u8]| {
+            cached_root(device, key.to_vec(), || {
+                // SAFETY: `bytes` is a whole serialized root signature.
+                let root = unsafe { device.CreateRootSignature(0, bytes)? };
+                Ok((root, bytes.to_vec()))
+            })
+        };
+        let a = cached(&hardware, b"four", &four).expect("made");
+        let b = cached(&hardware, b"four", &four).expect("kept");
+        assert_eq!(
+            a.0.as_raw(),
+            b.0.as_raw(),
+            "one root signature per device and key"
+        );
+        assert_ne!(
+            a.0.as_raw(),
+            cached(&hardware, b"eight", &eight).expect("made").0.as_raw()
+        );
         if two_devices {
-            let w = cached_root(&warp, &four).expect("made on WARP");
-            assert_ne!(a.as_raw(), w.as_raw(), "another device makes its own");
+            let w = cached(&warp, b"four", &four).expect("made on WARP");
+            assert_ne!(a.0.as_raw(), w.0.as_raw(), "another device makes its own");
             assert_eq!(
-                w.as_raw(),
-                cached_root(&warp, &four).expect("kept").as_raw()
+                w.0.as_raw(),
+                cached(&warp, b"four", &four).expect("kept").0.as_raw()
             );
         }
-        assert!(cached_root(&hardware, b"not a root signature").is_err());
-        assert!(cached_root(&hardware, b"not a root signature").is_err(), "a failure is not kept");
+        assert!(cached(&hardware, b"bad", b"not a root signature").is_err());
+        assert!(
+            cached(&hardware, b"bad", b"not a root signature").is_err(),
+            "a failure is not kept"
+        );
 
         let first = device2(&hardware).expect("ID3D12Device2");
         assert!(std::ptr::eq(first, device2(&hardware).expect("kept")));

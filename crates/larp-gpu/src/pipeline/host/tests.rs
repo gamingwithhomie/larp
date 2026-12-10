@@ -3,9 +3,23 @@ use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG};
 
 use super::{
-    Fallback, GraphicsState, RectGsKey, encode_root_signature_key, insert_rect_gs, with_rect_fallback,
+    Fallback, GraphicsState, RectGsKey, encode_root_signature_key, insert_rect_gs,
+    root_signature_cache_key, with_rect_fallback,
 };
 use windows::Win32::Graphics::Direct3D12::*;
+
+#[test]
+fn root_signature_cache_key_includes_root_signature_flags() {
+    assert_ne!(
+        root_signature_cache_key(&[], &[], false, D3D12_ROOT_SIGNATURE_FLAG_NONE),
+        root_signature_cache_key(
+            &[],
+            &[],
+            false,
+            D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS,
+        ),
+    );
+}
 
 /// A state with one input element per record: `[semantic_index, format,
 /// input_slot, aligned_byte_offset, input_slot_class, instance_data_step_rate]`.

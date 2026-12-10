@@ -67,10 +67,6 @@ thread_local! {
 
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
-    /// Root signatures shared by pipelines with the same semantic layout.
-    pub(crate) root_signatures: std::sync::RwLock<
-        std::collections::HashMap<Vec<u8>, (ID3D12RootSignature, std::sync::Arc<[u8]>)>,
-    >,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
     /// Leaf lock serializing host `ExecuteCommandLists`, `Signal`, `Wait`,
@@ -3370,7 +3366,6 @@ fn create() -> windows::core::Result<Host> {
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
-            root_signatures: std::sync::RwLock::new(std::collections::HashMap::new()),
             queues: [queue, compute],
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),

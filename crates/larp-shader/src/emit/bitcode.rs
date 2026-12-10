@@ -495,6 +495,26 @@ impl Module {
         }).collect()
     }
 
+    /// Returns true if `h` is an annotated descriptor-heap handle
+    /// (`dx.op.annotateHandle(dx.op.createHandleFromHeap(...))`), as opposed to
+    /// an unbounded root descriptor (`dx.op.createHandleFromBinding`).
+    pub(crate) fn is_heap_handle(&self, h: V) -> bool {
+        let V::Inst(a) = h else { return false };
+        let Op::Call(af, aargs) = &self.insts[a as usize].op else {
+            return false;
+        };
+        if self.funcs[*af as usize].name != "dx.op.annotateHandle" {
+            return false;
+        }
+        let Some(&V::Inst(c)) = aargs.get(1) else {
+            return false;
+        };
+        let Op::Call(cf, _) = &self.insts[c as usize].op else {
+            return false;
+        };
+        self.funcs[*cf as usize].name == "dx.op.createHandleFromHeap"
+    }
+
     /// Gives constant `old` the content of `new` (both stay valid).
     pub fn replace_const(&mut self, old: V, new: V) {
         if let (V::Const(o), V::Const(n)) = (old, new) {

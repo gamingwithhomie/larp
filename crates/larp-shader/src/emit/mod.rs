@@ -177,6 +177,51 @@ pub fn loop_report() -> bool {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_ON_WINE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether this process runs under Wine (`ntdll.dll` exports `wine_get_version`),
+/// matching `larp-gpu`'s `host::on_wine`.
+pub fn on_wine() -> bool {
+    #[cfg(test)]
+    if let Some(wine) = TEST_ON_WINE.get() {
+        return wine;
+    }
+    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WINE.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+            // SAFETY: plain lookups in ntdll, always loaded.
+            unsafe {
+                let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+                !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    })
+}
+
+/// Whether the NVIDIA/vkd3d-proton buffer-offset `umin` clamp can be skipped on
+/// bounded descriptor-heap views (`createHandleFromHeap`), while strictly keeping
+/// it on unbounded root descriptors (`createHandleFromBinding`).
+///
+/// Active only on native Windows AMD (`host_is_amd() && !on_wine()`).
+pub fn skip_heap_umin_clamp_enabled() -> bool {
+    skip_heap_umin_clamp_for(lower::host_is_amd(), on_wine())
+}
+
+/// Pure predicate for [`skip_heap_umin_clamp_enabled`].
+#[inline]
+pub(crate) fn skip_heap_umin_clamp_for(is_amd: bool, on_wine: bool) -> bool {
+    is_amd && !on_wine
+}
+
 /// The clean-up passes that run over a translated program before it is
 /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
 /// is exact, so the switch is for telling a translator fault from a

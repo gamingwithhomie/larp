@@ -977,7 +977,6 @@ fn decode_translated(bytes: &[u8]) -> Option<Translated> {
         stores_images,
         threads,
         replaced: false,
-        plan: OnceLock::new(),
     })
 }
 
@@ -1072,7 +1071,6 @@ mod tests {
             stores_images: true,
             threads: Some([8, 8, 1]),
             replaced: false,
-            plan: OnceLock::new(),
         }
     }
 

@@ -282,6 +282,9 @@ pub struct Config {
     pub hdr_bridge: bool,
     /// `LARP_DLSS_NR_HDR_CURVE`, `hdr_bridge_curve`: `channel` (default) or `maxrgb`.
     pub hdr_bridge_max_rgb: bool,
+    /// `scale` (local test): NR runs at this part of the output's size
+    /// (0.25..1), and only its change is filtered up onto the full picture.
+    pub scale: f32,
 }
 
 impl Default for Config {
@@ -314,6 +317,7 @@ impl Default for Config {
             control_mask_rgb: None,
             hdr_bridge: false,
             hdr_bridge_max_rgb: false,
+            scale: 1.0,
         }
     }
 }
@@ -446,6 +450,7 @@ impl Config {
                 "mvec_scale_y" => if let Some(f) = parse_finite(val) { self.mvec_scale_mul[1] = f.clamp(-16.0, 16.0); },
                 "compare_split" => if let Some(f) = parse_unit(val) { self.compare_split = f; },
                 "hud_delta_gain" => if let Some(f) = parse_finite(val) { self.hud_delta_gain = f.clamp(1.0, 256.0); },
+                "scale" => if let Some(f) = parse_finite(val) { self.scale = f.clamp(0.25, 1.0); },
                 "hdr_bridge" => if let Some(b) = parse_bool(val) { self.hdr_bridge = b; },
                 "hdr_bridge_curve" => if let Some(b) = parse_curve(val) { self.hdr_bridge_max_rgb = b; },
                 "control_mask_rgb" => {
@@ -561,6 +566,8 @@ pub(crate) const INI_TEMPLATE: &str = "\
 # mvec_scale_y = 1.0         # extra multiplier on engine MVecScaleY
 # hud_delta_gain = 64.0      # single-plane HUD re-composite sensitivity (1..256)
 # compare_split = 0.0        # 0.0..1.0 (left = original, right = DLSS 5; Ctrl+F11 toggles 0.5)
+# scale = 1.0                # 0.25..1.0: NR runs at this part of the output's size and only its change
+#                            # is filtered up onto the full picture (local test; 1.0: as before)
 
 # HDR10 (LARP_HDR=1)
 # hdr_bridge = off           # on: NR gets a tone mapped SDR copy of the PQ picture and only its change
@@ -753,6 +760,7 @@ pub(crate) fn changes(before: &Config, after: &Config) -> String {
     f("depth_mode", format!("{:?}", before.depth_mode), format!("{:?}", after.depth_mode));
     f("mvec_mode", format!("{:?}", before.mvec_mode), format!("{:?}", after.mvec_mode));
     f("compare_split", format!("{:.2}", before.compare_split), format!("{:.2}", after.compare_split));
+    f("scale", format!("{:.2}", before.scale), format!("{:.2}", after.scale));
     out.join(", ")
 }
 
@@ -893,6 +901,23 @@ mod tests {
         assert_eq!(cfg.build_key(), Config::default().build_key());
         // The template documents it, commented out.
         assert!(INI_TEMPLATE.contains("# hdr_bridge = off"));
+    }
+
+    #[test]
+    fn scale_parses_clamped_and_is_full_size_by_default() {
+        assert!((Config::default().scale - 1.0).abs() < 1e-6);
+        let mut cfg = Config::default();
+        cfg.apply_ini_text("[dlss5]\nscale = 0.67\n");
+        assert!((cfg.scale - 0.67).abs() < 1e-6);
+        cfg.apply_ini_text("[dlss5]\nscale = 2\n");
+        assert!((cfg.scale - 1.0).abs() < 1e-6, "above 1 is the full size");
+        cfg.apply_ini_text("[dlss5]\nscale = 0.1\n");
+        assert!((cfg.scale - 0.25).abs() < 1e-6, "below a quarter is a quarter");
+        cfg.apply_ini_text("[dlss5]\nscale = half\n");
+        assert!((cfg.scale - 0.25).abs() < 1e-6, "an unreadable value leaves it as it was");
+        // A new size is a new feature (`nr_size` keys it), not an NR reset of the old one.
+        assert_eq!(cfg.build_key(), Config::default().build_key());
+        assert!(INI_TEMPLATE.contains("# scale = 1.0"));
     }
 
     #[test]

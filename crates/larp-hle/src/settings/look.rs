@@ -118,7 +118,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.dlss5",
         &[
-            ("look.section.dlss5_core", &["dlss_nr", "dlss_nr_preset", "dlss_nr_style", "dlss_nr_passes", "dlss_nr_split"]),
+            ("look.section.dlss5_core", &["dlss_nr", "dlss_nr_preset", "dlss_nr_style", "dlss_nr_passes", "dlss_nr_split", "dlss_nr_scale"]),
             (
                 "look.section.dlss5_appearance",
                 &[

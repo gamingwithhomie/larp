@@ -78,6 +78,8 @@ pub enum Target {
     DlssNrDepth,
     DlssNrMvec,
     DlssNrSplit,
+    /// DLSS 5 at a part of the output's size, its change carried up (local test).
+    DlssNrScale,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -125,6 +127,7 @@ impl Target {
             Target::DlssNrDepth => Some("engine"),
             Target::DlssNrMvec => Some("engine"),
             Target::DlssNrSplit => Some("off"),
+            Target::DlssNrScale => Some("1.0"),
         }
     }
 
@@ -160,6 +163,7 @@ impl Target {
             | Target::DlssNrDepth
             | Target::DlssNrMvec
             | Target::DlssNrSplit
+            | Target::DlssNrScale
             | Target::Language => false,
         }
     }
@@ -590,6 +594,16 @@ pub const SETTINGS: &[Setting] = &[
         about: "Live side-by-side A/B comparator (left = original, right = DLSS 5). Ctrl+F11 toggles 50% live.",
         target: Target::DlssNrSplit,
         choices: &[c("off", 0.0), c("25%", 0.25), c("50%", 0.5), c("75%", 0.75)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "dlss_nr_scale",
+        page: Page::Picture,
+        label: "DLSS 5 render scale",
+        about: "Runs DLSS 5 at this part of the output's size and adds only its change to the full picture: about the scale squared of the cost, fine detail it adds softer. 1.0: the full output (scale in dlss5.ini).",
+        target: Target::DlssNrScale,
+        choices: &[c("1.0", 1.0), c("0.75", 0.75), c("0.67", 0.67), c("0.5", 0.5), c("0.33", 0.33)],
         when: When::Now,
         env: None,
     },

@@ -317,6 +317,14 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 trimmed.parse::<f64>().ok().map(|v| v.clamp(0.0, 1.0))
             }
         }
+        Target::DlssNrScale => {
+            let trimmed = text.trim().trim_start_matches(['x', 'X']);
+            if let Some(pct) = trimmed.strip_suffix('%') {
+                pct.trim().parse::<f64>().ok().map(|v| (v / 100.0).clamp(0.25, 1.0))
+            } else {
+                trimmed.parse::<f64>().ok().map(|v| v.clamp(0.25, 1.0))
+            }
+        }
         Target::DlssNrSplit => {
             let trimmed = text.trim();
             if trimmed.eq_ignore_ascii_case("off") {
@@ -406,6 +414,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::DlssNrDepth => larp_gpu::dlssnr::ask_depth_mode(value.map_or(nr.depth_mode as u32, |v| v as u32)),
         Target::DlssNrMvec => larp_gpu::dlssnr::ask_mvec_mode(value.map_or(nr.mvec_mode as u32, |v| v as u32)),
         Target::DlssNrSplit => larp_gpu::dlssnr::ask_compare_split(value.unwrap_or(f64::from(nr.compare_split))),
+        Target::DlssNrScale => larp_gpu::dlssnr::ask_scale(value.unwrap_or(f64::from(nr.scale))),
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -473,7 +482,8 @@ fn ours_status(target: Target) -> String {
         | Target::DlssNrMix
         | Target::DlssNrDepth
         | Target::DlssNrMvec
-        | Target::DlssNrSplit => larp_gpu::dlssnr::status(),
+        | Target::DlssNrSplit
+        | Target::DlssNrScale => larp_gpu::dlssnr::status(),
         Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
@@ -991,6 +1001,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::DlssNrDepth
             | Target::DlssNrMvec
             | Target::DlssNrSplit
+            | Target::DlssNrScale
             | Target::Language => None,
         }
     }
@@ -1052,6 +1063,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::DlssNrDepth
             | Target::DlssNrMvec
             | Target::DlssNrSplit
+            | Target::DlssNrScale
             | Target::Language => {}
         }
     }
@@ -1258,6 +1270,7 @@ mod tests {
             Target::DlssNrDepth => f64::from(d.depth_mode as u32),
             Target::DlssNrMvec => f64::from(d.mvec_mode as u32),
             Target::DlssNrSplit => f64::from(d.compare_split),
+            Target::DlssNrScale => f64::from(d.scale),
             _ => return None,
         })
     }
@@ -1284,7 +1297,7 @@ mod tests {
                 choice.value
             );
         }
-        assert_eq!(seen, 15, "every DLSS 5 option is checked");
+        assert_eq!(seen, 16, "every DLSS 5 option is checked");
     }
 
     /// A value from settings.ini or the menu reaches what NR runs with, and

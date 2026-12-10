@@ -3073,14 +3073,19 @@ pub fn refresh_play_cursor(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+    // SAFETY: GetForegroundWindow has no pointer arguments; hwnd is compared as an opaque handle.
     if hwnd.is_null() || unsafe { wm::GetForegroundWindow() != hwnd } {
         return;
     }
     let mut point = POINT { x: 0, y: 0 };
     let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-    if unsafe { wm::GetCursorPos(&mut point) } == 0
-        || unsafe { ScreenToClient(hwnd, &mut point) } == 0
-        || unsafe { wm::GetClientRect(hwnd, &mut client) } == 0
+    // SAFETY: point is writable for one POINT; failure leaves the later calls skipped.
+    let got_point = unsafe { wm::GetCursorPos(&mut point) } != 0;
+    // SAFETY: hwnd is a non-null window handle and point is writable for one POINT.
+    let converted = got_point && unsafe { ScreenToClient(hwnd, &mut point) } != 0;
+    // SAFETY: hwnd is a non-null window handle and client is writable for one RECT.
+    let got_client = converted && unsafe { wm::GetClientRect(hwnd, &mut client) } != 0;
+    if !got_client
         || point.x < client.left
         || point.x >= client.right
         || point.y < client.top
@@ -3101,6 +3106,7 @@ pub fn refresh_play_cursor(hwnd: windows_sys::Win32::Foundation::HWND) {
             ),
         CURSOR_MANUALLY_RELEASED.load(Ordering::Relaxed),
     ) {
+        // SAFETY: a null cursor handle is permitted by SetCursor to hide the pointer.
         unsafe { wm::SetCursor(std::ptr::null_mut()) };
     }
 }
@@ -3158,6 +3164,7 @@ pub fn handle_window_message(
         crate::mapmouse::is_map_active()
     };
     let menu_open = crate::settings::is_open();
+    // SAFETY: GetForegroundWindow has no pointer arguments; hwnd is compared as an opaque handle.
     if message == wm::WM_SETCURSOR && should_hide_play_cursor(
         message,
         lparam,
@@ -3166,6 +3173,7 @@ pub fn handle_window_message(
         map_cursor_released(true, on_map, crate::mapmouse::wheel_only()),
         CURSOR_MANUALLY_RELEASED.load(Ordering::Relaxed),
     ) {
+        // SAFETY: a null cursor handle is permitted by SetCursor to hide the pointer.
         unsafe { wm::SetCursor(std::ptr::null_mut()) };
         return true;
     }

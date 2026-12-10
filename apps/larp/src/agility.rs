@@ -119,10 +119,10 @@ fn exported_sdk_version(dll: &[u8]) -> Option<u32> {
     // NumberOfFunctions, NumberOfNames, AddressOfFunctions, AddressOfNames,
     // AddressOfNameOrdinals (at 20, 24, 28, 32 and 36).
     let functions = u32_at(exports + 20)? as usize;
-    // A name picks a function slot by ordinal, so past the function table
-    // there is nothing a name can export (and a huge count must not be
-    // walked: it is the function count that bounds the useful entries).
-    let count = (u32_at(exports + 24)? as usize).min(functions);
+    // Names may alias the same function, so NumberOfNames can exceed
+    // NumberOfFunctions. Each table read below is bounded by its mapped
+    // file range; the ordinal check bounds the selected function slot.
+    let count = u32_at(exports + 24)? as usize;
     let functions_at = offset(u32_at(exports + 28)?)?;
     let names_at = offset(u32_at(exports + 32)?)?;
     let ordinals_at = offset(u32_at(exports + 36)?)?;
@@ -299,10 +299,30 @@ mod tests {
     }
 
     #[test]
-    fn an_inflated_name_count_is_bounded_by_the_function_table() {
-        // A hostile count must not be walked: the one name stays readable.
+    fn an_inflated_name_count_is_bounded_by_the_mapped_name_table() {
+        // A hostile count must not be walked beyond the mapped name table.
         let dll = synthetic_pe(0x1000, 0x60);
         assert_eq!(exported_sdk_version(&with(&dll, 0x200 + 24, &u32::MAX.to_le_bytes())), Some(620));
+    }
+
+    #[test]
+    fn multiple_names_may_alias_one_function() {
+        let mut dll = synthetic_pe(0x1000, 0xa0);
+        let va = 0x1000u32;
+        // Two name pointers and two ordinal entries both select function 0.
+        dll[0x200 + 24..0x200 + 28].copy_from_slice(&2u32.to_le_bytes());
+        dll[0x200 + 28..0x200 + 32].copy_from_slice(&(va + 0x90).to_le_bytes());
+        dll[0x200 + 32..0x200 + 36].copy_from_slice(&(va + 0x60).to_le_bytes());
+        dll[0x200 + 36..0x200 + 40].copy_from_slice(&(va + 0x68).to_le_bytes());
+        dll[0x200 + 0x60..0x200 + 0x64].copy_from_slice(&(va + 0x70).to_le_bytes());
+        dll[0x200 + 0x64..0x200 + 0x68].copy_from_slice(&(va + 0x80).to_le_bytes());
+        dll[0x200 + 0x68..0x200 + 0x6a].copy_from_slice(&0u16.to_le_bytes());
+        dll[0x200 + 0x6a..0x200 + 0x6c].copy_from_slice(&0u16.to_le_bytes());
+        dll[0x200 + 0x70..0x200 + 0x76].copy_from_slice(b"Alias\0");
+        dll[0x200 + 0x80..0x200 + 0x90].copy_from_slice(b"D3D12SDKVersion\0");
+        dll[0x200 + 0x90..0x200 + 0x94].copy_from_slice(&(va + 0x98).to_le_bytes());
+        dll[0x200 + 0x98..0x200 + 0x9c].copy_from_slice(&620u32.to_le_bytes());
+        assert_eq!(exported_sdk_version(&dll), Some(620));
     }
 
     #[test]

@@ -884,6 +884,7 @@ mod tests {
             manager: None,
             live: false,
             applied: false,
+            targeting: Default::default(),
         };
         let gamma = SETTINGS.iter().position(|d| d.key == "gamma").unwrap();
         let choice = SETTINGS[gamma].choices[0].text;
@@ -891,6 +892,7 @@ mod tests {
             "[larp-settings]\nversion = 1\n[settings]\ngamma = {choice}\nbogus = 1\nresolution = D:\\x\n[menu]\nsee = 50\n"
         );
         let outcome = apply(&mut s, plan(&parse(&text).unwrap()));
+        super::super::flush_menu_saves();
         let saved = std::fs::read_to_string(&path).unwrap_or_default();
         let menu_file = std::fs::read_to_string(dir.join("menu_style.ini")).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);

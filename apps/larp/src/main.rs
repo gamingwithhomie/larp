@@ -8,6 +8,7 @@ mod agility;
 mod census;
 mod copyback;
 mod header;
+mod display_menu;
 mod heap_events;
 mod hooks;
 mod host_name;

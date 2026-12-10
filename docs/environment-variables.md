@@ -52,6 +52,10 @@ The Windows NVIDIA v1.3.0 launcher ignores both files. To override a variable on
 | `LARP_HAPTICS_GAIN_DB` | float dB, `-24` to `+24` | `8.0` | Gain in dB applied to the `PadHaptics` USB actuator stream; a value outside the range is clamped to it. Also adjustable live (`0` to `+14 dB`) in `F10 → Controls`. |
 | `LARP_HAPTICS_LOG` | `0`, `1` | `0` | Logs `PadHaptics` mixer frame rates, drops, and peak levels every 5 seconds. |
 | `LARP_PAD_EFFECTS_LOG` | `0`, `1` | `0` | Logs PS5 R2 vehicle throttle notch state transitions. |
+| `LARP_GYRO_AIM` | `0`, `1`, `off`, `on` | `0` (`off`) | Opt-in gyro camera input on build 1.0.2.1. Native PlayStation HID needs no SDL3 DLL; SDL3 remains the fallback for other gyro controllers. Native Settings -> Camera exposes one Off / Aiming / Always selector; F10 retains the enable and mode settings. |
+| `LARP_GYRO_SENS` | float (`0.25`..`5.0`) | `2.0` | Gyro rotation multiplier, scaled with scope zoom. Native Camera sensitivity is a float slider; settings.ini and F10 use quarter steps from 0.25 to 5.0. |
+| `LARP_GYRO_FREE_AIM` | `0`, `1`, `off`, `on` | `1` (`on`) | While gyro aiming is actively moving the camera (same supported aiming predicate as the look hook, with a gyro controller active), forces Free Aim (aim assist / lock-on off) so it does not fight the gyro; your own targeting setting is restored immediately when aiming ends or in menus/unsupported cameras, kept in `gyro_targeting_restore.txt` beside larp's settings so a restart or crash cannot lose it. Also live-toggleable in `F10`. |
+| `LARP_GYRO_INVERT_Y` | `0`, `1` | `0` | Inverts vertical gyroscope pitch when `1`. |
 
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |

@@ -210,6 +210,7 @@ pub fn run(
     impl Drop for PadReleaseGuard {
         fn drop(&mut self) {
             larp_hle::modules::gameinput::shutdown();
+            larp_hle::settings::flush_pending_saves();
         }
     }
     let _pad_release = PadReleaseGuard;
@@ -278,6 +279,7 @@ pub fn run(
     crate::hooks::view_pool_free(&hash, image.base());
     crate::hooks::stream_band_choice(&hash, image.base());
     crate::hooks::settings(&hash, image.base());
+    crate::display_menu::install(&hash, image.base());
     crate::hooks::lod_scale(&hash, image.base());
     crate::hooks::first_person(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());

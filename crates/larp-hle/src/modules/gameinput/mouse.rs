@@ -25,6 +25,8 @@ use std::sync::atomic::{
 };
 use std::time::Instant;
 
+use larp_core::pad::PadControl;
+
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK,
     UP, VIEW, X, Y, KeyState,
@@ -3182,12 +3184,68 @@ impl KeyContext {
     }
 }
 
+static PROMPT_CONTEXT: AtomicU8 = AtomicU8::new(KeyContext::Play as u8);
+static LAST_CONTEXT_PROMPT_US: AtomicU64 = AtomicU64::new(0);
+
+fn prompt_key_of(
+    cfg: &ContextBindings, bound: &[(PadControl, Vec<u8>)],
+    context: KeyContext, control: PadControl, palette: &[bool; 256],
+) -> Option<u8> {
+    let bit = match control {
+        PadControl::A => A,
+        PadControl::B => B,
+        PadControl::LeftShoulder => LEFT_SHOULDER,
+        PadControl::RightShoulder => RIGHT_SHOULDER,
+        _ => return None,
+    };
+    if let Some((keys, _)) = cfg.actions(context)
+        .find(|(keys, action)| *action == bit && keys.iter().any(|&vk| context.accepts(vk)))
+    {
+        return keys.iter().copied().find(|&vk| context.accepts(vk) && palette[usize::from(vk)]);
+    }
+    bound.iter()
+        .filter(|(action, _)| *action == control)
+        .flat_map(|(_, keys)| keys.iter().copied())
+        .find(|&vk| palette[usize::from(vk)])
+}
+
+/// The current physical key for a live keyboard prompt, or no override when KBM is off.
+pub fn prompt_key(control: PadControl, palette: &[bool; 256]) -> Option<Option<u8>> {
+    if !mnk_enabled() {
+        return None;
+    }
+    LAST_CONTEXT_PROMPT_US.store(super::now(), Ordering::Relaxed);
+    let context = match PROMPT_CONTEXT.load(Ordering::Relaxed) {
+        value if value == KeyContext::Map as u8 => KeyContext::Map,
+        value if value == KeyContext::Menu as u8 => KeyContext::Menu,
+        value if value == KeyContext::Phone as u8 => KeyContext::Phone,
+        value if value == KeyContext::Wheel as u8 => KeyContext::Wheel,
+        _ => KeyContext::Play,
+    };
+    type BoundKeys = Vec<(PadControl, Vec<u8>)>;
+    thread_local! {
+        static BOUND: std::cell::RefCell<Option<(Arc<Bindings>, BoundKeys)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let cfg = load_config();
+    BOUND.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let (_, bound) = if cache.as_ref().is_some_and(|(old, _)| Arc::ptr_eq(old, &cfg)) {
+            cache.as_ref()?
+        } else {
+            cache.insert((Arc::clone(&cfg), bound_keys_of(&cfg)))
+        };
+        Some(prompt_key_of(&cfg.context, bound, context, control, palette))
+    })
+}
+
 struct ContextKeys {
     previous: KeyContext,
     held: [bool; 256],
     blocked: [bool; 256],
     map_held: bool,
     map_hold_until: u64,
+    next_prompt_scan: u64,
 }
 
 struct RoutedKeys<'a> {
@@ -3212,7 +3270,18 @@ impl ContextKeys {
             blocked: [false; 256],
             map_held: false,
             map_hold_until: 0,
+            next_prompt_scan: 0,
         }
+    }
+
+    fn prompt_needs_context(&mut self, now: u64) -> bool {
+        let seen = LAST_CONTEXT_PROMPT_US.load(Ordering::Relaxed);
+        if seen == 0 || now.saturating_sub(seen) > 200_000 || now < self.next_prompt_scan {
+            return false;
+        }
+        // Live icons only need a periodic sample when no input requires a fresh context.
+        self.next_prompt_scan = now + 32_000;
+        true
     }
 
     fn needs_context(&self, cfg: &Bindings, keys: &[KeyState], mb: u32, now: u64, driving: bool, flying: bool) -> bool {
@@ -3649,7 +3718,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let wheel_open;
     if cfg.context.enabled() && crate::mousehook::ui_contexts_supported() {
         let mut state = CONTEXT_KEYS.lock().unwrap_or_else(|e| e.into_inner());
-        let scan = !map_open && state.needs_context(&cfg, keys, mb, now, driving, flying);
+        let scan = !map_open
+            && (state.prompt_needs_context(now) || state.needs_context(&cfg, keys, mb, now, driving, flying));
         let (wheel, menu, phone) = crate::mousehook::refresh_input_context(scan);
         wheel_open = wheel;
         let context = if map_open {
@@ -3663,8 +3733,12 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         } else {
             KeyContext::Play
         };
+        if scan || map_open || PROMPT_CONTEXT.load(Ordering::Relaxed) == KeyContext::Map as u8 {
+            PROMPT_CONTEXT.store(context as u8, Ordering::Relaxed);
+        }
         routed = state.route(&cfg, context, keys, mb, now);
     } else {
+        PROMPT_CONTEXT.store(KeyContext::Play as u8, Ordering::Relaxed);
         wheel_open = crate::mousehook::refresh_radial_wheel_cache();
         routed = RoutedKeys { keys: Cow::Borrowed(keys), mouse_buttons: mb, replaced: 0, buttons: 0 };
     }
@@ -4033,6 +4107,30 @@ mod tests {
         assert_eq!(store.profile, Profile::Custom);
         assert_eq!(configured_bindings(&store.entries, store.profile).context.menu, store.bindings.context.menu);
         assert!(MENU_ACTIONS.iter().all(|(key, _, _)| store.entries.contains_key(*key)));
+    }
+
+    #[test]
+    fn prompts_follow_menu_bindings_and_return_to_gameplay_keys() {
+        let mut entries = preset_entries(Profile::Classic);
+        let mut palette = [true; 256];
+        let cfg = configured_bindings(&entries, Profile::Classic);
+        let key = |cfg: &Bindings, context, control, palette: &[bool; 256]| {
+            prompt_key_of(&cfg.context, &bound_keys_of(cfg), context, control, palette)
+        };
+        assert_eq!(key(&cfg, KeyContext::Map, PadControl::LeftShoulder, &palette), Some(b'Q'));
+        assert_eq!(key(&cfg, KeyContext::Map, PadControl::RightShoulder, &palette), Some(b'E'));
+        assert_eq!(key(&cfg, KeyContext::Phone, PadControl::RightShoulder, &palette), Some(b'Q'));
+        assert_eq!(key(&cfg, KeyContext::Phone, PadControl::A, &palette), Some(larp_core::pad::VK_RETURN));
+        assert_eq!(key(&cfg, KeyContext::Play, PadControl::A, &palette), Some(0x20));
+
+        entries.insert("menu_back".into(), "H, BACKSPACE".into());
+        let cfg = configured_bindings(&entries, Profile::Custom);
+        assert_eq!(key(&cfg, KeyContext::Menu, PadControl::B, &palette), Some(b'H'));
+        palette[usize::from(b'H')] = false;
+        assert_eq!(key(&cfg, KeyContext::Menu, PadControl::B, &palette), Some(0x08));
+        palette[0x08] = false;
+        assert_eq!(key(&cfg, KeyContext::Menu, PadControl::B, &palette), None);
+        assert_eq!(key(&cfg, KeyContext::Play, PadControl::B, &palette), Some(0x11));
     }
 
     #[test]

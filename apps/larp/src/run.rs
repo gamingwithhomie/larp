@@ -192,7 +192,15 @@ pub fn run(
             }
 
             if let Some(b) = build {
-                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, styles, pick) } {
+                match unsafe {
+                    larp_game::prompts::hook::install(
+                        &image,
+                        b.key_prompts,
+                        styles,
+                        pick,
+                        larp_hle::modules::gameinput::mouse::prompt_key,
+                    )
+                } {
                     Ok(()) => println!("prompts        {label}: hook placed"),
                     Err(refused) => println!("prompts        {label}: {refused}"),
                 }

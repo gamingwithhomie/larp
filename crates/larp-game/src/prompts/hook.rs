@@ -102,7 +102,11 @@ pub type Pick = Box<dyn Fn() -> Option<Style> + Send + Sync>;
 struct Choice {
     styles: Vec<Style>,
     pick: Pick,
+    context_key: ContextKey,
 }
+
+/// No override, or the effective key (`None` when it has no drawable cap).
+pub type ContextKey = fn(larp_core::pad::PadControl, &[bool; 256]) -> Option<Option<u8>>;
 
 static CHOICE: OnceLock<Choice> = OnceLock::new();
 
@@ -238,6 +242,7 @@ pub unsafe fn install(
     offsets: HookOffsets,
     styles: Vec<Style>,
     pick: Pick,
+    context_key: ContextKey,
 ) -> Result<(), Refused> {
     let assign_string = image.code_address(offsets.string_assign.0)?;
     let slot = offsets.movie_address_builder.0;
@@ -261,7 +266,7 @@ pub unsafe fn install(
     };
     TITLE.set(title).map_err(|_| Refused::AlreadyPlaced)?;
     CHOICE
-        .set(Choice { styles, pick })
+        .set(Choice { styles, pick, context_key })
         .map_err(|_| Refused::AlreadyPlaced)?;
     let hook: BuildAddress = movie_address;
     // SAFETY: no title thread runs, per the caller.
@@ -474,6 +479,7 @@ fn combined(
     base: Option<Style>,
     base_movie: &'static [u8],
     looks: &[(Option<Style>, &[u8])],
+    palette: Option<&super::KeyPalette>,
 ) -> &'static [u8] {
     let made_before = |kept: &Kept| {
         kept.combined
@@ -490,7 +496,8 @@ fn combined(
             return base_movie;
         }
     }
-    let (movie, exported) = match with_alternates(base_movie, looks) {
+    let drawings = palette.map_or(&[][..], |palette| palette.drawings.as_slice());
+    let (movie, exported) = match with_alternates(base_movie, looks, drawings) {
         Ok(made) => made,
         Err(_) => {
             warn_once(Warning::NoAlternates);
@@ -509,6 +516,9 @@ fn combined(
     });
     drop(kept);
     note_exported(&exported);
+    if let Some(palette) = palette {
+        let _ = CONTEXT_KEYS.set(palette.keys);
+    }
     tracing::info!(
         bytes = movie.len(),
         "prompts: the icon movie carries every look, for the prompts to follow the last device used"
@@ -542,8 +552,11 @@ unsafe fn keep(memory: &InMemory) {
             let own: &'static [u8] = own_movie(original);
             let mut looks: Vec<(Option<Style>, &'static [u8])> = vec![(None, own)];
             looks.extend(redrawn.iter().map(|&(style, movie)| (Some(style), movie)));
+            let has_keys = redrawn.iter().any(|&(style, _)| style == Style::KeyCaps);
+            let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
+            let palette = has_keys.then(|| super::key_palette(&glyph));
             for &(base, base_movie) in &looks {
-                served.push((base, combined(original, base, base_movie, &looks)));
+                served.push((base, combined(original, base, base_movie, &looks, palette.as_ref())));
             }
         }
     }
@@ -656,6 +669,7 @@ extern "system" fn movie_address(this: *mut c_void, out: *mut UiString, location
 /// Which icon numbers each look ([`look_index`]) is exported under in every
 /// icon movie served, as bits; none until one is made.
 static EXPORTED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+static CONTEXT_KEYS: OnceLock<[bool; 256]> = OnceLock::new();
 
 fn look_index(style: Option<Style>) -> usize {
     match style {
@@ -688,6 +702,17 @@ fn live_names() -> &'static [Box<[u8]>] {
 fn redirected(name: &[u8]) -> Option<&'static [u8]> {
     if name == LOOK_PROBE {
         return Some(LOOK_MARKERS[look_index(pick())]);
+    }
+    if name.starts_with(b"platform_keys.input_icons.Main_Button_") {
+        let number = icon_number(name)?;
+        let control = super::context_control(number)?;
+        let key = (CHOICE.get()?.context_key)(control, CONTEXT_KEYS.get()?)?;
+        if let Some(key) = key {
+            return Some(super::context_key_class(key));
+        }
+        static NAMES: OnceLock<[Vec<u8>; 4]> = OnceLock::new();
+        let index = super::CONTEXT_ICON_NUMBERS.iter().position(|&n| n == number)?;
+        return Some(&NAMES.get_or_init(|| super::CONTEXT_ICON_NUMBERS.map(|n| icon_class(b"platform_xbox", n)))[index]);
     }
     name.strip_prefix(ICON_CLASS)?;
     let number = icon_number(name).filter(|&number| number < u64::BITS)?;
@@ -919,6 +944,7 @@ mod tests {
     /// What the test's pick gives: 0 the title's own, 1 key caps, 2
     /// PlayStation symbols.
     static WANTED: AtomicU8 = AtomicU8::new(1);
+    static MENU_KEY: AtomicU8 = AtomicU8::new(b'Q');
 
     fn want(style: Option<Style>) {
         let code = match style {
@@ -943,6 +969,10 @@ mod tests {
             CHOICE
                 .set(Choice {
                     styles: vec![Style::KeyCaps, Style::PlayStation],
+                    context_key: |_, palette| {
+                        let key = MENU_KEY.load(Ordering::Relaxed);
+                        Some(palette[usize::from(key)].then_some(key))
+                    },
                     pick: Box::new(|| match WANTED.load(Ordering::Relaxed) {
                         1 => Some(Style::KeyCaps),
                         2 => Some(Style::PlayStation),
@@ -1016,6 +1046,12 @@ mod tests {
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[2]));
         want(Some(Style::KeyCaps));
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[1]));
+        let tab = b"platform_keys.input_icons.Main_Button_34";
+        assert_eq!(redirected(tab), Some(super::super::context_key_class(b'Q')));
+        MENU_KEY.store(b'E', Ordering::Relaxed);
+        assert_eq!(redirected(tab), Some(super::super::context_key_class(b'E')));
+        MENU_KEY.store(0, Ordering::Relaxed);
+        assert_eq!(redirected(tab), Some(b"platform_xbox.input_icons.Main_Button_34".as_slice()));
         want(None);
         assert_eq!(redirected(LOOK_PROBE), Some(LOOK_MARKERS[0]));
         // Other classes, and icons no copy exports, are looked up as asked.

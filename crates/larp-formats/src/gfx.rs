@@ -30,6 +30,7 @@ const LONG_TAG: u16 = 0x3F;
 /// and it names a character.
 const PLACE_MOVES: u8 = 1;
 const PLACE_NAMES_CHARACTER: u8 = 2;
+const PLACE_HAS_MATRIX: u8 = 4;
 /// A `PlaceObject2` flag: the placed character is a mask over deeper ones.
 const PLACE_CLIPS: u8 = 0x40;
 /// Style change flags of a shape record.
@@ -431,17 +432,17 @@ impl<'a> Movie<'a> {
         Some(defined.chain(named).max().unwrap_or(0))
     }
 
-    /// A copy of the movie that also defines a copy of each sprite of
-    /// `copies` (and of the shapes it places) under new character ids,
-    /// exported under its class name, with `abc` (a `DoABC` body, as
-    /// [`crate::abc::Abc`] makes) defining those classes. The new tags
-    /// go before the first `ShowFrame` (or the end, in a movie without
-    /// one); every other tag is as it was. `None`
+    /// A copy of the movie with copied and drawn sprites under new character ids,
+    /// and `links` that keep an existing sprite id but place a live class in it.
+    /// `abc` is the `DoABC` body defining the new classes. The asset table
+    /// goes before the first `ShowFrame` (or the end, in a movie without one). `None`
     /// when a sprite is not one `DefineSprite` of its movie, places anything
     /// but shapes each defined once there, uses `PlaceObject3`, or the ids
     /// run out.
     #[must_use]
-    pub fn with_sprite_copies(&self, copies: &[SpriteCopy], abc: &[u8]) -> Option<Vec<u8>> {
+    pub fn with_sprites(
+        &self, copies: &[SpriteCopy], drawings: &[SpriteDrawing], links: &[(u16, Vec<u8>)], abc: &[u8],
+    ) -> Option<Vec<u8>> {
         let mut next = self.highest_character()?.checked_add(1)?;
         let mut take = || {
             let id = next;
@@ -449,7 +450,8 @@ impl<'a> Movie<'a> {
             Some(id)
         };
         let mut added = Vec::new();
-        let mut names: Vec<(u16, &[u8])> = Vec::with_capacity(copies.len());
+        let mut names: Vec<(u16, &[u8])> =
+            Vec::with_capacity(copies.len() + drawings.len() + links.len());
         for copy in copies {
             let from = copy.from;
             let body = from.defined(DEFINE_SPRITE, copy.sprite)?;
@@ -483,6 +485,46 @@ impl<'a> Movie<'a> {
             added.extend(tag_bytes(DEFINE_SPRITE, &sprite)?);
             names.push((id, &copy.class));
         }
+        for drawing in drawings {
+            let id = take()?;
+            let mut sprite = [id.to_le_bytes(), 1u16.to_le_bytes()].concat();
+            for (index, shape) in drawing.shapes.iter().enumerate() {
+                let shape_id = take()?;
+                let mut shape = shape.bytes.clone();
+                shape.get_mut(..2)?.copy_from_slice(&shape_id.to_le_bytes());
+                added.extend(tag_bytes(DEFINE_SHAPE_3, &shape)?);
+                let depth = u16::try_from(index + 1).ok()?;
+                let mut place = [shape_id.to_le_bytes(), depth.to_le_bytes()].concat();
+                place.push(0); // Identity matrix.
+                sprite.extend(tag_bytes(PLACE_OBJECT, &place)?);
+            }
+            sprite.extend(tag_bytes(SHOW_FRAME, &[])?);
+            sprite.extend(tag_bytes(END, &[])?);
+            added.extend(tag_bytes(DEFINE_SPRITE, &sprite)?);
+            names.push((id, &drawing.class));
+        }
+        let mut linked = HashMap::new();
+        let end = tag_bytes(END, &[])?;
+        let frame = tag_bytes(SHOW_FRAME, &[])?;
+        for (original, class) in links {
+            let body = self.defined(DEFINE_SPRITE, *original)?;
+            if u16_at(body, 2)? > 1 {
+                return None;
+            }
+            let id = take()?;
+            let one_frame = 1u16.to_le_bytes();
+            let live = [&id.to_le_bytes()[..], &one_frame, &frame, &end].concat();
+            let mut placed = vec![PLACE_NAMES_CHARACTER | PLACE_HAS_MATRIX, 1, 0];
+            placed.extend(id.to_le_bytes());
+            placed.push(0); // Identity matrix.
+            let place = tag_bytes(PLACE_OBJECT_2, &placed)?;
+            let replacement = [&original.to_le_bytes()[..], &one_frame, &place, &frame, &end].concat();
+            let tags = [tag_bytes(DEFINE_SPRITE, &live)?, tag_bytes(DEFINE_SPRITE, &replacement)?].concat();
+            if linked.insert(*original, tags).is_some() {
+                return None;
+            }
+            names.push((id, class));
+        }
         let mut table = u16::try_from(names.len()).ok()?.to_le_bytes().to_vec();
         for (id, name) in &names {
             if name.contains(&0) {
@@ -504,7 +546,20 @@ impl<'a> Movie<'a> {
             .or_else(|| self.tags.iter().find(|tag| tag.code == END))?
             .start;
         let mut out = Vec::with_capacity(self.bytes.len() + added.len());
-        out.extend(self.bytes.get(..show_frame)?);
+        let mut cursor = 0;
+        for tag in self.tags.iter().take_while(|tag| tag.start < show_frame) {
+            if tag.code == DEFINE_SPRITE
+                && let Some(replacement) = linked.remove(&u16_at(self.bytes, tag.body.start)?)
+            {
+                out.extend(self.bytes.get(cursor..tag.start)?);
+                out.extend(replacement);
+                cursor = tag.body.end;
+            }
+        }
+        if !linked.is_empty() {
+            return None;
+        }
+        out.extend(self.bytes.get(cursor..show_frame)?);
         out.extend(added);
         out.extend(self.bytes.get(show_frame..)?);
         let len = u32::try_from(out.len()).ok()?.to_le_bytes();
@@ -514,12 +569,18 @@ impl<'a> Movie<'a> {
 }
 
 /// A sprite of a movie, to copy into another one under a class name
-/// ([`Movie::with_sprite_copies`]).
+/// ([`Movie::with_sprites`]).
 pub struct SpriteCopy<'m, 'a> {
     pub from: &'m Movie<'a>,
     pub sprite: u16,
     /// The full class name, package and all, without a NUL.
     pub class: Vec<u8>,
+}
+
+/// One still frame drawn from shapes, back to front, under a class name.
+pub struct SpriteDrawing {
+    pub class: Vec<u8>,
+    pub shapes: [ShapeBody; 2],
 }
 
 /// A whole tag: its header, long when the body needs it, then `body`.

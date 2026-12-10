@@ -581,8 +581,45 @@ pub(crate) const LOOK_PROBE: &[u8] = b"larp_look.Current";
 /// One empty class per look of [`LOOKS`], for the probe to answer with.
 pub(crate) const LOOK_MARKERS: [&[u8]; 3] = [b"larp_look.L0", b"larp_look.L1", b"larp_look.L2"];
 
+pub(crate) const CONTEXT_ICON_NUMBERS: [u32; 4] = [30, 31, 34, 36];
+
+pub(crate) fn context_control(number: u32) -> Option<PadControl> {
+    let [control] = controls(number)? else { return None };
+    CONTEXT_ICON_NUMBERS.contains(&number).then_some(*control)
+}
+
+pub(crate) fn context_key_class(key: u8) -> &'static [u8] {
+    static NAMES: OnceLock<[Box<[u8]>; 256]> = OnceLock::new();
+    &NAMES.get_or_init(|| {
+        std::array::from_fn(|key| format!("larp_keys.Key_{key}").into_bytes().into_boxed_slice())
+    })[usize::from(key)]
+}
+
+pub(crate) struct KeyPalette {
+    pub(crate) drawings: Vec<gfx::SpriteDrawing>,
+    pub(crate) keys: [bool; 256],
+}
+
+pub(crate) fn key_palette(glyph: &dyn Fn(char) -> Option<Glyph>) -> KeyPalette {
+    let mut keys = [false; 256];
+    let mut glyphs = HashMap::new();
+    let labels: Vec<_> = (0..=u8::MAX).filter_map(|key| Some((key, key_label(key)?))).collect();
+    for character in labels.iter().flat_map(|(_, text)| text.chars()) {
+        glyphs.entry(character).or_insert_with(|| glyph(character));
+    }
+    let glyphs = glyphs.into_iter().filter_map(|(c, glyph)| Some((c, glyph?))).collect();
+    let drawings = labels.into_iter().filter_map(|(key, text)| {
+        let back = gfx::shape(0, WHITE, &[cap()])?;
+        let front = gfx::shape(0, BLACK, &label(&[text], &glyphs)?)?;
+        keys[usize::from(key)] = true;
+        Some(gfx::SpriteDrawing { class: context_key_class(key).into(), shapes: [back, front] })
+    }).collect();
+    KeyPalette { drawings, keys }
+}
+
 /// The base of the live icon classes.
 const LIVE_BASE: &[u8] = b"larp_live.LiveIcon";
+const CONTEXT_BASE: &[u8] = b"larp_live.ContextIcon";
 
 /// The class name of icon `number` under `platform`.
 pub(crate) fn icon_class(platform: &[u8], number: u32) -> Vec<u8> {
@@ -605,9 +642,12 @@ pub(crate) struct Exported {
 /// of that icon in each look (`classes`: the class of each look of
 /// [`LOOKS`]) and show the one whose marker the probe answers with, frame
 /// by frame.
-fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
+fn live_classes(
+    abc: &mut Abc,
+    numbers: &[(u32, [Vec<u8>; 3])],
+    contextual: bool,
+) -> Option<()> {
     let object = abc.ancestry(&SPRITE_ASSET_ANCESTRY[..1]);
-    let sprite = abc.ancestry(&SPRITE_ASSET_ANCESTRY[..6]);
     let markers: Vec<u32> = LOOK_MARKERS
         .iter()
         .map(|marker| abc.class_name(marker))
@@ -621,7 +661,40 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
         };
         abc.class(marker, &object, constructor, &[], Vec::new())?;
     }
-    let base = abc.class_name(LIVE_BASE)?;
+    let regular = live_base(abc, LIVE_BASE, &markers, false)?;
+    let context = if contextual {
+        Some(live_base(abc, CONTEXT_BASE, &markers, true)?)
+    } else {
+        None
+    };
+    for (number, classes) in numbers {
+        let live_key = contextual && context_control(*number).is_some();
+        let ancestry = if live_key { context.as_ref()? } else { &regular };
+        let name = abc.class_name(&icon_class(LIVE_PLATFORM, *number))?;
+        let mut code = Code::new().getlocal(0).pushscope().getlocal(0);
+        for class in classes {
+            code = code.getlex(abc.class_name(class)?);
+        }
+        if live_key {
+            code = code.pushstring(abc.string(&classes[1]));
+        }
+        let count = LOOKS.len() as u32 + u32::from(live_key);
+        let constructor = Body {
+            parameters: 0,
+            max_stack: count + 1,
+            locals: 1,
+            code: code.constructsuper(count).returnvoid(),
+        };
+        abc.class(name, ancestry, constructor, &[], Vec::new())?;
+    }
+    Some(())
+}
+
+fn live_base(
+    abc: &mut Abc, class: &[u8], markers: &[u32], contextual: bool,
+) -> Option<Vec<u32>> {
+    let mut sprite = abc.ancestry(&SPRITE_ASSET_ANCESTRY[..6]);
+    let base = abc.class_name(class)?;
     let slots = [abc.qname(b"", b"larpLook0"), abc.qname(b"", b"larpLook1"), abc.qname(b"", b"larpLook2")];
     let frame = abc.qname(b"", b"larpFrame");
     let add_child = abc.qname(b"", b"addChild");
@@ -632,6 +705,8 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
     let get_definition = abc.qname(b"", b"getDefinition");
     let probe = abc.string(LOOK_PROBE);
     let visible = abc.qname(b"", b"visible");
+    let key_probe = abc.qname(b"", b"larpKeyProbe");
+    let key_class = abc.qname(b"", b"larpKeyClass");
 
     // constructor(xbox, keys, playstation): an instance of each, added as
     // children; the frame handler run now and on every frame (a weak
@@ -639,6 +714,11 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
     let mut code = Code::new().getlocal(0).pushscope().getlocal(0).constructsuper(0);
     for (index, &slot) in slots.iter().enumerate() {
         code = code.getlocal(0).getlocal(index as u8 + 1).construct(0).setproperty(slot);
+    }
+    if contextual {
+        code = code
+            .getlocal(0).getlocal(slots.len() as u8 + 1).setproperty(key_probe)
+            .getlocal(0).getlocal(2).setproperty(key_class);
     }
     for &slot in &slots {
         code = code.getlocal(0).getlocal(0).getproperty(slot).callpropvoid(add_child, 1);
@@ -656,10 +736,11 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
         .pushnull()
         .callpropvoid(frame, 1)
         .returnvoid();
+    let parameters = slots.len() as u32 + u32::from(contextual);
     let constructor = Body {
-        parameters: 3,
+        parameters,
         max_stack: 8,
-        locals: 4,
+        locals: parameters + 1,
         code,
     };
     // larpFrame(event): the look picked now is the marker the probe gives;
@@ -673,12 +754,28 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
         .pushstring(probe)
         .callproperty(get_definition, 1)
         .setlocal(2);
-    for look in 1..3 {
+    if contextual {
+        // The class lookup returns the current key. Recreate the child only when it changes.
+        let remove_child = abc.qname(b"", b"removeChild");
+        let key = slots[1];
+        let replace = Code::new()
+            .getlocal(0).getlocal(0).getproperty(key).callpropvoid(remove_child, 1)
+            .getlocal(0).getlocal(3).construct(0).setproperty(key)
+            .getlocal(0).getlocal(3).setproperty(key_class)
+            .getlocal(0).getlocal(0).getproperty(key).callpropvoid(add_child, 1);
+        let refresh = Code::new()
+            .getlex(domain).getproperty(current_domain)
+            .getlocal(0).getproperty(key_probe).callproperty(get_definition, 1).setlocal(3)
+            .getlocal(3).getlocal(0).getproperty(key_class).strictequals().not()
+            .when(replace)?;
+        code = code.getlocal(2).getlex(markers[1]).strictequals().when(refresh)?;
+    }
+    for (&slot, &marker) in slots.iter().zip(markers).skip(1) {
         code = code
             .getlocal(0)
-            .getproperty(slots[look])
+            .getproperty(slot)
             .getlocal(2)
-            .getlex(markers[look])
+            .getlex(marker)
             .strictequals()
             .setproperty(visible);
     }
@@ -700,30 +797,16 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
     let on_frame = Body {
         parameters: 1,
         max_stack: 6,
-        locals: 3,
+        locals: 3 + u32::from(contextual),
         code,
     };
-    abc.class(base, &sprite, constructor, &slots, vec![(frame, on_frame)])?;
-
-    let mut live_ancestry = sprite;
-    live_ancestry.push(base);
-    for (number, classes) in numbers {
-        let name = abc.class_name(&icon_class(LIVE_PLATFORM, *number))?;
-        let mut code = Code::new().getlocal(0).pushscope().getlocal(0);
-        for class in classes {
-            let class = abc.class_name(class)?;
-            code = code.getlex(class);
-        }
-        code = code.constructsuper(3).returnvoid();
-        let constructor = Body {
-            parameters: 0,
-            max_stack: 4,
-            locals: 1,
-            code,
-        };
-        abc.class(name, &live_ancestry, constructor, &[], Vec::new())?;
+    let mut traits = slots.to_vec();
+    if contextual {
+        traits.extend([key_probe, key_class]);
     }
-    Some(())
+    abc.class(base, &sprite, constructor, &traits, vec![(frame, on_frame)])?;
+    sprite.push(base);
+    Some(sprite)
 }
 
 /// `base` (an icon movie, as the title's or redrawn) with a copy of each
@@ -739,6 +822,7 @@ fn live_classes(abc: &mut Abc, numbers: &[(u32, [Vec<u8>; 3])]) -> Option<()> {
 pub(crate) fn with_alternates(
     base: &[u8],
     looks: &[(Option<Style>, &[u8])],
+    drawings: &[gfx::SpriteDrawing],
 ) -> Result<(Vec<u8>, Vec<Exported>), Refusal> {
     let movie = Movie::parse(base).ok_or(Refusal::NotIconMovie)?;
     let read: Vec<(Option<Style>, Icons)> = looks
@@ -775,6 +859,9 @@ pub(crate) fn with_alternates(
     for copy in &copies {
         abc.sprite_asset(&copy.class).ok_or(Refusal::Unreadable)?;
     }
+    for drawing in drawings {
+        abc.sprite_asset(&drawing.class).ok_or(Refusal::Unreadable)?;
+    }
     // A live class for each icon some look has; a look without it shows the
     // first look that has it.
     let any = exported.iter().fold(0, |all, look| all | look.numbers);
@@ -794,9 +881,27 @@ pub(crate) fn with_alternates(
             (number, LOOKS.map(class))
         })
         .collect();
-    live_classes(&mut abc, &live).ok_or(Refusal::Unreadable)?;
+    live_classes(&mut abc, &live, !drawings.is_empty())
+        .ok_or(Refusal::Unreadable)?;
+    // The map's tabs place the shoulder sprites in their timeline instead of looking up a class.
+    let links = if drawings.is_empty() {
+        Vec::new()
+    } else {
+        let base_icons = read_icons(base)?;
+        movie.classes().ok_or(Refusal::Unreadable)?.into_iter().filter_map(|(sprite, name)| {
+            name.strip_prefix(ICON_CLASS)?;
+            let number = icon_number(name)?;
+            if !matches!(number, 34 | 36)
+                || !base_icons.icons.iter().any(|&(n, _)| n == number)
+                || !live.iter().any(|(n, _)| *n == number)
+            {
+                return None;
+            }
+            Some((sprite, icon_class(LIVE_PLATFORM, number)))
+        }).collect()
+    };
     let abc = abc.do_abc().ok_or(Refusal::Unreadable)?;
-    let combined = movie.with_sprite_copies(&copies, &abc).ok_or(Refusal::Unreadable)?;
+    let combined = movie.with_sprites(&copies, drawings, &links, &abc).ok_or(Refusal::Unreadable)?;
     Ok((combined, exported))
 }
 
@@ -1410,12 +1515,34 @@ mod tests {
         let keys = Style::KeyCaps.redraw(&own, &square).unwrap();
         let looks: [(Option<Style>, &[u8]); 2] = [(None, &own), (Some(Style::KeyCaps), &keys)];
 
-        let (combined, exported) = with_alternates(&keys, &looks).unwrap();
+        let palette = super::key_palette(&square);
+        let (combined, exported) = with_alternates(&keys, &looks, &palette.drawings).unwrap();
 
         let movie = Movie::parse(&combined).expect("a whole movie, its length in its header");
         let classes = movie.classes().unwrap();
         let sprites = movie.sprites().unwrap();
         let counts = movie.shape_counts();
+        for number in [34, 36] {
+            let id = |platform: &[u8]| {
+                let expected = super::icon_class(platform, number);
+                classes.iter().find(|(_, class)| *class == expected).unwrap().0
+            };
+            let original = sprites.iter().find(|sprite| sprite.id == id(b"platform_xbsx")).unwrap();
+            assert_eq!(original.placements.len(), 1);
+            assert_eq!(original.placements[0].change, Change::Place(id(super::LIVE_PLATFORM)));
+            let fallback = sprites.iter().find(|sprite| sprite.id == id(b"platform_keys")).unwrap();
+            assert_eq!(fallback.placements.len(), 3);
+        }
+        for key in [b'Q', b'E', 0x0d, 0x1b] {
+            assert!(palette.keys[usize::from(key)]);
+            let (id, _) = classes.iter().find(|(_, class)| *class == super::context_key_class(key)).unwrap();
+            let sprite = sprites.iter().find(|sprite| sprite.id == *id).unwrap();
+            assert_eq!(sprite.placements.len(), 2);
+            for placement in &sprite.placements {
+                let Change::Place(shape) = placement.change else { panic!("expected a placed shape") };
+                assert_eq!(counts.get(&shape), Some(&1));
+            }
+        }
         for look in &exported {
             assert!(look.numbers.count_ones() >= 20, "{look:?}");
             for number in (0..u64::BITS).filter(|n| look.numbers & (1 << n) != 0) {

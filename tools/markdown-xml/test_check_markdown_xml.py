@@ -27,6 +27,13 @@ class Findings(unittest.TestCase):
     def test_delete_and_utf8_text_are_allowed(self):
         self.assertEqual(check.findings("\x7f ü – 漢字\n".encode("utf-8")), [])
 
+    def test_u_fffe_and_u_ffff_are_found(self):
+        self.assertEqual(check.findings("a\ufffe\nb\uffff".encode("utf-8")), [(1, 2, 0xFFFE), (2, 2, 0xFFFF)])
+
+    def test_the_characters_beside_them_are_allowed(self):
+        # U+FFFD (EF BF BD), U+FFBF (EF BE BF) and U+10FFFF are XML 1.0 characters.
+        self.assertEqual(check.findings("\ufffd\uffbf\U0010ffff".encode("utf-8")), [])
+
     def test_the_column_counts_characters_not_bytes(self):
         # Two dashes of three bytes each before the form feed.
         self.assertEqual(check.findings("––\x0c".encode("utf-8")), [(1, 3, 0x0C)])
@@ -54,7 +61,7 @@ class Main(unittest.TestCase):
     def test_a_control_character_fails_with_its_place(self):
         code, out = self.run_on(b"ok\n`bin\x0csr`\n")
         self.assertEqual(code, 1)
-        self.assertIn(",line=2,col=5::control character 0x0C", out)
+        self.assertIn(",line=2,col=5::character U+000C", out)
 
     def test_a_release_body_on_stdin_is_checked(self):
         self.assertEqual(self.run_main(["-"], io.BytesIO(b"`bin\\fsr`\n"))[0], 0)

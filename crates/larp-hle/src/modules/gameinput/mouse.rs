@@ -426,7 +426,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "headlights",
         aliases: &[],
         label: "Headlights (in vehicle)",
-        about: "While driving (keyboard_driving): toggles headlights (presses X; also duck if held). Replaces that key's on-foot action in a vehicle. Unbound by default.",
+        about: "While driving (keyboard_driving): toggles headlights (presses B on Classic PC / Default game layout, or X on Modern PC / Classic game layout; hold to duck). Replaces that key's on-foot action in a vehicle. Unbound by default.",
         default_text: "none",
     },
     ControlMeta {
@@ -597,8 +597,12 @@ struct Bindings {
     horn_vks: Vec<u8>,
     /// Held while driving: radio / vehicle menu (presses D-pad Left). None by default.
     radio_vks: Vec<u8>,
-    /// Held while driving: headlights (presses X). None by default.
+    /// Held while driving: headlights / duck (`headlights_button`: B on Classic PC / Default
+    /// game layout, X on Modern PC / Classic game layout). None by default.
     headlights_vks: Vec<u8>,
+    /// Xbox button emitted for `headlights_vks` while driving, derived from the active
+    /// control bindings' target in-game layout (`B` for Default, `X` for Classic).
+    headlights_button: u32,
     /// Held: the mouse places the left / right stick (puzzle drag). None by default.
     left_drag_vks: Vec<u8>,
     right_drag_vks: Vec<u8>,
@@ -992,6 +996,8 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         key_for(names, 0).into_iter().filter(|&vk| vk != 0).collect()
     };
 
+    let headlights_button = headlights_pad_button(&buttons);
+
     Bindings {
         buttons,
         focus_vks: key_for(&["focus"], 0x14),
@@ -1011,6 +1017,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         horn_vks: optional_keys(&["horn"]),
         radio_vks: optional_keys(&["radio_wheel"]),
         headlights_vks: optional_keys(&["headlights"]),
+        headlights_button,
         left_drag_vks: optional_keys(&["left_stick_drag"]),
         right_drag_vks: optional_keys(&["right_stick_drag"]),
         flight: FlightBinds {
@@ -1025,6 +1032,25 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
             fire: optional_keys(&["flight_fire", "flightfire"]),
             gear: optional_keys(&["flight_gear", "flightgear"]),
         },
+    }
+}
+
+/// Derives the Xbox pad button for the in-vehicle `headlights` binding from
+/// the active bindings' target in-game controller layout:
+/// - In-game **Default** layout (targeted by Classic PC, where `Space` jumps on `A`
+///   and `Shift` sprints on `LS`): vehicle headlights are Xbox **B** (`X` is door shove).
+/// - In-game **Classic** layout (targeted by Modern PC, where `Space` jumps on `X`
+///   and `Shift` sprints on `A`): vehicle headlights are Xbox **X** (`B` is door shove).
+fn headlights_pad_button(buttons: &[(u8, u32)]) -> u32 {
+    let has = |vk: u8, bit: u32| buttons.iter().any(|&(k, b)| k == vk && b == bit);
+    if has(0x20, A) {
+        B
+    } else if has(0x20, X) {
+        X
+    } else if (has(0x10, A) || has(0xA0, A)) && !(has(0x10, LEFT_STICK) || has(0xA0, LEFT_STICK)) {
+        X
+    } else {
+        B
     }
 }
 
@@ -3146,7 +3172,7 @@ fn eval_buttons(
             buttons |= LEFT;
         }
         if any_bound_vk_held(keys, mb, &cfg.headlights_vks) {
-            buttons |= X;
+            buttons |= cfg.headlights_button;
         }
     }
     if handbrake_active && bound_vk_held(keys, mb, cfg.handbrake_vk) {
@@ -4022,9 +4048,47 @@ mod tests {
         assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false), LEFT_STICK);
         assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
         b.headlights_vks = vec![b'H'];
-        // On foot H does nothing; driving, H is headlights (X).
+        // On foot H does nothing; under default_bindings (Modern PC / in-game Classic),
+        // driving H emits headlights (X).
         assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, false, false, false), 0);
         assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), X);
+    }
+
+    #[test]
+    fn headlights_button_follows_active_control_layout() {
+        // Classic PC preset targets the game's Default controller layout -> H emits B.
+        let classic_pc = build_bindings(&preset_entries(Profile::Classic));
+        assert_eq!(eval_buttons(&classic_pc, &[ks(b'H')], 0, false, false, false), 0);
+        assert_eq!(eval_buttons(&classic_pc, &[ks(b'H')], 0, true, false, false), B);
+
+        // Modern PC targets the game's Classic controller layout -> H emits X.
+        let modern_pc = build_bindings(&parse_ini_text("profile = modern\nheadlights = H\n"));
+        assert_eq!(eval_buttons(&modern_pc, &[ks(b'H')], 0, false, false, false), 0);
+        assert_eq!(eval_buttons(&modern_pc, &[ks(b'H')], 0, true, false, false), X);
+
+        // Custom layout started from Modern PC (e.g. binding headlights = H in F10,
+        // which marks the file custom while keeping Space -> X) still emits X.
+        let custom_from_modern = build_bindings(&parse_ini_text("profile = custom\nheadlights = H\n"));
+        assert_eq!(eval_buttons(&custom_from_modern, &[ks(b'H')], 0, true, false, false), X);
+
+        // Custom layout started from Classic PC (keeping Space -> A) still emits B.
+        let mut custom_from_classic_map = preset_entries(Profile::Classic);
+        custom_from_classic_map.insert("profile".to_owned(), "custom".to_owned());
+        custom_from_classic_map.insert("focus".to_owned(), "V".to_owned());
+        let custom_from_classic = build_bindings(&custom_from_classic_map);
+        assert_eq!(eval_buttons(&custom_from_classic, &[ks(b'H')], 0, true, false, false), B);
+
+        // If Space is rebound away from both A and X, fall back to Shift -> A (Classic
+        // game layout -> X) vs Shift -> LS (Default game layout -> B).
+        let custom_rebound_classic_game = build_bindings(&parse_ini_text(
+            "jump = C\nsprint = SHIFT\nheadlights = H\n",
+        ));
+        assert_eq!(eval_buttons(&custom_rebound_classic_game, &[ks(b'H')], 0, true, false, false), X);
+
+        let custom_rebound_default_game = build_bindings(&parse_ini_text(
+            "sprint = C\njump = B\ncrouch = SHIFT\nheadlights = H\n",
+        ));
+        assert_eq!(eval_buttons(&custom_rebound_default_game, &[ks(b'H')], 0, true, false, false), B);
     }
 
     /// W / S drive only with keyboard_driving on (#2278); their help says so.
@@ -4067,11 +4131,11 @@ mod tests {
         assert_eq!(eval_buttons(&b, &[], MB_MIDDLE, false, false, false), RIGHT_SHOULDER);
         // Keyboard B still sends melee (X).
         assert_eq!(press(b'B'), X);
-        // In a vehicle: Space handbrake is A (same button), G horn, Q D-pad Left, H headlights (X).
+        // In a vehicle: Space handbrake is A (same button), G horn, Q D-pad Left, H headlights (B).
         assert_eq!(eval_buttons(&b, &[ks(0x20)], 0, true, false, false), A);
         assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false), LEFT_STICK);
         assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), X);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), B);
         // On foot G walks (no pad button) and H is only headlights in a vehicle.
         assert_eq!(press(b'G'), 0);
         assert_eq!(press(b'H'), 0);
@@ -4347,6 +4411,7 @@ mod tests {
             horn_vks: Vec::new(),
             radio_vks: Vec::new(),
             headlights_vks: Vec::new(),
+            headlights_button: X,
             left_drag_vks: Vec::new(),
             right_drag_vks: Vec::new(),
             flight: FlightBinds::default(),

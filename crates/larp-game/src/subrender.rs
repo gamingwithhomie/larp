@@ -329,3 +329,285 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
     // apart would share an element.
     added: &[21, 22, 23, 24, 25],
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The build's recording threads.
+    const BUILT: usize = 5;
+
+    /// The elements the build has in a table addressed by `by`.
+    fn built(by: By) -> usize {
+        match by {
+            By::Slot => BUILT + 1,
+            By::Worker | By::Thread | By::Rank => BUILT,
+        }
+    }
+
+    /// The element of added thread `k` (its index byte `index`) in a table
+    /// addressed by `by`: the TLS index byte plus the flag byte, the index
+    /// byte, or the thread's number among the recording threads.
+    fn element(by: By, k: usize, index: u8) -> usize {
+        match by {
+            By::Slot => index as usize + 1,
+            By::Worker => index as usize,
+            By::Thread | By::Rank => BUILT + k,
+        }
+    }
+
+    /// The last four bytes of an instruction: its immediate or displacement.
+    fn tail_u32(bytes: &[u8]) -> u32 {
+        u32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap())
+    }
+
+    /// The size a `mov ecx, size` (0xB9) or `mov edx, size` (0xBA) loads.
+    fn size_loaded(site: &Site, opcode: u8) -> usize {
+        assert_eq!(site.old.len(), 5, "{:#x}: not a mov r32, imm32", site.rva);
+        assert_eq!(
+            site.old[0], opcode,
+            "{:#x}: not the expected register",
+            site.rva
+        );
+        tail_u32(site.old) as usize
+    }
+
+    /// Each table holds the build's elements of every row, its rows do not
+    /// overlap, and the pointers a copied element has fixed lie in it.
+    #[test]
+    fn every_row_of_the_build_lies_in_its_table() {
+        for (i, t) in SUBRENDER.tables.iter().enumerate() {
+            let row_bytes = built(t.by) * t.stride;
+            assert!(t.stride > 0, "table {i} at {:#x}: no stride", t.rva);
+            assert_eq!(
+                t.rows.first(),
+                Some(&0),
+                "table {i} at {:#x}: the first row is not at its start",
+                t.rva
+            );
+            for pair in t.rows.windows(2) {
+                assert!(
+                    pair[0] + row_bytes <= pair[1],
+                    "table {i} at {:#x}: rows {:#x} and {:#x} overlap",
+                    t.rva,
+                    pair[0],
+                    pair[1]
+                );
+            }
+            let last = *t.rows.last().unwrap();
+            assert!(
+                last + row_bytes <= t.len,
+                "table {i} at {:#x}: its last row ends past its length {:#x}",
+                t.rva,
+                t.len
+            );
+            for &at in t.fix {
+                assert!(
+                    at % 8 == 0 && at + 8 <= t.stride,
+                    "table {i} at {:#x}: pointer to fix at {at:#x} not in an element",
+                    t.rva
+                );
+            }
+        }
+    }
+
+    /// An added thread's elements lie behind everything of the build's in
+    /// every table, and no two of them, in any row, share bytes.
+    #[test]
+    fn added_elements_lie_behind_the_build_and_apart() {
+        for (i, t) in SUBRENDER.tables.iter().enumerate() {
+            let mut spans: Vec<(usize, usize)> = Vec::new();
+            for &row in t.rows {
+                for (k, &index) in SUBRENDER.added.iter().enumerate() {
+                    let at = row + element(t.by, k, index) * t.stride;
+                    assert!(
+                        at >= t.len,
+                        "table {i} at {:#x}: index byte {index}'s element in row {row:#x} lies inside the build's",
+                        t.rva
+                    );
+                    spans.push((at, at + t.stride));
+                }
+            }
+            spans.sort_unstable();
+            for pair in spans.windows(2) {
+                assert!(
+                    pair[0].1 <= pair[1].0,
+                    "table {i} at {:#x}: added elements at {:#x} and {:#x} overlap",
+                    t.rva,
+                    pair[0].0,
+                    pair[1].0
+                );
+            }
+        }
+    }
+
+    /// The added index bytes are consecutive and above the build's, as the
+    /// index and tag stubs that map them to a thread's number need.
+    #[test]
+    fn added_index_bytes_are_consecutive_and_unused_by_the_build() {
+        let added = SUBRENDER.added;
+        assert!(!added.is_empty());
+        assert!(
+            added[0] as usize > BUILT,
+            "index byte {} is the build's",
+            added[0]
+        );
+        for pair in added.windows(2) {
+            assert_eq!(
+                pair[1],
+                pair[0] + 1,
+                "index bytes {} and {} are not consecutive",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
+    /// The instructions the layer rewrites hold the values it rewrites:
+    /// the thread count, the TLS block's flag and index offsets, the
+    /// highest rank and the context mask of the build's five threads.
+    #[test]
+    fn rewritten_instructions_hold_the_build_values() {
+        let s = &SUBRENDER;
+        // mov dword [rip + disp], 5
+        assert_eq!(s.count.old[..2], [0xC7, 0x05]);
+        assert_eq!(tail_u32(s.count.old), BUILT as u32);
+        // mov byte [rax + flag], 1
+        assert_eq!(s.index_store.old[..2], [0xC6, 0x80]);
+        assert_eq!(
+            u32::from_le_bytes(s.index_store.old[2..6].try_into().unwrap()),
+            s.flag_at as u32
+        );
+        assert_eq!(s.index_store.old[6], 1);
+        // movzx r10d, byte [rax + index]
+        assert_eq!(s.tag_index.old[..4], [0x44, 0x0F, 0xB6, 0x90]);
+        assert_eq!(tail_u32(s.tag_index.old), s.index_at as u32);
+        // cmp reg, 4
+        for bound in &s.rank_bounds {
+            assert_eq!(
+                bound.old.last(),
+                Some(&(BUILT as u8 - 1)),
+                "{:#x}: not the highest rank",
+                bound.rva
+            );
+        }
+        // mov byte [mask], 0x1F and mov byte [enabled], 1
+        assert_eq!(s.context_slots.old.last(), Some(&((1u8 << BUILT) - 1)));
+        assert_eq!(s.async_compute.old.last(), Some(&1));
+    }
+
+    /// Every call site the layer follows or replaces is a direct call.
+    #[test]
+    fn call_sites_are_direct_calls() {
+        let s = &SUBRENDER;
+        let calls = s
+            .built
+            .iter()
+            .map(|b| &b.call)
+            .chain([&s.track_made, &s.async_queue.construct]);
+        for call in calls {
+            assert_eq!(call.bytes[0], 0xE8, "{:#x}: not a call rel32", call.rva);
+        }
+    }
+
+    /// Objects made longer are allocated and freed with the same size, and
+    /// what lies at their end fits the build's size.
+    #[test]
+    fn grown_objects_are_allocated_and_freed_alike() {
+        let s = &SUBRENDER;
+        let q = &s.async_queue;
+        assert_eq!(size_loaded(&q.alloc, 0xB9), q.size);
+        assert_eq!(size_loaded(&q.free, 0xBA), q.size);
+        assert_eq!(
+            q.events_at + built(By::Slot) * 8,
+            q.size,
+            "the build's events do not end the async queue"
+        );
+
+        let p = &s.particles;
+        assert_eq!(size_loaded(&p.alloc, 0xB9), p.size);
+        assert_eq!(size_loaded(&p.free, 0xBA), p.size);
+        for (at, stride, _) in p.arrays {
+            assert!(
+                at + BUILT * stride <= p.size,
+                "particle array at {at:#x} ends past the object"
+            );
+        }
+        for &(rva, array) in p.uses {
+            assert!(
+                array < p.arrays.len(),
+                "{rva:#x}: no particle array {array}"
+            );
+        }
+
+        let allocs: Vec<(usize, u32)> = s
+            .grown
+            .iter()
+            .filter(|(site, _)| site.old[0] == 0xB9)
+            .map(|(site, to)| (size_loaded(site, 0xB9), *to))
+            .collect();
+        let mut frees: Vec<(usize, u32)> = s
+            .grown
+            .iter()
+            .filter(|(site, _)| site.old[0] == 0xBA)
+            .map(|(site, to)| (size_loaded(site, 0xBA), *to))
+            .collect();
+        assert_eq!(
+            allocs.len() + frees.len(),
+            s.grown.len(),
+            "a grown size that is not a mov ecx or mov edx"
+        );
+        for (from, to) in &allocs {
+            assert!(
+                *to as usize > *from,
+                "a grown size {to:#x} not above {from:#x}"
+            );
+            let free = frees
+                .iter()
+                .position(|f| f == &(*from, *to))
+                .unwrap_or_else(|| panic!("no free of size {from:#x} made {to:#x}"));
+            frees.swap_remove(free);
+        }
+        assert!(frees.is_empty(), "frees with no allocation: {frees:x?}");
+    }
+
+    /// The tables named by index are the ones their users expect.
+    #[test]
+    fn named_tables_have_the_shape_their_users_need() {
+        let s = &SUBRENDER;
+        let table = |i: usize| &s.tables[i];
+        // One semaphore handle per recording thread.
+        assert_eq!(
+            (table(s.wait_semaphores).by, table(s.wait_semaphores).stride),
+            (By::Thread, 8)
+        );
+        // Three rows of a dirty word per slot.
+        let dirty = table(s.dirty_words);
+        assert_eq!((dirty.by, dirty.stride, dirty.rows.len()), (By::Slot, 4, 3));
+        // The function that sets every element to -1.
+        assert_eq!(table(s.reset.1).fill, Fill::Ones);
+        // The pointers to the slots' viewports.
+        assert_eq!(table(s.slot_viewports.table).stride, 8);
+        for b in s.built {
+            if let Some(i) = b.into {
+                assert_eq!(
+                    (table(i).by, table(i).stride),
+                    (b.by, b.stride),
+                    "{:#x}: built into a table of another shape",
+                    b.call.rva
+                );
+            }
+        }
+    }
+
+    /// The viewports' allocator of the build's table is the build's
+    /// `xmem_new16`.
+    #[test]
+    fn viewport_allocator_is_the_builds_new16() {
+        let hooks =
+            crate::hooks::hooks(crate::KNOWN_BUILDS[0].blake3).expect("hooks for the known build");
+        let subrender = hooks.subrender.expect("a subrender table for the build");
+        let mips = crate::mips::mips(hooks.blake3).expect("a mips table for the build");
+        assert_eq!(subrender.slot_viewports.allocate, mips.calls.new16);
+    }
+}

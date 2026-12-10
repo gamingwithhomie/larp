@@ -452,3 +452,96 @@ const MIPS: &[Mips] = &[Mips {
 pub fn mips(blake3_hex: &str) -> Option<&'static Mips> {
     MIPS.iter().find(|m| m.blake3.eq_ignore_ascii_case(blake3_hex))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The entries of `g_tex_cpu_view_layouts_q`.
+    const VIEW_LAYOUTS: usize = 20;
+    /// How far on a texture of swizzle mode 9 takes its layout.
+    const SWIZZLE_9: usize = 10;
+
+    /// Where a direct call (`E8 rel32`) goes, as an offset in the image.
+    fn target(site: &CallSite) -> usize {
+        assert_eq!(site.bytes[0], 0xE8, "{:#x}: not a call rel32", site.rva);
+        let rel = i32::from_le_bytes(site.bytes[1..5].try_into().unwrap());
+        (site.rva + 5).wrapping_add_signed(rel as isize)
+    }
+
+    /// Every table is for a build the layer identifies, found in any case.
+    #[test]
+    fn every_table_is_for_a_known_build() {
+        for m in MIPS {
+            assert!(
+                crate::identify(m.blake3).is_some(),
+                "{}: not a known build",
+                m.blake3
+            );
+            assert_eq!(
+                mips(&m.blake3.to_uppercase()).map(|found| found.blake3),
+                Some(m.blake3)
+            );
+        }
+    }
+
+    /// The colour ramp's address call is the title's `tex_cpu_address_of_q`
+    /// the replacements call, and its layout call is a direct call.
+    #[test]
+    fn colour_ramp_calls_are_the_named_functions() {
+        for m in MIPS {
+            assert_eq!(target(&m.ramp_address), m.calls.cpu_address_of);
+            target(&m.ramp_layout);
+        }
+    }
+
+    /// A fill that starts with `sub rsp, 28h; cmp qword [rip + disp], 0`
+    /// tests its own view's texels' address (the view's +8).
+    #[test]
+    fn a_fill_that_tests_its_view_tests_the_texels_address() {
+        for m in MIPS {
+            for fill in &m.fills {
+                let entry = fill.function.entry;
+                if entry.len() != 12 {
+                    continue;
+                }
+                assert_eq!(
+                    entry[..7],
+                    [0x48, 0x83, 0xEC, 0x28, 0x48, 0x83, 0x3D],
+                    "{:#x}: not the view's test",
+                    fill.function.rva
+                );
+                assert_eq!(entry[11], 0);
+                let disp = i32::from_le_bytes(entry[7..11].try_into().unwrap());
+                let tested = (fill.function.rva + entry.len()).wrapping_add_signed(disp as isize);
+                assert_eq!(
+                    tested,
+                    fill.view + 8,
+                    "{:#x}: tests another view",
+                    fill.function.rva
+                );
+            }
+        }
+    }
+
+    /// Every layout a fill gives lies in `g_tex_cpu_view_layouts_q`, also
+    /// for a texture of swizzle mode 9.
+    #[test]
+    fn view_layouts_lie_in_the_table() {
+        for m in MIPS {
+            for fill in &m.fills {
+                let entries = match fill.layout {
+                    ViewLayout::Fixed(at) => vec![at],
+                    ViewLayout::ByHeight { at, otherwise, .. } => vec![at, otherwise],
+                };
+                for at in entries {
+                    assert!(
+                        at + SWIZZLE_9 < VIEW_LAYOUTS,
+                        "{:#x}: layout {at} past the table",
+                        fill.function.rva
+                    );
+                }
+            }
+        }
+    }
+}

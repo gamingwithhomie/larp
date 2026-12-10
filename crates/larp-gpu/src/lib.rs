@@ -33,6 +33,8 @@ mod hostmem;
 mod poolheap;
 mod ownedslab;
 pub mod heapfeed;
+/// The fed heap's copies reading title memory where it lies (`LARP_INPLACE`).
+pub mod inplace;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;

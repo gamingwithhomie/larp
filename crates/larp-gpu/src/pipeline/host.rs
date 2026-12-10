@@ -987,7 +987,7 @@ impl HostPipeline {
             let pixel = stages.get(1).and_then(|&(shader, _, quad)| Some((shader, translation(shader, quad)?)));
             let replaced = vs.replaced || pixel.as_ref().is_some_and(|(_, translated)| translated.replaced);
             let key = (vertex.full_hash, stages.get(1).map(|(shader, _, _)| shader.full_hash), quad);
-            let cached = (!replaced)
+            let cached = (experimental_caches_on() && !replaced)
                 .then(|| rect_gs_cache().read().unwrap_or_else(|error| error.into_inner()).get(&key).cloned())
                 .flatten();
             if let Some(cached) = cached {
@@ -996,7 +996,7 @@ impl HostPipeline {
                 match larp_shader::emit::rect_list_gs(&vs.host.dxil, pixel.as_ref().map(|(_, t)| &t.host.dxil[..])) {
                     Ok(gs) => {
                         let gs: Arc<[u8]> = Arc::from(gs);
-                        if !replaced {
+                        if experimental_caches_on() && !replaced {
                             remember_rect_gs(key, gs.clone());
                         }
                         rect_gs = Some(gs);
@@ -1557,6 +1557,31 @@ type RectGsKey = ([u8; 32], Option<[u8; 32]>, bool);
 type RectGsCache = RwLock<HashMap<RectGsKey, Arc<[u8]>>>;
 const RECT_GS_CACHE_LIMIT: usize = 4096;
 
+fn experimental_caches_enabled(on_wine: bool, setting: Option<&str>) -> bool {
+    !on_wine
+        && setting.is_some_and(|value| {
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "1" | "true" | "on" | "yes"
+            )
+        })
+}
+
+fn experimental_caches_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on_wine = crate::host::on_wine();
+        let setting = std::env::var("LARP_PIPELINE_CACHE_EXPERIMENTS").ok();
+        let on = experimental_caches_enabled(on_wine, setting.as_deref());
+        if on_wine {
+            tracing::info!("pipeline caches: experimental caches disabled under Wine");
+        } else if !on {
+            tracing::info!("pipeline caches: semantic root and rectangle GS caches disabled by default");
+        }
+        on
+    })
+}
+
 fn rect_gs_cache() -> &'static RectGsCache {
     static CACHE: OnceLock<RectGsCache> = OnceLock::new();
     CACHE.get_or_init(|| RwLock::new(HashMap::new()))
@@ -1581,10 +1606,20 @@ fn root_signature(
     compute: bool,
     deny: D3D12_ROOT_SIGNATURE_FLAGS,
 ) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
-    let key = root_signature_cache_key(params, samplers, compute, deny);
-    cached_root(&host.device, key, || {
-        serialize_root_signature(&host.device, params, samplers, compute, deny)
-    })
+    if experimental_caches_on() {
+        let key = RootCacheKey::Semantic(root_signature_cache_key(
+            params, samplers, compute, deny,
+        ));
+        cached_root(&host.device, key, || {
+            serialize_root_signature(&host.device, params, samplers, compute, deny)
+        })
+    } else {
+        // Preserve main's serialized-byte cache when the semantic fast path is
+        // off, without keeping a second permanent root-signature cache.
+        let (root, bytes) = serialize_root_signature(&host.device, params, samplers, compute, deny)?;
+        let key = RootCacheKey::Serialized(bytes.clone());
+        cached_root(&host.device, key, || Ok((root, bytes)))
+    }
 }
 
 fn root_signature_cache_key(
@@ -1720,9 +1755,16 @@ fn serialize_root_signature(
 /// `Pending` relies on), and the binding marks the interface `Send + Sync`.
 struct SharedRoot(ID3D12RootSignature, Arc<[u8]>);
 
-/// One semantic root signature per device. The cache stores both the root and
-/// serialized bytes used for pipeline blob naming; there is no second
-/// serialized-bytes cache. A failure is not kept.
+#[derive(Hash, PartialEq, Eq)]
+enum RootCacheKey {
+    Serialized(Vec<u8>),
+    Semantic(Vec<u8>),
+}
+
+/// One root signature per device and cache key. By default, the key is the
+/// serialized bytes as on main; the opt-in fast path keys by semantic inputs.
+/// The same map stores the root and serialized bytes for pipeline blob naming.
+/// A failure is not kept.
 ///
 /// Keying by the raw address is sound although the map holds no reference
 /// to the device itself: every root signature kept under an address is a
@@ -1733,11 +1775,11 @@ struct SharedRoot(ID3D12RootSignature, Arc<[u8]>);
 /// another device that would then be served the first one's root signatures.
 fn cached_root(
     device: &ID3D12Device,
-    key: Vec<u8>,
+    key: RootCacheKey,
     make: impl FnOnce() -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)>,
 ) -> windows::core::Result<(ID3D12RootSignature, Arc<[u8]>)> {
     use windows::core::Interface;
-    type Roots = HashMap<usize, HashMap<Vec<u8>, SharedRoot>>;
+    type Roots = HashMap<usize, HashMap<RootCacheKey, SharedRoot>>;
     static ROOTS: LazyLock<RwLock<Roots>> = LazyLock::new(Default::default);
     let raw = device.as_raw() as usize;
     if let Some(root) = ROOTS
@@ -1857,7 +1899,7 @@ mod cache_tests {
 
         let (four, eight) = (serialized_root(4), serialized_root(8));
         let cached = |device: &ID3D12Device, key: &[u8], bytes: &[u8]| {
-            cached_root(device, key.to_vec(), || {
+            cached_root(device, RootCacheKey::Serialized(key.to_vec()), || {
                 // SAFETY: `bytes` is a whole serialized root signature.
                 let root = unsafe { device.CreateRootSignature(0, bytes)? };
                 Ok((root, bytes.to_vec()))

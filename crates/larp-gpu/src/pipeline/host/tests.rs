@@ -3,10 +3,19 @@ use std::cell::{Cell, RefCell};
 use windows::Win32::Foundation::{E_ABORT, E_INVALIDARG};
 
 use super::{
-    Fallback, GraphicsState, RectGsKey, encode_root_signature_key, insert_rect_gs,
-    root_signature_cache_key, with_rect_fallback,
+    Fallback, GraphicsState, RectGsKey, encode_root_signature_key, experimental_caches_enabled,
+    insert_rect_gs, root_signature_cache_key, with_rect_fallback,
 };
 use windows::Win32::Graphics::Direct3D12::*;
+
+#[test]
+fn experimental_pipeline_caches_are_opt_in_and_disabled_under_wine() {
+    assert!(!experimental_caches_enabled(false, None));
+    assert!(experimental_caches_enabled(false, Some("1")));
+    assert!(experimental_caches_enabled(false, Some("YES")));
+    assert!(!experimental_caches_enabled(false, Some("0")));
+    assert!(!experimental_caches_enabled(true, Some("1")));
+}
 
 #[test]
 fn root_signature_cache_key_includes_root_signature_flags() {

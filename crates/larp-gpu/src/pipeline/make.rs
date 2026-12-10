@@ -30,7 +30,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -69,6 +69,17 @@ pub(crate) struct Pending {
     /// one-time draw unknown to [`Pending::lasting`] can only be lost once
     /// per pipeline, not forever (#335).
     dropped_once: AtomicBool,
+    /// Queued in the background fill's lane ([`start_fill`]), and only while
+    /// there (set and cleared under the queue's lock): made only for the
+    /// driver's cache and its blob, not counted among the queued the hold
+    /// and the render phases wait for. The worker that takes it knows it
+    /// took a fill entry ([`Queue::pop`]).
+    fill: AtomicBool,
+    /// Taken by the fill once ([`Queue::pop_fill`]): not put in its lane
+    /// again, though released after it was made.
+    filled: AtomicBool,
+    /// Its place in the listed creations ([`listed`]), `u32::MAX` if none.
+    listed_at: AtomicU32,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -105,6 +116,9 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            fill: AtomicBool::new(false),
+            filled: AtomicBool::new(false),
+            listed_at: AtomicU32::new(u32::MAX),
             base: None,
         }
     }
@@ -126,6 +140,9 @@ impl Pending {
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
             dropped_once: AtomicBool::new(false),
+            fill: AtomicBool::new(false),
+            filled: AtomicBool::new(false),
+            listed_at: AtomicU32::new(u32::MAX),
             base: Some(base.clone()),
         }
     }
@@ -142,7 +159,7 @@ impl Pending {
     /// choice is made under the queue's lock, where a first ask queues it
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
-    fn make(&self) {
+    fn make(&self, fill: bool) {
         if self.made.get().is_some() {
             return;
         }
@@ -196,22 +213,25 @@ impl Pending {
         let guarded = keep_drawn || keep_quad || world;
         let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
         let warming = self.needs_blob_only(keep_resident);
+        let passes_over_blobs = passes_over_for_blob(warming, fill);
+        let amd_skip =
+            skips_blob_only_on_amd(amd_host() && !crate::host::on_wine(), compute, self.base.is_some(), warming) && !fill;
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature.
-        let expected = if warming { super::manifest::expected(&self.key) } else { None };
+        let expected = if passes_over_blobs && !amd_skip { super::manifest::expected(&self.key) } else { None };
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
-            warming,
+            passes_over_blobs,
             expected.is_some(),
             expected.as_deref().is_some_and(super::blobs::on_disk),
         );
         let skip = decision == super::manifest::Warm::Skip;
         let warmed = warm_or_make(
-            skip,
+            skip || amd_skip,
             || {
                 forget_described();
-                let (made, passed) = super::blobs::unless_on_disk(warming, host);
+                let (made, passed) = super::blobs::unless_on_disk(passes_over_blobs, host);
                 let name = super::blobs::take_last_name();
                 let checked = match (decision, expected.as_deref()) {
                     (super::manifest::Warm::Verify, Some(expected)) => {
@@ -239,10 +259,15 @@ impl Pending {
         );
         // Passed over and released: only now is it not made.
         let (passed_over, skipped) = passed_over_counted(skip, warmed.is_none());
-        if passed_over {
+        if amd_skip {
+            // Released unmade; one a draw asked for meanwhile was made after all and counts as made.
+            if warmed.is_none() {
+                AMD_SKIPPED_UNASKED.fetch_add(1, Ordering::Relaxed);
+            }
+        } else if passed_over {
             super::blobs::PASSED_OVER.fetch_add(1, Ordering::Relaxed);
         }
-        if skipped {
+        if skipped && !amd_skip {
             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
         }
         let Some(made) = warmed else {
@@ -547,6 +572,18 @@ fn passed_over_counted(skip: bool, released: bool) -> (bool, bool) {
     (released, released && skip)
 }
 
+/// Whether [`Pending::make`] leaves a graphics pipeline nothing asked for
+/// and not kept resident (`warming`) unmade on a Windows AMD host (`amd`:
+/// not under Wine, where RADV's cache behaves otherwise), as if passed
+/// over for its blob. AMD's blobs carry no code, only a key into its
+/// driver's own cache, which stops storing at 3 GiB: made for their blobs,
+/// the ~89,000 such pipelines (a few thousand ever drawn) filled it, and the
+/// ones drawn compiled again at their draws. Its first draw makes it.
+/// Compute pipelines and quad mask variants are made as before.
+fn skips_blob_only_on_amd(amd: bool, compute: bool, is_quad_variant: bool, warming: bool) -> bool {
+    amd && warming && !compute && !is_quad_variant
+}
+
 /// Forgets what this thread's last description left for the warm manifest
 /// (`super::blobs::take_last_name`, `super::samplers::take_run_own`), before
 /// [`Pending::make`] describes a pipeline: what it notes is that pipeline's.
@@ -643,6 +680,9 @@ impl SystemCommit {
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
+/// Graphics pipelines nothing asked for, not made for their blob on AMD
+/// ([`skips_blob_only_on_amd`]).
+static AMD_SKIPPED_UNASKED: AtomicU64 = AtomicU64::new(0);
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
@@ -672,6 +712,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if !p.computes() {
             // The next start keeps it resident once made ([`drawn_before`]).
             super::created::note_drawn(&p.key);
+            fill_after(p);
         }
     }
     if p.made.get().is_none() {
@@ -1179,7 +1220,7 @@ fn claim(p: &Pending) -> bool {
 /// ([`super::blobs::in_play`]).
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
-    super::blobs::in_play(|| p.make());
+    super::blobs::in_play(|| p.make(false));
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
@@ -1493,8 +1534,15 @@ fn listed() {
         // What is read here is also what the first save of the list needs
         // of the files (`super::created::seed`), so that the blobs' writer
         // does not read and key them again; only when both read whole.
+        let mut order = Vec::new();
+        // Kept for the fill only: elsewhere `listed_at` stays unset ([`fill_after`]).
+        let fills = fills_on(amd_host(), crate::host::on_wine());
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
             let p = shared(pending);
+            if fills {
+                let _ = p.listed_at.compare_exchange(u32::MAX, order.len() as u32, Ordering::Relaxed, Ordering::Relaxed);
+                order.push(p.clone());
+            }
             queue(&p);
             queued += 1;
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
@@ -1538,6 +1586,7 @@ fn listed() {
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
         );
+        *LISTED_ORDER.lock().unwrap_or_else(|e| e.into_inner()) = order;
         LISTED_QUEUED.store(true, Ordering::Relaxed);
     });
     if let Err(e) = spawned {
@@ -1699,6 +1748,7 @@ fn progress() {
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
                     note_hold_ended();
                     HOLD.store(false, Ordering::Relaxed);
+                    start_fill();
                     let (shader_cache_hits, shader_cache_misses) = crate::shader_cache::counts();
                     // The `_s` times are thread-seconds summed over every
                     // thread since the start, as in the "host pipelines: all
@@ -1712,6 +1762,7 @@ fn progress() {
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
                         manifest_skipped = super::manifest::SKIPPED.load(Ordering::Relaxed),
+                        amd_skipped_unasked = AMD_SKIPPED_UNASKED.load(Ordering::Relaxed),
                         translating_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[0])),
                         waiting_for_translations_s = format_args!("{:.1}", secs(&super::TRANSLATION_NS[1])),
                         workers_making_s = format_args!("{:.1}", secs(&WORKER_NS[1])),
@@ -1855,6 +1906,175 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
     });
 }
 
+/// The listed creations in the title's order ([`listed`]), for the fill.
+static LISTED_ORDER: Mutex<Vec<Arc<Pending>>> = Mutex::new(Vec::new());
+
+/// How far after a drawn pipeline, in the title's order of creation, the
+/// background fill reaches. The title creates a place's pipelines side by
+/// side: in two runs 96-98% of the pipelines compiled at their first draw
+/// in play were within 36 after one drawn before (`tools/stutter/predict.py`),
+/// some 10,000 of the 83,500 listed; sharing a shader with a drawn one
+/// caught 15-40%.
+const FILL_AFTER: usize = 36;
+
+/// Workers making fill pipelines now, and at most at once (half of them):
+/// the others stay free for what draws ask.
+static FILLING: AtomicUsize = AtomicUsize::new(0);
+static FILL_LIMIT: AtomicUsize = AtomicUsize::new(0);
+static FILL_MADE: AtomicU64 = AtomicU64::new(0);
+static FILL_SINCE: OnceLock<Instant> = OnceLock::new();
+
+/// Whether a pipeline made only for its blob (`warming`) is passed over
+/// when its blob is on disk. Not a fill entry: its blob on disk is no sign
+/// the driver has its code (AMD keeps that in its own cache, the blob is a
+/// key to it), so it is created from the blob. With the driver's cache warm
+/// that is under a millisecond (32 in 3 ms on 8 workers); after the cache
+/// was wiped the driver compiles it, which is what the fill is for.
+fn passes_over_for_blob(warming: bool, fill: bool) -> bool {
+    warming && !fill
+}
+
+/// Whether the background fill runs: native Windows on AMD, where the blob
+/// is a key to the driver's own cache. Not under Wine (vkd3d-proton keeps
+/// its own caches), nor on other vendors.
+fn fills_on(amd: bool, wine: bool) -> bool {
+    amd && !wine
+}
+
+/// Whether one more worker may take a fill pipeline: at most `limit`
+/// (half) at once, also before the world, so that the others stay free for
+/// what draws ask and the title's loading keeps its share of the CPU (with
+/// every worker on a cold fill, the world showed 1-3 s later).
+fn fill_may_take(filling: usize, limit: usize) -> bool {
+    filling < limit
+}
+
+/// The places in `drawn` (the title's order) the fill makes: those within
+/// [`FILL_AFTER`] after a drawn one, not drawn. Those whose graphics state
+/// no drawn one has (`seen` false) go last, then the nearest to a drawn one
+/// on either side first. Replayed over the A/B logs
+/// (`tools/stutter/order.py`), this ranks the pipelines first drawn in play
+/// earlier than nearest-after alone: 2-7% of them have an unseen state
+/// against 18-22% of the places, and those just before a drawn one are 2-3x
+/// likelier.
+fn fill_order(drawn: &[bool], seen: &[bool]) -> Vec<usize> {
+    let mut next = vec![usize::MAX; drawn.len()];
+    let mut ahead = None;
+    for i in (0..drawn.len()).rev() {
+        if drawn[i] {
+            ahead = Some(i);
+        } else if let Some(a) = ahead {
+            next[i] = a - i;
+        }
+    }
+    let mut last = None;
+    let mut keyed: Vec<(bool, usize, usize, usize)> = Vec::new();
+    for (i, &d) in drawn.iter().enumerate() {
+        if d {
+            last = Some(i);
+        } else if let Some(l) = last
+            && i - l <= FILL_AFTER
+        {
+            let gap = i - l;
+            keyed.push((!seen[i], gap.min(next[i]), gap, i));
+        }
+    }
+    keyed.sort_unstable();
+    keyed.into_iter().map(|(.., i)| i).collect()
+}
+
+/// When the menu's hold ends, on AMD, where the warm-up leaves unasked
+/// graphics pipelines unmade ([`skips_blob_only_on_amd`]) and each compiles
+/// at its first draw in play (0.1-2 s, the title's thread waiting for an
+/// indirect one): queues those created after a drawn one ([`fill_order`])
+/// for the workers to make in the background, once, for the driver's cache
+/// and their blobs. Released when made, so their first draw creates them
+/// from the cache in about a millisecond; one with its blob on disk is
+/// created from it all the same ([`passes_over_for_blob`]). The hold and the render
+/// phases do not wait for them: the start is as long as without.
+fn start_fill() {
+    if !fills_on(amd_host(), crate::host::on_wine()) || !workers() {
+        return;
+    }
+    let order = LISTED_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let drawn: Vec<bool> = order
+        .iter()
+        .map(|p| p.asked.load(Ordering::Relaxed) != u64::MAX || drawn_before(p.key()))
+        .collect();
+    // The catalog shares one state per distinct one (`super::created::GraphicsStates`):
+    // compared by address. One missed only sorts later.
+    let drawn_states: HashSet<*const GraphicsState> = order
+        .iter()
+        .zip(&drawn)
+        .filter_map(|(p, &d)| d.then(|| p.graphics.as_ref().map(Arc::as_ptr)).flatten())
+        .collect();
+    let seen: Vec<bool> =
+        order.iter().map(|p| p.graphics.as_ref().is_some_and(|g| drawn_states.contains(&Arc::as_ptr(g)))).collect();
+    let _ = FILL_SINCE.set(Instant::now());
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let queued = fill_order(&drawn, &seen).into_iter().filter(|&i| queue.push_fill(&order[i], false)).count();
+    tracing::info!(
+        queued,
+        after = FILL_AFTER,
+        workers = FILL_LIMIT.load(Ordering::Relaxed),
+        "pipelines (AMD): those created after drawn ones are made in the background for the driver's cache"
+    );
+    AVAILABLE.notify_all();
+}
+
+/// A graphics pipeline's first draw, after the hold: the ones created
+/// after it go to the front of the fill, nearest first.
+fn fill_after(p: &Pending) {
+    let at = p.listed_at.load(Ordering::Relaxed);
+    if at == u32::MAX || FILL_SINCE.get().is_none() {
+        return;
+    }
+    let at = at as usize;
+    let order = LISTED_ORDER.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(next) = order.get(at + 1..) else {
+        return;
+    };
+    let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut pushed = false;
+    for q in next.iter().take(FILL_AFTER).rev() {
+        pushed |= queue.push_fill(q, true);
+    }
+    if pushed {
+        AVAILABLE.notify_one();
+    }
+}
+
+/// The fill's lane ran empty the first time: says how many were made (or
+/// passed over for their blob) and in how long. Not again: each first draw
+/// in play refills it ([`fill_after`]).
+fn fill_drained() {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if SAID.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    tracing::info!(
+        made = FILL_MADE.load(Ordering::Relaxed),
+        s = FILL_SINCE.get().map_or(0, |t| t.elapsed().as_secs()),
+        "pipelines (AMD): the background fill took its last queued one (later first draws queue more)"
+    );
+}
+
+/// A worker is done with what it took: a fill entry (`fill`, [`Queue::pop`])
+/// frees its fill slot, any other leaves the count the hold and the render
+/// phases wait on.
+fn done_making(fill: bool) {
+    if fill {
+        // Under the lock: a worker that found the slots full is waiting by
+        // then, and is woken (this one may be a hold worker that leaves).
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        FILLING.fetch_sub(1, Ordering::Relaxed);
+        FILL_MADE.fetch_add(1, Ordering::Relaxed);
+        AVAILABLE.notify_one();
+    } else {
+        finished();
+    }
+}
+
 /// Where a pipeline stands with the makers.
 const NOT_QUEUED: u8 = 0;
 /// Listed, or created by the title, and asked for by nothing yet.
@@ -1877,6 +2097,9 @@ struct Queue {
     compute_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    /// The background fill ([`start_fill`]), after every other lane and
+    /// by at most [`FILL_LIMIT`] workers at once.
+    fill: VecDeque<Arc<Pending>>,
     /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
     /// first pipeline with one has the driver compile it.
     started: BTreeSet<usize>,
@@ -1891,6 +2114,7 @@ impl Queue {
             compute_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            fill: VecDeque::new(),
             started: BTreeSet::new(),
             compiling: Vec::new(),
         }
@@ -1905,7 +2129,8 @@ impl Queue {
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
-        if prev >= priority {
+        // A fill entry queued again (a world-load creation) moves to the queued lane.
+        if prev >= priority && !(prev == QUEUED && p.fill.load(Ordering::Relaxed)) {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
@@ -1916,23 +2141,49 @@ impl Queue {
         } else {
             self.queued.push_back(p.clone());
         }
-        Some(prev == NOT_QUEUED)
+        // A fill entry asked for or queued again is counted from now, as a queued one.
+        Some(prev == NOT_QUEUED || (prev == QUEUED && p.fill.swap(false, Ordering::Relaxed)))
+    }
+
+    /// Puts `p` in the fill lane, at the front for one nearer a draw;
+    /// whether it was put there (unqueued, unmade, a graphics pipeline, not
+    /// taken by the fill before). One already in the lane moves to the
+    /// front: its old place is passed over once it is taken.
+    fn push_fill(&mut self, p: &Arc<Pending>, front: bool) -> bool {
+        let state = p.queue_state.load(Ordering::Relaxed);
+        let in_lane = state == QUEUED && p.fill.load(Ordering::Relaxed);
+        if !(state == NOT_QUEUED || front && in_lane)
+            || p.filled.load(Ordering::Relaxed)
+            || p.made.get().is_some()
+            || p.computes()
+            || p.base.is_some()
+            || p.asked.load(Ordering::Relaxed) != u64::MAX
+        {
+            return false;
+        }
+        p.fill.store(true, Ordering::Relaxed);
+        p.queue_state.store(QUEUED, Ordering::Relaxed);
+        if front { self.fill.push_front(p.clone()) } else { self.fill.push_back(p.clone()) }
+        true
     }
 
     /// The next pipeline for worker `worker` to make, marked as being made
-    /// by it ([`Pending::maker`]) under the queue's lock.
-    fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+    /// by it ([`Pending::maker`]) under the queue's lock, and whether it is
+    /// a fill entry.
+    fn pop(&mut self, worker: usize) -> Option<(Arc<Pending>, bool)> {
         self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
         // A queued entry can have been asked for since, and claimed.
-        let p = requested
+        let (p, fill) = requested
             .or_else(|| {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })
-            .or_else(|| self.pop_graphics())?;
+            .or_else(|| self.pop_graphics())
+            .map(|p| (p, false))
+            .or_else(|| self.pop_fill().map(|p| (p, true)))?;
         for key in p.stage_keys() {
             if self.started.insert(key) {
                 self.compiling.push((worker, key));
@@ -1940,6 +2191,26 @@ impl Queue {
         }
         p.queue_state.store(MAKING, Ordering::Relaxed);
         p.maker.store(worker_id(worker), Ordering::Release);
+        Some((p, fill))
+    }
+
+    /// The next fill entry, if fewer than [`FILL_LIMIT`] workers make one;
+    /// out of the lane, so that once released ([`Pending::release_if_unasked`])
+    /// it is queued and counted as any other.
+    fn pop_fill(&mut self) -> Option<Arc<Pending>> {
+        if self.fill.is_empty() || !fill_may_take(FILLING.load(Ordering::Relaxed), FILL_LIMIT.load(Ordering::Relaxed)) {
+            return None;
+        }
+        // Places a front push moved an entry from are passed over.
+        let p = std::iter::from_fn(|| self.fill.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED && p.fill.load(Ordering::Relaxed));
+        if self.fill.is_empty() {
+            fill_drained();
+        }
+        let p = p?;
+        p.fill.store(false, Ordering::Relaxed);
+        p.filled.store(true, Ordering::Relaxed);
+        FILLING.fetch_add(1, Ordering::Relaxed);
         Some(p)
     }
 
@@ -1984,12 +2255,12 @@ static AVAILABLE: Condvar = Condvar::new();
 fn start(p: &Arc<Pending>, priority: u8) {
     // An ask looks under the lock ([`Queue::push`]): a worker may be about
     // to release the pipeline it is making ([`Pending::make`]).
-    if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority {
+    if priority != REQUESTED && p.queue_state.load(Ordering::Relaxed) >= priority && !p.fill.load(Ordering::Relaxed) {
         return;
     }
     if !workers() {
         if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
-            p.make();
+            p.make(false);
         }
         return;
     }
@@ -2004,11 +2275,11 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next(worker: usize) -> Arc<Pending> {
+fn next(worker: usize) -> (Arc<Pending>, bool) {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(worker) {
-            return p;
+        if let Some(taken) = queue.pop(worker) {
+            return taken;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -2133,6 +2404,7 @@ fn workers() -> bool {
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let (steady, while_held) = worker_count();
+        FILL_LIMIT.store((steady / 2).max(1), Ordering::Relaxed);
         for i in 0..while_held {
             let mut builder = std::thread::Builder::new().name(format!("larp-pipelines-{i}"));
             if let Some(stack) = worker_stack() {
@@ -2155,7 +2427,7 @@ fn workers() -> bool {
                             return;
                         }
                         let asked = Instant::now();
-                        let p = next(i);
+                        let (p, fill) = next(i);
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then
@@ -2179,7 +2451,7 @@ fn workers() -> bool {
                             // Cleared however `make` ends: no stale maker
                             // for a waiter to raise.
                             let _making = Making::new(&p.maker, worker_id(i));
-                            p.make();
+                            p.make(fill);
                         }
                         BUSY.fetch_sub(1, Ordering::Relaxed);
                         // Raised by a waiter: only the worker sets itself
@@ -2188,7 +2460,7 @@ fn workers() -> bool {
                         let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
                         WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
                         WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
+                        done_making(fill);
                     }
                 });
             if let Err(e) = spawned {
@@ -2558,9 +2830,13 @@ fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     if *KEEP.get_or_init(|| std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
         return false;
     }
-    static IS_AMD: OnceLock<bool> = OnceLock::new();
-    let is_amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()));
-    is_amd && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+    amd_host() && shaders.iter().any(|s| s.hash.eq_ignore_ascii_case(AMD_GLASS_PREPASS))
+}
+
+/// The host's GPU is AMD's ([`crate::host::Host::is_amd`]).
+fn amd_host() -> bool {
+    static AMD: OnceLock<bool> = OnceLock::new();
+    *AMD.get_or_init(|| crate::host::host().is_some_and(|h| h.is_amd()))
 }
 
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
@@ -2765,7 +3041,97 @@ mod tests {
     }
 
     fn drained(queue: &mut Queue) -> Vec<String> {
-        std::iter::from_fn(|| queue.pop(0)).map(|p| p.shaders[0].hash.clone()).collect()
+        std::iter::from_fn(|| queue.pop(0)).map(|(p, _)| p.shaders[0].hash.clone()).collect()
+    }
+
+    #[test]
+    fn fill_runs_only_on_native_amd() {
+        assert!(fills_on(true, false));
+        assert!(!fills_on(true, true));
+        assert!(!fills_on(false, false));
+    }
+
+    #[test]
+    fn fill_entries_are_created_from_their_blob_not_passed_over() {
+        // A cold driver cache with larp's blobs on disk: the fill once passed
+        // all 10,988 over in 3 s and compiled none.
+        assert!(!passes_over_for_blob(true, true));
+        assert!(passes_over_for_blob(true, false));
+        assert!(!passes_over_for_blob(false, false));
+    }
+
+    #[test]
+    fn fill_puts_unseen_states_last_and_counts_nearness_both_ways() {
+        let mut drawn = vec![false; 60];
+        drawn[10] = true;
+        drawn[40] = true;
+        let mut seen = vec![true; 60];
+        seen[11] = false;
+        let order = fill_order(&drawn, &seen);
+        // 39 is 29 after 10 but 1 before 40: after 41 (1 after 40), ahead of 12 (2 after 10).
+        assert_eq!(order[..3], [41, 39, 12]);
+        // 11 is nearest, but its state no drawn one has: last.
+        assert_eq!(order.last(), Some(&11));
+    }
+
+    #[test]
+    fn fill_takes_the_ones_created_just_after_a_drawn_one_nearest_first() {
+        let mut drawn = vec![false; 200];
+        drawn[10] = true;
+        drawn[100] = true;
+        let order = fill_order(&drawn, &[true; 200]);
+        // Nothing before the first drawn one; none past FILL_AFTER after one.
+        assert_eq!(order.len(), 2 * FILL_AFTER);
+        assert_eq!(order[..2], [11, 101]);
+        assert!(order.iter().all(|&i| (11..=10 + FILL_AFTER).contains(&i) || (101..=100 + FILL_AFTER).contains(&i)));
+        assert!(fill_order(&[false; 50], &[true; 50]).is_empty());
+    }
+
+    #[test]
+    fn fill_takes_at_most_half_the_workers() {
+        assert!(fill_may_take(3, 4));
+        assert!(!fill_may_take(4, 4));
+    }
+
+    #[test]
+    fn fill_goes_last_and_is_counted_only_once_asked() {
+        let mut queue = Queue::new();
+        let [f1, f2, f3, w, g] = ["f1", "f2", "f3", "w", "g"].map(|h| pending("vertex", h));
+        for f in [&f1, &f2, &f3, &w] {
+            assert!(queue.push_fill(f, false));
+        }
+        assert!(!queue.push_fill(&f1, false), "queued once");
+        // A first draw nearby moves one already in the lane to the front.
+        assert!(queue.push_fill(&f3, true));
+        assert_eq!(queue.push(&g, QUEUED), Some(true));
+        // Asked for, a fill entry is new to the count the hold waits on.
+        assert_eq!(queue.push(&f2, REQUESTED), Some(true));
+        assert!(!f2.fill.load(Ordering::Relaxed));
+        // Queued again (a world-load creation): moved to the queued lane and counted.
+        assert_eq!(queue.push(&w, QUEUED), Some(true));
+        assert!(!w.fill.load(Ordering::Relaxed));
+        // Workers not started: the fill's share as one of two.
+        FILL_LIMIT.store(1, Ordering::Relaxed);
+        assert_eq!(drained(&mut queue), ["f2", "g", "w", "f3"]);
+        assert_eq!(FILLING.load(Ordering::Relaxed), 1);
+        assert!(!f3.fill.load(Ordering::Relaxed), "out of the lane once taken");
+        // Released unasked while its worker still holds the slot: a later
+        // first draw nearby does not put it in the lane again; queued again
+        // (a world-load creation) and then asked for, it is counted once.
+        assert!(f3.release_if_unasked(false));
+        assert!(!queue.push_fill(&f3, true));
+        assert_eq!(queue.push(&f3, QUEUED), Some(true));
+        assert_eq!(queue.push(&f3, REQUESTED), Some(false));
+        // Its worker frees the slot; whoever makes it next counts it done.
+        done_making(true);
+        assert_eq!(FILLING.load(Ordering::Relaxed), 0);
+        assert!(matches!(queue.pop(0), Some((p, false)) if Arc::ptr_eq(&p, &f3)));
+        // f3's old places are passed over.
+        assert_eq!(drained(&mut queue), ["f1"]);
+        done_making(true);
+        assert!(queue.pop(0).is_none());
+        assert!(queue.fill.is_empty());
+        assert_eq!(FILLING.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -2795,7 +3161,7 @@ mod tests {
 
     /// What worker `worker` pops, by its shaders' names.
     fn took(queue: &mut Queue, worker: usize) -> String {
-        let p = queue.pop(worker).expect("a pipeline queued");
+        let (p, _) = queue.pop(worker).expect("a pipeline queued");
         p.shaders.iter().map(|s| s.hash.as_str()).collect::<Vec<_>>().join("+")
     }
 
@@ -2940,6 +3306,25 @@ mod tests {
         assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         assert!(!drawn_commit_headroom_low(16 << 30));
+    }
+
+    #[test]
+    fn amd_skips_only_unasked_graphics_pipelines_made_for_their_blob() {
+        // AMD, graphics, not kept resident and not asked: left unmade.
+        assert!(skips_blob_only_on_amd(true, false, false, true));
+        // Kept resident (drawn, world load, keep_graphics_pipelines) or asked.
+        assert!(!skips_blob_only_on_amd(true, false, false, false));
+        // Compute pipelines and quad mask variants are made as before.
+        assert!(!skips_blob_only_on_amd(true, true, false, true));
+        assert!(!skips_blob_only_on_amd(true, false, true, true));
+        // Other hosts: never.
+        for compute in [false, true] {
+            for quad in [false, true] {
+                for warming in [false, true] {
+                    assert!(!skips_blob_only_on_amd(false, compute, quad, warming));
+                }
+            }
+        }
     }
 
     #[test]
@@ -3353,7 +3738,7 @@ mod tests {
         // A waiter now finds no maker.
         assert_eq!(boost_target(asked.maker.load(Ordering::Acquire), false), None);
 
-        let first = queue.pop(2).unwrap();
+        let first = queue.pop(2).unwrap().0;
         assert!(Arc::ptr_eq(&first, &asked));
         let mut raises = 0;
         assert!(
@@ -3373,7 +3758,7 @@ mod tests {
         assert_eq!(boosted[2].load(Ordering::SeqCst), BOOST_NONE);
 
         // One nothing asked for keeps the worker where it is.
-        let second = queue.pop(1).unwrap();
+        let second = queue.pop(1).unwrap().0;
         assert!(Arc::ptr_eq(&second, &unasked));
         assert!(!boost_on_pop(&locks[1], &boosted[1], &second, || panic!("not asked for")));
         assert_eq!(boosted[1].load(Ordering::SeqCst), BOOST_NONE);
@@ -3474,7 +3859,7 @@ mod tests {
             assert_eq!(queue.push(p, QUEUED), Some(true));
         }
         assert_eq!(v.maker.load(Ordering::Acquire), 0);
-        let first = queue.pop(3).unwrap();
+        let first = queue.pop(3).unwrap().0;
         assert!(Arc::ptr_eq(&first, &c));
         assert_eq!(c.maker.load(Ordering::Acquire), 4);
         assert_eq!(boost_target(c.maker.load(Ordering::Acquire), false), Some(3));
@@ -3483,7 +3868,7 @@ mod tests {
         }
         assert_eq!(c.maker.load(Ordering::Acquire), 0);
         // Cleared on a panic out of `make` too.
-        let second = queue.pop(0).unwrap();
+        let second = queue.pop(0).unwrap().0;
         assert_eq!(second.maker.load(Ordering::Acquire), worker_id(0));
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _making = Making::new(&second.maker, worker_id(0));
@@ -3502,13 +3887,13 @@ mod tests {
         let mut queue = Queue::new();
         let p = pending("pixel", "released and taken again");
         assert_eq!(queue.push(&p, QUEUED), Some(true));
-        let taken = queue.pop(2).unwrap();
+        let taken = queue.pop(2).unwrap().0;
         {
             let _making = Making::new(&taken.maker, worker_id(2));
             assert!(taken.release_if_unasked(false));
             taken.asked.store(5, Ordering::Relaxed);
             assert_eq!(queue.push(&taken, REQUESTED), Some(true));
-            let again = queue.pop(5).unwrap();
+            let again = queue.pop(5).unwrap().0;
             assert!(Arc::ptr_eq(&again, &taken));
         }
         assert_eq!(taken.maker.load(Ordering::Acquire), worker_id(5), "the successor's id is kept");

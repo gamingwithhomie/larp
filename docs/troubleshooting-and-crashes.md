@@ -42,6 +42,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   - Launch with **`series-s.cmd`** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
   - Delete `Larp\cache` after updating drivers or `larp.exe`.
   - In `options.ini`, set `stream_budget = 2500` (for 8–12 GB cards) to prevent VRAM eviction hangs during world entry.
+  - **If using OptiScaler (`bin\dxgi.dll`):** move `bin\dlss\` outside `bin\` (e.g. to `Larp\dlss\`, which larp still discovers automatically) or set `Dxgi = false` under `[Spoofing]` in `bin\OptiScaler.ini`. When `bin\dlss\nvngx_dlss.dll` is inside `bin\`, OptiScaler's default `Dxgi = auto` spoofs AMD GPUs as `NVIDIA GeForce RTX 4090 (0x10de)`, which can trigger `0x887A0005` / `0x887A0006` (#4583). larp's WDDM vendor check protects larp's own vendor paths and logs a warning, but disabling spoofing or moving `bin\dlss\` outside `bin\` is still recommended.
 - **Which D3D12 runtime runs:** larp.exe asks Windows for the Agility SDK runtime in `bin\D3D12\` (1.620). If that `D3D12Core.dll` is missing, or is another version, larp uses Windows' own runtime or the file's version, and says so in the log (`D3D12 runtime: asking Windows for SDK version ...`). To bisect a device removal, `set LARP_AGILITY=0` runs on Windows' own D3D12 runtime instead (it also turns byte-offset buffer views off).
 
 ### B. `exit -1073741819` (`0xC0000005`) on AMD RX 9060 XT / RX 9070 / RX 9070 XT

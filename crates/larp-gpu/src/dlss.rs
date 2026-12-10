@@ -828,14 +828,19 @@ fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
     }
 }
 
-/// The model folder (`LARP_DLSS_PATH`), or `dlss\` beside `larp.exe` if present:
-/// NGX looks for its models there after the program's own folder.
+/// The model folder (`LARP_DLSS_PATH`), else `dlss\` beside `larp.exe`, else
+/// `..\dlss\` (the package root's `dlss\` folder outside `bin\`, so OptiScaler's
+/// recursive scan under `bin\` does not find `nvngx_dlss.dll` and enable DXGI
+/// NVIDIA spoofing on AMD GPUs, #4583).
 pub(crate) fn model_folder() -> Option<String> {
     folder_of(std::env::var("LARP_DLSS_PATH").ok()).or_else(|| {
-        std::env::current_exe()
-            .ok()
-            .and_then(|e| e.parent().map(|d| d.join("dlss")))
-            .filter(|d| d.is_dir())
+        let exe = std::env::current_exe().ok()?;
+        let bin = exe.parent()?;
+        let candidates = [Some(bin.join("dlss")), bin.parent().map(|root| root.join("dlss"))];
+        candidates
+            .into_iter()
+            .flatten()
+            .find(|d| d.is_dir())
             .map(|d| d.display().to_string())
     })
 }

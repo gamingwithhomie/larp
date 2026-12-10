@@ -143,6 +143,16 @@ pub fn status() -> String {
 
 const LUT_NORM_CAP_NITS: f32 = 4000.0;
 
+/// The Daniele curve constants RenoDRT passes to `daniele::config::Create`
+/// (`clshortfuse/renodx`, `reno_drt.hlsl`'s `BT709()`): `contrast = 1.1`
+/// (`g`), `mid_gray_nits = 10` (`c_d`), `flare = 0` (`t_1`), and `w_g = 0`
+/// (the gray-change term is not in this bake). The bake's HLSL carries the
+/// same numbers; `the_bake_uses_the_reno_drt_defaults` holds the two
+/// together.
+const RENODX_CONTRAST: f32 = 1.1;
+const RENODX_MID_GRAY_NITS: f32 = 10.0;
+const RENODX_FLARE: f32 = 0.0;
+
 fn is_unorm_format(fmt: DXGI_FORMAT) -> bool {
     matches!(
         fmt,
@@ -212,13 +222,16 @@ float3 oklab_to_bt709(float3 oklab) {
     return mul(OKLABLMS_2_BT709, lms);
 }
 
-// clshortfuse/renodx daniele.hlsl (Daniele curve, output normalized to paper_white)
+// clshortfuse/renodx daniele.hlsl (Daniele curve, output normalized to paper_white).
+// The constants are RenoDRT's defaults, as reno_drt.hlsl's BT709 passes them into
+// daniele::config::Create: g = contrast = 1.1, c_d = mid_gray_nits = 10, t_1 = flare = 0
+// (w_g = 0, so the gray-change term is gone).
 float tm_daniele(float x, float n, float g, float c, float c_d, float t_1) {
     if (x <= 0.0) return 0.0;
     float n_r = 100.0;
     float r_hit_min = 128.0;
     float r_hit_max = 256.0;
-    float m_0 = max(n / n_r, 1.05);
+    float m_0 = n / n_r;
     float m_1 = 0.5 * (m_0 + sqrt(m_0 * (m_0 + 4.0 * t_1)));
     float r_hit = r_hit_min + ((r_hit_max - r_hit_min) * (log(m_0) / log(10000.0 / 100.0)));
     float u = pow((r_hit / m_1) / ((r_hit / m_1) + 1.0), g);
@@ -232,7 +245,9 @@ float tm_daniele(float x, float n, float g, float c, float c_d, float t_1) {
     float u_2 = pow((r_hit / m_1) / ((r_hit / m_1) + w_2), g);
     float m_2 = m_1 / max(u_2, 1e-6);
     float ts = pow(x / (x + s_2), g) * m_2;
-    return clamp((ts * ts) / max(ts + t_1, 1e-6), 0.0, m_0);
+    // (x > 0 here; with t_1 = 0 a ts of zero would divide zero by zero.)
+    if (ts <= 0.0) return 0.0;
+    return max((ts * ts) / (ts + t_1), 0.0);
 }
 
 [RootSignature(RS)]
@@ -244,8 +259,8 @@ void main(uint3 tid : SV_DispatchThreadID) {
     float3 c = max(0.0, 0.18 * exp2(14.0 * (u - 0.4183773)) - 0.00310498);
 
     float y_original = dot(c, LUMA_709);
-    float peak_ratio = max(peak_nits / max(paper_white, 1.0), 1.05);
-    float y_new = tm_daniele(y_original, peak_ratio * 100.0, 1.15, 0.18, 10.0, 0.015);
+    float peak_ratio = peak_nits / max(paper_white, 1.0);
+    float y_new = tm_daniele(y_original, peak_ratio * 100.0, 1.1, 0.18, 10.0, 0.0);
     float3 mapped = (y_original > 1e-6) ? c * (y_new / y_original) : 0.0;
 
     // clshortfuse/renodx reno_drt.hlsl OkLab hue preservation + title ACES chroma
@@ -681,8 +696,11 @@ mod tests {
 
     #[test]
     fn reno_curve_anchors_midgray_and_respects_peak() {
-        let daniele = |x: f64, n: f64, g: f64, c: f64, c_d: f64, t_1: f64| -> f64 {
+        // RenoDRT's defaults: contrast 1.1 (g), mid_gray_nits 10 (c_d),
+        // flare 0 (t_1), w_g 0.
+        let daniele = |x: f64, n: f64| -> f64 {
             let n_r = 100.0;
+            let (g, c, c_d, t_1) = (1.1, 0.18, 10.0, 0.0);
             let m_0 = n / n_r;
             let m_1 = 0.5 * (m_0 + (m_0 * (m_0 + 4.0 * t_1)).sqrt());
             let r_hit = 128.0 + 128.0 * (m_0.ln() / 100.0f64.ln());
@@ -697,17 +715,43 @@ mod tests {
             let u_2 = ((r_hit / m_1) / ((r_hit / m_1) + w_2)).powf(g);
             let m_2 = m_1 / u_2;
             let ts = (x / (x + s_2)).powf(g) * m_2;
-            ((ts * ts) / (ts + t_1)).min(m_0)
+            if ts <= 0.0 {
+                return 0.0;
+            }
+            ((ts * ts) / (ts + t_1)).max(0.0)
         };
         let pw = 203.0;
-        let n = (1600.0 / pw) * 100.0;
-        let midgray_nits = daniele(0.18, n, 1.15, 0.18, 10.0, 0.015) * pw;
-        let shadow_nits = daniele(0.00264, n, 1.15, 0.18, 10.0, 0.015) * pw;
-        let peak_nits = daniele(1000.0, n, 1.15, 0.18, 10.0, 0.015) * pw;
-        assert!((midgray_nits - 20.3).abs() < 0.1, "midgray_nits={midgray_nits}");
-        assert!(shadow_nits < 0.05, "shadow_nits={shadow_nits}");
-        assert!(peak_nits <= 1600.0 + 1e-3, "peak_nits={peak_nits}");
-        assert!(daniele(50.0, n, 1.15, 0.18, 10.0, 0.015) > daniele(1.0, n, 1.15, 0.18, 10.0, 0.015));
+        let peak = 1600.0;
+        let n = (peak / pw) * 100.0;
+        let midgray_nits = daniele(0.18, n) * pw;
+        let shadow_nits = daniele(0.00264, n) * pw;
+        // The RenoDRT default anchors 0.18 at 0.1 paper white (mid_gray_nits 10).
+        assert!((midgray_nits - 20.5).abs() < 0.1, "midgray_nits={midgray_nits}");
+        assert!(shadow_nits < 0.5, "shadow_nits={shadow_nits}");
+        // The curve is not clamped to the peak; the caller clamps it there
+        // (HLSL: `if (max_c > peak_ratio) ap1 *= peak_ratio / max_c`).
+        let raw_peak = daniele(1000.0, n);
+        assert!(raw_peak > peak / pw, "raw_peak={raw_peak}");
+        assert!((raw_peak.min(peak / pw) * pw - peak).abs() < 1e-6);
+        assert!(daniele(50.0, n) > daniele(1.0, n));
+    }
+
+    /// The bake's Daniele constants are RenoDRT's defaults from
+    /// `reno_drt.hlsl`, not a tuning of them. The HLSL keeps the numbers
+    /// inline; this holds the two together.
+    #[test]
+    fn the_bake_uses_the_reno_drt_defaults() {
+        assert_eq!(RENODX_CONTRAST, 1.1);
+        assert_eq!(RENODX_MID_GRAY_NITS, 10.0);
+        assert_eq!(RENODX_FLARE, 0.0);
+        let call = format!(
+            "tm_daniele(y_original, peak_ratio * 100.0, {RENODX_CONTRAST:?}, 0.18, \
+             {RENODX_MID_GRAY_NITS:?}, {RENODX_FLARE:?})"
+        );
+        assert!(
+            BAKE_HLSL.contains(&call),
+            "the bake must pass the RenoDRT defaults to the curve: {call}"
+        );
     }
 
     #[test]

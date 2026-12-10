@@ -143,14 +143,18 @@ pub fn status() -> String {
 
 const LUT_NORM_CAP_NITS: f32 = 4000.0;
 
-/// The Daniele curve constants RenoDRT passes to `daniele::config::Create`
-/// (`clshortfuse/renodx`, `reno_drt.hlsl`'s `BT709()`): `contrast = 1.1`
-/// (`g`), `mid_gray_nits = 10` (`c_d`), `flare = 0` (`t_1`), and `w_g = 0`
-/// (the gray-change term is not in this bake). The bake's HLSL carries the
-/// same numbers; `the_bake_uses_the_reno_drt_defaults` holds the two
-/// together.
+/// The Daniele curve constants RenoDRT gives the curve, and the bare anchor
+/// the bake falls back to when the title's LUT has no mid gray: from
+/// `clshortfuse/renodx`, `reno_drt.hlsl`'s `BT709()` (`contrast = 1.1`,
+/// `mid_gray_nits = 10`, `flare = 0`) and `tonemap.hlsl` (it hardcodes
+/// `mid_gray_value = 0.18` for RenoDRT). The bake's HLSL carries the numbers
+/// inline and takes `c_d` from the title's LUT; the tests hold the HLSL to
+/// these.
+#[cfg(test)]
 const RENODX_CONTRAST: f32 = 1.1;
+#[cfg(test)]
 const RENODX_MID_GRAY_NITS: f32 = 10.0;
+#[cfg(test)]
 const RENODX_FLARE: f32 = 0.0;
 
 fn is_unorm_format(fmt: DXGI_FORMAT) -> bool {
@@ -260,7 +264,29 @@ void main(uint3 tid : SV_DispatchThreadID) {
 
     float y_original = dot(c, LUMA_709);
     float peak_ratio = peak_nits / max(paper_white, 1.0);
-    float y_new = tm_daniele(y_original, peak_ratio * 100.0, 1.1, 0.18, 10.0, 0.0);
+    // RenoDX's game mods anchor the curve to the title's own mid gray:
+    // mid_gray_nits = vanillaMidGray * 100, where vanillaMidGray is the
+    // title's tonemap at a 0.18 input. This bake reads that point out of the
+    // title's LUT (the backup, in nits like lut_out), so RenoDRT's mid gray
+    // is the title's. 0.18 sits at u = 0.42014, between texels 26 and 27 of a
+    // 64-texel axis, so both are read and the fraction blended.
+    float u18 = (log2((0.18 + 0.00310498) / 0.18) / 14.0) + 0.4183773;
+    float3 f18 = u18 * denom;
+    int3 i0 = int3(floor(f18));
+    int3 i1 = min(i0 + 1, int3(denom));
+    float3 t18 = f18 - float3(i0);
+    float3 vanilla_18 = max(0.0, lerp(
+        lut_vanilla.Load(int4(i0, 0)).rgb,
+        lut_vanilla.Load(int4(i1, 0)).rgb,
+        t18) / max(lut_scale, 1e-9));
+    float vanilla_nits = dot(mul(AP1_TO_BT709, vanilla_18), LUMA_709);
+    // A LUT baked for a black or fade frame has no mid gray at all: fall
+    // back to RenoDRT's own default rather than feed the curve a zero (the
+    // curve divides by it), and keep the anchor inside the peak's range.
+    float c_d = (vanilla_nits > 1e-3)
+        ? clamp(vanilla_nits / max(paper_white, 1.0) * 100.0, 1.0, max(peak_ratio * 100.0 * 0.9, 1.0))
+        : 10.0;
+    float y_new = tm_daniele(y_original, peak_ratio * 100.0, 1.1, 0.18, c_d, 0.0);
     float3 mapped = (y_original > 1e-6) ? c * (y_new / y_original) : 0.0;
 
     // clshortfuse/renodx reno_drt.hlsl OkLab hue preservation + title ACES chroma
@@ -696,11 +722,12 @@ mod tests {
 
     #[test]
     fn reno_curve_anchors_midgray_and_respects_peak() {
-        // RenoDRT's defaults: contrast 1.1 (g), mid_gray_nits 10 (c_d),
-        // flare 0 (t_1), w_g 0.
-        let daniele = |x: f64, n: f64| -> f64 {
+        // RenoDRT's curve constants: contrast 1.1 (g), flare 0 (t_1), w_g 0.
+        // The anchor c_d is not a constant: the bake sets it from the title's
+        // own mid gray (mid_gray_nits = vanillaMidGray * 100).
+        let daniele = |x: f64, n: f64, c_d: f64| -> f64 {
             let n_r = 100.0;
-            let (g, c, c_d, t_1) = (1.1, 0.18, 10.0, 0.0);
+            let (g, c, t_1) = (1.1, 0.18, 0.0);
             let m_0 = n / n_r;
             let m_1 = 0.5 * (m_0 + (m_0 * (m_0 + 4.0 * t_1)).sqrt());
             let r_hit = 128.0 + 128.0 * (m_0.ln() / 100.0f64.ln());
@@ -720,38 +747,68 @@ mod tests {
             }
             ((ts * ts) / (ts + t_1)).max(0.0)
         };
-        let pw = 203.0;
+        let pw: f64 = 203.0;
         let peak = 1600.0;
         let n = (peak / pw) * 100.0;
-        let midgray_nits = daniele(0.18, n) * pw;
-        let shadow_nits = daniele(0.00264, n) * pw;
-        // The RenoDRT default anchors 0.18 at 0.1 paper white (mid_gray_nits 10).
-        assert!((midgray_nits - 20.5).abs() < 0.1, "midgray_nits={midgray_nits}");
+        // A title whose ACES keeps mid gray at 0.18 SDR white: anchoring to
+        // its output makes 0.18 land on that output, not on 0.1 paper white.
+        let vanilla_nits = 0.18 * pw;
+        let c_d: f64 = vanilla_nits / pw * 100.0;
+        assert!((c_d - 18.0).abs() < 1e-9, "c_d={c_d}");
+        let midgray_nits = daniele(0.18, n, c_d) * pw;
+        // The curve anchors 0.18 near the title's output (the Daniele curve is
+        // not exactly linear at the anchor: 36.08 against 36.54 here).
+        assert!((midgray_nits - vanilla_nits).abs() < 0.5, "midgray_nits={midgray_nits}");
+        // The bare RenoDRT default (mid_gray_nits 10) is what the offset was:
+        // 0.18 at 0.1 paper white, well under the title's output.
+        let bare_nits = daniele(0.18, n, 10.0) * pw;
+        assert!(bare_nits < midgray_nits - 5.0, "bare_nits={bare_nits}");
+        let shadow_nits = daniele(0.00264, n, c_d) * pw;
         assert!(shadow_nits < 0.5, "shadow_nits={shadow_nits}");
         // The curve is not clamped to the peak; the caller clamps it there
         // (HLSL: `if (max_c > peak_ratio) ap1 *= peak_ratio / max_c`).
-        let raw_peak = daniele(1000.0, n);
+        let raw_peak = daniele(1000.0, n, c_d);
         assert!(raw_peak > peak / pw, "raw_peak={raw_peak}");
         assert!((raw_peak.min(peak / pw) * pw - peak).abs() < 1e-6);
-        assert!(daniele(50.0, n) > daniele(1.0, n));
+        assert!(daniele(50.0, n, c_d) > daniele(1.0, n, c_d));
     }
 
-    /// The bake's Daniele constants are RenoDRT's defaults from
-    /// `reno_drt.hlsl`, not a tuning of them. The HLSL keeps the numbers
-    /// inline; this holds the two together.
+    /// The bake's Daniele constants are RenoDRT's from `reno_drt.hlsl`
+    /// (`g = contrast = 1.1`, `t_1 = flare = 0`); the anchor `c_d` comes from
+    /// the title's own LUT instead. The HLSL keeps the numbers inline; this
+    /// holds the two together.
     #[test]
     fn the_bake_uses_the_reno_drt_defaults() {
         assert_eq!(RENODX_CONTRAST, 1.1);
         assert_eq!(RENODX_MID_GRAY_NITS, 10.0);
         assert_eq!(RENODX_FLARE, 0.0);
         let call = format!(
-            "tm_daniele(y_original, peak_ratio * 100.0, {RENODX_CONTRAST:?}, 0.18, \
-             {RENODX_MID_GRAY_NITS:?}, {RENODX_FLARE:?})"
+            "tm_daniele(y_original, peak_ratio * 100.0, {RENODX_CONTRAST:?}, 0.18, c_d, {RENODX_FLARE:?})"
         );
         assert!(
             BAKE_HLSL.contains(&call),
             "the bake must pass the RenoDRT defaults to the curve: {call}"
         );
+    }
+
+    /// The bake reads the title's mid gray out of its LUT at a 0.18 input:
+    /// two texels blended (0.18 sits between two of a 64-texel axis), BT709
+    /// luminance rather than one channel, `c_d` from it over paper white, and
+    /// a floor/ceiling so a black or fade LUT cannot feed the curve a zero.
+    #[test]
+    fn the_bake_anchors_mid_gray_to_the_title_lut() {
+        for needle in [
+            "0.18 + 0.00310498",
+            "lut_vanilla.Load(int4(i0, 0))",
+            "lut_vanilla.Load(int4(i1, 0))",
+            "lerp(",
+            "dot(mul(AP1_TO_BT709, vanilla_18), LUMA_709)",
+            "vanilla_nits / max(paper_white, 1.0) * 100.0",
+            "? clamp(",
+            ": 10.0",
+        ] {
+            assert!(BAKE_HLSL.contains(needle), "the bake must keep {needle}");
+        }
     }
 
     #[test]

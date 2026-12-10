@@ -155,10 +155,17 @@ impl Version {
     }
 }
 
-/// The manifest: length-prefixed strings (u32 LE): container name, display
-/// name, then each blob name.
+/// The manifest: a marker (`u32::MAX`, impossible as a name length) and the
+/// blob count, then length-prefixed strings (u32 LE): container name, display
+/// name, then each blob name. The count and the exact end make a manifest
+/// truncated at any boundary fail to parse, instead of reading as a valid
+/// save with fewer blobs and displacing the last complete one. An older
+/// build reads the marker as an impossible name length, skips the version,
+/// and falls back to the last complete one.
 fn manifest(name: &str, display: &str, blobs: &[&str]) -> Vec<u8> {
     let mut out = Vec::new();
+    out.extend_from_slice(&u32::MAX.to_le_bytes());
+    out.extend_from_slice(&(blobs.len() as u32).to_le_bytes());
     for s in [name, display].into_iter().chain(blobs.iter().copied()) {
         out.extend_from_slice(&(s.len() as u32).to_le_bytes());
         out.extend_from_slice(s.as_bytes());
@@ -166,7 +173,29 @@ fn manifest(name: &str, display: &str, blobs: &[&str]) -> Vec<u8> {
     out
 }
 
+/// Reads exactly `want` length-prefixed strings and requires the input to
+/// end with the last one.
+fn strings_exact(bytes: &[u8], want: usize) -> Option<Vec<String>> {
+    let mut out = Vec::with_capacity(want.min(64));
+    let mut rest = bytes;
+    for _ in 0..want {
+        let (len, tail) = rest.split_first_chunk::<4>()?;
+        let len = u32::from_le_bytes(*len) as usize;
+        out.push(String::from_utf8(tail.get(..len)?.to_vec()).ok()?);
+        rest = &tail[len..];
+    }
+    rest.is_empty().then_some(out)
+}
+
 fn parse_manifest(bytes: &[u8]) -> Option<Vec<String>> {
+    if let Some((head, rest)) = bytes.split_first_chunk::<8>() {
+        let [m0, m1, m2, m3, c0, c1, c2, c3] = *head;
+        if u32::from_le_bytes([m0, m1, m2, m3]) == u32::MAX {
+            let blobs = u32::from_le_bytes([c0, c1, c2, c3]) as usize;
+            return strings_exact(rest, blobs.checked_add(2)?);
+        }
+    }
+    // A manifest as older builds wrote it: strings until the end.
     let mut out = Vec::new();
     let mut rest = bytes;
     while !rest.is_empty() {
@@ -543,6 +572,73 @@ fn a_bad_newer_version_does_not_displace_the_last_complete_save() {
     assert_eq!(read(&c, None).unwrap()[0].1, b"next");
     assert!(dir.join("v09").is_dir());
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The marked format: an empty save parses, and every truncation of a marked
+/// manifest fails to parse instead of reading as a shorter save.
+#[cfg(test)]
+#[test]
+fn a_truncated_marked_manifest_does_not_parse() {
+    assert_eq!(parse_manifest(&manifest("slot", "", &[])).unwrap().len(), 2);
+    let full = manifest("slot", "", &["a", "b", "c"]);
+    for cut in 0..full.len() {
+        assert!(parse_manifest(&full[..cut]).is_none(), "cut {cut} parsed");
+    }
+    assert_eq!(parse_manifest(&full).unwrap(), ["slot", "", "a", "b", "c"]);
+}
+
+/// A manifest truncated at any boundary fails to parse, so a damaged newer
+/// version never displaces the last complete save. The one offset that used
+/// to be destructive was the empty-blob boundary: a manifest of just the two
+/// names parsed as a valid save with no blobs, and `current` pruned the good
+/// version.
+#[cfg(test)]
+#[test]
+fn a_manifest_truncated_at_any_boundary_does_not_displace_the_last_complete_save() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-trunc-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "test");
+    commit(
+        &dir,
+        1,
+        "test",
+        "",
+        &[("a", Source::Data(b"first")), ("b", Source::Data(b"second")), ("c", Source::Data(b"third"))],
+    )
+    .unwrap();
+    let full = manifest("test", "", &["a", "b", "c"]);
+    std::fs::create_dir(dir.join("v2")).unwrap();
+    for cut in 0..=full.len() {
+        std::fs::write(dir.join("v2/manifest"), &full[..cut]).unwrap();
+        let c = Container { dir: dir.clone(), name: "test".into() };
+        let blobs = read(&c, None).expect("the complete save is still readable");
+        let names: Vec<&str> = blobs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["a", "b", "c"], "cut {cut} displaced the complete save");
+        assert!(dir.join("v1").is_dir(), "cut {cut} pruned the complete save");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A manifest as older builds wrote it, without the marker and count, still
+/// reads: saves already on disk are untouched by the new format.
+#[cfg(test)]
+#[test]
+fn a_manifest_without_the_marker_still_reads() {
+    let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-legacy-{}-{unique}", std::process::id()));
+    let dir = container_dir(&root, "test");
+    std::fs::create_dir_all(dir.join("v1")).unwrap();
+    let mut legacy = Vec::new();
+    for s in ["test", "", "a"] {
+        legacy.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        legacy.extend_from_slice(s.as_bytes());
+    }
+    std::fs::write(dir.join("v1/manifest"), &legacy).unwrap();
+    std::fs::write(dir.join("v1/0"), b"old format").unwrap();
+    let c = Container { dir: dir.clone(), name: "test".into() };
+    let blobs = read(&c, None).expect("the old-format save reads");
+    let _ = std::fs::remove_dir_all(&root);
+    assert_eq!(blobs[0], ("a".to_string(), b"old format".to_vec()));
 }
 
 /// A blob of the old layout that cannot be read now (another program

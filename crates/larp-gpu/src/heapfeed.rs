@@ -854,6 +854,22 @@ impl Feed {
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
     }
+
+    /// `LARP_INPLACE=1`: the copies of `[from, to)` queued from title memory where it
+    /// lies (`sources`, from [`crate::inplace::sources`], cover it), with no bytes taken and no upload memory:
+    /// each reads a buffer placed in the section the view shows, at the copy's execution.
+    fn queue_in_place(&mut self, start: usize, from: usize, to: usize, sources: &[crate::inplace::Source]) {
+        // With the check: the model holds the bytes as they are now (the card reads them later, at least as new).
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
+            take(from, model[from - start..to - start].as_mut_ptr(), to - from);
+        }
+        for s in sources.iter().filter(|s| s.at < to && s.at + s.len as usize > from) {
+            let (lo, hi) = (from.max(s.at), to.min(s.at + s.len as usize));
+            self.push_queued(s.buffer.clone(), s.offset + (lo - s.at) as u64, None, (lo - start) as u64, (hi - lo) as u64);
+            crate::inplace::counted_in_place((hi - lo) as u64);
+        }
+    }
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
@@ -918,6 +934,12 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
         drop(made);
+        // `LARP_INPLACE=probe` or `1`: the sections behind the heap, opened once, with the host's answers.
+        if crate::inplace::mode() != crate::inplace::Mode::Off
+            && let Some(host) = crate::host::host()
+        {
+            crate::inplace::probe_heap(&host.device, start, end);
+        }
         tracing::info!(
             "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
              title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
@@ -1091,6 +1113,15 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // `LARP_INPLACE=1`, off by default: a cache write-back's or a transient release's
+    // range, if views of sections committed whole show all of it, is copied from where it lies; worked out
+    // before the feed's lock (the views' lock and the host's calls), used under it. Not taken while small
+    // writes are buffered unflushed: those keep their order ahead of a direct queueing.
+    let mut in_place: Vec<crate::inplace::Source> = Vec::new();
+    let in_place_ok = stop != 0
+        && matches!(event, Event::WriteBack | Event::TransientRelease)
+        && crate::inplace::on()
+        && crate::inplace::sources(address.max(start), end.min(stop) - address.max(start), &mut in_place);
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -1114,7 +1145,12 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
+                match if in_place_ok && feed.pending_small.is_empty() {
+                    feed.queue_in_place(start, a, b, &in_place);
+                    Ok(())
+                } else {
+                    feed.queue(start, a, b, &mut made)
+                } {
                     Ok(()) => {
                         kept += b - a;
                         count(2 * event as usize, 1);
@@ -2078,6 +2114,7 @@ pub(crate) fn line(frames: f64) {
     if !made() {
         return;
     }
+    crate::inplace::line(frames);
     let n = |v: u64| v as f64 / frames;
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let e = |event: Event| (n(c[2 * event as usize]), mb(c[2 * event as usize + 1]));

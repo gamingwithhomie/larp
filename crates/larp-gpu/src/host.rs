@@ -1171,16 +1171,25 @@ static RELIEF_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// idle host copies of title memory then go after the shortest wait
 /// (`crate::shadow::let_go_idle`).
 pub(crate) fn relieving() -> bool {
-    let until = RELIEF_UNTIL.load(Ordering::Relaxed);
-    until != 0 && now_ms() < until
+    relieving_at(RELIEF_UNTIL.load(Ordering::Relaxed), now_ms())
+}
+
+/// [`relieving`] at `now` with relief lasting until `until` (0: never
+/// asked for).
+fn relieving_at(until: u64, now: u64) -> bool {
+    until != 0 && now < until
 }
 
 /// The host refused memory (`E_OUTOFMEMORY`): the command allocators kept
-/// reset for reuse go now (`crate::allocators::relieve`), and for three
-/// seconds the sweep lets idle host copies of title memory go after the
-/// shortest wait. Only what nothing holds goes, and only under locks that
-/// are taken last (the allocators' free list), so it may be called with
-/// any lock of the layer held.
+/// reset for reuse go now (`crate::allocators::relieve`). Nothing else is
+/// freed here. For the three seconds after, the sweep before a submission
+/// (`crate::shadow::let_go_idle`, once a second at most) takes the
+/// shortest idle wait for host copies of title memory; a copy still has to
+/// have been idle that long and for four frames, and its memory comes
+/// back only when the submissions that use it have finished. Only what
+/// nothing holds goes, and only under locks that are taken last (the
+/// allocators' free list), so it may be called with any lock of the layer
+/// held.
 pub(crate) fn relieve() {
     RELIEF_UNTIL.store(now_ms() + 3_000, Ordering::Relaxed);
     let allocators = crate::allocators::relieve();
@@ -1194,7 +1203,7 @@ pub(crate) fn relieve() {
 }
 
 /// `E_OUTOFMEMORY`, the only refusal [`again_on_oom`] tries again.
-const OOM: windows::core::HRESULT = windows::core::HRESULT(0x8007_000E_u32 as i32);
+const OOM: windows::core::HRESULT = windows::core::HRESULT(crate::object::E_OUTOFMEMORY);
 
 /// The waits, in milliseconds, before each new try of [`again_on_oom`]:
 /// five tries over about two seconds (the card finishing work gives memory
@@ -1232,6 +1241,25 @@ fn again_on_oom_with<T>(
 #[cfg(test)]
 mod oom_tests {
     use super::*;
+
+    #[test]
+    fn relief_lasts_until_its_moment_and_is_off_when_never_asked_for() {
+        assert!(!relieving_at(0, 0));
+        assert!(!relieving_at(0, 5_000));
+        assert!(relieving_at(8_000, 5_000));
+        assert!(relieving_at(8_000, 7_999));
+        assert!(!relieving_at(8_000, 8_000));
+        assert!(!relieving_at(8_000, 9_000));
+    }
+
+    /// The real relief: asking for it turns the three seconds on (the
+    /// free allocators it lets go are none in a test). Nothing turns them
+    /// off again but time, so no other test can make this one fail.
+    #[test]
+    fn relieve_turns_relief_on() {
+        relieve();
+        assert!(relieving());
+    }
 
     fn refused(code: u32) -> windows::core::Error {
         windows::core::Error::from(windows::core::HRESULT(code as i32))

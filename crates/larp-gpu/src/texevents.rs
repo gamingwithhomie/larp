@@ -4975,11 +4975,15 @@ pub mod mips {
 
 const COMPACT_MIN_FREE_BYTES: u64 = 192 << 20;
 const COMPACT_POOL_MIN_FREE_BYTES: u64 = 96 << 20;
+const COMPACT_POOL_HIGH_FREE_BYTES: u64 = 160 << 20;
 const COMPACT_VICTIM_MAX_LIVE_BYTES: u64 = 24 << 20;
+const COMPACT_VICTIM_MAX_LIVE_HIGH_SLACK: u64 = 32 << 20;
 const COMPACT_BATCH_MAX_BYTES: u64 = 4 << 20;
 const COMPACT_BATCH_MAX_COUNT: usize = 8;
+const COMPACT_BATCH_MAX_COUNT_SMALL: usize = 64;
 const COMPACT_SUBMISSION_STRIDE: u64 = 4;
-const COMPACT_MAX_IN_FLIGHT: usize = 16;
+const COMPACT_MAX_IN_FLIGHT_ITEMS: usize = 128;
+const COMPACT_MAX_IN_FLIGHT_BYTES: u64 = 16 << 20;
 const COMPACT_BACKOFF_SECS: u64 = 30;
 const COMPACT_LOG_INTERVAL_SECS: u64 = 10;
 
@@ -5047,21 +5051,31 @@ fn with_compact<R>(f: impl FnOnce(&mut CompactState) -> R) -> R {
     f(g.get_or_insert_with(CompactState::default))
 }
 
+/// Maximum live occupancy allowed in a victim heap for the given pool free slack.
+fn pool_victim_max_live(pool_free_bytes: u64) -> u64 {
+    if pool_free_bytes >= COMPACT_POOL_HIGH_FREE_BYTES {
+        COMPACT_VICTIM_MAX_LIVE_HIGH_SLACK
+    } else if pool_free_bytes >= COMPACT_POOL_MIN_FREE_BYTES {
+        COMPACT_VICTIM_MAX_LIVE_BYTES
+    } else {
+        0
+    }
+}
+
 /// Pure victim selection logic for sparse 64 MiB `texheap` heaps (`pool`, `heap_id`, `live_bytes`, `has_unmovable`).
 fn select_victim_heap(
     heaps: &[(u8, u64, u64, bool)],
     active: Option<(u8, u64)>,
-    pool_eligible: [bool; 3],
-    max_live: u64,
+    max_live_by_pool: [u64; 3],
 ) -> Option<(u8, u64)> {
     let eligible = |&(pool, _heap_id, live_bytes, has_unmovable): &(u8, u64, u64, bool)| -> bool {
         let p = usize::from(pool);
         p != 1
-            && p < pool_eligible.len()
-            && pool_eligible[p]
+            && p < max_live_by_pool.len()
+            && max_live_by_pool[p] > 0
             && !has_unmovable
             && live_bytes > 0
-            && live_bytes <= max_live
+            && live_bytes <= max_live_by_pool[p]
     };
     if let Some((ap, ah)) = active
         && heaps.iter().any(|h| h.0 == ap && h.1 == ah && eligible(h))
@@ -5110,10 +5124,7 @@ pub(crate) fn finish_compaction(finished_sub: u64) {
 
     for item in ready {
         item.hosted.relocating.store(false, Relaxed);
-        if item.hosted.left.load(Relaxed)
-            || item.hosted.write_gen.load(Relaxed) != item.write_gen
-            || item.hosted.queued.load(Relaxed) != 0
-        {
+        if item.hosted.write_gen.load(Relaxed) != item.write_gen || item.hosted.queued.load(Relaxed) != 0 {
             crate::host::retire(item.new_tex);
             aborted += 1;
             continue;
@@ -5123,7 +5134,6 @@ pub(crate) fn finish_compaction(finished_sub: u64) {
             let mut guard = item.hosted.made.write().unwrap_or_else(|e| e.into_inner());
             let still_matches = item.hosted.write_gen.load(Relaxed) == item.write_gen
                 && item.hosted.queued.load(Relaxed) == 0
-                && !item.hosted.left.load(Relaxed)
                 && matches!(
                     guard.as_ref().and_then(|o| o.as_ref()),
                     Some(cur) if windows::core::Interface::as_raw(&cur.resource) == windows::core::Interface::as_raw(&item.old_tex)
@@ -5165,8 +5175,7 @@ pub(crate) fn finish_compaction(finished_sub: u64) {
                 }
             }
             let slots: Vec<u64> = slot_set.into_iter().collect();
-            let empty = addrs.is_empty();
-            (addrs, slots, lingering || empty)
+            (addrs, slots, lingering)
         });
 
         if unsafe_lingering {
@@ -5236,17 +5245,22 @@ pub(crate) fn plan_compaction(number: u64) -> Vec<RelocationCopy> {
         return Vec::new();
     }
     let Some(pool_stats) = crate::texheap::pool_stats() else { return Vec::new() };
-    let pool_eligible: [bool; 3] = std::array::from_fn(|i| {
-        i != 1
-            && pool_stats[i].blocks >= 2
-            && pool_stats[i].block_bytes.saturating_sub(pool_stats[i].alloc_bytes) >= COMPACT_POOL_MIN_FREE_BYTES
+    let max_live_by_pool: [u64; 3] = std::array::from_fn(|i| {
+        if i == 1 || pool_stats[i].blocks < 2 {
+            return 0;
+        }
+        pool_victim_max_live(pool_stats[i].block_bytes.saturating_sub(pool_stats[i].alloc_bytes))
     });
-    if !pool_eligible.iter().any(|&e| e) {
+    if !max_live_by_pool.iter().any(|&m| m > 0) {
         return Vec::new();
     }
 
     let (active_victim, backoff_heaps) = with_compact(|c| {
-        if number < c.last_plan_sub.saturating_add(COMPACT_SUBMISSION_STRIDE) || c.pending.len() >= COMPACT_MAX_IN_FLIGHT {
+        let in_flight_bytes: u64 = c.pending.iter().map(|p| p.new_bytes).sum();
+        if number < c.last_plan_sub.saturating_add(COMPACT_SUBMISSION_STRIDE)
+            || c.pending.len() >= COMPACT_MAX_IN_FLIGHT_ITEMS
+            || in_flight_bytes >= COMPACT_MAX_IN_FLIGHT_BYTES
+        {
             return (None, None);
         }
         c.last_plan_sub = number;
@@ -5271,7 +5285,8 @@ pub(crate) fn plan_compaction(number: u64) -> Vec<RelocationCopy> {
         bytes: u64,
         heap_id: u64,
         pool: u8,
-        unmovable: bool,
+        permanent_pin: bool,
+        skip_now: bool,
     }
 
     let entries: Vec<LiveEntry> = {
@@ -5295,10 +5310,9 @@ pub(crate) fn plan_compaction(number: u64) -> Vec<RelocationCopy> {
                 && heap_id != 0
                 && pool != 0xFF
             {
-                let unmovable = hosted.rest != SHADER_READ
-                    || !hosted.ready()
+                let permanent_pin = hosted.rest != SHADER_READ;
+                let skip_now = !hosted.ready()
                     || hosted.queued.load(Relaxed) != 0
-                    || hosted.left.load(Relaxed)
                     || lingering_ptrs.contains(&ptr);
                 out.push(LiveEntry {
                     hosted,
@@ -5306,7 +5320,8 @@ pub(crate) fn plan_compaction(number: u64) -> Vec<RelocationCopy> {
                     bytes,
                     heap_id,
                     pool,
-                    unmovable,
+                    permanent_pin,
+                    skip_now,
                 });
             }
             true
@@ -5318,6 +5333,7 @@ pub(crate) fn plan_compaction(number: u64) -> Vec<RelocationCopy> {
         pool: u8,
         live_bytes: u64,
         has_unmovable: bool,
+        movable_count: usize,
         entries: Vec<LiveEntry>,
     }
     let mut by_heap: HashMap<u64, HeapGroup> = HashMap::new();
@@ -5326,21 +5342,25 @@ pub(crate) fn plan_compaction(number: u64) -> Vec<RelocationCopy> {
             pool: entry.pool,
             live_bytes: 0,
             has_unmovable: false,
+            movable_count: 0,
             entries: Vec::new(),
         });
         g.live_bytes += entry.bytes;
-        g.has_unmovable |= entry.unmovable;
+        g.has_unmovable |= entry.permanent_pin;
         if backoff_heaps.contains(&entry.heap_id) {
             g.has_unmovable = true;
+        }
+        if !entry.skip_now && !entry.hosted.relocating.load(Relaxed) {
+            g.movable_count += 1;
         }
         g.entries.push(entry);
     }
 
     let summary: Vec<(u8, u64, u64, bool)> = by_heap
         .iter()
-        .map(|(&heap_id, g)| (g.pool, heap_id, g.live_bytes, g.has_unmovable))
+        .map(|(&heap_id, g)| (g.pool, heap_id, g.live_bytes, g.has_unmovable || g.movable_count == 0))
         .collect();
-    let victim = select_victim_heap(&summary, active_victim, pool_eligible, COMPACT_VICTIM_MAX_LIVE_BYTES);
+    let victim = select_victim_heap(&summary, active_victim, max_live_by_pool);
     let emptied_prev = active_victim.is_some_and(|(_, ah)| !by_heap.contains_key(&ah));
 
     let Some((victim_pool, victim_heap)) = victim else {
@@ -5362,15 +5382,20 @@ pub(crate) fn plan_compaction(number: u64) -> Vec<RelocationCopy> {
 
     let Some(group) = by_heap.remove(&victim_heap) else { return Vec::new() };
     let Some(host) = crate::host::host() else { return Vec::new() };
+    let max_batch_count = if victim_pool == 2 {
+        COMPACT_BATCH_MAX_COUNT_SMALL
+    } else {
+        COMPACT_BATCH_MAX_COUNT
+    };
     let mut batch = Vec::new();
     let mut batch_bytes = 0u64;
     let mut hit_backoff = false;
 
     for entry in group.entries {
-        if entry.hosted.relocating.load(Relaxed) {
+        if entry.skip_now || entry.hosted.relocating.load(Relaxed) {
             continue;
         }
-        if batch.len() >= COMPACT_BATCH_MAX_COUNT
+        if batch.len() >= max_batch_count
             || (!batch.is_empty() && batch_bytes.saturating_add(entry.bytes) > COMPACT_BATCH_MAX_BYTES)
         {
             break;
@@ -5467,7 +5492,25 @@ pub(crate) fn abort_compaction(copies: Vec<RelocationCopy>) {
 
 #[cfg(test)]
 mod compact_tests {
-    use super::select_victim_heap;
+    use super::{
+        COMPACT_POOL_HIGH_FREE_BYTES, COMPACT_POOL_MIN_FREE_BYTES, COMPACT_VICTIM_MAX_LIVE_BYTES,
+        COMPACT_VICTIM_MAX_LIVE_HIGH_SLACK, pool_victim_max_live, select_victim_heap,
+    };
+
+    #[test]
+    fn pool_victim_max_live_scales_up_under_high_pool_slack() {
+        assert_eq!(pool_victim_max_live(0), 0);
+        assert_eq!(pool_victim_max_live(COMPACT_POOL_MIN_FREE_BYTES - 1), 0);
+        assert_eq!(pool_victim_max_live(COMPACT_POOL_MIN_FREE_BYTES), COMPACT_VICTIM_MAX_LIVE_BYTES);
+        assert_eq!(
+            pool_victim_max_live(COMPACT_POOL_HIGH_FREE_BYTES - 1),
+            COMPACT_VICTIM_MAX_LIVE_BYTES
+        );
+        assert_eq!(
+            pool_victim_max_live(COMPACT_POOL_HIGH_FREE_BYTES),
+            COMPACT_VICTIM_MAX_LIVE_HIGH_SLACK
+        );
+    }
 
     #[test]
     fn select_victim_heap_picks_sparsest_and_respects_eligibility_and_sticky_active() {
@@ -5475,27 +5518,36 @@ mod compact_tests {
         let heaps = vec![
             (1, 0x100, mb(4), false),  // RT/DS pool 1 -> always excluded
             (0, 0x200, mb(2), true),   // unmovable -> excluded
-            (0, 0x300, mb(30), false), // over 24 MB threshold -> excluded
-            (0, 0x400, mb(12), false), // eligible
-            (2, 0x500, mb(6), false),  // sparsest eligible when both pools eligible
+            (0, 0x300, mb(36), false), // over high-slack 32 MB threshold -> excluded
+            (0, 0x400, mb(12), false), // eligible under 24 MB
+            (2, 0x500, mb(28), false), // eligible in pool 2 only under high slack (32 MB)
         ];
 
-        // Prefers sparsest eligible heap across eligible pools.
-        assert_eq!(select_victim_heap(&heaps, None, [true, false, true], mb(24)), Some((2, 0x500)));
-
-        // Keeps active_victim until empty or ineligible.
+        // Standard 24 MB limit for pool 0 & pool 2 excludes pool 2's 28 MB heap.
         assert_eq!(
-            select_victim_heap(&heaps, Some((0, 0x400)), [true, false, true], mb(24)),
+            select_victim_heap(&heaps, None, [mb(24), 0, mb(24)]),
             Some((0, 0x400))
         );
 
-        // Falls back if active_victim disappears or pool stops qualifying.
+        // High-slack 32 MB limit in pool 2 admits 0x500, while pool 0's 0x400 is still smaller.
         assert_eq!(
-            select_victim_heap(&heaps, Some((2, 0x500)), [true, false, false], mb(24)),
+            select_victim_heap(&heaps, None, [mb(24), 0, mb(32)]),
+            Some((0, 0x400))
+        );
+
+        // Sticky active selects 0x500 when pool 2 is under high slack (32 MB).
+        assert_eq!(
+            select_victim_heap(&heaps, Some((2, 0x500)), [mb(24), 0, mb(32)]),
+            Some((2, 0x500))
+        );
+
+        // Falls back to pool 0 if pool 2 drops below 160 MB free (max_live reverts to 24 MB).
+        assert_eq!(
+            select_victim_heap(&heaps, Some((2, 0x500)), [mb(24), 0, mb(24)]),
             Some((0, 0x400))
         );
 
         // Returns None when no pool meets eligibility.
-        assert_eq!(select_victim_heap(&heaps, None, [false, false, false], mb(24)), None);
+        assert_eq!(select_victim_heap(&heaps, None, [0, 0, 0]), None);
     }
 }

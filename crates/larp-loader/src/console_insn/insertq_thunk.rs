@@ -598,4 +598,74 @@ mod tests {
         // SAFETY: frees the test page.
         unsafe { VirtualFree(page as _, 0, MEM_RELEASE) };
     }
+
+    /// What one `insertq` costs emulated (its `#UD` through a vectored
+    /// handler into `console_insn::emulate`, as in the title) and as a call
+    /// to its thunk, on this host. Only meaningful without SSE4a. Run with
+    /// `cargo test -p larp-loader --release -- --ignored --nocapture insertq_cost`.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn insertq_cost_emulated_and_as_a_thunk() {
+        use std::time::Instant;
+        use windows_sys::Win32::Foundation::EXCEPTION_ILLEGAL_INSTRUCTION;
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            AddVectoredExceptionHandler, EXCEPTION_POINTERS, RemoveVectoredExceptionHandler,
+        };
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+            // SAFETY: the system passes the exception being dispatched.
+            unsafe {
+                if (*(*info).ExceptionRecord).ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION {
+                    return 0;
+                }
+                super::super::emulate(&mut *(*info).ContextRecord)
+            }
+        }
+        let sse4a = std::arch::x86_64::__cpuid(0x8000_0001).ecx & 1 << 6 != 0;
+        if sse4a {
+            eprintln!("insertq cost: this host has SSE4a, nothing faults");
+            return;
+        }
+        // SAFETY: one RWX test page.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) }
+            as *mut u8;
+        assert!(!page.is_null());
+        // The title's `insertq xmm1, xmm2, 8, 0x18` (as at +0x55B1811, there xmm1, xmm1), then `ret`.
+        let site: [u8; 7] = [0xF2, 0x0F, 0x78, 0xCA, 0x08, 0x18, 0xC3];
+        let slot = layout(1, 2, 8, 0x18).expect("a thunk");
+        // SAFETY: both fit the page: the site at 0, the thunk at 0x100.
+        unsafe {
+            std::ptr::copy_nonoverlapping(site.as_ptr(), page, site.len());
+            std::ptr::copy_nonoverlapping(slot.bytes.as_ptr(), page.add(0x100), slot.bytes.len());
+        }
+        let run = |target: u64, n: u32| -> f64 {
+            let start = Instant::now();
+            for _ in 0..n {
+                // SAFETY: each target is a callable leaf ending in `ret`; xmm1 and xmm2 are declared clobbered.
+                unsafe {
+                    std::arch::asm!("call {t}", t = in(reg) target, out("xmm1") _, out("xmm2") _);
+                }
+            }
+            start.elapsed().as_secs_f64() * 1e9 / f64::from(n)
+        };
+        // SAFETY: first in the chain, removed below.
+        let veh = unsafe { AddVectoredExceptionHandler(1, Some(handler)) };
+        assert!(!veh.is_null());
+        let (emulated, thunk) = (page as u64, page as u64 + 0x100);
+        run(emulated, 1_000);
+        run(thunk, 100_000);
+        for round in 1..=5 {
+            let e = run(emulated, 20_000);
+            let t = run(thunk, 2_000_000);
+            eprintln!("insertq cost round {round}: emulated {e:.0} ns, thunk {t:.2} ns, {:.0}x", e / t);
+        }
+        // SAFETY: the handler added above; the test page.
+        unsafe {
+            RemoveVectoredExceptionHandler(veh);
+            VirtualFree(page as _, 0, MEM_RELEASE);
+        }
+    }
 }

@@ -19,8 +19,8 @@
 //! of the device, and the swap chain through its proxy of the factory. With
 //! anything missing (the folder, a signature, the feature on this card, a
 //! proxy) the layer runs as it does without it, with a line in the log that
-//! says why. The folder is `LARP_SKODAR_PATH`, else `LARP_STREAMLINE_PATH`,
-//! else `LARP_STREAMLINE_DIR`, else `streamline` beside the program:
+//! says why. The folder is `LARP_STREAMLINE_DIR` (the Streamline backend's own),
+//! else `streamline` beside the program:
 //! `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`,
 //! `sl.pcl.dll` and `nvngx_dlssg.dll`, NVIDIA's own files. `LARP_DLSS_PATH`
 //! is Streamline's second plugin folder, so that NGX, which Streamline sets
@@ -65,14 +65,8 @@ pub fn wanted() -> bool {
 
 /// The folder of Streamline's files.
 fn folder() -> PathBuf {
-    for name in [
-        "LARP_SKODAR_PATH",
-        "LARP_STREAMLINE_PATH",
-        "LARP_STREAMLINE_DIR",
-    ] {
-        if let Some(dir) = std::env::var_os(name).filter(|v| !v.is_empty()) {
-            return PathBuf::from(dir);
-        }
+    if let Some(dir) = std::env::var_os("LARP_STREAMLINE_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
     }
     std::env::current_exe()
         .ok()
@@ -185,7 +179,7 @@ fn load_and_init() -> Result<(), String> {
     let path = std::path::absolute(dir.join(INTERPOSER)).map_err(|e| e.to_string())?;
     if !path.is_file() {
         return Err(format!(
-            "no {INTERPOSER} in {} (LARP_SKODAR_PATH)",
+            "no {INTERPOSER} in {} (LARP_STREAMLINE_DIR)",
             dir.display()
         ));
     }
@@ -892,26 +886,9 @@ fn unprojection(m: &abi::Float4x4) -> abi::Float4x4 {
     ]
 }
 
-/// Whether the title's camera is given to Streamline where there is one
-/// (the default); `LARP_SKODAR_CAMERA=0` gives the projection only, as
-/// Darner does, camera motion left to the motion vectors. Read once.
-fn title_camera() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var_os("LARP_SKODAR_CAMERA").is_none_or(|v| v != "0");
-        if !on {
-            tracing::info!(
-                "Skodar: LARP_SKODAR_CAMERA=0: the projection only, not the title's camera"
-            );
-        }
-        on
-    })
-}
-
-/// The frame's camera as given to Streamline: none with
-/// `LARP_SKODAR_CAMERA=0`.
+/// The frame's camera as given to Streamline, where the title has one.
 fn camera_of<'a>(f: &'a Frame) -> Option<&'a Camera> {
-    f.camera.as_ref().filter(|_| title_camera())
+    f.camera.as_ref()
 }
 
 /// The last tagged frame's render, motion vector and back buffer sizes;
@@ -946,8 +923,7 @@ fn fit(
 /// the frames (what a moving object uncovers is placed by it). Without, as
 /// Darner makes them: the projection made of the field of view, the aspect
 /// and the depth range; camera motion only in the motion vectors, the camera
-/// at the origin and clip-to-previous-clip the identity. With
-/// `LARP_SKODAR_CAMERA=0` ([`title_camera`]) always the latter.
+/// at the origin and clip-to-previous-clip the identity.
 fn constants(f: &Frame) -> abi::Constants {
     let scale = |i: usize| {
         let s = if f.vectors_scale[i] == 0.0 {

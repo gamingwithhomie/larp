@@ -119,6 +119,15 @@ fn said(n: u64) -> bool {
 }
 
 unsafe extern "system" fn on_break(info: *mut EXCEPTION_POINTERS) -> i32 {
+    // SAFETY: passed on as the system gave it.
+    unsafe { on_break_within(info, WAIT_MOST) }
+}
+
+/// [`on_break`], waiting at most `most`.
+///
+/// # Safety
+/// `info` is an exception being dispatched, as a handler is given it.
+unsafe fn on_break_within(info: *mut EXCEPTION_POINTERS, most: Duration) -> i32 {
     // SAFETY: the system passes the exception being dispatched and the
     // context of the thread that raised it.
     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
@@ -136,7 +145,7 @@ unsafe extern "system" fn on_break(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     // SAFETY: the pool's pointer is in the image and the pool object stays
     // committed (`install`'s contract).
-    let (waited, came_back) = wait_for_free(|| unsafe { take.free() }, WAIT_MOST);
+    let (waited, came_back) = wait_for_free(|| unsafe { take.free() }, most);
     // The batch's kind is still in r8 (the take's third argument).
     let kind = context.R8 as u32;
     if !came_back {
@@ -317,6 +326,17 @@ mod tests {
     /// `on_break` with a fabricated exception: what it returns and the `rip`
     /// it leaves.
     fn break_with(code: NTSTATUS, at: usize, rax: u64, rsi: u64) -> (i32, u64) {
+        break_within(code, at, rax, rsi, WAIT_MOST)
+    }
+
+    /// [`break_with`], waiting at most `most`.
+    fn break_within(
+        code: NTSTATUS,
+        at: usize,
+        rax: u64,
+        rsi: u64,
+        most: Duration,
+    ) -> (i32, u64) {
         use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_RECORD};
         // SAFETY: plain data; zero is a valid value for every field used.
         let (mut record, mut context): (EXCEPTION_RECORD, CONTEXT) =
@@ -331,7 +351,7 @@ mod tests {
             ContextRecord: &mut context,
         };
         // SAFETY: the record and context live across the call.
-        let returned = unsafe { on_break(&mut info) };
+        let returned = unsafe { on_break_within(&mut info, most) };
         (returned, context.Rip)
     }
 
@@ -340,8 +360,8 @@ mod tests {
     #[test]
     fn a_failed_registration_installs_nothing_and_the_handler_resumes_only_the_empty_take() {
         // A pool whose free list holds context 2, and the image's pointer to it.
-        let pool: &'static mut [u64; 8] = Box::leak(Box::new([0; 8]));
-        pool[4] = 0x7_0000_0000 | 0x2;
+        let pool: &'static [AtomicU64; 8] = Box::leak(Box::default());
+        pool[4].store(0x7_0000_0000 | 0x2, Ordering::Release);
         let pointer: &'static usize = Box::leak(Box::new(pool.as_ptr() as usize));
         let t = take(pointer as *const usize as usize);
         let empty = 0x513B_0000_0000 | 0x1_FFFE;
@@ -403,6 +423,40 @@ mod tests {
         assert_eq!(
             break_with(bp, AT + 1, empty, EMPTY_RSI),
             (EXCEPTION_CONTINUE_EXECUTION, t.retest as u64)
+        );
+
+        // The pool empty until another thread gives a context back while the
+        // handler waits: not resumed before that, and resumed after.
+        pool[4].store(empty, Ordering::Release);
+        let given_back = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(30));
+                given_back.store(true, Ordering::Release);
+                pool[4].store(0x513C_0000_0000 | 0x1, Ordering::Release);
+            });
+            assert_eq!(
+                break_with(bp, AT, empty, EMPTY_RSI),
+                (EXCEPTION_CONTINUE_EXECUTION, t.retest as u64)
+            );
+            assert!(
+                given_back.load(Ordering::Acquire),
+                "resumed before a context was back"
+            );
+        });
+
+        // No context comes back in time: the breakpoint goes on to the
+        // title's own end, rip unchanged.
+        pool[4].store(empty, Ordering::Release);
+        let caught = CAUGHT.load(Ordering::Relaxed);
+        assert_eq!(
+            break_within(bp, AT, empty, EMPTY_RSI, Duration::from_millis(20)),
+            (EXCEPTION_CONTINUE_SEARCH, AT as u64)
+        );
+        assert_eq!(
+            CAUGHT.load(Ordering::Relaxed),
+            caught,
+            "a take that breaks is not counted as caught"
         );
     }
 

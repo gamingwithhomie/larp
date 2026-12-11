@@ -4538,6 +4538,44 @@ pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the host GPU is AMD's (`VendorId == 0x1002`); see [`set_host_amd`].
+static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: whether the host GPU is AMD's ([`host_is_amd`]),
+    /// whatever [`set_host_amd`] said.
+    pub(crate) static TEST_HOST_AMD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tells the translator whether the host GPU is AMD's (`VendorId == 0x1002`).
+pub fn set_host_amd(amd: bool) {
+    HOST_IS_AMD.store(amd, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU is AMD's ([`set_host_amd`]).
+pub fn host_is_amd() -> bool {
+    #[cfg(test)]
+    if let Some(amd) = TEST_HOST_AMD.get() {
+        return amd;
+    }
+    HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a lane-independent compute shader (`!console_lanes`, and not an
+/// implicit single-wave LDS shader) should emit `WaveSize(32)` on AMD.
+///
+/// Without an explicit `WaveSize`, AMD's DXIL compiler defaults compute shaders
+/// to Wave64 (halving VGPR occupancy and doubling branch divergence). Gated to
+/// AMD hosts when the shader allocates no LDS or was already compiled for
+/// console Wave32 (`lds_dwords == 0 || !wave64`), preserving implicit
+/// intra-wave64 ordering for Wave64 LDS shaders and keeping non-AMD output
+/// byte-identical.
+#[inline]
+pub(super) fn amd_wave32_cs_for(is_amd: bool, lds_dwords: u32, wave64: bool) -> bool {
+    is_amd && (lds_dwords == 0 || !wave64)
+}
+
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
 /// stages of a graphics pipeline (`super::shader::USER_ZERO`); compute programs and other
 /// GPUs read their rows as before.
@@ -5209,6 +5247,8 @@ impl<'a> Lower<'a> {
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
+            } else if amd_wave32_cs_for(host_is_amd(), s.lds_dwords, x.native.wave64) {
+                s.wave_size = Some(32);
             }
         }
         let mut no_barrier = HashSet::new();
@@ -19831,6 +19871,129 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    fn lower_cs_for_wave_size(
+        wave64: bool,
+        threads: [u32; 3],
+        lds_granules: u32,
+        body: &[u32],
+        is_amd: Option<bool>,
+    ) -> super::Lowered {
+        struct ResetAmd(Option<bool>);
+        impl Drop for ResetAmd {
+            fn drop(&mut self) {
+                super::TEST_HOST_AMD.set(self.0);
+            }
+        }
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(body);
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64,
+            vgprs: 8,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (5 << 1) | ((lds_granules & 0x1FF) << 15),
+                threads,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let _guard = ResetAmd(super::TEST_HOST_AMD.replace(is_amd));
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+    }
+
+    #[test]
+    fn amd_wave32_cs_predicate_gates_vendor_lds_and_wave64() {
+        for (is_amd, lds_dwords, wave64, expected) in [
+            (false, 0, false, false),
+            (false, 0, true, false),
+            (false, 128, false, false),
+            (false, 128, true, false),
+            (true, 0, false, true),
+            (true, 0, true, true),
+            (true, 128, false, true),
+            (true, 128, true, false),
+        ] {
+            assert_eq!(
+                super::amd_wave32_cs_for(is_amd, lds_dwords, wave64),
+                expected,
+                "is_amd={is_amd} lds_dwords={lds_dwords} wave64={wave64}"
+            );
+        }
+    }
+
+    #[test]
+    fn amd_emits_wave32_for_lane_independent_cs_and_leaves_non_amd_byte_identical() {
+        // Simple lane-independent body: v_mov_b32 v0, 0
+        let plain = [vop1(0x001, 0, 128)];
+
+        // 1. Wave64 CS with no LDS: AMD emits WaveSize(32); non-AMD stays None and byte-identical.
+        let base_w64 = lower_cs_for_wave_size(true, [64, 1, 1], 0, &plain, None);
+        let non_amd_w64 = lower_cs_for_wave_size(true, [64, 1, 1], 0, &plain, Some(false));
+        let amd_w64 = lower_cs_for_wave_size(true, [64, 1, 1], 0, &plain, Some(true));
+        assert_eq!(base_w64.wave_size, None);
+        assert_eq!(non_amd_w64.wave_size, None);
+        assert_eq!(non_amd_w64.dxil, base_w64.dxil, "non-AMD wave64 CS must be byte-identical");
+        assert_eq!(amd_w64.wave_size, Some(32), "AMD lane-independent wave64 CS without LDS must emit WaveSize(32)");
+        assert_ne!(amd_w64.dxil, base_w64.dxil);
+
+        // 2. Wave32 CS with LDS (>1 wave group): AMD emits WaveSize(32); non-AMD stays None.
+        let non_amd_w32_lds = lower_cs_for_wave_size(false, [64, 1, 1], 1, &plain, Some(false));
+        let amd_w32_lds = lower_cs_for_wave_size(false, [64, 1, 1], 1, &plain, Some(true));
+        assert_eq!(non_amd_w32_lds.wave_size, None);
+        assert_eq!(amd_w32_lds.wave_size, Some(32), "AMD wave32 CS with LDS must emit WaveSize(32)");
+
+        // 3. Wave64 CS with LDS (>1 wave group): AMD must NOT force WaveSize(32) (implicit intra-wave64 LDS).
+        let non_amd_w64_lds = lower_cs_for_wave_size(true, [128, 1, 1], 1, &plain, Some(false));
+        let amd_w64_lds = lower_cs_for_wave_size(true, [128, 1, 1], 1, &plain, Some(true));
+        assert_eq!(non_amd_w64_lds.wave_size, None);
+        assert_eq!(amd_w64_lds.wave_size, None, "AMD wave64 CS with LDS must not force WaveSize(32)");
+        assert_eq!(amd_w64_lds.dxil, non_amd_w64_lds.dxil);
+
+        // 4. Wave64 CS with cross-lane op (`v_mbcnt_lo_u32_b32`): keeps WaveSize(64) on AMD too.
+        let cross_lane = vop3(0x365, 0, 193, 128, 128);
+        let non_amd_cross = lower_cs_for_wave_size(true, [64, 1, 1], 0, &cross_lane, Some(false));
+        let amd_cross = lower_cs_for_wave_size(true, [64, 1, 1], 0, &cross_lane, Some(true));
+        assert_eq!(non_amd_cross.wave_size, Some(64));
+        assert_eq!(amd_cross.wave_size, Some(64));
+        assert_eq!(amd_cross.dxil, non_amd_cross.dxil);
     }
 }
 

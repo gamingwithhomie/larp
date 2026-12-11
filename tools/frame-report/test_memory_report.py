@@ -113,6 +113,27 @@ class MemoryReportTests(unittest.TestCase):
             self.assertEqual(result.returncode, 2)
             self.assertEqual(list(root.iterdir()), [log])
 
+    def test_cli_reads_utf16_and_utf8_bom_logs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name, encoding in (("utf16", "utf-16"), ("utf8-bom", "utf-8-sig")):
+                with self.subTest(encoding=encoding):
+                    log = root / f"{name}.log"
+                    output = root / name
+                    log.write_text(
+                        memory_line("2026-01-01T00:00:00Z", 8192, 4096, 1024, 6144) + "\n",
+                        encoding=encoding,
+                    )
+                    result = subprocess.run(
+                        [sys.executable, memory_report.__file__, log,
+                         "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z", output],
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    data = json.loads(output.with_suffix(".json").read_text(encoding="utf-8"))
+                    self.assertEqual(data["peak_private_commit_mb"], 8192)
+                    self.assertEqual(data["samples"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

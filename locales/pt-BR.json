@@ -425,7 +425,7 @@
         "setting.small_cull_threshold.label": "Descarte de objetos pequenos",
         "setting.ssro_sample_count.about": "Amostras do reflexo e da oclusão em espaço de tela.",
         "setting.ssro_sample_count.label": "Amostras em espaço de tela",
-        "setting.start_reason.hdr_output": "a tela é informada ao título e o espaço de cor da cadeia de troca é escolhido uma vez na inicialização",
+        "setting.start_reason.hdr": "a tela é informada ao título e o espaço de cor da cadeia de troca é escolhido uma vez na inicialização",
         "setting.start_reason.hdr_peak_nits": "a tela é informada ao título uma vez na inicialização",
         "setting.start_reason.hud_reset": "o reinício de quadros do HUD experimental não está disponível",
         "setting.start_reason.no_update_hook": "sem hook da condição de atualização do gerenciador de configurações",

@@ -428,7 +428,7 @@
         "setting.small_cull_threshold.label": "小物件剔除閾值",
         "setting.ssro_sample_count.about": "螢幕空間反射與遮蔽的取樣數。",
         "setting.ssro_sample_count.label": "螢幕空間取樣",
-        "setting.start_reason.hdr_output": "顯示器會在啟動時告知程式，並一次選定交換鏈的色彩空間",
+        "setting.start_reason.hdr": "顯示器會在啟動時告知程式，並一次選定交換鏈的色彩空間",
         "setting.start_reason.hdr_peak_nits": "顯示器會在啟動時告知程式",
         "setting.start_reason.hud_reset": "實驗性 HUD 幀重置無法使用",
         "setting.start_reason.no_update_hook": "未掛鉤設定管理員的更新條件",

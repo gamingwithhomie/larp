@@ -426,7 +426,7 @@
         "setting.small_cull_threshold.label": "Small object cull size",
         "setting.ssro_sample_count.about": "Samples of the screen-space reflection and occlusion.",
         "setting.ssro_sample_count.label": "Screen-space samples",
-        "setting.start_reason.hdr_output": "the display is told to the title, and the swap chain's colour space chosen, once at start",
+        "setting.start_reason.hdr": "the display is told to the title, and the swap chain's colour space chosen, once at start",
         "setting.start_reason.hdr_peak_nits": "the display is told to the title once, at start",
         "setting.start_reason.hud_reset": "the experimental HUD frame reset is unavailable",
         "setting.start_reason.no_update_hook": "no hook of the condition of the settings manager's update",

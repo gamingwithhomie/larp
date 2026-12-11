@@ -429,7 +429,7 @@
         "setting.small_cull_threshold.label": "Kleinteil-Culling",
         "setting.ssro_sample_count.about": "Samples für Bildschirmraum-Reflexion und -Verdeckung.",
         "setting.ssro_sample_count.label": "SSRO-Samples",
-        "setting.start_reason.hdr_output": "dem Titel wird das Display mitgeteilt und der Farbraum der Swapchain einmal beim Start gewählt",
+        "setting.start_reason.hdr": "dem Titel wird das Display mitgeteilt und der Farbraum der Swapchain einmal beim Start gewählt",
         "setting.start_reason.hdr_peak_nits": "dem Titel wird das Display einmal beim Start mitgeteilt",
         "setting.start_reason.hud_reset": "der experimentelle HUD-Frame-Reset ist nicht verfügbar",
         "setting.start_reason.no_update_hook": "kein Hook für die Update-Bedingung des Einstellungs-Managers",

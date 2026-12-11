@@ -423,7 +423,7 @@
     "setting.small_cull_threshold.label": "Отсечение мелочей",
     "setting.ssro_sample_count.about": "Число сэмплов экранных отражений и затенения (SSRO).",
     "setting.ssro_sample_count.label": "Сэмплы SSRO",
-    "setting.start_reason.hdr_output": "дисплей передаётся приложению, а цветовое пространство цепочки вывода выбирается один раз при запуске",
+    "setting.start_reason.hdr": "дисплей передаётся приложению, а цветовое пространство цепочки вывода выбирается один раз при запуске",
     "setting.start_reason.hdr_peak_nits": "дисплей передаётся приложению один раз при запуске",
     "setting.start_reason.hud_reset": "экспериментальный сброс кадра HUD недоступен",
     "setting.start_reason.no_update_hook": "нет хука обновления менеджера настроек",

@@ -429,7 +429,7 @@
         "setting.small_cull_threshold.label": "小物体剔除阈值",
         "setting.ssro_sample_count.about": "屏幕空间反射与遮蔽的采样数。",
         "setting.ssro_sample_count.label": "屏幕空间采样",
-        "setting.start_reason.hdr_output": "显示设备会在启动时告知程序，并一次性选择交换链的色彩空间",
+        "setting.start_reason.hdr": "显示设备会在启动时告知程序，并一次性选择交换链的色彩空间",
         "setting.start_reason.hdr_peak_nits": "显示设备会在启动时告知程序",
         "setting.start_reason.hud_reset": "实验性 HUD 帧重置不可用",
         "setting.start_reason.no_update_hook": "未挂钩设置管理器的更新条件",

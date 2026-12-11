@@ -430,7 +430,7 @@
         "setting.small_cull_threshold.label": "Dimensione di scarto degli oggetti piccoli",
         "setting.ssro_sample_count.about": "Campioni dei riflessi e dell'occlusione screen-space.",
         "setting.ssro_sample_count.label": "Campioni screen-space",
-        "setting.start_reason.hdr_output": "il display viene comunicato al titolo e lo spazio colore della swap chain viene scelto una volta all'avvio",
+        "setting.start_reason.hdr": "il display viene comunicato al titolo e lo spazio colore della swap chain viene scelto una volta all'avvio",
         "setting.start_reason.hdr_peak_nits": "il display viene comunicato al titolo una volta all'avvio",
         "setting.start_reason.hud_reset": "il reset dei frame dell'HUD sperimentale non è disponibile",
         "setting.start_reason.no_update_hook": "nessun hook della condizione di aggiornamento del gestore impostazioni",

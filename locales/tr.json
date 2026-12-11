@@ -426,7 +426,7 @@
         "setting.small_cull_threshold.label": "Küçük nesne eleme",
         "setting.ssro_sample_count.about": "Ekran alanı yansıma ve oklüzyon örnek sayısı.",
         "setting.ssro_sample_count.label": "SSRO örnekleri",
-        "setting.start_reason.hdr_output": "ekran uygulamaya bildirilir ve takas zincirinin renk uzayı başlangıçta bir kez seçilir",
+        "setting.start_reason.hdr": "ekran uygulamaya bildirilir ve takas zincirinin renk uzayı başlangıçta bir kez seçilir",
         "setting.start_reason.hdr_peak_nits": "ekran uygulamaya başlangıçta bir kez bildirilir",
         "setting.start_reason.hud_reset": "deneysel HUD kare sıfırlaması kullanılamıyor",
         "setting.start_reason.no_update_hook": "ayar yöneticisi güncelleme koşulu hook'u yok",

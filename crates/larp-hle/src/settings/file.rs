@@ -221,7 +221,7 @@ fn start_reason_key(why: &str) -> Option<&'static str> {
             "setting.start_reason.rt_local_shadows"
         }
         "the display is told to the title, and the swap chain's colour space chosen, once at start" => {
-            "setting.start_reason.hdr_output"
+            "setting.start_reason.hdr"
         }
         "the display is told to the title once, at start" => {
             "setting.start_reason.hdr_peak_nits"

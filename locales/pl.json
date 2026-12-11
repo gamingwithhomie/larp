@@ -425,7 +425,7 @@
         "setting.small_cull_threshold.label": "Próg pomijania małych obiektów",
         "setting.ssro_sample_count.about": "Liczba próbek odbić i okluzji w przestrzeni ekranu.",
         "setting.ssro_sample_count.label": "Próbki odbić i okluzji",
-        "setting.start_reason.hdr_output": "wyświetlacz jest przekazywany tytułowi, a przestrzeń barw łańcucha wymiany wybierana raz przy uruchomieniu",
+        "setting.start_reason.hdr": "wyświetlacz jest przekazywany tytułowi, a przestrzeń barw łańcucha wymiany wybierana raz przy uruchomieniu",
         "setting.start_reason.hdr_peak_nits": "wyświetlacz jest przekazywany tytułowi raz przy uruchomieniu",
         "setting.start_reason.hud_reset": "eksperymentalny reset klatek HUD jest niedostępny",
         "setting.start_reason.no_update_hook": "brak hooka warunku aktualizacji menedżera ustawień",

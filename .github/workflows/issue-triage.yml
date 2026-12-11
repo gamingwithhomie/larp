@@ -45,7 +45,9 @@ jobs:
             }
 
             const isBug = (issue.labels || []).some(l => l.name === 'bug') || /^\[Bug\]/i.test(issue.title || '');
-            const hasLog = /user-attachments\/files\/|\.log\b|\.zip\b|larp-logs-|```[\s\S]{80,}```/i.test(issue.body || '');
+            // The bug form's Logs heading itself names `play.log`: leave that heading line out of the check.
+            const body = (issue.body || '').replace(/^###\s*Logs[^\n]*$/im, '');
+            const hasLog = /user-attachments\/files\/|\.log\b|\.zip\b|larp-logs-|```[\s\S]{80,}```/i.test(body);
 
             if (isBug && !hasLog) {
               labels.push('needs-logs');

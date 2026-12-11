@@ -186,18 +186,75 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// 2500 MB ran 14 and 31 minutes without that crash, with the card's use
 /// past its budget by some hundreds of MB, which the system places in the
 /// PC's memory. [`lower_budget`] still only ever lowers.
-fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
+fn auto_stream_budget(asked: u64, process_budget: Option<u64>, physical: u64) -> u64 {
     if asked != 0 {
         return asked;
     }
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
+    // `None` means the WDDM query was unavailable, so discrete adapters may
+    // fall back to their physical capacity. `Some(0)` is a real exhausted
+    // process budget and must not be mistaken for a failed query.
+    let process_budget = process_budget.unwrap_or(physical);
     let third = (process_budget.min(physical) / 3) & !0xFFFF;
     if third == 0 {
         return 0;
     }
     third.max(AUTO_FLOOR)
+}
+
+/// Applies the automatic policy without treating an unknown adapter as discrete.
+fn auto_stream_budget_for_adapter(
+    asked: u64,
+    process_budget: Option<u64>,
+    local_budget: Option<u64>,
+    dedicated: u64,
+    uma: Option<bool>,
+) -> u64 {
+    if asked != 0 {
+        return asked;
+    }
+
+    match uma {
+        Some(true) => {
+            // UMA's dedicated-memory descriptor is only a reservation.
+            // The uncapped WDDM local-segment budget gates the adapter-size
+            // threshold; the process budget determines the one-third share.
+            let (Some(local_budget), Some(process_budget)) = (local_budget, process_budget) else {
+                return 0;
+            };
+            auto_stream_budget(0, Some(process_budget), local_budget)
+        }
+        Some(false) => auto_stream_budget(0, process_budget, dedicated),
+        None => 0,
+    }
+}
+
+/// Whether D3D12 reports the host adapter as unified-memory architecture.
+/// A failed query is unknown, not evidence that the adapter is discrete.
+fn adapter_is_uma(host: &crate::host::Host) -> Option<bool> {
+    let mut architecture =
+        windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_ARCHITECTURE::default();
+    // SAFETY: CheckFeatureSupport fills the correctly sized architecture
+    // structure for node zero on this live device.
+    let result = unsafe {
+        host.device.CheckFeatureSupport(
+            windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_ARCHITECTURE,
+            (&mut architecture as *mut windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_ARCHITECTURE)
+                .cast(),
+            std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_ARCHITECTURE>()
+                as u32,
+        )
+    };
+    if let Err(error) = result {
+        tracing::warn!(
+            ?error,
+            "streamed memory: couldn't query adapter architecture; keeping the title's pool budget"
+        );
+        return None;
+    }
+    Some(architecture.UMA.0 != 0)
 }
 
 /// The least pool budget [`auto_stream_budget`] lowers the title's to
@@ -222,9 +279,12 @@ fn budget_from(from: u8) -> &'static str {
 
 /// The budget the launch asked for (`larp run --stream-budget`) takes
 /// the place of the title's, with the category budgets lowered in its
-/// ratio. Where the launch asked for none and the adapter's dedicated
-/// memory is under 10 GiB, a third of the smaller of that and the
-/// process's card budget is asked for instead ([`auto_stream_budget`]).
+/// ratio. Without an explicit ask, discrete adapters use a third of the
+/// smaller of dedicated capacity and the process budget (falling back to
+/// dedicated capacity only when WDDM telemetry is unavailable). UMA adapters
+/// use the WDDM local-segment capacity for the 10 GiB gate and the process
+/// budget for the share. Unknown architecture or missing UMA telemetry keeps
+/// the title's budget unchanged ([`auto_stream_budget_for_adapter`]).
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (`xmem_set_stream_budgets`: the pool's and one for each
@@ -244,15 +304,43 @@ fn budget_from(from: u8) -> &'static str {
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
 fn lower_budget() {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
-    let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
-    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
-    let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
-    let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    let asked = auto_stream_budget(asked, process, physical);
-    if asked == 0 {
-        return;
-    }
+    let requested = ASKED.load(Relaxed) & !0xFFFF;
+    let (asked, from, source) = if requested != 0 {
+        (requested, BUDGET_ASKED, "--stream-budget")
+    } else {
+        let Some(host) = crate::host::host() else {
+            tracing::warn!("streamed memory: host unavailable; keeping the title's pool budget");
+            return;
+        };
+        let Some(uma) = adapter_is_uma(host) else {
+            return;
+        };
+        let memory = crate::cardmem::streaming_budget();
+        let dedicated = host.adapter_memory();
+        let asked = auto_stream_budget_for_adapter(
+            0,
+            memory.budget,
+            memory.local,
+            dedicated,
+            Some(uma),
+        );
+        if asked == 0 {
+            tracing::info!(
+                uma,
+                local_budget_mb = memory.local.map(|bytes| bytes >> 20),
+                local_process_budget_mb = memory.budget.map(|bytes| bytes >> 20),
+                dedicated_mb = dedicated >> 20,
+                "streamed memory: no automatic pool budget selected; keeping the title's pool budget"
+            );
+            return;
+        }
+        let source = if uma {
+            "auto for this UMA adapter's WDDM local-memory budget"
+        } else {
+            "auto for this card's memory"
+        };
+        (asked, BUDGET_AUTO, source)
+    };
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
@@ -1473,31 +1561,126 @@ mod tests {
     #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
         const MIB: u64 = 1 << 20;
-        // An asked-for budget always stands, whatever the card.
-        assert_eq!(auto_stream_budget(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
-        assert_eq!(auto_stream_budget(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
-        // No ask: a third of the smaller of process budget and the adapter's
-        // physical memory, gated on the physical size being under 10 GiB.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
+
+        // An explicit stream-budget always stands, even when telemetry is absent.
+        assert_eq!(auto_stream_budget(2000 * MIB, None, 0), 2000 * MIB);
+        assert_eq!(auto_stream_budget(2000 * MIB, Some(8 << 30), 16 << 30), 2000 * MIB);
+
+        // A missing WDDM process query falls back to physical capacity on a
+        // discrete adapter; a valid zero budget remains conservative.
+        assert_eq!(auto_stream_budget(0, None, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
+        assert_eq!(auto_stream_budget(0, Some(0), 8 << 30), 0);
+        assert_eq!(auto_stream_budget(0, Some(8 << 30), 8 << 30), ((8 << 30) / 3) & !0xFFFF);
+
         // A third under the floor is raised to it: a 6 GB card's process
-        // budget (5226 MB) would give 1742 MB, which the title cannot fit
-        // in (#3080); an asked-for budget under it still stands.
-        assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), AUTO_FLOOR);
-        assert_eq!(auto_stream_budget(0, 5226 * MIB, 6 << 30), AUTO_FLOOR);
-        assert_eq!(auto_stream_budget(1500 * MIB, 5226 * MIB, 6 << 30), 1500 * MIB);
+        // budget (5226 MB) would give 1742 MB, which the title cannot fit in.
+        assert_eq!(auto_stream_budget(0, Some(6 << 30), 8 << 30), AUTO_FLOOR);
+        assert_eq!(auto_stream_budget(0, Some(5226 * MIB), 6 << 30), AUTO_FLOOR);
+        assert_eq!(auto_stream_budget(1500 * MIB, Some(5226 * MIB), 6 << 30), 1500 * MIB);
         assert_eq!(AUTO_FLOOR & 0xFFFF, 0);
-        // A larger adapter whose process budget currently sits below the
-        // gate (pressure, or a low --card-budget) is not a small card.
-        assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
-        // At and above the physical gate, and with either figure unknown,
-        // nothing is asked for.
-        assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
-        assert_eq!(auto_stream_budget(0, 0, 0), 0);
-        assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+
+        // Larger adapters and unknown capacity are not automatically lowered.
+        assert_eq!(auto_stream_budget(0, Some(8 << 30), 16 << 30), 0);
+        assert_eq!(auto_stream_budget(0, Some(4 << 30), 16 << 30), 0);
+        assert_eq!(auto_stream_budget(0, Some(10 << 30), 10 << 30), 0);
+        assert_eq!(auto_stream_budget(0, Some(16 << 30), 16 << 30), 0);
+        assert_eq!(auto_stream_budget(0, None, 0), 0);
     }
 
+    #[test]
+    fn uma_budget_uses_uncapped_local_budget_for_gate_and_process_budget_for_share() {
+        const GIB: u64 = 1 << 30;
+
+        // A 12 GiB uncapped UMA local budget is not a small adapter even if its process
+        // budget is only 6 GiB; the 128 MiB dedicated reservation is ignored.
+        assert_eq!(
+            auto_stream_budget_for_adapter(
+                0,
+                Some(6 * GIB),
+                Some(12 * GIB),
+                128 << 20,
+                Some(true),
+            ),
+            0
+        );
+        // Below the 10 GiB local-budget gate, the process budget supplies the share.
+        assert_eq!(
+            auto_stream_budget_for_adapter(
+                0,
+                Some(9 * GIB),
+                Some(9 * GIB),
+                128 << 20,
+                Some(true),
+            ),
+            3 * GIB
+        );
+        assert_eq!(
+            auto_stream_budget_for_adapter(
+                0,
+                Some(6 * GIB),
+                Some(9 * GIB),
+                128 << 20,
+                Some(true),
+            ),
+            AUTO_FLOOR
+        );
+    }
+
+    #[test]
+    fn uma_780m_trace_matches_expected_old_and_new_budgets() {
+        const MIB: u64 = 1 << 20;
+        const QUANTUM: u64 = 1 << 16;
+
+        // Reported UMA values: 4,002 MiB reservation, 9,240 MiB local budget,
+        // and 8,924 MiB process budget. Compare the old and corrected policies.
+        let old = (4_002 * MIB / 3) & !(QUANTUM - 1);
+        let new = auto_stream_budget_for_adapter(
+            0,
+            Some(8_924 * MIB),
+            Some(9_240 * MIB),
+            4_002 * MIB,
+            Some(true),
+        );
+
+        assert_eq!(old, 1_334 * MIB);
+        assert_eq!(new, 2_974 * MIB + 10 * QUANTUM);
+    }
+
+    #[test]
+    fn unknown_uma_or_missing_uma_local_budget_keeps_title_default() {
+        const GIB: u64 = 1 << 30;
+
+        assert_eq!(
+            auto_stream_budget_for_adapter(0, Some(6 * GIB), Some(8 * GIB), 8 * GIB, None),
+            0
+        );
+        assert_eq!(
+            auto_stream_budget_for_adapter(0, Some(6 * GIB), None, 128 << 20, Some(true)),
+            0
+        );
+        assert_eq!(
+            auto_stream_budget_for_adapter(0, None, None, 128 << 20, Some(true)),
+            0
+        );
+        assert_eq!(
+            auto_stream_budget_for_adapter(0, Some(0), Some(8 * GIB), 8 * GIB, Some(true)),
+            0
+        );
+        // A card cap remains usable on a discrete adapter when local telemetry
+        // is missing, but it is not enough to classify an UMA adapter.
+        assert_eq!(
+            auto_stream_budget_for_adapter(0, Some(4 * GIB), None, 8 * GIB, Some(false)),
+            AUTO_FLOOR
+        );
+        assert_eq!(
+            auto_stream_budget_for_adapter(0, Some(4 * GIB), None, 128 << 20, Some(true)),
+            0
+        );
+        assert_eq!(
+            auto_stream_budget_for_adapter(1 * GIB, None, None, 0, None),
+            1 * GIB
+        );
+    }
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
         Refused { budget, budget_bytes, room, room_bytes }
     }

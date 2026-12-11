@@ -2352,6 +2352,37 @@ pub(crate) fn private_bytes() -> u64 {
     c.PagefileUsage as u64
 }
 
+/// The system's commit charge and its limit, in bytes (`CommitTotal` and
+/// `CommitLimit` of the performance information: the commit of every
+/// process together, and what the physical memory and the page files can
+/// back). One call, no walk; `None` when the system does not answer. Said
+/// beside [`private_bytes`] in the memory line, so the system's commit
+/// can be told from the process's own.
+pub(crate) fn system_commit() -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::ProcessStatus::{K32GetPerformanceInfo, PERFORMANCE_INFORMATION};
+    let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
+    let mut info = PERFORMANCE_INFORMATION { cb: size, ..Default::default() };
+    // SAFETY: the buffer and its size describe a writable PERFORMANCE_INFORMATION.
+    if unsafe { K32GetPerformanceInfo(&mut info, size) } == 0 || info.PageSize == 0 || info.CommitLimit == 0 {
+        return None;
+    }
+    let page = info.PageSize as u64;
+    Some(((info.CommitTotal as u64).saturating_mul(page), (info.CommitLimit as u64).saturating_mul(page)))
+}
+
+/// The memory line's commit fields, appended after its other fields (tools
+/// read the line by its fields, so the earlier ones keep their words): the
+/// process's commit (its private bytes), then the system's commit and
+/// limit when the system said them.
+pub(crate) fn commit_fields(process: u64, system: Option<(u64, u64)>) -> String {
+    match system {
+        Some((used, limit)) => {
+            format!("; process commit {} MB; system commit {} of {} MB", process >> 20, used >> 20, limit >> 20)
+        }
+        None => format!("; process commit {} MB; system commit unknown", process >> 20),
+    }
+}
+
 /// The process's private memory that is in the PC's physical memory (the
 /// memory lines of the log; a walk of the working set, so off the frame's
 /// path: [`private_bytes`]). The private bytes are not that on
@@ -15435,6 +15466,7 @@ impl Meter {
         );
         crate::overlay::perf::second(busy, copy_mb);
         crate::hostmem::second();
+        crate::sessionwatch::second(elapsed.as_secs_f64(), fps, gpu, draws);
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();
@@ -16262,6 +16294,23 @@ mod meter_tests {
              something of ours to run, neither standing at a wait for the other, 4.0 ms; standing at a wait for the \
              other queue: the graphics queue 0.5 ms, the compute queue 0.0 ms"
         );
+    }
+
+    #[test]
+    fn the_memory_line_ends_with_the_process_commit_then_the_system_commit() {
+        let mb = |n: u64| n << 20;
+        assert_eq!(
+            commit_fields(mb(6_144), Some((mb(21_500), mb(26_169)))),
+            "; process commit 6144 MB; system commit 21500 of 26169 MB"
+        );
+        assert_eq!(commit_fields(mb(6_144), None), "; process commit 6144 MB; system commit unknown");
+    }
+
+    #[test]
+    fn the_process_and_system_commit_are_read() {
+        assert!(private_bytes() > 0);
+        let (used, limit) = system_commit().expect("the system's commit");
+        assert!(used > 0 && used <= limit, "{used} of {limit}");
     }
 
     #[test]
@@ -17673,17 +17722,6 @@ impl Host {
             .collect();
         let own = (desc.Width as u32, desc.Height);
         let (width, height) = crate::output_mode::for_planes(own, over.iter().map(|p| (p.2, p.3)));
-        // The retail title presents its Scaleform UI as a separate 4K RGBA plane.
-        // Keep its size in output selection so opening settings never resizes the swap chain.
-        let over = if crate::overlay::hide_title_interface()
-            && matches!(over.as_slice(), [(_, DXGI_FORMAT_R8G8B8A8_UNORM, 3840, 2160)])
-        {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::info!(frame, "settings: hiding the title's separate UI plane"));
-            &[][..]
-        } else {
-            over.as_slice()
-        };
         if larp_core::NATIVE_OUTPUT.get() == Some(&own) {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));
@@ -17816,7 +17854,7 @@ impl Host {
             crate::cardzones::layer(list, false, "layer: the present's copy");
             let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
             let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
-            for plane in over {
+            for plane in &over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
                 read.extend(there);
                 unread.extend(from);
@@ -17839,7 +17877,7 @@ impl Host {
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
                 }
-                for plane in over {
+                for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
                 }
             }

@@ -138,6 +138,10 @@ pub(crate) struct Shadow {
     /// committed buffer and a packed one (`crate::copyheaps`) start as
     /// zeros.
     unzeroed: bool,
+    /// Of an `unzeroed` copy: zeros for its bytes past the object's (from
+    /// `len` to the buffer's 64 KiB) have gone out with an upload
+    /// ([`OwnedSend::tail`]), the first one.
+    tail_zeroed: AtomicBool,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -2163,6 +2167,7 @@ impl Shadow {
             lines: None,
             uploaded: None,
             unzeroed: false,
+            tail_zeroed: AtomicBool::new(false),
             readback: None,
             held: Default::default(),
             slab: None,
@@ -2395,9 +2400,11 @@ impl Shadow {
     /// recording threads make thousands of these copies (about 5,900, 1.1 s
     /// of their time, in one measured run). A piece is not zeroed, which
     /// this copy does not need: every byte of the object goes up to it
-    /// ahead of the submission that first uses it ([`first_sends`]). What
-    /// differs from a committed buffer is the copy's tail past the object
-    /// to the next 64 KiB. A copy too large for a piece, or one the device
+    /// ahead of the submission that first uses it ([`first_sends`]), and
+    /// with them zeros for the copy's tail past the object to the next
+    /// 64 KiB ([`OwnedSend::tail`]): views reach into it (a typed view's
+    /// slack, a constant view's 256 bytes), and there a committed buffer
+    /// has zeros. A copy too large for a piece, or one the device
     /// refuses to place, is committed and zeroed, as before, and so is one
     /// asked for `zeroed`: the copy whose first upload cannot be made
     /// ([`lookup`]), which nothing else would fill. If that committed buffer
@@ -2417,7 +2424,8 @@ impl Shadow {
         let packed = crate::copyheaps::buffer(size, |heap, offset| host.uav_buffer_from(heap, offset, size));
         let (buffer, made_zeroed) = match packed {
             Some(buffer) => (buffer, true),
-            None => uploaded_buffer(&host.device, size, zeroed, committed)?,
+            // No piece without the zeros its tail takes.
+            None => uploaded_buffer(&host.device, size, zeroed || host.zeros().is_none(), committed)?,
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
@@ -4038,6 +4046,10 @@ pub(crate) struct OwnedSend {
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
     pub(crate) len: u64,
+    /// Bytes of `copy` past `len` the caller fills with zeros in the same
+    /// submission (`Host::zeros`): the tail of a copy that was not made
+    /// zeroed, with its first upload. 0 otherwise.
+    pub(crate) tail: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
     arena: Option<usize>,
@@ -4279,8 +4291,18 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    // Once: under `OWNED_SENDS`, with the upload that is ahead of the
+    // copy's first use.
+    let first = shadow.unzeroed && !shadow.tail_zeroed.swap(true, Ordering::Relaxed);
+    let tail = if first { unfilled_tail(shadow.host_shape().0, len) } else { 0 };
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, tail, arena });
     OWNED_WAITING.store(true, Ordering::Release);
+}
+
+/// The bytes of a buffer of `width` bytes that an upload of `len` bytes to
+/// its start leaves as they were.
+fn unfilled_tail(width: u64, len: u64) -> u64 {
+    width.saturating_sub(len)
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a
@@ -5326,6 +5348,16 @@ mod tests {
         let stored = in_place_of_unfilled("placed", true, || make(None), let_go);
         assert_eq!(stored, None, "no committed buffer: no copy, not the placed one");
         assert_eq!(*did.borrow(), ["placed", "zeroed asked for"]);
+    }
+
+    /// What an upload leaves of a copy: the tail past the object's bytes,
+    /// none where the object fills its buffer or (never made so) is longer.
+    #[test]
+    fn the_unfilled_tail_is_the_buffer_past_the_upload() {
+        assert_eq!(unfilled_tail(1 << 16, 1024), (1 << 16) - 1024);
+        assert_eq!(unfilled_tail(3 << 16, (2 << 16) + 1), (1 << 16) - 1);
+        assert_eq!(unfilled_tail(1 << 16, 1 << 16), 0);
+        assert_eq!(unfilled_tail(1 << 16, (1 << 16) + 1), 0);
     }
 
     /// A copy made zeroed (committed, or packed) with no first upload stays

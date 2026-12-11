@@ -157,9 +157,10 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
 }
 
 // A texture of `asked` in `state`, placed in a piece of a heap; `bytes` is the piece's size.
+// `grow` governs the non-4 KiB pool; `grow_small` governs `pools[2]` (4 KiB small-aligned pool).
 extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
-                                           D3D12_RESOURCE_STATES state, BOOL grow, int transient, ID3D12Resource** texture,
-                                           UINT64* bytes, UINT32* how, UINT64* saved) {
+                                           D3D12_RESOURCE_STATES state, BOOL grow, BOOL grow_small, int transient,
+                                           ID3D12Resource** texture, UINT64* bytes, UINT32* how, UINT64* saved) {
     *texture = nullptr;
     *how = 0;
     *saved = 0;
@@ -169,7 +170,7 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
     if (on_4k(device, &desc, &info)) {
         *bytes = info.SizeInBytes;
-        if (SUCCEEDED(place(heaps, device, &desc, &info, true, transient != 0, state, grow, texture, how))) {
+        if (SUCCEEDED(place(heaps, device, &desc, &info, true, transient != 0, state, grow_small, texture, how))) {
             *how += 4;
             *saved = whole.SizeInBytes - info.SizeInBytes;
             return S_OK;

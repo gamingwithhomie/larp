@@ -438,13 +438,17 @@ pub fn texture_drop_status() -> String {
     }
 }
 
-/// Whether the streamed textures' heaps may grow by `bytes`: the use, with
-/// what those heaps grew by since the frame's look, stays at or under the
-/// target. With no figures, they may.
-pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
+/// Whether the streamed textures' heaps may grow by `primary` or `small`
+/// bytes: the use, with what those heaps grew by since the frame's look,
+/// stays at or under the target. Evaluated from a single snapshot so callers
+/// checking both the primary pool block and the 4 KiB small-pool block incur
+/// no extra lock overhead. With no figures, they may.
+pub(crate) fn may_grow_pair(primary: u64, small: u64) -> (bool, bool) {
+    let (Some(f), at_look) = look() else { return (true, true) };
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    let used = f.used.saturating_add(grown);
+    let target = f.target();
+    (used.saturating_add(primary) <= target, used.saturating_add(small) <= target)
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -581,11 +585,19 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
-        format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::base_block()),
-            mb(all.saturating_sub(pooled))
-        )
+        let (perm, transient) = crate::texheap::block_sizes();
+        let own_heap = mb(all.saturating_sub(pooled));
+        if perm == transient {
+            format!("; the streamed textures' heaps: {blocks} of {} MB, {own_heap} MB in heaps of one texture", mb(perm))
+        } else {
+            format!(
+                "; the streamed textures' heaps: {blocks} ({} MB pooled, {}/{} MB blocks), {own_heap} MB in heaps of \
+                 one texture",
+                mb(pooled),
+                mb(perm),
+                mb(transient)
+            )
+        }
     });
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \

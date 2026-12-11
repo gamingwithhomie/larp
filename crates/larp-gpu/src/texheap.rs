@@ -16,7 +16,7 @@
 //! placed in it (the piece is the texture's private data).
 //!
 //! Whether a heap may be made for a texture is the budget's word
-//! (`crate::cardmem::may_grow`): while the card's use with one more heap is
+//! (`crate::cardmem::may_grow_pair`): while the card's use with one more heap is
 //! at or under the target, it may; from there a texture takes free space of
 //! the heaps there are, which `crate::mips` holds free by dropping kept
 //! textures. A texture that finds no room there has a heap made all the
@@ -61,6 +61,7 @@ unsafe extern "C" {
         desc: *const D3D12_RESOURCE_DESC,
         state: i32,
         grow: i32,
+        grow_small: i32,
         transient: i32,
         texture: *mut *mut c_void,
         bytes: *mut u64,
@@ -109,9 +110,15 @@ fn adapter_is_uma(host: &crate::host::Host) -> Option<bool> {
 }
 
 /// Selects `(perm_block, transient_block)` from the adapter's memory model,
-/// dedicated VRAM, and optional `--card-budget` override.
+/// dedicated VRAM, optional `--card-budget` override, and Wine/Proton host.
 ///
-/// `uma` is tri-state:
+/// On Wine/Proton (`on_wine == true`), preserves upstream's `64 MiB` blocks
+/// regardless of VRAM or `--card-budget`: synchronously unmapping empty
+/// `16 MiB` transient heaps under `vkd3d-proton` + NVIDIA triggers `Xid 13`
+/// MMU faults and heap-churn spikes until deferred empty-heap release (#4256)
+/// lands.
+///
+/// On native Windows (`on_wine == false`), `uma` is tri-state:
 /// - `Some(false)`: confirmed discrete adapter; uses `dedicated_vram` (and
 ///   `--card-budget` when lower).
 /// - `Some(true)`: confirmed UMA adapter; `DXGI_ADAPTER_DESC::DedicatedVideoMemory`
@@ -124,7 +131,11 @@ pub(crate) fn choose_block_sizes(
     dedicated_vram: Option<u64>,
     card_budget: Option<u64>,
     uma: Option<bool>,
+    on_wine: bool,
 ) -> (u64, u64) {
+    if on_wine {
+        return (LARGE_VRAM_BLOCK, LARGE_VRAM_BLOCK);
+    }
     let card_budget = card_budget.filter(|&b| b > 0);
     let effective = match uma {
         Some(false) => {
@@ -153,6 +164,7 @@ struct Allocator {
     ptr: *mut c_void,
     perm_block: u64,
     transient_block: u64,
+    segregate_transient: bool,
 }
 // SAFETY: D3D12 Memory Allocator's allocator is made for use from any
 // thread (its own locks).
@@ -162,15 +174,19 @@ unsafe impl Sync for Allocator {}
 
 static ALLOCATOR: OnceLock<Option<Allocator>> = OnceLock::new();
 
-/// The active transient pool block size chosen for the adapter.
-pub(crate) fn base_block() -> u64 {
-    ALLOCATOR.get().and_then(|a| a.as_ref()).map_or(LARGE_VRAM_BLOCK, |a| a.transient_block)
+/// The active `(perm_block, transient_block)` sizes chosen for the adapter.
+pub(crate) fn block_sizes() -> (u64, u64) {
+    ALLOCATOR
+        .get()
+        .and_then(|a| a.as_ref())
+        .map_or((LARGE_VRAM_BLOCK, LARGE_VRAM_BLOCK), |a| (a.perm_block, a.transient_block))
 }
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
             let uma = adapter_is_uma(host);
+            let on_wine = crate::host::on_wine();
             // SAFETY: plain queries and object creation; the allocator
             // holds the device and the adapter it is given.
             let made = unsafe {
@@ -178,20 +194,26 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let dedicated = adapter.GetDesc().ok().map(|d| d.DedicatedVideoMemory as u64);
-                    let (perm_block, transient_block) = choose_block_sizes(dedicated, crate::cardmem::asked(), uma);
+                    let (perm_block, transient_block) =
+                        choose_block_sizes(dedicated, crate::cardmem::asked(), uma, on_wine);
                     let mut ptr = std::ptr::null_mut();
                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), perm_block, transient_block, &mut ptr)
                         .ok()?;
-                    Ok((Allocator { ptr, perm_block, transient_block }, dedicated))
+                    Ok((
+                        Allocator { ptr, perm_block, transient_block, segregate_transient: !on_wine },
+                        dedicated,
+                    ))
                 })()
             };
             match made {
                 Ok((allocator, dedicated)) => {
                     tracing::info!(
                         uma = uma.map_or("unknown", |u| if u { "true" } else { "false" }),
+                        wine = on_wine,
                         dedicated_mb = dedicated.map_or(0, |v| v >> 20),
-                        "placed textures: 4-pool tiered D3D12MA ({} MB permanent/RT, {} MB transient mip & 4 KiB), a \
+                        "placed textures: {} D3D12MA ({} MB permanent/RT, {} MB transient mip & 4 KiB), a \
                          heap made while the card's budget allows",
+                        if allocator.segregate_transient { "4-pool tiered" } else { "3-pool legacy (wine)" },
                         allocator.perm_block >> 20,
                         allocator.transient_block >> 20
                     );
@@ -220,7 +242,9 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(if transient { allocator.transient_block } else { allocator.perm_block });
+    let transient = transient && allocator.segregate_transient;
+    let primary_block = if transient { allocator.transient_block } else { allocator.perm_block };
+    let (grow, grow_small) = crate::cardmem::may_grow_pair(primary_block, allocator.transient_block);
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -230,6 +254,7 @@ pub(crate) fn texture(
             desc,
             state.0,
             grow.into(),
+            grow_small.into(),
             i32::from(transient),
             &mut texture,
             &mut bytes,
@@ -304,14 +329,17 @@ mod block_size_tests {
     fn discrete_selects_smaller_blocks_at_or_below_10g_and_preserves_64m_above_10g() {
         let small = (SMALL_VRAM_PERM_BLOCK, SMALL_VRAM_TRANSIENT_BLOCK);
         let large = (LARGE_VRAM_BLOCK, LARGE_VRAM_BLOCK);
-        assert_eq!(choose_block_sizes(Some(8 << 30), None, Some(false)), small);
-        assert_eq!(choose_block_sizes(Some(10 << 30), None, Some(false)), small);
-        assert_eq!(choose_block_sizes(Some(12 << 30), None, Some(false)), large);
-        assert_eq!(choose_block_sizes(Some(24 << 30), None, Some(false)), large);
+        assert_eq!(SMALL_VRAM_PERM_BLOCK & 0xFFFF, 0);
+        assert_eq!(SMALL_VRAM_TRANSIENT_BLOCK & 0xFFFF, 0);
+        assert_eq!(choose_block_sizes(Some(6 << 30), None, Some(false), false), small);
+        assert_eq!(choose_block_sizes(Some(8 << 30), None, Some(false), false), small);
+        assert_eq!(choose_block_sizes(Some(10 << 30), None, Some(false), false), small);
+        assert_eq!(choose_block_sizes(Some(12 << 30), None, Some(false), false), large);
+        assert_eq!(choose_block_sizes(Some(24 << 30), None, Some(false), false), large);
         // `--card-budget` simulating an 8 GiB card on a 24 GiB discrete GPU uses the smaller blocks.
-        assert_eq!(choose_block_sizes(Some(24 << 30), Some(8 << 30), Some(false)), small);
+        assert_eq!(choose_block_sizes(Some(24 << 30), Some(8 << 30), Some(false), false), small);
         // `--card-budget` higher than dedicated VRAM does not raise an 8 GiB discrete card out of the small tier.
-        assert_eq!(choose_block_sizes(Some(8 << 30), Some(12 << 30), Some(false)), small);
+        assert_eq!(choose_block_sizes(Some(8 << 30), Some(12 << 30), Some(false), false), small);
     }
 
     #[test]
@@ -320,23 +348,23 @@ mod block_size_tests {
         let large = (LARGE_VRAM_BLOCK, LARGE_VRAM_BLOCK);
         // A UMA adapter reporting a small preallocated reservation (e.g. 128 MiB or 512 MiB)
         // must not be forced into the <= 10 GiB discrete block tier (#3722).
-        assert_eq!(choose_block_sizes(Some(128 << 20), None, Some(true)), large);
-        assert_eq!(choose_block_sizes(Some(512 << 20), None, Some(true)), large);
-        assert_eq!(choose_block_sizes(Some(0), None, Some(true)), large);
-        assert_eq!(choose_block_sizes(None, None, Some(true)), large);
+        assert_eq!(choose_block_sizes(Some(128 << 20), None, Some(true), false), large);
+        assert_eq!(choose_block_sizes(Some(512 << 20), None, Some(true), false), large);
+        assert_eq!(choose_block_sizes(Some(0), None, Some(true), false), large);
+        assert_eq!(choose_block_sizes(None, None, Some(true), false), large);
         // Explicit `--card-budget` override still selects the matching tier on UMA.
-        assert_eq!(choose_block_sizes(Some(128 << 20), Some(8 << 30), Some(true)), small);
-        assert_eq!(choose_block_sizes(Some(128 << 20), Some(16 << 30), Some(true)), large);
+        assert_eq!(choose_block_sizes(Some(128 << 20), Some(8 << 30), Some(true), false), small);
+        assert_eq!(choose_block_sizes(Some(128 << 20), Some(16 << 30), Some(true), false), large);
     }
 
     #[test]
     fn unknown_discrete_adapter_preserves_64m_default_unless_card_budget_set() {
         let small = (SMALL_VRAM_PERM_BLOCK, SMALL_VRAM_TRANSIENT_BLOCK);
         let large = (LARGE_VRAM_BLOCK, LARGE_VRAM_BLOCK);
-        assert_eq!(choose_block_sizes(None, None, Some(false)), large);
-        assert_eq!(choose_block_sizes(Some(0), None, Some(false)), large);
-        assert_eq!(choose_block_sizes(None, Some(8 << 30), Some(false)), small);
-        assert_eq!(choose_block_sizes(None, Some(12 << 30), Some(false)), large);
+        assert_eq!(choose_block_sizes(None, None, Some(false), false), large);
+        assert_eq!(choose_block_sizes(Some(0), None, Some(false), false), large);
+        assert_eq!(choose_block_sizes(None, Some(8 << 30), Some(false), false), small);
+        assert_eq!(choose_block_sizes(None, Some(12 << 30), Some(false), false), large);
     }
 
     #[test]
@@ -357,12 +385,24 @@ mod block_size_tests {
 
         // When architecture query fails (`None`), even a small UMA-like dedicated reservation
         // must stay on the conservative 64 MiB tier unless `--card-budget` explicitly overrides it.
-        assert_eq!(choose_block_sizes(Some(128 << 20), None, None), large);
-        assert_eq!(choose_block_sizes(Some(512 << 20), None, None), large);
-        assert_eq!(choose_block_sizes(Some(8 << 30), None, None), large);
-        assert_eq!(choose_block_sizes(Some(0), None, None), large);
-        assert_eq!(choose_block_sizes(None, None, None), large);
-        assert_eq!(choose_block_sizes(Some(128 << 20), Some(8 << 30), None), small);
-        assert_eq!(choose_block_sizes(Some(128 << 20), Some(16 << 30), None), large);
+        assert_eq!(choose_block_sizes(Some(128 << 20), None, None, false), large);
+        assert_eq!(choose_block_sizes(Some(512 << 20), None, None, false), large);
+        assert_eq!(choose_block_sizes(Some(8 << 30), None, None, false), large);
+        assert_eq!(choose_block_sizes(Some(0), None, None, false), large);
+        assert_eq!(choose_block_sizes(None, None, None, false), large);
+        assert_eq!(choose_block_sizes(Some(128 << 20), Some(8 << 30), None, false), small);
+        assert_eq!(choose_block_sizes(Some(128 << 20), Some(16 << 30), None, false), large);
+    }
+
+    #[test]
+    fn wine_preserves_64m_blocks_even_on_small_discrete_or_card_budget() {
+        let large = (LARGE_VRAM_BLOCK, LARGE_VRAM_BLOCK);
+        // Under Wine/Proton (`vkd3d-proton`), keep 64 MiB blocks until deferred empty-heap
+        // release (#4256) lands, even on 6-8 GiB discrete GPUs or explicit `--card-budget`.
+        assert_eq!(choose_block_sizes(Some(6 << 30), None, Some(false), true), large);
+        assert_eq!(choose_block_sizes(Some(6 << 30), Some(3800 << 20), Some(false), true), large);
+        assert_eq!(choose_block_sizes(Some(8 << 30), Some(8 << 30), Some(false), true), large);
+        assert_eq!(choose_block_sizes(Some(128 << 20), Some(4 << 30), Some(true), true), large);
+        assert_eq!(choose_block_sizes(None, Some(4 << 30), None, true), large);
     }
 }

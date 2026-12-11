@@ -216,19 +216,17 @@ fn normalize_vk(vk: u8, scan: u8, extended: bool, mapped: u8) -> Option<u8> {
                 }
             }
         }
+        // Win32's extended-key bit distinguishes right Ctrl/Alt from left.
+        // Wine may return a left modifier for an extended scan code.
         0x11 => {
-            if (0xA0..=0xA5).contains(&mapped) {
-                mapped
-            } else if extended {
+            if extended {
                 0xA3
             } else {
                 0xA2
             }
         }
         0x12 => {
-            if (0xA0..=0xA5).contains(&mapped) {
-                mapped
-            } else if extended {
+            if extended {
                 0xA5
             } else {
                 0xA4
@@ -247,7 +245,7 @@ fn message_vk(wparam: usize, lparam: isize) -> Option<u8> {
     let scan = ((raw >> 16) & 0xFF) as u8;
     let extended = ((raw >> 24) & 1) != 0;
 
-    let mapped = if (0x10..=0x12).contains(&vk) {
+    let mapped = if vk == 0x10 {
         let scan_code = u32::from(scan) | (if extended { 0xE000 } else { 0 });
 
         (unsafe { MapVirtualKeyW(scan_code, MAPVK_VSC_TO_VK_EX) }) as u8
@@ -357,8 +355,13 @@ mod tests {
     }
 
     #[test]
-    fn mapped_modifier_result_is_preferred() {
-        assert_eq!(normalize_vk(0x11, 0x1D, true, 0xA2), Some(0xA2));
+    fn extended_flag_overrides_inconsistent_ctrl_alt_mapping() {
+        for (vk, scan, left, right) in [(0x11, 0x1D, 0xA2, 0xA3), (0x12, 0x38, 0xA4, 0xA5)] {
+            for mapped in [0, left, right, 0xA0, 0xA5, 0xFF] {
+                assert_eq!(normalize_vk(vk, scan, false, mapped), Some(left));
+                assert_eq!(normalize_vk(vk, scan, true, mapped), Some(right));
+            }
+        }
     }
 
     #[test]

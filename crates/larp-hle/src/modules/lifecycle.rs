@@ -694,8 +694,15 @@ mod tests {
         }
     }
 
+    /// Real windows fall into the ancestry categories the close-target
+    /// predicate (`is_title_window` in `larp-gpu`) distinguishes: an owned
+    /// top-level window has an owner but is its own root, a child is not
+    /// its own root, and an unowned top-level window is its own root.
+    /// This pins only those categories against User32; the recorded-HWND
+    /// routing itself is exercised in `larp-gpu`'s host tests
+    /// (`recorded_real_hwnd_is_the_only_close_target_and_survives_late_destroy`).
     #[test]
-    fn wm_close_prefers_recorded_presentation_window() {
+    fn real_windows_have_the_ancestry_categories_close_targeting_uses() {
         let owner = Window::new(std::ptr::null_mut(), wm::WS_OVERLAPPED);
         let presentation = Window::new(owner.0, wm::WS_POPUP); // owned top-level, not a child
         let helper = Window::new(owner.0, wm::WS_POPUP); // owned top-level helper
@@ -703,12 +710,14 @@ mod tests {
         let child = Window::new(owner.0, wm::WS_CHILD);
 
         // SAFETY: all windows are live; `GetParent` and `GetAncestor` only read User32 ancestry.
-        assert!(unsafe { wm::GetParent(presentation.0) } == owner.0);
-        assert!(unsafe { wm::GetAncestor(owner.0, wm::GA_ROOT) == owner.0 });
-        assert!(unsafe { wm::GetAncestor(presentation.0, wm::GA_ROOT) == presentation.0 });
-        assert!(unsafe { wm::GetAncestor(helper.0, wm::GA_ROOT) == helper.0 });
-        assert!(unsafe { wm::GetAncestor(secondary.0, wm::GA_ROOT) == secondary.0 });
-        assert!(unsafe { wm::GetAncestor(child.0, wm::GA_ROOT) == owner.0 });
-        assert!(!unsafe { wm::GetAncestor(child.0, wm::GA_ROOT) == child.0 });
+        unsafe {
+            assert!(wm::GetParent(presentation.0) == owner.0);
+            assert!(wm::GetAncestor(owner.0, wm::GA_ROOT) == owner.0);
+            assert!(wm::GetAncestor(presentation.0, wm::GA_ROOT) == presentation.0);
+            assert!(wm::GetAncestor(helper.0, wm::GA_ROOT) == helper.0);
+            assert!(wm::GetAncestor(secondary.0, wm::GA_ROOT) == secondary.0);
+            assert!(wm::GetAncestor(child.0, wm::GA_ROOT) == owner.0);
+            assert!(wm::GetAncestor(child.0, wm::GA_ROOT) != child.0);
+        }
     }
 }

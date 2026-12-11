@@ -29,6 +29,7 @@ mod font;
 pub mod hook;
 mod mouse_icons;
 mod playstation;
+mod quest;
 
 /// What the icon movie's button pictures become.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,9 +38,22 @@ pub enum Style {
     KeyCaps,
     /// A PlayStation pad's symbols, in the title's own button frames.
     PlayStation,
+    /// Meta Quest Touch controllers' buttons, for Touch controllers that
+    /// stand in for an Xbox pad (grips as the shoulders).
+    Quest,
 }
 
 impl Style {
+    /// The look of [`LOOKS`] whose place this style takes in the live icons:
+    /// Quest buttons take the PlayStation symbols' place, since a run draws
+    /// one or the other, never both.
+    pub(crate) fn look_slot(self) -> Self {
+        match self {
+            Self::Quest => Self::PlayStation,
+            other => other,
+        }
+    }
+
     /// `movie` redrawn in this style, its lettering from `glyph`.
     #[cfg_attr(
         not(windows),
@@ -53,6 +67,7 @@ impl Style {
         match self {
             Self::KeyCaps => key_caps(movie, glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
+            Self::Quest => quest::quest(movie, glyph),
         }
     }
 }
@@ -1054,6 +1069,7 @@ pub(crate) fn alternate_platform(style: Option<Style>) -> &'static [u8] {
         None => b"platform_xbox",
         Some(Style::KeyCaps) => b"platform_keys",
         Some(Style::PlayStation) => b"platform_ps5x",
+        Some(Style::Quest) => b"platform_qst3",
     }
 }
 
@@ -1299,10 +1315,10 @@ pub(crate) fn with_alternates(
                 .find(|look| look.numbers & (1 << number) != 0)
                 .map_or(None, |look| look.style);
             let class = |style: Option<Style>| {
-                let has = exported
-                    .iter()
-                    .any(|look| look.style == style && look.numbers & (1 << number) != 0);
-                icon_class(alternate_platform(if has { style } else { first }), number)
+                let found = exported.iter().find(|look| {
+                    look.style.map(Style::look_slot) == style && look.numbers & (1 << number) != 0
+                });
+                icon_class(alternate_platform(found.map_or(first, |look| look.style)), number)
             };
             (number, LOOKS.map(class))
         })
@@ -1468,6 +1484,16 @@ pub(crate) mod fixtures {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn quest_buttons_take_the_playstation_place_in_the_live_icons_under_their_own_classes() {
+        use super::{Style, alternate_platform};
+        assert_eq!(Style::Quest.look_slot(), Style::PlayStation);
+        assert_eq!(Style::KeyCaps.look_slot(), Style::KeyCaps);
+        let quest = alternate_platform(Some(Style::Quest));
+        assert_eq!(quest.len(), alternate_platform(None).len());
+        assert_ne!(quest, alternate_platform(Some(Style::PlayStation)));
+    }
+
     use std::cell::Cell;
     use std::collections::HashMap;
     use std::time::{Duration, Instant};

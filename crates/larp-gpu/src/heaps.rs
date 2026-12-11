@@ -86,6 +86,14 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
+    fn heap_size(self) -> u64 {
+        match self {
+            // Keep room for a maximum-size piece without retaining 128 MiB
+            // for the few small readback and shared buffers used in gameplay.
+            Self::ReadBack | Self::Shared => MOST,
+            Self::Card | Self::Upload => HEAP,
+        }
+    }
     /// Where its heaps lie, for `crate::hostmem`.
     fn place(self) -> crate::hostmem::Place {
         if self == Kind::Card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc }
@@ -94,12 +102,13 @@ impl Kind {
 
 struct Heap {
     heap: ID3D12Heap,
+    capacity: u64,
     free: Free,
 }
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free.empty(HEAP)
+        self.free.empty(self.capacity)
     }
 }
 
@@ -189,13 +198,23 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Live placed ranges and their backing heap capacity in bytes, by `Kind`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn occupancy() -> [(u64, u64); 4] {
+    pools().each_ref().map(|pool| {
+        pool.heaps.iter().flatten().fold((0, 0), |(used, capacity), heap| {
+            (used + (heap.capacity - heap.free.bytes), capacity + heap.capacity)
+        })
+    })
+}
+
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
 /// offset. Taken from the fullest heap with a free piece that long (module
 /// comment, "Heaps go back"), first fit within it; a heap is made when none
 /// has room.
 ///
 /// `POOLS` protects the table only: the heap is made with no lock held, so
-/// that a creation (a driver call of 128 MiB) never holds up the buffers the
+/// that heap creation never holds up the buffers the
 /// host gives back ([`put_back`]) or another take that finds room. The made
 /// heap is then installed under the lock, in a free number looked for again
 /// (one may have been released meanwhile), with its first piece cut from it.
@@ -227,8 +246,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
+    let capacity = kind.heap_size();
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: capacity,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -255,8 +275,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", capacity);
+    crate::hostmem::heap_of_pieces(kind.place(), capacity);
     crate::residency::set_heap(
         device,
         &heap,
@@ -265,7 +285,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let made = Heap {
         heap: heap.clone(),
-        free: Free::first_taken(HEAP, len),
+        capacity,
+        free: Free::first_taken(capacity, len),
     };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
@@ -307,7 +328,7 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(place, h.capacity);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -528,13 +549,19 @@ mod tests {
     /// leaves no free piece behind.
     #[test]
     fn a_heap_filled_by_one_piece_is_empty_once_it_is_back() {
-        let mut free = Free::first_taken(MOST, MOST);
-        assert!(free.pieces.is_empty());
-        assert!(!free.empty(MOST));
-        assert_eq!(free.fit(STEP), None);
-        free.give_back(0, MOST);
-        assert!(free.empty(MOST));
-        assert_eq!(free.pieces.iter().collect::<Vec<_>>(), [(&0, &MOST)]);
+        for kind in [Kind::ReadBack, Kind::Shared] {
+            let capacity = kind.heap_size();
+            assert_eq!(capacity, MOST);
+            let mut free = Free::first_taken(capacity, MOST);
+            assert!(free.pieces.is_empty());
+            assert!(!free.empty(capacity));
+            assert_eq!(free.fit(STEP), None);
+            free.give_back(0, MOST);
+            assert!(free.empty(capacity));
+            assert_eq!(free.pieces.iter().collect::<Vec<_>>(), [(&0, &capacity)]);
+        }
+        assert_eq!(Kind::Card.heap_size(), HEAP);
+        assert_eq!(Kind::Upload.heap_size(), HEAP);
     }
 
     #[test]

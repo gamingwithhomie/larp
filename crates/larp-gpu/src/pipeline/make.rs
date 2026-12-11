@@ -1061,16 +1061,28 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
-/// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
-/// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
+fn parse_wait_budget_for(raw: Option<&str>, intel: bool) -> Option<Duration> {
+    match raw.map(str::trim) {
+        Some(v) if !v.is_empty() => parse_wait_budget(Some(v)),
+        _ => intel.then_some(Duration::from_millis(8)),
+    }
+}
+
+/// Per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for non-lasting
+/// graphics pipelines: defaults to 8 ms on native Windows Intel Arc B580 (#4685;
+/// `LARP_PIPELINE_WAIT_MS=0` opts back into the unbounded wait path), opt-in
+/// elsewhere.
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let budget = parse_wait_budget(std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref());
+        let budget = parse_wait_budget_for(
+            std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref(),
+            intel_arc_b580_host(),
+        );
         if let Some(d) = budget {
             tracing::info!(
                 budget_ms = d.as_millis() as u64,
-                "pipelines: graphics pipelines use opt-in per-frame wait budget (LARP_PIPELINE_WAIT_MS)"
+                "pipelines: graphics pipelines use per-frame wait budget (LARP_PIPELINE_WAIT_MS)"
             );
         }
         budget
@@ -1717,14 +1729,27 @@ fn world_load_may_mark(marked: u64, commit_low: bool) -> bool {
 }
 
 /// Whether `LARP_KEEP_WORLD_LOAD` keeps the pipelines made for the world's
-/// load: opt-in, only when it is `1`.
+/// load: opt-in (`1`) by default, and enabled when unset on native Windows
+/// Intel Arc B580 (`0` disables it) under the 4 GiB commit-headroom guard.
 fn parse_keep_world_load(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1")
 }
 
+fn parse_keep_world_load_for(value: Option<&str>, intel: bool) -> bool {
+    match value.map(str::trim) {
+        Some(v) if !v.is_empty() => parse_keep_world_load(Some(v)),
+        _ => intel,
+    }
+}
+
 fn keep_world_load() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| parse_keep_world_load(std::env::var("LARP_KEEP_WORLD_LOAD").ok().as_deref()))
+    *ON.get_or_init(|| {
+        parse_keep_world_load_for(
+            std::env::var("LARP_KEEP_WORLD_LOAD").ok().as_deref(),
+            intel_arc_b580_host(),
+        )
+    })
 }
 
 /// The detour of the title's render-phase build is placed
@@ -2380,10 +2405,19 @@ fn worker_count() -> (usize, usize) {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };
+    let intel = asked.is_none() && intel_arc_b580_host();
     let (workers, while_held) = match asked {
         Some(n) => (n, n),
-        None => (default, hold_workers_for(logical, ram_gib)),
+        None => (steady_workers_for(default, intel), hold_workers_for(logical, ram_gib)),
     };
+    if intel && workers < default {
+        tracing::info!(
+            workers,
+            while_held,
+            logical,
+            "host pipeline workers: Intel Arc B580 in-play steady workers capped at 6 while menu hold keeps full pool (LARP_PRELOAD_THREADS wins)"
+        );
+    }
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
 }
@@ -2886,6 +2920,15 @@ fn leave_out() -> &'static [String] {
     })
 }
 
+fn steady_workers_for(default: usize, intel: bool) -> usize {
+    if intel { default.min(6) } else { default }
+}
+
+fn intel_arc_b580_host() -> bool {
+    static IS_ARC_B580: OnceLock<bool> = OnceLock::new();
+    *IS_ARC_B580.get_or_init(|| crate::host::host().is_some_and(|h| h.is_intel_arc_b580()))
+}
+
 fn amd_glass_left_out(shaders: &[Arc<Shader>]) -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
     if *KEEP.get_or_init(|| std::env::var_os("LARP_AMD_GLASS_PREPASS").is_some_and(|v| v == "1")) {
@@ -3223,6 +3266,40 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn intel_defaults_apply_only_when_switches_are_unset() {
+        assert_eq!(parse_wait_budget_for(None, false), None);
+        assert_eq!(parse_wait_budget_for(Some(""), false), None);
+        assert_eq!(parse_wait_budget_for(None, true), Some(Duration::from_millis(8)));
+        assert_eq!(parse_wait_budget_for(Some(" "), true), Some(Duration::from_millis(8)));
+        assert_eq!(parse_wait_budget_for(Some("0"), true), None);
+        assert_eq!(parse_wait_budget_for(Some(" 0 "), true), None);
+        assert_eq!(parse_wait_budget_for(Some("12"), true), Some(Duration::from_millis(12)));
+
+        assert!(!parse_keep_world_load_for(None, false));
+        assert!(!parse_keep_world_load_for(Some(""), false));
+        assert!(parse_keep_world_load_for(None, true));
+        assert!(parse_keep_world_load_for(Some(" "), true));
+        assert!(!parse_keep_world_load_for(Some("0"), true));
+        assert!(!parse_keep_world_load_for(Some("junk"), true));
+        assert!(parse_keep_world_load_for(Some("1"), false));
+
+        assert_eq!(steady_workers_for(16, false), 16);
+        assert_eq!(steady_workers_for(16, true), 6);
+        assert_eq!(steady_workers_for(4, true), 4);
+
+        // Device-ID gate: only native-Windows discrete Intel Arc B580 (0x8086:0xe20b) matches;
+        // Intel UHD/Iris iGPUs, untested Intel device IDs, Wine/Proton, and NVIDIA/AMD stay false.
+        assert!(crate::host::is_tested_intel_arc_adapter(0x8086, 0xe20b, 12 << 30, false));
+        assert!(!crate::host::is_tested_intel_arc_adapter(0x8086, 0xe20b, 12 << 30, true));
+        assert!(!crate::host::is_tested_intel_arc_adapter(0x8086, 0xe20b, 0, false));
+        assert!(!crate::host::is_tested_intel_arc_adapter(0x8086, 0xa780, 128 << 20, false));
+        assert!(!crate::host::is_tested_intel_arc_adapter(0x8086, 0x7d55, 0, false));
+        assert!(!crate::host::is_tested_intel_arc_adapter(0x8086, 0x56a0, 16 << 30, false));
+        assert!(!crate::host::is_tested_intel_arc_adapter(0x10de, 0xe20b, 12 << 30, false));
+        assert!(!crate::host::is_tested_intel_arc_adapter(0x1002, 0x7480, 12 << 30, false));
     }
 
     #[test]

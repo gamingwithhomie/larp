@@ -18390,6 +18390,26 @@ impl Host {
             })
     }
 
+    /// Whether the active adapter is a tested discrete native-Windows Intel Arc
+    /// Battlemage B580 (`VendorId == 0x8086`, `DeviceId == 0xe20b`, dedicated
+    /// VRAM > 0, not under Wine), scoping `#4685`'s pipeline defaults away from
+    /// untested Intel UHD/Iris integrated GPUs.
+    pub(crate) fn is_intel_arc_b580(&self) -> bool {
+        let wine = on_wine();
+        self.adapter
+            .as_ref()
+            // SAFETY: plain DXGI descriptor query on live adapter.
+            .and_then(|a| unsafe { a.GetDesc1() }.ok())
+            .is_some_and(|d| {
+                is_tested_intel_arc_adapter(
+                    d.VendorId,
+                    d.DeviceId,
+                    d.DedicatedVideoMemory as u64,
+                    wine,
+                )
+            })
+    }
+
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).
     pub(crate) fn is_discrete_nvidia(&self) -> bool {
         self.adapter
@@ -19743,6 +19763,19 @@ pub(crate) fn is_nvidia_blackwell_description(description: &str) -> bool {
         return false;
     }
     upper.contains("RTX 50")
+}
+
+/// Pure predicate for `#4685`'s pipeline defaults: matches only tested discrete
+/// Intel Arc Battlemage B580 (`VendorId == 0x8086`, `DeviceId == 0xe20b`,
+/// `dedicated_vram > 0`) on native Windows (`!wine`), excluding Intel UHD/Iris
+/// integrated GPUs and other untested adapters.
+pub(crate) fn is_tested_intel_arc_adapter(
+    vendor_id: u32,
+    device_id: u32,
+    dedicated_vram: u64,
+    wine: bool,
+) -> bool {
+    !wine && vendor_id == 0x8086 && device_id == 0xe20b && dedicated_vram > 0
 }
 
 #[cfg(test)]

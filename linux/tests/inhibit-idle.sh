@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tests that linux/run.sh keeps the screen awake while the game runs and leaves
-# the user's settings as they were (linux/common.sh: larp_inhibit_idle_*).
+# Tests linux/run.sh's Wine builtin compiler notice and verifies that it keeps
+# the screen awake while the game runs and leaves the user's settings as they were.
 # Everything the launcher would talk to is a stand-in on a private PATH, and
 # the launcher runs under `env -i`: no real xset, D-Bus session or X display is
 # reachable from here.
@@ -233,6 +233,17 @@ watchdog_state() { # <tool>
   [[ -n "$pid" ]] || { echo missing; return; }
   wait_gone "$pid" && echo gone || echo running
 }
+
+# The Wine builtin compiler is supported for RT helper shaders. A missing native
+# Microsoft override must not be reported as disabling host ray tracing.
+NATIVE_D3DCOMPILER="$WORK/home/larp/pfx/pfx/drive_c/windows/system32/d3dcompiler_47.dll"
+mv "$NATIVE_D3DCOMPILER" "$WORK/native-d3dcompiler.dll"
+run_case wine-builtin-d3dcompiler --
+mv "$WORK/native-d3dcompiler.dll" "$NATIVE_D3DCOMPILER"
+assert_eq "Wine builtin compiler: launcher identifies the compiler in use" "yes" \
+  "$(grep -Fq 'using Wine builtin compiler for RT helper shaders' "$LOG/err" && echo yes || echo no)"
+assert_eq "Wine builtin compiler: launcher does not claim host ray tracing is disabled" "" \
+  "$(grep -F 'host ray tracing will stay disabled' "$LOG/err" || true)"
 
 # --- larp_xset_idle_state ------------------------------------------------------
 

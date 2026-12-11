@@ -117,6 +117,7 @@ fn take_raw_motion() -> (i32, i32) {
 }
 
 /// The pending motion, without taking it.
+#[cfg(test)]
 fn pending_motion() -> (i32, i32) {
     unpack_motion(RAW_MOTION.load(Ordering::Relaxed))
 }

@@ -2504,15 +2504,8 @@ pub(crate) fn present(
                     .map(|g| transition(g, PICTURE_REST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
                     .collect();
                 list.ResourceBarrier(&to_write);
-                // The colour without the interface, read by the evaluation
-                // (ours, a copy's destination at rest).
-                if let Some(hudless) = &hudless {
-                    list.ResourceBarrier(&[transition(
-                        hudless,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                    )]);
-                }
+                // The colour without the interface (`crate::hudless`) rests in
+                // `NON_PIXEL_SHADER_RESOURCE`, ready for the evaluation to read.
                 zones.mark(list, feature.made_for.generator.card_name());
                 match &feature.of {
                     Of::Ngx(ngx) => {
@@ -2525,7 +2518,7 @@ pub(crate) fn present(
                             earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
                             reset,
                             count: each,
-                            hudless: hudless.as_ref(),
+                            hudless: hudless.as_ref().map(|copy| &copy.texture),
                         };
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
@@ -2540,7 +2533,7 @@ pub(crate) fn present(
                         // interface its configuration names, and moves all it is
                         // given: it is given that picture, and the interface is
                         // put back over its frame, unmoved ([`crate::mvfg::interface`]).
-                        let bare = hudless.as_ref().filter(|h| {
+                        let bare = hudless.as_ref().map(|copy| &copy.texture).filter(|h| {
                             context.library() == crate::ffx::Library::Ditto && crate::mvfg::interface_ready() && {
                                 let (a, b) = (h.GetDesc(), pictures.kept.GetDesc());
                                 (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
@@ -2566,7 +2559,7 @@ pub(crate) fn present(
                             up,
                             right,
                             forward,
-                            hudless: hudless.as_ref(),
+                            hudless: hudless.as_ref().map(|copy| &copy.texture),
                         };
                         failure = context.generate(list, &frame).err();
                         if let (None, Some(bare)) = (&failure, bare) {
@@ -2602,13 +2595,6 @@ pub(crate) fn present(
                     .map(|g| transition(g, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, PICTURE_REST))
                     .collect();
                 list.ResourceBarrier(&to_show);
-                if let Some(hudless) = &hudless {
-                    list.ResourceBarrier(&[transition(
-                        hudless,
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                    )]);
-                }
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }

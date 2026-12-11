@@ -2713,14 +2713,6 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
-/// Whether [`larp_shader::emit::ps_keep_waterfall_enabled`] defaults on:
-/// only on Windows AMD GPUs without native `SV_Barycentrics` (RDNA 1 / RX 5000),
-/// where `amdxc64.dll` hangs (`0x887A0006`) on pixel-shader
-/// `createHandleFromHeap(..., nonUniform=true)` feeding implicit-LOD samples (#417).
-fn ps_keep_waterfall_default_for(is_amd: bool, wine: bool, missing_barycentrics: bool) -> bool {
-    is_amd && !wine && missing_barycentrics
-}
-
 /// Whether the device supports `SV_Barycentrics`
 /// (`D3D12_OPTIONS3.BarycentricsSupported`), `None` if the query fails.
 pub(crate) fn barycentrics_supported(device: &ID3D12Device) -> Option<bool> {
@@ -3009,29 +3001,6 @@ fn required_shader_caps_covers_all_probe_combinations() {
             mesh_shaders_unknown: true,
         }
     );
-}
-
-#[cfg(test)]
-#[test]
-fn ps_keep_waterfall_default_is_windows_amd_without_barycentrics_only() {
-    let cases = [
-        // (is_amd, wine, missing_barycentrics, expected)
-        (false, false, false, false), // Windows NVIDIA/Intel with barycentrics
-        (false, false, true, false),  // Windows NVIDIA/Intel without barycentrics (e.g. Pascal)
-        (false, true, false, false),  // Linux/Wine NVIDIA/Intel with barycentrics
-        (false, true, true, false),   // Linux/Wine NVIDIA/Intel without barycentrics
-        (true, false, false, false),  // Windows AMD RDNA 2+ (native barycentrics)
-        (true, false, true, true),    // Windows AMD RDNA 1 (RX 5000) — only case enabled
-        (true, true, false, false),   // Linux/Wine AMD RDNA 2+ (RADV)
-        (true, true, true, false),    // Linux/Wine AMD RDNA 1 (RADV)
-    ];
-    for (is_amd, wine, missing_barycentrics, expected) in cases {
-        assert_eq!(
-            ps_keep_waterfall_default_for(is_amd, wine, missing_barycentrics),
-            expected,
-            "is_amd={is_amd} wine={wine} missing_barycentrics={missing_barycentrics}"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -3483,22 +3452,11 @@ fn create() -> windows::core::Result<Host> {
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen;
         // `LARP_HOST_FLOAT` only acts there too.
-        let vendor = adapter
+        let nvidia = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
-            .map(|d| d.VendorId);
-        let nvidia = vendor == Some(0x10de);
-        let amd = vendor == Some(0x1002);
+            .is_some_and(|d| d.VendorId == 0x10de);
         larp_shader::emit::set_host_nvidia(nvidia);
-        let ps_keep_waterfall_default =
-            ps_keep_waterfall_default_for(amd, on_wine(), barycentrics_supported(&device) == Some(false));
-        larp_shader::emit::set_ps_keep_waterfall_default(ps_keep_waterfall_default);
-        if larp_shader::emit::ps_keep_waterfall_enabled() {
-            tracing::info!(
-                default = ps_keep_waterfall_default,
-                "shader translation: keeping console pixel-shader waterfall loops (LARP_PS_KEEP_WATERFALL)"
-            );
-        }
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = larp_shader::emit::host_float_bits(),
@@ -16767,6 +16725,46 @@ fn present_back_end_transitions(
     }
 }
 
+/// How Streamline's `BUFFER_HUDLESS_COLOR` (and optional `BUFFER_UI_COLOR_AND_ALPHA`)
+/// is sourced for a present.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamlineHudlessPlan {
+    None,
+    /// Single-plane `whole == true`: pre-composite copy matches `back` 1:1.
+    DirectSinglePlane,
+    /// Single-plane `whole == false` (scaled, aspect-viewport, or exposure):
+    /// blit the pre-composite copy into an output-size ring target with `planes::record`.
+    BlitSinglePlane,
+    /// Multi-plane (`!over.is_empty()`): copy the clean base scene before `over`
+    /// blends and render `over` into a matching-size UI colour+alpha target.
+    MultiPlane,
+}
+
+fn streamline_hudless_plan(
+    streamline: bool,
+    over_empty: bool,
+    whole: bool,
+    has_single_copy: bool,
+    capture_wanted: bool,
+) -> StreamlineHudlessPlan {
+    if !streamline {
+        return StreamlineHudlessPlan::None;
+    }
+    if over_empty {
+        if !has_single_copy {
+            StreamlineHudlessPlan::None
+        } else if whole {
+            StreamlineHudlessPlan::DirectSinglePlane
+        } else {
+            StreamlineHudlessPlan::BlitSinglePlane
+        }
+    } else if capture_wanted {
+        StreamlineHudlessPlan::MultiPlane
+    } else {
+        StreamlineHudlessPlan::None
+    }
+}
+
 #[cfg(test)]
 mod present_back_transitions_tests {
     use super::*;
@@ -16783,6 +16781,35 @@ mod present_back_transitions_tests {
             state = D3D12_RESOURCE_STATE_COPY_SOURCE;
         }
         state
+    }
+
+    #[test]
+    fn streamline_hudless_plan_handles_scaled_single_plane_and_multi_plane() {
+        // Off when Streamline is inactive.
+        assert_eq!(streamline_hudless_plan(false, true, true, true, true), StreamlineHudlessPlan::None);
+        assert_eq!(streamline_hudless_plan(false, false, true, false, true), StreamlineHudlessPlan::None);
+        // Single-plane 1:1 present tags the pre-composite copy directly.
+        assert_eq!(
+            streamline_hudless_plan(true, true, true, true, true),
+            StreamlineHudlessPlan::DirectSinglePlane
+        );
+        // Single-plane scaled / aspect-viewport / exposure present blits the copy to output size.
+        assert_eq!(
+            streamline_hudless_plan(true, true, false, true, true),
+            StreamlineHudlessPlan::BlitSinglePlane
+        );
+        // Single-plane without a pre-composite copy tags nothing.
+        assert_eq!(streamline_hudless_plan(true, true, false, false, true), StreamlineHudlessPlan::None);
+        // Multi-plane captures base scene + over UI whenever HUD-less capture is wanted.
+        assert_eq!(
+            streamline_hudless_plan(true, false, true, false, true),
+            StreamlineHudlessPlan::MultiPlane
+        );
+        assert_eq!(
+            streamline_hudless_plan(true, false, false, false, true),
+            StreamlineHudlessPlan::MultiPlane
+        );
+        assert_eq!(streamline_hudless_plan(true, false, true, false, false), StreamlineHudlessPlan::None);
     }
 
     #[test]
@@ -18147,6 +18174,62 @@ impl Host {
             p.meter.frame(p.hwnd);
             return Some(false);
         }
+        // Under Streamline, consume the frame's single-plane HUD-less copy here
+        // (since `dlssfg::present` is bypassed) so `SHOWN` tracks presented
+        // textures and `PRESENT_SEQ` advances. Single-plane presents tag the
+        // copy directly when `whole` or blit it to `[width, height]` when
+        // scaled/exposure-adjusted; multi-plane presents copy the clean base
+        // plane and render `over` into a matching-size UI colour+alpha target.
+        let single_copy = if streamline { crate::hudless::presented(&shown.texture) } else { None };
+        let (hudless, single_blit, plane_hudless, plane_ui) = match streamline_hudless_plan(
+            streamline,
+            over.is_empty(),
+            whole,
+            single_copy.is_some(),
+            crate::hudless::wanted(),
+        ) {
+            StreamlineHudlessPlan::DirectSinglePlane => (single_copy, None, None, None),
+            StreamlineHudlessPlan::BlitSinglePlane => {
+                let dst = crate::hudless::plane_copy([width, height], format);
+                let blit = single_copy.zip(dst);
+                if blit.is_some() {
+                    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !ONCE.swap(true, Ordering::Relaxed) {
+                        tracing::info!(
+                            first = ?own,
+                            picture = ?(width, height),
+                            format = format.0,
+                            exposure = crate::planes::exposure_ev(),
+                            aspect_viewport = crate::planes::aspect_viewport([width, height]).is_some(),
+                            whole,
+                            "Streamline: scaled single-plane present — blitting HUD-less copy to output size"
+                        );
+                    }
+                }
+                let tagged = blit.as_ref().map(|(_, dst)| dst.clone());
+                (tagged, blit, None, None)
+            }
+            StreamlineHudlessPlan::MultiPlane => {
+                let made_hudless = crate::hudless::plane_copy([width, height], format);
+                let made_ui = made_hudless.as_ref().and_then(|_| crate::hudless::ui_target([width, height], format));
+                if made_hudless.is_some() {
+                    static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !ONCE.swap(true, Ordering::Relaxed) {
+                        tracing::info!(
+                            first = ?own,
+                            over = ?over.iter().map(|plane| (plane.2, plane.3)).collect::<Vec<_>>(),
+                            picture = ?(width, height),
+                            format = format.0,
+                            ui_format = made_ui.as_ref().map_or(0, |(_, f)| f.0),
+                            whole,
+                            "Streamline: multi-plane present — capturing base plane as HUD-less colour and over planes as UI colour+alpha"
+                        );
+                    }
+                }
+                (None, None, made_hudless, made_ui)
+            }
+            StreamlineHudlessPlan::None => (None, None, None, None),
+        };
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
@@ -18197,15 +18280,57 @@ impl Host {
             if whole {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 list.CopyResource(&back, texture);
+                if let Some(hcopy) = &plane_hudless {
+                    list.ResourceBarrier(&[transition(&hcopy.texture, crate::hudless::REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    list.CopyResource(&hcopy.texture, texture);
+                    list.ResourceBarrier(&[transition(&hcopy.texture, D3D12_RESOURCE_STATE_COPY_DEST, crate::hudless::REST)]);
+                    copy.keep(&hcopy.texture);
+                        copy.hold(Box::new(hcopy.clone()));
+                }
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    if let Some(hcopy) = &plane_hudless {
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        list.ResourceBarrier(&[transition(&hcopy.texture, crate::hudless::REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        list.CopyResource(&hcopy.texture, &back);
+                        list.ResourceBarrier(&[transition(&hcopy.texture, D3D12_RESOURCE_STATE_COPY_DEST, crate::hudless::REST)]);
+                        copy.keep(&hcopy.texture);
+                        copy.hold(Box::new(hcopy.clone()));
+                        to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    }
                 }
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
                 }
+                if let Some((ui_tex, ui_fmt)) = &plane_ui {
+                    list.ResourceBarrier(&[transition(&ui_tex.texture, crate::hudless::REST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                    let ui_rtv = self.rtv(0, Some(&ui_tex.texture), None);
+                    list.ClearRenderTargetView(ui_rtv, &[0.0, 0.0, 0.0, 0.0], None);
+                    for plane in &over {
+                        crate::planes::record(self, list, &ui_tex.texture, [width, height], *ui_fmt, &plane.0.texture, plane.1, true);
+                    }
+                    list.ResourceBarrier(&[transition(&ui_tex.texture, D3D12_RESOURCE_STATE_RENDER_TARGET, crate::hudless::REST)]);
+                    copy.keep(&ui_tex.texture);
+                    copy.hold(Box::new(ui_tex.clone()));
+                }
+            }
+            if let Some((src, dst)) = &single_blit {
+                list.ResourceBarrier(&[
+                    transition(&src.texture, crate::hudless::REST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                    transition(&dst.texture, crate::hudless::REST, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                ]);
+                crate::planes::record(self, list, &dst.texture, [width, height], format, &src.texture, format, false);
+                list.ResourceBarrier(&[
+                    transition(&dst.texture, D3D12_RESOURCE_STATE_RENDER_TARGET, crate::hudless::REST),
+                    transition(&src.texture, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, crate::hudless::REST),
+                ]);
+                copy.keep(&src.texture);
+                copy.hold(Box::new(src.clone()));
+                copy.keep(&dst.texture);
+                copy.hold(Box::new(dst.clone()));
             }
             let capture = crate::capture::wanted(frame)
                 .then(|| {
@@ -18263,7 +18388,12 @@ impl Host {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 let called = std::time::Instant::now();
                 if streamline {
-                    crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                    crate::slfg::before_present(
+                        crate::reflex::presenting(),
+                        [width, height],
+                        plane_hudless.or(hudless),
+                        plane_ui.map(|(tex, _)| tex),
+                    );
                 }
                 presented(self.present_swap_chain(&p.swap_chain));
                 if streamline {

@@ -233,3 +233,15 @@ impl Drop for Validator {
         unsafe { release(self.object) };
     }
 }
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::Validator;
+
+    /// Off Windows the validator does not load, and asking for it names no
+    /// Win32 loader symbol: with one named, this test binary does not link.
+    #[test]
+    fn load_is_an_error_off_windows() {
+        assert!(Validator::load(None).is_err());
+    }
+}

@@ -1,7 +1,7 @@
 //! Compute pass that converts the title's G-buffer targets into the linear guides
 //! expected by DLSS Ray Reconstruction (`NVSDK_NGX_Feature_SuperSamplingDenoising`):
 //! - Diffuse albedo (`RGBA16F`, linearized via sRGB SRV when the backing is typeless)
-//! - Specular albedo (`RGBA16F`, integrated with `EnvBRDFApprox2` from F0 and N·V)
+//! - Specular albedo (`RGBA16F`, integrated with `EnvBRDFApprox2` from F0 and NdotV)
 //! - Normals + packed roughness (`RGBA16F`, `oct24` decoded + normalized, `1 - gloss`)
 //! - Optional hit distance (`R16F`, resampled from half-res reflection hit distance)
 
@@ -95,7 +95,8 @@ float3 oct24(float3 gba) {
 }
 
 float3 EnvBRDFApprox2(float3 SpecularColor, float alpha, float NoV) {
-    NoV = abs(NoV);
+    // Clamp after abs: back-facing normals must retain their |N·V| magnitude.
+    NoV = saturate(abs(NoV));
     float4 X;
     X.x = 1.f;
     X.y = NoV;
@@ -163,7 +164,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (camera != 0) {
         float2 ndc = float2(((float)id.x + 0.5) / width * 2.0 - 1.0, 1.0 - ((float)id.y + 0.5) / height * 2.0);
         float3 ray = normalize(ndc.x / scale_x * right + ndc.y / scale_y * up - back);
-        n_dot_v = saturate(dot(n, -ray));
+        // Let EnvBRDFApprox2 take abs before clamping; pre-clamping loses back-face magnitude.
+        n_dot_v = dot(n, -ray);
     }
 #if SPECULAR != 0
     specular = EnvBRDFApprox2(specular, roughness * roughness, n_dot_v);
@@ -455,5 +457,16 @@ mod tests {
         let gba = [(p & 0xff) as u8, ((p >> 8) & 0xff) as u8, ((p >> 16) & 0xff) as u8];
         let n = decode(gba);
         assert!(n[0] > 0.4 && n[1] < -0.4 && n[2] < 0.1);
+    }
+
+    #[test]
+    fn specular_nov_clamps_after_absolute_value_for_back_facing_normals() {
+        let nov = |value: f32| value.abs().clamp(0.0, 1.0);
+        assert_eq!(nov(-0.75), 0.75);
+        assert_eq!(nov(-1.5), 1.0);
+        assert_eq!(nov(0.5), 0.5);
+        assert!(SOURCE.contains("NoV = saturate(abs(NoV));"));
+        assert!(SOURCE.contains("n_dot_v = dot(n, -ray);"));
+        assert!(!SOURCE.contains("n_dot_v = saturate(dot(n, -ray));"));
     }
 }

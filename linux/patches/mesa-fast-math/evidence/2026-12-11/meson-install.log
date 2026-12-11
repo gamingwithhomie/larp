@@ -1,0 +1,14 @@
+ninja: Entering directory `/home/cachyos/.cache/larp-mesa-fast-math-repro-20261211/src/build-fast-math'
+[1/7] Generating src/git_sha1.h with a custom command
+Installing src/amd/vulkan/libvulkan_radeon.so to /home/cachyos/.cache/larp-mesa-fast-math-repro-20261211/destdir/home/cachyos/.cache/larp-mesa-fast-math-repro-20261211/install/lib
+Installing src/amd/vulkan/radeon_icd.x86_64.json to /home/cachyos/.cache/larp-mesa-fast-math-repro-20261211/destdir/home/cachyos/.cache/larp-mesa-fast-math-repro-20261211/install/share/vulkan/icd.d
+Installing /home/cachyos/.cache/larp-mesa-fast-math-repro-20261211/src/src/util/00-mesa-defaults.conf to /home/cachyos/.cache/larp-mesa-fast-math-repro-20261211/destdir/home/cachyos/.cache/larp-mesa-fast-math-repro-20261211/install/share/drirc.d
+Installing /home/cachyos/.cache/larp-mesa-fast-math-repro-20261211/src/src/amd/vulkan/00-radv-defaults.conf to /home/cachyos/.cache/larp-mesa-fast-math-repro-20261211/destdir/home/cachyos/.cache/larp-mesa-fast-math-repro-20261211/install/share/drirc.d
+Installing /home/cachyos/.cache/larp-mesa-fast-math-repro-20261211/src/src/amd/vulkan/01-radv-performance.conf to /home/cachyos/.cache/larp-mesa-fast-math-repro-20261211/destdir/home/cachyos/.cache/larp-mesa-fast-math-repro-20261211/install/share/drirc.d
+ninja: Entering directory `/home/cachyos/.cache/larp-mesa-fast-math-repro-20261211/src/build-fast-math'
+[1/7] Generating src/git_sha1.h with a custom command
+Installing src/amd/vulkan/libvulkan_radeon.so to /home/cachyos/.cache/larp-mesa-fast-math-repro-20261211/install/lib
+Installing src/amd/vulkan/radeon_icd.x86_64.json to /home/cachyos/.cache/larp-mesa-fast-math-repro-20261211/install/share/vulkan/icd.d
+Installing /home/cachyos/.cache/larp-mesa-fast-math-repro-20261211/src/src/util/00-mesa-defaults.conf to /home/cachyos/.cache/larp-mesa-fast-math-repro-20261211/install/share/drirc.d
+Installing /home/cachyos/.cache/larp-mesa-fast-math-repro-20261211/src/src/amd/vulkan/00-radv-defaults.conf to /home/cachyos/.cache/larp-mesa-fast-math-repro-20261211/install/share/drirc.d
+Installing /home/cachyos/.cache/larp-mesa-fast-math-repro-20261211/src/src/amd/vulkan/01-radv-performance.conf to /home/cachyos/.cache/larp-mesa-fast-math-repro-20261211/install/share/drirc.d

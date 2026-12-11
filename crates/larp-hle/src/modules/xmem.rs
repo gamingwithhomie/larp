@@ -143,7 +143,7 @@ fn title_limit_bytes(gpu_optimal: usize, standard: usize, transferred: usize) ->
 /// `None` when a query failed partway (the host answered nothing, or a region
 /// of no size): a partial total would under-count, so none is given; the
 /// reservation is kept, to be walked again.
-fn committed_private(reservations: &mut BTreeMap<usize, usize>) -> Option<usize> {
+fn committed_private(reservations: &mut Vec<(usize, usize)>) -> Option<usize> {
     committed_private_with(reservations, |at| {
         use windows_sys::Win32::System::Memory::VirtualQuery;
         let mut info = MEMORY_BASIC_INFORMATION::default();
@@ -155,13 +155,13 @@ fn committed_private(reservations: &mut BTreeMap<usize, usize>) -> Option<usize>
 
 /// [`committed_private`] with the region at an address told by `query`.
 fn committed_private_with(
-    reservations: &mut BTreeMap<usize, usize>,
+    reservations: &mut Vec<(usize, usize)>,
     mut query: impl FnMut(usize) -> Option<MEMORY_BASIC_INFORMATION>,
 ) -> Option<usize> {
     use windows_sys::Win32::System::Memory::{MEM_FREE, MEM_PRIVATE};
     let mut total = 0;
     let mut complete = true;
-    reservations.retain(|&base, &mut size| {
+    reservations.retain(|&(base, size)| {
         let end = base.saturating_add(size);
         let mut at = base;
         let mut committed = 0;
@@ -223,14 +223,36 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
 /// Forgets the reservations of `recorded` (a copy) that the walk dropped
 /// from `walked`, each only if it is still the one copied: one recorded
 /// since at the same base has another number and stays.
-fn forget_walked_out(recorded: &[(usize, Reservation)], walked: &BTreeMap<usize, usize>) {
+fn forget_walked_out(recorded: &[(usize, Reservation)], walked: &[(usize, usize)]) {
     let mut live = reservations();
     for (base, entry) in recorded {
-        if !walked.contains_key(base) && live.get(base) == Some(entry) {
+        if walked.binary_search_by_key(base, |&(at, _)| at).is_err() && live.get(base) == Some(entry) {
             live.remove(base);
         }
     }
 }
+
+/// Reusable storage for the title-memory reservation walk. The set of
+/// reservations is stable across most 250 ms samples, so keep contiguous Vec
+/// capacity instead of allocating a Vec and BTreeMap again on every sample.
+#[derive(Default)]
+struct ReservationWalk {
+    recorded: Vec<(usize, Reservation)>,
+    walked: Vec<(usize, usize)>,
+}
+
+impl ReservationWalk {
+    /// Refreshes the two sorted snapshots from the live reservation map.
+    fn snapshot(&mut self, live: &BTreeMap<usize, Reservation>) {
+        self.recorded.clear();
+        self.recorded.extend(live.iter().map(|(&base, &entry)| (base, entry)));
+        self.walked.clear();
+        self.walked.extend(self.recorded.iter().map(|&(base, entry)| (base, entry.size)));
+    }
+}
+
+static RESERVATION_WALK: LazyLock<Mutex<ReservationWalk>> =
+    LazyLock::new(|| Mutex::new(ReservationWalk::default()));
 
 /// The title's own memory in use: what it committed of its `XMemVirtualAlloc`
 /// reservations, its `XMemAllocDefault` blocks and its physical pages. Walked
@@ -246,15 +268,16 @@ fn title_used() -> Option<usize> {
     {
         return Some(used);
     }
-    // A copy is walked, so recording a reservation (`XMemVirtualAlloc`)
-    // never waits for the walk; the lock is taken again only to forget the
-    // reservations found released.
-    let recorded: Vec<(usize, Reservation)> = reservations().iter().map(|(&base, &entry)| (base, entry)).collect();
-    let mut walked: BTreeMap<usize, usize> = recorded.iter().map(|&(base, entry)| (base, entry.size)).collect();
-    let private = committed_private(&mut walked);
+    // Snapshot the reservations without holding their lock during the
+    // address walk. Reuse the two sorted Vec buffers across 250 ms samples.
+    let mut walk = RESERVATION_WALK.lock().unwrap_or_else(|e| e.into_inner());
+    let live = reservations();
+    walk.snapshot(&live);
+    drop(live);
+    let private = committed_private(&mut walk.walked);
     // Those found released are released, complete walk or not.
-    if walked.len() < recorded.len() {
-        forget_walked_out(&recorded, &walked);
+    if walk.walked.len() < walk.recorded.len() {
+        forget_walked_out(&walk.recorded, &walk.walked);
     }
     let Some(private) = private else {
         return last.map(|(_, used)| used);
@@ -788,6 +811,14 @@ pub extern "system" fn XMemIsToolsMemAvailable() -> BOOL {
 
 const PAGE: usize = 64 << 10;
 
+fn physical_mapping_size(n: usize) -> Option<usize> {
+    n.checked_mul(PAGE)
+}
+
+fn physical_mapping_end(base: usize, n: usize) -> Option<usize> {
+    physical_mapping_size(n).and_then(|size| base.checked_add(size))
+}
+
 /// A section, and which of its pages are committed (a bit each, in order;
 /// `commit`; all of them from the start in a section committed whole): once
 /// committed through any view, a page is committed for all.
@@ -1176,6 +1207,10 @@ pub extern "system" fn XMemMapPhysicalPages(
     pages: *const usize,
 ) -> *mut c_void {
     let base = address as usize;
+    let Some(end) = physical_mapping_end(base, n) else {
+        return std::ptr::null_mut();
+    };
+    let size = end - base;
     #[cfg(feature = "diagnostics")]
     count_change(n, !pages.is_null());
     let mut physical = physical();
@@ -1211,10 +1246,10 @@ pub extern "system" fn XMemMapPhysicalPages(
     // the range again; go on if it lies inside the range waited for, else
     // wait again over the union of the two. The lock order is then the
     // spans' wait before the table, never the table and then the wait.
-    let (from, to) = reach(&physical, base, n * PAGE);
+    let (from, to) = reach(&physical, base, end - base);
     let (from, to) = if pages.is_null() { (from, to) } else { joins(&physical, from, to) };
     let _changing = larp_gpu::title_memory_remapping(from, to - from);
-    unmap(&mut physical, base, n * PAGE);
+    unmap(&mut physical, base, size);
     if pages.is_null() {
         return address;
     }
@@ -1365,7 +1400,11 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         };
         let clear = |i: usize| pages.is_none_or(|p| p[i] == 0);
         let runs = (0..n)
-            .filter(|&i| i == 0 || addresses[i] as usize != addresses[i - 1] as usize + PAGE || clear(i) != clear(i - 1))
+            .filter(|&i| {
+                i == 0
+                    || physical_mapping_end(addresses[i - 1] as usize, 1) != Some(addresses[i] as usize)
+                    || clear(i) != clear(i - 1)
+            })
             .count();
         larp_gpu::mapping_note(0, 1);
         larp_gpu::mapping_note(1, n as u64);
@@ -1409,7 +1448,7 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
         let mut run = 1;
         while i + run < n
             && !shown[i + run]
-            && address(i + run) as usize == address(i) as usize + run * PAGE
+            && physical_mapping_end(address(i) as usize, run) == Some(address(i + run) as usize)
             && clear(i + run) == clear(i)
         {
             run += 1;
@@ -1946,8 +1985,25 @@ pub(crate) fn release_module() -> HleModule {
 mod tests {
     use super::*;
 
+    #[test]
+    fn physical_mapping_size_rejects_overflow() {
+        assert_eq!(physical_mapping_size(usize::MAX), None);
+        assert_eq!(physical_mapping_end(usize::MAX - PAGE + 1, 2), None);
+    }
+
+    /// A span that ends exactly at the top of the address space fits, so the
+    /// guard must accept it: what it rejects is the overflow, not a base that
+    /// is merely close to `usize::MAX`.
+    #[test]
+    fn physical_mapping_end_accepts_a_span_that_reaches_the_top() {
+        let base = usize::MAX - 2 * PAGE;
+        assert_eq!(physical_mapping_end(base, 2), Some(usize::MAX));
+        // A third page does not fit past the top.
+        assert_eq!(physical_mapping_end(base, 3), None);
+    }
+
     /// A complete walk's total.
-    fn walk(reservations: &mut BTreeMap<usize, usize>) -> usize {
+    fn walk(reservations: &mut Vec<(usize, usize)>) -> usize {
         committed_private(reservations).expect("a complete walk")
     }
 
@@ -1967,7 +2023,7 @@ mod tests {
                 ..Default::default()
             }
         };
-        let mut reservations = BTreeMap::from([(BASE, 4 * MIB)]);
+        let mut reservations = vec![(BASE, 4 * MIB)];
         // The first 1 MiB answered, then nothing.
         let mut asked = 0;
         let total = committed_private_with(&mut reservations, |at| {
@@ -1976,7 +2032,7 @@ mod tests {
         });
         assert_eq!(total, None, "a partial total is not given");
         assert_eq!(asked, 2);
-        assert!(reservations.contains_key(&BASE), "kept, to be walked again");
+        assert!(reservations.iter().any(|&(base, _)| base == BASE), "kept, to be walked again");
         // A region of no size is no answer either.
         let total = committed_private_with(&mut reservations, |at| Some(region(at, if at == BASE { MIB } else { 0 })));
         assert_eq!(total, None);
@@ -1992,7 +2048,7 @@ mod tests {
         // SAFETY: a fresh reservation of our own.
         let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
         assert_ne!(base, 0);
-        let mut reservations = BTreeMap::from([(base, SIZE)]);
+        let mut reservations = vec![(base, SIZE)];
         assert_eq!(walk(&mut reservations), 0, "reserved only");
         // Two separate committed ranges: 64 KiB at the start, 1 MiB at 2 MiB.
         for (at, len) in [(base, 64 << 10), (base + 2 * MIB, MIB)] {
@@ -2015,7 +2071,7 @@ mod tests {
         const BASE: usize = 0x11_0000_0000;
         const SIZE: usize = 4 * MIB;
         const SMALL: usize = 64 << 10;
-        let mut reservations = BTreeMap::from([(BASE, SIZE)]);
+        let mut reservations = vec![(BASE, SIZE)];
         // At the base, a committed 64 KiB allocation of its own base; after
         // it, another allocation's.
         let total = committed_private_with(&mut reservations, |at| {
@@ -2042,7 +2098,7 @@ mod tests {
         let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
         assert_ne!(base, 0);
         record_reservation(base, SIZE);
-        assert_eq!(walk(&mut BTreeMap::from([(base, SIZE)])), SIZE, "counted before the release");
+        assert_eq!(walk(&mut vec![(base, SIZE)]), SIZE, "counted before the release");
         assert_ne!(title_virtual_free(base as *mut c_void, 0, MEM_RELEASE), 0);
         assert!(!reservations().contains_key(&base), "forgotten at the release");
     }
@@ -2120,6 +2176,73 @@ mod tests {
         assert!(listed(true) && !listed(false));
     }
 
+    /// Repeated snapshots reuse both Vec allocations and reconcile changed
+    /// reservations without allocating a tree of per-entry nodes.
+    #[test]
+    fn title_memory_walk_reuses_snapshot_storage() {
+        let first = BTreeMap::from([
+            (0x7f_0000_0000, Reservation { size: MIB, id: 1 }),
+            (0x7f_0002_0000, Reservation { size: 2 * MIB, id: 2 }),
+        ]);
+        let mut walk = ReservationWalk::default();
+        walk.snapshot(&first);
+        let recorded_capacity = walk.recorded.capacity();
+        let walked_capacity = walk.walked.capacity();
+        assert_eq!(walk.walked, vec![(0x7f_0000_0000, MIB), (0x7f_0002_0000, 2 * MIB)]);
+
+        walk.snapshot(&first);
+        assert_eq!(walk.recorded.capacity(), recorded_capacity);
+        assert_eq!(walk.walked.capacity(), walked_capacity);
+
+        let next = BTreeMap::from([
+            (0x7f_0002_0000, Reservation { size: 3 * MIB, id: 3 }),
+            (0x7f_0004_0000, Reservation { size: 4 * MIB, id: 4 }),
+        ]);
+        walk.snapshot(&next);
+        assert_eq!(walk.recorded.len(), 2);
+        assert_eq!(walk.walked, vec![(0x7f_0002_0000, 3 * MIB), (0x7f_0004_0000, 4 * MIB)]);
+    }
+
+    /// Manual A/B: the previous per-sample Vec+BTreeMap snapshot rebuild
+    /// versus the reusable, sorted Vec snapshot used by title_used.
+    #[test]
+    #[ignore = "manual synthetic A/B benchmark; run with --ignored --nocapture"]
+    fn bench_title_memory_walk_snapshot_reuse() {
+        use std::time::Instant;
+
+        const COUNT: usize = 4096;
+        const ITERATIONS: usize = 128;
+        const REGION: usize = 64 << 10;
+        let source: BTreeMap<usize, Reservation> = (0..COUNT)
+            .map(|i| (0x20_0000_0000 + i * (2 * REGION), Reservation { size: REGION, id: i as u64 }))
+            .collect();
+        let expected: Vec<(usize, usize)> =
+            source.iter().map(|(&base, entry)| (base, entry.size)).collect();
+
+        let start = Instant::now();
+        for _ in 0..ITERATIONS {
+            let recorded: Vec<(usize, Reservation)> =
+                source.iter().map(|(&base, &entry)| (base, entry)).collect();
+            let walked: BTreeMap<usize, usize> =
+                recorded.iter().map(|&(base, entry)| (base, entry.size)).collect();
+            std::hint::black_box((recorded, walked));
+        }
+        let baseline = start.elapsed();
+
+        let mut scratch = ReservationWalk::default();
+        let start = Instant::now();
+        for _ in 0..ITERATIONS {
+            scratch.snapshot(&source);
+            std::hint::black_box((&scratch.recorded, &scratch.walked));
+        }
+        let reused = start.elapsed();
+        assert_eq!(scratch.walked, expected);
+        println!(
+            "title-memory snapshot A/B: {COUNT} reservations x {ITERATIONS} samples; Vec+BTreeMap={baseline:?}, reused Vec={reused:?}, speedup={:.2}x",
+            baseline.as_secs_f64() / reused.as_secs_f64()
+        );
+    }
+
     /// The walk of a copy forgets a reservation found released, but not a
     /// new one recorded at the same base meanwhile (another number).
     #[test]
@@ -2132,7 +2255,7 @@ mod tests {
         let first = reservations()[&base];
         // The walk's copy, and its finding: released.
         let recorded = [(base, first)];
-        let mut walked = BTreeMap::from([(base, SIZE)]);
+        let mut walked = vec![(base, SIZE)];
         let free = |at: usize| {
             Some(MEMORY_BASIC_INFORMATION {
                 BaseAddress: at as *mut c_void,

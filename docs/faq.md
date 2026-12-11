@@ -110,3 +110,18 @@ On builds with a supported recording-thread hook, `LARP_SUBRENDER_WORKERS` can r
 Even when `larp` finds its pipeline blobs, NVIDIA's driver can have more work to do. Its separate disk cache holds compiled shaders and evicts older entries when it approaches its size limit. In **NVIDIA Control Panel → Manage 3D settings → Global Settings → Shader Cache Size**, try a larger limit that fits your free disk space, or **Unlimited** if you have room. Keep the caches intact and compare repeat launches with the same build and settings. [NVIDIA's Shader Cache Size reference](https://www.nvidia.com/content/Control-Panel-Help/vLatest/en-us/mergedProjects/nv3D/Manage_3D_Settings_%28reference%29.htm)
 
 On `v1.1.12`, one RTX 5070 Ti user (driver 621.47) kept extra pipelines resident, selected **Unlimited**, and also moved a legacy driver cache file. The next two menu waits took 1 min 45 s and 1 min 6 s as the cache grew. Those timings include cache warming. [Setup and timings from issue #2512](https://github.com/larpcity/larp/issues/2512)
+
+
+---
+
+---
+
+### 15. How do I reset LarpCity settings on Windows without losing my saves?
+
+If F10 is unavailable, you can reset the saved settings from File Explorer.
+
+1. Close LarpCity and open the title's data folder. With the bundled Windows launchers, this is usually `Larp\data\7952987A\`. With a custom launcher, check `LARP_DATA_DIR` or the `title` line in `play.log`; the title's data folder is the parent of the `storage` path shown there.
+2. Move `settings.ini` and `menu_style.ini` from that folder to a separate backup folder. Keep `saves\` and `storage\` in place.
+3. Launch the same profile again. LarpCity uses defaults for the missing settings files. If an old value returns, check `Larp\options.ini` and any `LARP_*` variables set by your launcher. To undo the reset, close LarpCity and restore the original files, replacing any copies created since the reset.
+
+This does not reset key bindings, which are kept in `controls.ini`. The `loaded custom controls.ini` line in `play.log` shows which file is in use. To reset the keys too, move that file to the backup folder in the same way.

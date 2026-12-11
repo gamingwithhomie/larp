@@ -586,18 +586,16 @@ pub(crate) fn release_held(by: Releaser) {
 /// At a present: runs the normal pass (when `late`) and then allows the
 /// presenting queue past unmet waits. A single `RELEASING` guard keeps the
 /// two passes together so late mode submits ready producers first.
-pub(crate) fn release_held_at_present(
+fn release_held_at_present_inner(
     presenting: This,
     late: bool,
-    #[cfg(test)] before_drain: impl FnOnce(),
+    before_drain: impl FnOnce(),
 ) {
     if lock(&WAITING).is_empty() {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
     let guard = releasing(Releaser::Present);
-    // Tests can make a producer ready here without a competing release pass.
-    #[cfg(test)]
     before_drain();
     RECHECK.store(false, Ordering::SeqCst);
     if late {
@@ -608,6 +606,19 @@ pub(crate) fn release_held_at_present(
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
         release_held(Releaser::Present);
     }
+}
+
+pub(crate) fn release_held_at_present(presenting: This, late: bool) {
+    release_held_at_present_inner(presenting, late, || {});
+}
+
+#[cfg(test)]
+pub(crate) fn release_held_at_present_with(
+    presenting: This,
+    late: bool,
+    before_drain: impl FnOnce(),
+) {
+    release_held_at_present_inner(presenting, late, before_drain);
 }
 
 /// What each waiting queue holds, for the stall report (`crate::stall`):
@@ -1227,12 +1238,7 @@ extern "system" fn present(
     // waits. The log shows "a wait for a memory value was not met at a
     // present" (the first 16) and "a queue still held a submission at a
     // present" (once).
-    release_held_at_present(
-        this,
-        crate::host::late(),
-        #[cfg(test)]
-        || {},
-    );
+    release_held_at_present(this, crate::host::late());
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();

@@ -15,7 +15,9 @@ use super::{
 };
 use crate::host::wait_test_support::{QueueGate, adapter_name, queue_state};
 use crate::host::{Host, host, late};
-use crate::queue::{Plane, Releaser, TEST_LOCK as QUEUE_TESTS, release_held, release_held_at_present};
+use crate::queue::{
+    Plane, Releaser, TEST_LOCK as QUEUE_TESTS, release_held, release_held_at_present_with,
+};
 use crate::queues::{COMPUTE, GRAPHICS, for_kind};
 
 const DIRECT: u32 = D3D12_COMMAND_LIST_TYPE_DIRECT.0 as u32;
@@ -356,17 +358,32 @@ fn present_x_keeps_other_fence_waits() {
         present_x(&presenting);
         let second = completed(&done);
 
+        // A present count is not evidence that an unrelated queue's
+        // producer has signalled. Keep its wait blocked beyond 120 presents.
+        for _ in 0..256 {
+            present_x(&presenting);
+        }
+        let after_many_presents = completed(&done);
+
         let deliveries_before_producer = crate::fence::deliveries(done.0);
         fence_signal(&producer, 1);
         let after_producer = completed(&done);
         pump();
         let deliveries = crate::fence::deliveries(done.0);
         println!(
-            "{case}: done {first} after the first PresentX, {between:?} (progress, done) between presents, done {second} after the second PresentX, done {after_producer} after Signal(F, 1), {deliveries_before_producer} -> {deliveries} deliveries"
+            "{case}: done {first} after the first PresentX, {between:?} (progress, done) between presents, done {second} after the second PresentX, {after_many_presents} after 256 more presents, done {after_producer} after Signal(F, 1), {deliveries_before_producer} -> {deliveries} deliveries"
         );
-        (first, between, second, after_producer, deliveries_before_producer, deliveries)
+        (
+            first,
+            between,
+            second,
+            after_many_presents,
+            after_producer,
+            deliveries_before_producer,
+            deliveries,
+        )
     });
-    assert_eq!(observed, [(0, (3, 0), 0, 7, 0, 1); 2]);
+    assert_eq!(observed, [(0, (3, 0), 0, 0, 7, 0, 1); 2]);
 }
 
 #[test]
@@ -423,7 +440,7 @@ fn present_x_late_pass_runs_ready_producer_first() {
     queue_signal(&producer, &ready, 1);
     assert_eq!(completed(&ready), 0);
 
-    release_held_at_present(consumer.0, true, || crate::fence::set(gate.0, 1));
+    release_held_at_present_with(consumer.0, true, || crate::fence::set(gate.0, 1));
 
     // Normally both signals complete inline. If a hardware test left
     // flights to settle, wait for their deferred signals before reading.

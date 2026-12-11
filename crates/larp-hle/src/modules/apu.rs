@@ -440,7 +440,9 @@ impl Stream {
             result.error = E_INVALIDARG;
             return;
         }
-        if input_length > 0 {
+        let chunk = connection.chunk;
+        let (target, ramp, max_held) = (command.target_pitch, command.pitch_ramp, chunk.max(1).saturating_mul(HELD_OUTPUTS));
+        let used_here = if input_length > 0 {
             // SAFETY: non-null `input` in the title's connection memory with `input_length > 0`.
             let bytes = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
             match &mut self.decoder {
@@ -455,33 +457,29 @@ impl Stream {
                         result.error = BAD_PACKET;
                         return;
                     };
-                    let fit = converter.taken(kept.len() / channels);
-                    converter.input.extend_from_slice(&kept[..fit * channels]);
+                    let frame = |i: usize, input: &mut Vec<f32>| input.extend_from_slice(&kept[i * channels..][..channels]);
+                    converter.feed(kept.len() / channels, frame, target, ramp, max_held)
                 }
                 None => {
                     let chunks = bytes.as_chunks::<4>().0;
                     let count = chunks.len() / channels;
-                    let fit = converter.taken(count);
-                    converter.input.reserve(fit * channels);
                     if connection.options & DEINTERLEAVED_INPUT != 0 && channels == 2 {
-                        for i in 0..fit {
-                            converter.input.push(f32::from_le_bytes(chunks[i]));
-                            converter.input.push(f32::from_le_bytes(chunks[count + i]));
-                        }
+                        let frame = |i: usize, input: &mut Vec<f32>| {
+                            input.push(f32::from_le_bytes(chunks[i]));
+                            input.push(f32::from_le_bytes(chunks[count + i]));
+                        };
+                        converter.feed(count, frame, target, ramp, max_held)
                     } else {
-                        converter.input.extend(
-                            chunks[..fit * channels]
-                                .iter()
-                                .map(|b| f32::from_le_bytes(*b)),
-                        );
+                        let frame = |i: usize, input: &mut Vec<f32>| {
+                            input.extend(chunks[i * channels..][..channels].iter().map(|b| f32::from_le_bytes(*b)));
+                        };
+                        converter.feed(count, frame, target, ramp, max_held)
                     }
                 }
             }
-        }
-        let chunk = connection.chunk;
-        let total_input_frames = converter.input_frames();
-        let used = converter.run(command.target_pitch, command.pitch_ramp, chunk.max(1).saturating_mul(HELD_OUTPUTS));
-        let used_here = used.min(total_input_frames);
+        } else {
+            converter.run(target, ramp, max_held)
+        };
 
         let deinterleaved = connection.options & DEINTERLEAVED_OUTPUT != 0 && channels == 2;
         let ready = converter.output.len() / channels;
@@ -535,7 +533,7 @@ const PITCHES: std::ops::RangeInclusive<f32> = 0.125..=8.0;
 /// waits unconverted.
 const HELD_OUTPUTS: usize = 8;
 /// Input frames a stream holds unconverted (a second at 48 kHz); a
-/// command's frames past them are dropped ([`Converter::taken`]).
+/// command's frames past them are dropped ([`Converter::feed`]).
 const HELD_INPUT_FRAMES: usize = 48_000;
 
 /// A stream's sample-rate converter: `pitch` input frames per output frame,
@@ -547,7 +545,9 @@ const HELD_INPUT_FRAMES: usize = 48_000;
 /// [`HELD_INPUT_FRAMES`]. A title that sends input faster than it takes
 /// outputs out (or at a pitch that makes more frames than it takes) fills
 /// both; then each command's input frames that do not fit are dropped, the
-/// newest: they count as taken (the command succeeds, and its result says
+/// newest. A command's input is converted as it is taken ([`Converter::feed`]),
+/// so only what is left with both full is dropped, whatever the command's
+/// length. The dropped frames count as taken (the command succeeds, and its result says
 /// nothing of them: no frame of them is converted, so none is in the
 /// frames converted by the command, and none is kept), and the first drop
 /// of a stream and every doubling of its total are logged.
@@ -563,7 +563,7 @@ struct Converter {
     /// Converted frames not given out yet (interleaved).
     output: VecDeque<f32>,
     /// Input frames dropped since activation or the last reset, the
-    /// held input being full ([`Converter::taken`]).
+    /// held input being full ([`Converter::feed`]).
     dropped: u64,
 }
 
@@ -595,11 +595,44 @@ impl Converter {
         (self.input.len() - self.input_head) / self.channels
     }
 
-    /// Of a command's `frames` input frames, how many the held input takes
-    /// (the first ones); the others are dropped, counted and logged.
-    fn taken(&mut self, frames: usize) -> usize {
-        let fit = HELD_INPUT_FRAMES.saturating_sub(self.input_frames()).min(frames);
-        let dropped = (frames - fit) as u64;
+    /// Takes a command's `frames` input frames (`frame` appends frame `i`'s
+    /// samples to the held input) and converts ([`Converter::run`]) as it
+    /// goes: as many frames as the held input has room for, a run, and
+    /// again, until all are taken or a run leaves the held input full
+    /// (the converted frames are at `max_held`). The frames left then are
+    /// dropped, counted and logged. The input frames used up.
+    fn feed(
+        &mut self,
+        frames: usize,
+        mut frame: impl FnMut(usize, &mut Vec<f32>),
+        target: f32,
+        ramp: f32,
+        max_held: usize,
+    ) -> usize {
+        let (mut next, mut used) = (0, 0);
+        loop {
+            let fit = HELD_INPUT_FRAMES.saturating_sub(self.input_frames()).min(frames - next);
+            self.input.reserve(fit * self.channels);
+            for i in next..next + fit {
+                frame(i, &mut self.input);
+            }
+            next += fit;
+            used += self.run(target, ramp, max_held);
+            if next == frames {
+                break;
+            }
+            // No room made by the run: nothing more will be.
+            if self.input_frames() >= HELD_INPUT_FRAMES {
+                self.drop_frames(frames - next);
+                break;
+            }
+        }
+        used
+    }
+
+    /// `frames` input frames of a command are dropped: counted and logged.
+    fn drop_frames(&mut self, frames: usize) {
+        let dropped = frames as u64;
         if dropped > 0 {
             let before = self.dropped;
             self.dropped += dropped;
@@ -612,7 +645,6 @@ impl Converter {
                 );
             }
         }
-        fit
     }
 
     /// Converts as far as the input reaches (an output frame needs the
@@ -867,10 +899,8 @@ mod tests {
     fn the_converter_holds_bounded_input_and_output() {
         // Pitch 1/8: eight output frames per input frame, at most 16 held.
         let mut c = Converter::new(1, 0.125);
-        let fit = c.taken(100);
-        assert_eq!(fit, 100);
-        c.input.extend((0..fit).map(|i| i as f32));
-        let used = c.run(0.125, 0.0, 16);
+        let used = c.feed(100, |i, input| input.push(i as f32), 0.125, 0.0, 16);
+        assert_eq!(c.dropped, 0);
         assert_eq!(c.output.len(), 16);
         assert_eq!(used, 2);
         assert_eq!(c.input_frames(), 98, "the rest waits unconverted");
@@ -879,16 +909,37 @@ mod tests {
         assert_eq!(c.run(0.125, 0.0, 16), 2);
         assert_eq!(c.output.len(), 16);
         // The held input is full at a second: the newest frames are dropped.
+        // (With the converted frames at their bound of 0, a run uses none.)
+        let silence = |_: usize, input: &mut Vec<f32>| input.extend([0.0, 0.0]);
         let mut c = Converter::new(2, 1.0);
-        assert_eq!(c.taken(HELD_INPUT_FRAMES - 10), HELD_INPUT_FRAMES - 10);
-        c.input.resize((HELD_INPUT_FRAMES - 10) * 2, 0.0);
-        assert_eq!(c.taken(25), 10);
-        assert_eq!(c.dropped, 15);
-        c.input.resize(HELD_INPUT_FRAMES * 2, 0.0);
-        assert_eq!(c.taken(5), 0);
-        assert_eq!(c.dropped, 20);
+        assert_eq!(c.feed(HELD_INPUT_FRAMES - 10, silence, 1.0, 0.0, 0), 0);
+        assert_eq!((c.input_frames(), c.dropped), (HELD_INPUT_FRAMES - 10, 0));
+        c.feed(25, silence, 1.0, 0.0, 0);
+        assert_eq!((c.input_frames(), c.dropped), (HELD_INPUT_FRAMES, 15));
+        c.feed(5, silence, 1.0, 0.0, 0);
+        assert_eq!((c.input_frames(), c.dropped), (HELD_INPUT_FRAMES, 20));
         c.reset();
-        assert_eq!((c.dropped, c.taken(5)), (0, 5));
+        c.feed(5, silence, 1.0, 0.0, 0);
+        assert_eq!((c.dropped, c.input_frames()), (0, 5));
+    }
+
+    /// A command longer than the held input loses nothing where its
+    /// conversion fits what may be held: it is converted as it is taken.
+    #[test]
+    fn a_long_command_is_converted_as_it_is_taken() {
+        // Pitch 8: 48,008 input frames make 6,001 converted ones, under
+        // the 8,192 that may be held.
+        let frames = HELD_INPUT_FRAMES + 8;
+        let mut fed = Converter::new(1, 8.0);
+        let used = fed.feed(frames, |i, input| input.push(i as f32), 8.0, 0.0, 8192);
+        assert_eq!(fed.dropped, 0);
+        // As one run over all of it gives.
+        let mut whole = Converter::new(1, 8.0);
+        whole.input.extend((0..frames).map(|i| i as f32));
+        assert_eq!(used, whole.run(8.0, 0.0, 8192));
+        assert_eq!(fed.output, whole.output);
+        assert_eq!(fed.output.len(), 6001);
+        assert_eq!(fed.input_frames(), whole.input_frames());
     }
 
     /// A ramp or a target that is no number leaves the pitch a pitch.

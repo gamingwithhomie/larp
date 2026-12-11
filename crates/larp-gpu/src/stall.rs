@@ -267,7 +267,7 @@ fn parse_stall_s(value: Option<&str>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_stall_s, stack_reason};
+    use super::{parse_stall_s, report, stack_reason};
 
     #[test]
     fn parse_stall_s_reads_a_padded_number_and_defaults_to_20() {
@@ -289,6 +289,21 @@ mod tests {
         assert_eq!(stack_reason(2), Some("still no frame"));
         assert_eq!(stack_reason(3), None);
         assert_eq!(stack_reason(0), None);
+    }
+
+    /// Every stall report carries the host's submission state — the
+    /// submitting thread's phase, the retirement/fence accounting and the
+    /// trail of things done to the host's objects — which a device
+    /// removal would have said but a Wine-side GPU fault (no removal)
+    /// never would.
+    #[test]
+    fn the_report_carries_the_host_submission_state() {
+        let (head, lines) = report("no frame begun for a while (test)");
+        assert!(head.starts_with("stall: no frame begun for a while (test);"));
+        let host = lines.last().expect("the host state is the last line");
+        assert!(host.starts_with("host state at the stall: "));
+        assert!(host.contains("the submitting thread was "));
+        assert!(host.contains("submissions started "));
     }
 }
 
@@ -381,9 +396,12 @@ fn name_of(thread: u32) -> String {
     }
 }
 
-/// Says what every thread with a slot is waiting for, and the locks'
-/// state, under `why`.
-pub(crate) fn say(why: &str) {
+/// The stall report's head line and its detail lines: what every thread
+/// with a slot is waiting for, what the waiting queues hold, and the
+/// host's submission state ([`crate::host::removal_context`]). `say`
+/// writes them; this makes the report's shape a typed value a test can
+/// assert on.
+fn report(why: &str) -> (String, Vec<String>) {
     let now = now_ms();
     let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
     let mut lines = Vec::new();
@@ -410,6 +428,14 @@ pub(crate) fn say(why: &str) {
     // What waiting queues hold: a title thread may wait for a fence whose
     // signal a queue holds behind a wait (`crate::queue::held_report`).
     let queues = crate::queue::held_report();
+    // The host's own submission state — what the submitting thread held,
+    // the retirement/fence accounting and the last things done to the
+    // host's objects — is part of every report: under Wine a GPU fault
+    // (Xid 13 and its kin) removes no device, so the dump a device
+    // removal would have made never comes, and a session lost with the
+    // submit thread idle between submissions says nothing else.
+    let removal = crate::host::removal_context();
+    let host = format!("host state at the stall: {removal}");
     let locks = crate::watch::locks_state();
     let taker = |w: usize| {
         let (t, at) = (TAKER[w][0].load(Relaxed), TAKER[w][1].load(Relaxed));
@@ -418,13 +444,22 @@ pub(crate) fn say(why: &str) {
     let head = format!(
         "stall: {why}; {}; {} threads of ours noted a wait ({idle} more idle); guards' lock {} ({}), journal's {} ({}); {}",
         crate::host::submitting_now(),
-        lines.len(),
+        lines.len() + queues.len(),
         if locks.0 { "held" } else { "free" },
         taker(0),
         if locks.1 { "held" } else { "free" },
         taker(1),
         locks.2
     );
+    lines.extend(queues);
+    lines.push(host);
+    (head, lines)
+}
+
+/// Says what every thread with a slot is waiting for, and the locks'
+/// state, under `why`.
+pub(crate) fn say(why: &str) {
+    let (head, lines) = report(why);
     // Into a file of its own first (`stalls.log` in `LARP_DATA_DIR`):
     // if what stopped the title is the log itself (a writer that no
     // longer reads the output), the lines below never come out.
@@ -434,13 +469,13 @@ pub(crate) fn say(why: &str) {
             std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("stalls.log"))
         {
             let _ = writeln!(file, "{head}");
-            for line in lines.iter().chain(&queues) {
+            for line in &lines {
                 let _ = writeln!(file, "  {line}");
             }
         }
     }
     tracing::warn!("{head}");
-    for line in lines.iter().chain(&queues) {
+    for line in &lines {
         tracing::warn!("  stall: {line}");
     }
 }

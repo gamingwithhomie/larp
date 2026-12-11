@@ -174,6 +174,8 @@ impl AutoCenterMode {
 static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
 /// `keyboard_driving` / `LARP_KEYBOARD_DRIVING` (on by default in Classic PC; `crate::vehicle`).
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
+/// Whether the title window's detected keyboard layout is AZERTY.
+static AZERTY_LAYOUT: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
 /// Capture handoff across the F10 settings menu open/close lifecycle (matching
@@ -2227,6 +2229,11 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
     })
 }
 
+/// Whether the title window's detected keyboard layout is AZERTY.
+pub(crate) fn is_azerty() -> bool {
+    AZERTY_LAYOUT.load(Ordering::Relaxed)
+}
+
 /// Resolves the built-in presets from the thread that owns the title's window.
 #[cfg(windows)]
 pub(crate) fn use_window_keyboard_layout(hwnd: windows_sys::Win32::Foundation::HWND) {
@@ -2237,6 +2244,7 @@ pub(crate) fn use_window_keyboard_layout(hwnd: windows_sys::Win32::Foundation::H
     let Some((layout, window_thread)) = KeyboardLayout::for_window(hwnd) else {
         return;
     };
+    AZERTY_LAYOUT.store(layout == KeyboardLayout::Azerty, Ordering::Relaxed);
     if store.set_window_layout(layout) {
         CONFIG_REV.fetch_add(1, Ordering::Release);
     }

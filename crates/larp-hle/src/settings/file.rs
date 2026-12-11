@@ -212,16 +212,24 @@ pub(super) fn when_localized(when: When) -> String {
     }
 }
 
-fn localize_start_reason(why: &str) -> &str {
+fn start_reason_key(why: &str) -> Option<&'static str> {
     let key = match why {
         "the title makes its window and back buffers at this size once, at start" => "setting.start_reason.resolution",
+        "the title takes the value while it runs, but draws with it only once its renderer's resources are made again" => "setting.start_reason.rt_local_shadows",
         "no hook of the condition of the settings manager's update" => "setting.start_reason.no_update_hook",
         "neither DLSS nor FSR is there, or no hook of the title's frame reset" => "setting.start_reason.no_upscaler_or_reset",
         "host GPU upload buffers are chosen once at device startup" => "setting.start_reason.upload_buffers",
         "the experimental HUD frame reset is unavailable" => "setting.start_reason.hud_reset",
-        _ => return why,
+        _ => return None,
     };
-    larp_core::i18n::text(key)
+    Some(key)
+}
+
+fn localize_start_reason(why: &str) -> &str {
+    match start_reason_key(why) {
+        Some(key) => larp_core::i18n::text(key),
+        None => why,
+    }
 }
 
 /// The file as it is written when there is none: every option at its
@@ -438,5 +446,23 @@ mod tests {
             let expected = larp_core::i18n::format("menu.effect.start", &[&larp_core::i18n::text(key)]);
             assert_eq!(out, expected);
         }
+    }
+
+    /// Every start reason the settings table can carry has an arm of its own.
+    /// A reason with no arm falls through to raw English inside the localised
+    /// line, which is what #5260's row did: the two tests around this one are
+    /// lists of pairs, so a reason added later walks past both. The English
+    /// catalog holds the same sentence as the reason, so the rendered text
+    /// cannot tell the two apart — only the match can.
+    #[test]
+    fn every_start_reason_in_the_table_has_a_localised_sentence() {
+        let unmapped: Vec<&str> = SETTINGS
+            .iter()
+            .filter_map(|s| match s.when {
+                When::Start(why) if start_reason_key(why).is_none() => Some(why),
+                _ => None,
+            })
+            .collect();
+        assert!(unmapped.is_empty(), "start reasons with no localised sentence: {unmapped:?}");
     }
 }

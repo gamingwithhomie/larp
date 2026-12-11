@@ -313,7 +313,7 @@ mod tests {
     #[test]
     fn a_dropped_first_draw_is_ranked_when_the_worker_finishes_without_a_retry() {
         use super::super::{WAIT_BUDGET, run_with_frame_budget};
-        let spent = Mutex::new((0, Duration::ZERO));
+        let spent = Mutex::new((None, Duration::ZERO));
         let sample = FirstUse::default();
         run_with_frame_budget(&spent, WAIT_BUDGET, 1, |_| {
             assert_eq!(sample.ask(0), None);

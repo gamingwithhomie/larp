@@ -109,6 +109,16 @@ Once configured, you can start the game simply with:
 - FSR 4 itself (not 3.1) and its ML frame generation need a Proton that reads `PROTON_FSR4_UPGRADE` and ships an `amdxc64.dll` exporting `UpdateFfxApiProviderEx` (GE-Proton 11, proton-cachyos). On AMD, when `PROTONPATH` is unset, the scripts pick the newest such Proton before Proton Experimental (which runs FSR 3.1 only) and `linux/run.sh` sets `PROTON_FSR4_UPGRADE=1`. The log's `runs=` on the `FSR: the title's upscaler context made` line says which version runs. Keep that Proton recent: GE-Proton 11-3 (July 2026) crashed RADV 26.2 in `vkCreateComputePipelines` right after host ray tracing started; GE-Proton 11-16 runs. `linux/tests/proton-selection.sh` tests this choice on fake Proton trees (no Steam or GPU needed); `larp-check` runs it. Frame generation: `LARP_FRAME_GENERATION=2x` with `LARP_FRAME_GENERATOR=fsr`.
 - `LARP_AMD_GLASS_PREPASS=1` by default: the breakable-glass prepass is left out only for AMD's Windows compiler (`amdxc64`), which RADV is not.
 
+### AMD BC-250 (UMA override)
+
+A [reported BC-250 system](https://github.com/larpcity/larp/issues/4291) exposes its 15.2 GiB of unified RAM as a 3.50 GiB host-visible heap plus a 7 GiB device-local heap over the same physical memory. Under Proton, vkd3d reports that 7 GiB as `DedicatedVideoMemory`, which fails the layer's APU heuristic (its `<= 4 GiB` dedicated-memory test, alongside a shared-memory test, does not pass), so the log says `uma=false source="d3d12-arch1"` and the APU is budgeted like a discrete card. If the BC-250 is your GPU, force the override in `~/.config/larp/linux.env`:
+
+```bash
+LARP_UMA="1"
+```
+
+Then start a run and look for `uma=true` and `source="env"` on the `host device: memory architecture` line in `play.log`. Unset `LARP_UMA` in `~/.config/larp/linux.env` and the launch environment to restore auto-detection; `LARP_UMA="0"` instead forces discrete mode. Whether this prevents paging or OOM kills is unverified.
+
 ---
 
 ## Screen Blanking

@@ -87,6 +87,50 @@ static HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// Bytes of physical pages allocated and not freed yet.
 static PHYSICAL_BYTES: AtomicUsize = AtomicUsize::new(0);
 
+/// `current + by`, stopping at `usize::MAX`. Byte counters below are told
+/// to the title and budget its streaming: wrapping would read as a huge
+/// use (and panic on the plain `+` in debug), so a corrupt balance, from
+/// a double free or a bad header, clamps instead.
+fn saturating_add_bytes(current: usize, by: usize) -> usize {
+    current.saturating_add(by)
+}
+
+/// `current - by`, stopping at 0.
+fn saturating_sub_bytes(current: usize, by: usize) -> usize {
+    current.saturating_sub(by)
+}
+
+/// Adds to a byte counter without wrapping.
+fn counter_add(counter: &AtomicUsize, by: usize) {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            Some(saturating_add_bytes(v, by))
+        })
+        .ok();
+}
+
+/// Subtracts from a byte counter without wrapping.
+fn counter_sub(counter: &AtomicUsize, by: usize) {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+            Some(saturating_sub_bytes(v, by))
+        })
+        .ok();
+}
+
+/// The title's own memory: committed private bytes, heap blocks and
+/// physical pages, summed without wrapping.
+fn title_used_total(private: usize, heap: usize, physical: usize) -> usize {
+    saturating_add_bytes(saturating_add_bytes(private, heap), physical)
+}
+
+/// The title's limit: its memory budgets minus what it transferred to
+/// the system, without the sum wrapping or the subtraction underflowing
+/// (the transferred figure can outlive a smaller `standard`).
+fn title_limit_bytes(gpu_optimal: usize, standard: usize, transferred: usize) -> usize {
+    saturating_sub_bytes(saturating_add_bytes(gpu_optimal, standard), transferred)
+}
+
 /// The committed private bytes of `reservations`; a reservation found
 /// released is forgotten and counts nothing.
 ///
@@ -131,11 +175,11 @@ fn committed_private_with(
             }
             let next = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
             if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE {
-                committed += next - at;
+                committed = saturating_add_bytes(committed, next.saturating_sub(at));
             }
             at = next;
         }
-        total += committed;
+        total = saturating_add_bytes(total, committed);
         true
     });
     complete.then_some(total)
@@ -218,7 +262,11 @@ fn title_used() -> Option<usize> {
     // `PHYSICAL_BYTES` counts every physical page the title holds, those of
     // its alias pool too, which commit no memory of the process: so this
     // can exceed the process' own committed figure.
-    let used = private + HEAP_BYTES.load(Ordering::Relaxed) + PHYSICAL_BYTES.load(Ordering::Relaxed);
+    let used = title_used_total(
+        private,
+        HEAP_BYTES.load(Ordering::Relaxed),
+        PHYSICAL_BYTES.load(Ordering::Relaxed),
+    );
     *last = Some((Instant::now(), used));
     Some(used)
 }
@@ -584,6 +632,19 @@ fn layout(size: usize, attributes: u64) -> Option<Layout> {
     Layout::from_size_align(size.checked_add(align)?, align).ok()
 }
 
+/// The layout a header `[size, align]` at a free must describe, if one
+/// [`layout`] could have written: an alignment it can produce (a power
+/// of two, 16 up to 2^31), a size holding that alignment (the requested
+/// size plus the alignment), and a layout the allocator accepts. A
+/// header failing this is not ours: its size and alignment are not
+/// trusted for the accounting or the deallocation.
+fn header_layout(size: usize, align: usize) -> Option<Layout> {
+    if !align.is_power_of_two() || !(16..=(1usize << 31)).contains(&align) || size < align {
+        return None;
+    }
+    Layout::from_size_align(size, align).ok()
+}
+
 type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
 type FreeRoutine = extern "system" fn(*mut c_void, u64);
 
@@ -665,7 +726,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     if block.is_null() {
         return block.cast();
     }
-    HEAP_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
+    counter_add(&HEAP_BYTES, layout.size());
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
     unsafe {
@@ -696,11 +757,22 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
-        HEAP_BYTES.fetch_sub(size, Ordering::Relaxed);
-        dealloc(
-            user.sub(align),
-            Layout::from_size_align_unchecked(size, align),
-        );
+        // A header no allocation of ours wrote (a mismatched or foreign
+        // free) describes no layout to account or deallocate with. As
+        // with a null address above and a physical page not held, such a
+        // free counts nothing and frees nothing: the block leaks rather
+        // than a deallocation with an invented layout.
+        let Some(layout) = header_layout(size, align) else {
+            tracing::warn!(
+                address = format_args!("{address:p}"),
+                size,
+                align,
+                "XMemFreeDefault: block header is not one an allocation wrote, not freed"
+            );
+            return;
+        };
+        counter_sub(&HEAP_BYTES, size);
+        dealloc(user.sub(align), layout);
     }
 }
 
@@ -902,6 +974,16 @@ impl Placeholders {
         self.0.get(&base) == Some(&len)
     }
 
+    /// Whether a placeholder is known to start at `at`.
+    fn starts(&self, at: usize) -> bool {
+        self.0.contains_key(&at)
+    }
+
+    /// Whether a placeholder is known to end at `at`.
+    fn ends(&self, at: usize) -> bool {
+        self.0.range(..at).next_back().is_some_and(|(&start, &len)| start + len == at)
+    }
+
     /// Forgets the placeholders known to meet `[base, base + len)`.
     fn forget(&mut self, base: usize, len: usize) {
         let end = base + len;
@@ -1053,7 +1135,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // Every page of a section committed whole is committed.
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
     let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
-    PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
+    counter_add(&PHYSICAL_BYTES, size);
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
@@ -1080,7 +1162,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
         if physical.pages.remove(&unsafe { *pages.add(i) }).is_some() {
-            PHYSICAL_BYTES.fetch_sub(PAGE, Ordering::Relaxed);
+            counter_sub(&PHYSICAL_BYTES, PAGE);
         }
     }
     1
@@ -1434,11 +1516,29 @@ fn lift(physical: &mut Physical, at: usize) {
 /// placeholders that hold them, which makes the range's ends placeholder
 /// ends, and those between are joined. Whether it is one now. None of that
 /// asks the server anything under Wine.
+///
+/// An end of the range known to be a placeholder's end already is not split
+/// out first. A view lifted to be joined leaves a placeholder of exactly its
+/// range ([`lift`]), so a page that joins the view before it finds the
+/// range's start known: at one frame reset the title mapped 28,700 pages one
+/// by one, each joining the view before it, and each join split a first page
+/// out that the joining put back. If the join fails without a split the
+/// belief was wrong, and the range is joined with both, as it was before.
 fn join(physical: &mut Physical, base: usize, len: usize) -> bool {
     if physical.placeholders.exact(base, len) {
         return true;
     }
-    for edge in [base, base + len - PAGE] {
+    let known = [physical.placeholders.starts(base), physical.placeholders.ends(base + len)];
+    join_split(physical, base, len, known) || (known != [false; 2] && join_split(physical, base, len, [false; 2]))
+}
+
+/// [`join`] with the range's first and last page split out, but for the
+/// ends `spared` (the start, the end).
+fn join_split(physical: &mut Physical, base: usize, len: usize, spared: [bool; 2]) -> bool {
+    for (edge, spared) in [base, base + len - PAGE].into_iter().zip(spared) {
+        if spared {
+            continue;
+        }
         // SAFETY: splits a placeholder around one page (failing harmlessly
         // when the page is the whole placeholder); acts only on
         // placeholders.
@@ -1764,7 +1864,7 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     let own = title.then(title_used).flatten();
     let process = counters.PagefileUsage;
     let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
+        title_limit: title_limit_bytes(gpu_optimal, standard, TRANSFERRED.load(Ordering::Relaxed)),
         title_used: told(own, process, title),
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
@@ -2085,5 +2185,203 @@ mod tests {
         assert!(HEAP_BYTES.load(Ordering::Relaxed) >= before + 1000);
         XMemFreeDefault(block, 0);
         assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), before);
+    }
+
+    /// Byte counters saturate instead of wrapping: adding past the top
+    /// stays there, and subtracting past zero (a second free of a block
+    /// already accounted) stops at zero, so usage is never read as a
+    /// huge figure from a wrapped counter.
+    #[test]
+    fn byte_counters_saturate_instead_of_wrapping() {
+        assert_eq!(saturating_add_bytes(5, 3), 8);
+        assert_eq!(saturating_add_bytes(usize::MAX - 1, 1), usize::MAX);
+        assert_eq!(saturating_add_bytes(usize::MAX, 1), usize::MAX);
+        assert_eq!(saturating_sub_bytes(5, 3), 2);
+        assert_eq!(saturating_sub_bytes(3, 5), 0);
+        assert_eq!(saturating_sub_bytes(0, 1), 0);
+
+        let full = AtomicUsize::new(usize::MAX);
+        counter_add(&full, 1);
+        assert_eq!(full.load(Ordering::Relaxed), usize::MAX);
+
+        let counter = AtomicUsize::new(1000);
+        counter_sub(&counter, 1000);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+        // The second free counts nothing more: the balance stays at zero.
+        counter_sub(&counter, 1000);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    /// The figures told to the title saturate in both directions: the
+    /// used sum stops at the top, and a transferred figure larger than
+    /// the budgets (a `standard` since shrunk) leaves a limit of zero.
+    #[test]
+    fn title_figures_saturate_instead_of_wrapping() {
+        assert_eq!(title_used_total(1, 2, 3), 6);
+        assert_eq!(title_used_total(usize::MAX - 1, 1, 1), usize::MAX);
+        assert_eq!(title_used_total(usize::MAX, 1, 1), usize::MAX);
+        assert_eq!(title_limit_bytes(10, 5, 3), 12);
+        assert_eq!(title_limit_bytes(10, 5, 15), 0);
+        assert_eq!(title_limit_bytes(10, 5, 20), 0);
+        assert_eq!(title_limit_bytes(usize::MAX, 1, 0), usize::MAX);
+        assert_eq!(title_limit_bytes(usize::MAX, usize::MAX, usize::MAX), 0);
+    }
+
+    /// Only a header [`layout`] could have written is accepted at a
+    /// free: its alignments and sizes, and no other.
+    #[test]
+    fn only_headers_an_allocation_writes_are_accepted_at_a_free() {
+        assert!(header_layout(16, 16).is_some(), "a zero-size request at the least alignment");
+        assert!(header_layout(1016, 16).is_some(), "1000 requested, plus the alignment");
+        assert!(header_layout(1 << 31, 1 << 31).is_some(), "the greatest alignment");
+        for (size, align) in [
+            (16, 0),
+            (16, 3),
+            (24, 8),
+            (16, 1 << 32),
+            (8, 16),
+            (16, 32),
+            (usize::MAX, 16),
+        ] {
+            assert!(header_layout(size, align).is_none(), "size {size}, align {align}");
+        }
+    }
+
+    /// A reservation of `PAGES` placeholder pages cut at `cuts` (pages from
+    /// its start), with the placeholders `known` (start and length in
+    /// pages) believed, and a view mapped in place of the placeholder that
+    /// starts at page `view`: its base and the beliefs.
+    fn placeholders_cut(cuts: &[usize], known: &[(usize, usize)], view: Option<usize>) -> (usize, Physical) {
+        // SAFETY: reserves a placeholder of our own.
+        let base = unsafe {
+            VirtualAlloc2(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                PAGES * PAGE,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        } as usize;
+        assert_ne!(base, 0);
+        let mut from = 0;
+        for &cut in cuts {
+            // SAFETY: splits `[from, cut)` out of the placeholder that is the reservation's rest.
+            let split = unsafe {
+                VirtualFree((base + from * PAGE) as *mut c_void, (cut - from) * PAGE, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)
+            };
+            assert_ne!(split, 0);
+            if view == Some(from) {
+                let len = (cut - from) * PAGE;
+                // SAFETY: a section of our own, mapped in place of the
+                // placeholder just split out; the view keeps the section.
+                let mapped = unsafe {
+                    let section =
+                        CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE | SEC_RESERVE, 0, len as u32, std::ptr::null());
+                    assert!(!section.is_null());
+                    let mapped = MapViewOfFile3(
+                        section,
+                        GetCurrentProcess(),
+                        (base + from * PAGE) as *const c_void,
+                        0,
+                        len,
+                        MEM_REPLACE_PLACEHOLDER,
+                        PAGE_READWRITE,
+                        std::ptr::null_mut(),
+                        0,
+                    );
+                    CloseHandle(section);
+                    mapped
+                };
+                assert_eq!(mapped.Value as usize, base + from * PAGE);
+            }
+            from = cut;
+        }
+        let mut physical = Physical::default();
+        for &(at, len) in known {
+            physical.placeholders.0.insert(base + at * PAGE, len * PAGE);
+        }
+        (base, physical)
+    }
+    const PAGES: usize = 16;
+
+    /// The placeholders (and a view in place of one) the system has over the
+    /// reservation at `base` (start and length in pages), which are then
+    /// released.
+    fn placeholders_there(base: usize) -> Vec<(usize, usize)> {
+        let (mut there, mut at) = (Vec::new(), base);
+        while at < base + PAGES * PAGE {
+            // SAFETY: a plain query of our own reservation.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let got = unsafe { VirtualQueryEx(GetCurrentProcess(), at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+            assert_ne!(got, 0);
+            assert_eq!(info.AllocationBase as usize, at, "a placeholder starts where the one before ends");
+            there.push(((at - base) / PAGE, info.RegionSize / PAGE));
+            // SAFETY: releases a placeholder of our own, or takes our view away.
+            let released = unsafe {
+                if info.Type == windows_sys::Win32::System::Memory::MEM_MAPPED {
+                    UnmapViewOfFile2(GetCurrentProcess(), MEMORY_MAPPED_VIEW_ADDRESS { Value: at as *mut c_void }, 0)
+                } else {
+                    VirtualFree(at as *mut c_void, 0, MEM_RELEASE)
+                }
+            };
+            assert_ne!(released, 0);
+            at += info.RegionSize;
+        }
+        there
+    }
+
+    /// `join` leaves what it left when it split both ends out every time
+    /// (`join_split` with nothing spared, which is the body it had): the same
+    /// answer, the same placeholders in the system and the same beliefs,
+    /// whether the ends are known, unknown or wrongly believed, and where
+    /// the range cannot be joined (it lies over a mapped view).
+    #[test]
+    fn a_join_that_spares_known_ends_leaves_what_both_splits_left() {
+        type Case = (&'static str, &'static [usize], &'static [(usize, usize)], (usize, usize), Option<usize>);
+        let cases: [Case; 10] = [
+            ("a page joins the view lifted before it", &[2, 6], &[(2, 4)], (2, 5), None),
+            ("a page joins the view lifted after it", &[7, 11], &[(7, 4)], (6, 5), None),
+            ("a page between two views lifted", &[2, 6, 7, 10], &[(2, 4), (7, 3)], (2, 8), None),
+            ("nothing known", &[], &[], (3, 5), None),
+            ("pages taken away one by one", &[4, 5, 6, 7, 8], &[(4, 1), (5, 1), (6, 1), (7, 1)], (4, 4), None),
+            ("a start wrongly believed", &[], &[(3, 2)], (3, 5), None),
+            ("an end wrongly believed", &[2], &[(2, 6)], (2, 5), None),
+            ("both ends wrongly believed", &[], &[(3, 2), (6, 2)], (3, 5), None),
+            ("a view after the view lifted", &[2, 6, 8], &[(2, 4)], (2, 5), Some(6)),
+            ("a view in a range with nothing known", &[4, 6], &[], (3, 5), Some(4)),
+        ];
+        for (what, cuts, known, (at, len), view) in cases {
+            let after = |spare: bool| {
+                let (base, mut physical) = placeholders_cut(cuts, known, view);
+                let joined = if spare {
+                    join(&mut physical, base + at * PAGE, len * PAGE)
+                } else {
+                    join_split(&mut physical, base + at * PAGE, len * PAGE, [false; 2])
+                };
+                let believed: Vec<(usize, usize)> =
+                    physical.placeholders.0.iter().map(|(&start, &len)| ((start - base) / PAGE, len / PAGE)).collect();
+                (joined, placeholders_there(base), believed)
+            };
+            let (spared, both) = (after(true), after(false));
+            assert_eq!(spared, both, "{what}");
+            assert_eq!(spared.0, view.is_none(), "{what}");
+            // Joined: one placeholder of exactly the range, and known to be.
+            assert_eq!(spared.1.contains(&(at, len)), spared.0, "{what}: the system's, {:?}", spared.1);
+            assert_eq!(spared.2.contains(&(at, len)), spared.0, "{what}: believed, {:?}", spared.2);
+        }
+    }
+
+    /// What `Placeholders::starts` and `ends` say of the placeholders known.
+    #[test]
+    fn placeholders_known_to_start_and_end() {
+        let mut known = Placeholders::default();
+        known.one(4 * PAGE, 2 * PAGE);
+        assert!(known.starts(4 * PAGE) && known.ends(6 * PAGE));
+        assert!(!known.starts(5 * PAGE) && !known.starts(6 * PAGE));
+        assert!(!known.ends(4 * PAGE) && !known.ends(5 * PAGE) && !known.ends(7 * PAGE));
+        known.one(6 * PAGE, PAGE);
+        assert!(known.starts(6 * PAGE) && known.ends(6 * PAGE) && known.ends(7 * PAGE));
     }
 }

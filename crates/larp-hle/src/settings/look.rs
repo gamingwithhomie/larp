@@ -99,7 +99,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving"]),
-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
+            ("look.section.pad", &["+controls", "+prompts", "+xbox_trigger_effects", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
         ],
     ),
     (
@@ -1818,6 +1818,7 @@ mod tests {
                 .env("LARP_MOUSE_INVERT_Y", "1")
                 .env("LARP_WHEEL_SCROLL_INVERT", "1")
                 .env("LARP_VEHICLE_AUTO_CENTER", "0")
+                .env("LARP_XBOX_TRIGGER_EFFECTS", "0")
                 .output().unwrap();
             let _ = std::fs::remove_dir_all(dir);
             assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
@@ -1942,6 +1943,33 @@ mod tests {
         for key in ["look.section.weather", "setting.weather_fix.label", "setting.weather_fix.about"] {
             assert_ne!(larp_core::i18n::text(key), key, "{key} has no text");
         }
+    }
+
+    #[test]
+    fn f10_keyboard_driving_works_with_xbox_trigger_effects_disabled() {
+        use crate::vehicle;
+
+        let ini = b"profile = custom\r\nkeyboard_driving = 0\r\nvehicle_auto_center = on\r\nlmb_melee = 0\r\nads_sensitivity = 1\r\n";
+        with_controls(ini, |s, path| {
+            assert!(!crate::modules::gameinput::xbox_trigger_effects_enabled());
+            assert!(!mouse::keyboard_driving_wanted());
+            assert!(!mouse::weapon_read_wanted());
+            assert!(!mouse::flight_keys_wanted());
+            assert_eq!(mouse::vehicle_auto_center_mode(), mouse::AutoCenterMode::On);
+            assert!(!crate::mousehook::active());
+
+            let image = [0u8; 1];
+            let build = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+            // SAFETY: with auto-center on and mousehook inactive, install only records
+            // the image base. This subprocess never reads the title image or runs it.
+            unsafe { vehicle::install(build, image.as_ptr() as usize) };
+            assert!(!vehicle::keyboard_driving());
+            set_to(s, Item::KeyboardDriving, 1);
+            assert!(vehicle::keyboard_driving());
+            assert!(std::fs::read_to_string(path).unwrap().lines().any(|l| l == "keyboard_driving = 1"));
+            set_to(s, Item::KeyboardDriving, 0);
+            assert!(!vehicle::keyboard_driving());
+        });
     }
 
     #[test]

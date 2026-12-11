@@ -68,6 +68,12 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_PROMPTS"),
     },
     Start {
+        key: "xbox_trigger_effects",
+        store: Store::Menu,
+        values: OFF_ON,
+        first: Some("LARP_XBOX_TRIGGER_EFFECTS"),
+    },
+    Start {
         key: "ds_triggers",
         store: Store::Menu,
         values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
@@ -214,7 +220,7 @@ pub(super) fn live_now(o: &Start) -> bool {
         Store::Sensitivity | Store::InvertY | Store::WheelInvert => true,
         Store::Menu => matches!(
             o.key,
-            "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
+            "display_mode" | "graphics_preset" | "xbox_trigger_effects" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
         ) || o.key.starts_with("panel_")
             || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live()),
     }
@@ -235,6 +241,12 @@ impl Selection {
 /// Read the active value once for both the label and the chooser.
 pub(super) fn selection(s: &State, i: usize) -> Selection {
     let o = &STARTS[i];
+    if o.key == "xbox_trigger_effects" && fixed(i) {
+        return Selection {
+            index: usize::from(crate::modules::gameinput::xbox_trigger_effects_enabled()),
+            custom: None,
+        };
+    }
     if fixed(i)
         && let Some(raw) = o.first.and_then(first_raw)
         && let Some(index) = match_first_value(o, &raw)
@@ -434,6 +446,10 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         // Also at once, as Alt+Enter does.
         let now = larp_gpu::set_borderless(value == "borderless");
         println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
+        return;
+    }
+    if o.key == "xbox_trigger_effects" {
+        crate::modules::gameinput::set_xbox_trigger_effects(value == "1");
         return;
     }
     if o.key == "ds_trigger_strength" {
@@ -678,6 +694,11 @@ pub(super) fn set_heap(mb: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xbox_trigger_effects_are_live() {
+        assert!(live_now(&STARTS[start("xbox_trigger_effects").unwrap()]));
+    }
 
     /// An empty or blank variable chooses nothing, as its readers take it:
     /// the menu's choice is used at the start and the row is not shown as

@@ -18,6 +18,8 @@ use std::sync::Arc;
 
 use larp_game::settings::{Page, When};
 
+use crate::modules::gameinput::mouse;
+
 use super::State;
 use super::menu::{self, BACK, CONFIRM, DOWN, LEFT, NEXT_PAGE, PREV_PAGE, RESET, RESET_ALL, RIGHT, UP};
 
@@ -27,6 +29,8 @@ pub(super) struct Place {
     tab: usize,
     /// Per tab: the row picked (an index into the tab's rows).
     row: Vec<usize>,
+    /// Per tab, the list's vertical offset in the 1920 × 1080 reference layout.
+    scroll: Vec<f32>,
     /// Asking whether to reset the tab's options to their defaults.
     ask_reset: bool,
     /// Choosing a value of the row from its list (Enter opened it): the
@@ -49,8 +53,14 @@ pub(super) enum Item {
     Heap,
     /// One of `super::extra::STARTS`.
     Start(usize),
+    /// Writes every F10 setting to a shareable `.ini` (`super::share`).
+    Export,
+    /// Reads such a file, chosen in a dialog, and applies it.
+    Import,
     /// Starts the game again (two presses).
     Restart,
+    /// Keyboard driving.
+    KeyboardDriving,
 }
 
 struct Section {
@@ -73,7 +83,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*style", "*see", "*text", "*restart"]),
+            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*restart"]),
         ],
     ),
     (
@@ -81,12 +91,20 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
-            ("look.section.pad", &["+prompts", "+ds_triggers"]),
+            ("look.section.vehicle", &["*keyboard_driving"]),
+            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
         ],
     ),
     (
         "look.tab.hud",
-        &[("look.section.indicators", &["+perf_overlay", "+advisor"])],
+        &[
+            ("look.section.indicators", &["+advisor"]),
+            (
+                "look.section.panels",
+                &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
+            ),
+            ("look.section.panel_small", &["+panel_small_detail"]),
+        ],
     ),
     (
         "look.tab.memory",
@@ -96,13 +114,13 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.upscaling",
         &[
             ("look.section.upscaler", &["upscaler", "scaling_mode", "upscaler_mode", "upscaler_sharpening"]),
-            ("look.section.detail", &["taa", "texture_detail"]),
+            ("look.section.detail", &["taa", "texture_detail", "+graphics_preset"]),
         ],
     ),
     (
         "look.tab.frames",
         &[
-            ("look.section.generation", &["frame_generation", "frame_generator"]),
+            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
             ("look.section.compat", &["+mfg_unlocker"]),
             ("look.section.latency", &["reflex"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
@@ -124,6 +142,7 @@ fn untested_tab(key: &str) -> usize {
         || key.contains("mip")
         || key.contains("cull")
         || key.contains("decoration")
+        || key == "object_detail_distance"
     {
         2
     } else {
@@ -160,6 +179,15 @@ fn tabs(s: &State) -> Vec<Tab> {
                             }
                             if k == "*restart" {
                                 return Some(Item::Restart);
+                            }
+                            if k == "*export" {
+                                return Some(Item::Export);
+                            }
+                            if k == "*import" {
+                                return Some(Item::Import);
+                            }
+                            if k == "*keyboard_driving" {
+                                return Some(Item::KeyboardDriving);
                             }
                             if let Some(key) = k.strip_prefix('+') {
                                 return super::extra::start(key).map(Item::Start);
@@ -221,6 +249,7 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
         Item::Start(i) if !super::extra::fixed(i) => Some((super::extra::STARTS[i].values.len(), super::extra::current(s, i))),
         Item::See => Some((menu::SEES.len(), menu::SEES.iter().position(|&v| v == menu::see(s)).unwrap_or(0))),
         Item::Console if !menu::console_fixed() => Some((2, usize::from(menu::series_s(s)))),
+        Item::KeyboardDriving => Some((2, usize::from(mouse::keyboard_driving_wanted()))),
         _ => None,
     }
 }
@@ -257,7 +286,8 @@ fn set_to(s: &mut State, item: Item, to: usize) {
                 menu::switch_console(s);
             }
         }
-        Item::Restart => {}
+        Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
+        Item::Restart | Item::Export | Item::Import => {}
     }
 }
 
@@ -324,6 +354,16 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
         let back = act & LEFT != 0;
         match list.get(at) {
+            Some(Item::Export) => {
+                if act & CONFIRM != 0 {
+                    s.menu.note = Some(super::share::export(s));
+                }
+            }
+            Some(Item::Import) => {
+                if act & CONFIRM != 0 {
+                    s.menu.note = Some(super::share::start_import(s));
+                }
+            }
             Some(Item::Restart) => {
                 if act & CONFIRM != 0 {
                     if !armed {
@@ -358,6 +398,15 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                     }
                 }
             }
+            Some(&Item::Start(i)) if super::extra::STARTS[i].key == "graphics_preset" => {
+                if act & CONFIRM != 0 {
+                    super::extra::toggle_performance_preset(s);
+                } else if act & RIGHT != 0 {
+                    super::extra::apply_performance_preset(s);
+                } else if act & (RESET | LEFT) != 0 {
+                    super::extra::restore_performance_preset(s);
+                }
+            }
             Some(&Item::Start(i)) if super::extra::fixed(i) => {
                 s.menu.note = Some(t("look.start.fixed").to_owned());
             }
@@ -383,6 +432,13 @@ pub(super) fn act_on(s: &mut State, act: u32) {
             Some(Item::Console) => {
                 if act & RESET == 0 || menu::series_s(s) {
                     menu::switch_console(s);
+                }
+            }
+            Some(Item::KeyboardDriving) => {
+                let now = usize::from(mouse::keyboard_driving_wanted());
+                let to = if act & RESET != 0 { 0 } else { 1 - now };
+                if to != now {
+                    menu::set_keyboard_driving(s, to != 0);
                 }
             }
             Some(&Item::Opt(o)) => match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
@@ -418,6 +474,40 @@ enum Line {
     Row { label: String, value: String, values: Vec<String>, control: Control, dim: bool, pending: bool },
 }
 
+const LIST_TOP: f32 = 171.0;
+const LIST_BOTTOM: f32 = 850.0;
+
+#[derive(Clone)]
+struct ListLayout {
+    bounds: Vec<(f32, f32)>,
+    scroll: f32,
+}
+
+impl ListLayout {
+    fn new(lines: &[Line], picked: usize, previous: f32) -> Self {
+        let mut y = LIST_TOP;
+        let mut bounds = Vec::with_capacity(lines.len());
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 && matches!(line, Line::Heading(_)) {
+                y += 30.0;
+            }
+            bounds.push((y, y + 68.0));
+            y += 68.0;
+        }
+        let mut scroll = previous.clamp(0.0, (y - LIST_BOTTOM).max(0.0));
+        if let Some(&(start, end)) = bounds.get(picked) {
+            // Keep a section heading with its first row when scrolling back up.
+            let start = if picked > 0 && matches!(lines[picked - 1], Line::Heading(_)) {
+                bounds[picked - 1].0
+            } else {
+                start
+            };
+            scroll = scroll.clamp(end - LIST_BOTTOM, start - LIST_TOP);
+        }
+        Self { bounds, scroll }
+    }
+}
+
 /// What the picture shows, read from the state under its lock, so that the
 /// painting (at the present) needs nothing of it.
 #[derive(Clone)]
@@ -427,6 +517,7 @@ struct View {
     tabs: Vec<String>,
     tab: usize,
     lines: Vec<Line>,
+    layout: ListLayout,
     picked: usize,
     help_title: String,
     help_text: String,
@@ -467,6 +558,16 @@ fn text_size(s: &State) -> (&'static str, &'static str, f32) {
     TEXTS.iter().copied().find(|t| Some(t.0) == kept.as_deref()).unwrap_or(TEXTS[0])
 }
 
+/// The text size kept in the menu's file, by its name (`small` when none).
+pub(super) fn text_name(s: &State) -> &'static str {
+    text_size(s).0
+}
+
+/// The names of the text sizes, the default first.
+pub(super) fn text_names() -> Vec<&'static str> {
+    TEXTS.iter().map(|t| t.0).collect()
+}
+
 fn heap_name(mb: Option<u32>) -> String {
     match mb {
         Some(mb) => format!("{mb} MiB"),
@@ -478,7 +579,7 @@ fn console_name(series_s: bool) -> &'static str {
     if series_s { "Xbox Series S" } else { "Xbox Series X" }
 }
 
-fn view(s: &State) -> View {
+fn view(s: &mut State) -> View {
     let chinese = larp_core::i18n::language().starts_with("zh");
     let tabs = tabs(s);
     let tab = s.menu.look.tab.min(tabs.len() - 1);
@@ -506,6 +607,22 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::Export => Line::Row {
+                    label: t("look.share.export.label").to_owned(),
+                    value: t("look.share.export.value").to_owned(),
+                    values: vec![t("look.share.export.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
+                Item::Import => Line::Row {
+                    label: t("look.share.import.label").to_owned(),
+                    value: t("look.share.import.value").to_owned(),
+                    values: vec![t("look.share.import.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
                 Item::Restart => Line::Row {
                     label: t("look.restart.label").to_owned(),
                     value: t("look.restart.value").to_owned(),
@@ -514,6 +631,18 @@ fn view(s: &State) -> View {
                     dim: false,
                     pending: false,
                 },
+                Item::KeyboardDriving => {
+                    let on = mouse::keyboard_driving_wanted();
+                    // (Never pending a restart: it applies at once, or this build does not have it.)
+                    Line::Row {
+                        label: t("controls.keyboard_driving.label").to_owned(),
+                        value: t(if on { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
+                        values: vec![t("menu.choice.off").to_owned(), t("menu.choice.on").to_owned()],
+                        control: Control::Switch(on),
+                        dim: false,
+                        pending: false,
+                    }
+                }
                 Item::Text => Line::Row {
                     label: t("look.text.label").to_owned(),
                     value: t(text_size(s).1).to_owned(),
@@ -612,10 +741,31 @@ fn view(s: &State) -> View {
             vec![(style_words[0].clone(), !menu::classic(s)), (style_words[1].clone(), menu::classic(s))],
             Vec::new(),
         ),
+        Some(Item::Export) => (
+            t("look.share.export.label").to_owned(),
+            larp_core::i18n::format("look.share.export.about", &[&super::share::FILE_NAME]),
+            Vec::new(),
+            vec![t("look.share.effect").to_owned()],
+        ),
+        Some(Item::Import) => (
+            t("look.share.import.label").to_owned(),
+            t("look.share.import.about").to_owned(),
+            Vec::new(),
+            vec![t("look.share.effect").to_owned()],
+        ),
         Some(Item::Restart) => (
             t("look.restart.label").to_owned(),
             t("look.restart.about").to_owned(),
             Vec::new(),
+            Vec::new(),
+        ),
+        Some(Item::KeyboardDriving) => (
+            t("controls.keyboard_driving.label").to_owned(),
+            t("controls.about.keyboard_driving").to_owned(),
+            vec![
+                (t("menu.choice.off").to_owned(), !mouse::keyboard_driving_wanted()),
+                (t("menu.choice.on").to_owned(), mouse::keyboard_driving_wanted()),
+            ],
             Vec::new(),
         ),
         Some(Item::Text) => (
@@ -643,7 +793,24 @@ fn view(s: &State) -> View {
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
-            let mut notes = if o.key == "display_mode" { Vec::new() } else { vec![t("look.console.next").to_owned()] };
+            let mut notes = if matches!(
+                o.key,
+                "display_mode"
+                    | "graphics_preset"
+                    | "ds_trigger_strength"
+                    | "ds_lightbar"
+                    | "haptics_gain"
+                    | "sensitivity"
+                    | "invert_y"
+                    | "wheel_invert"
+            ) || o.key.starts_with("panel_")
+                || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
+                || (o.key == "vehicle_auto_center" && crate::vehicle::auto_center_hook_active())
+            {
+                Vec::new()
+            } else {
+                vec![t("look.console.next").to_owned()]
+            };
             if super::extra::fixed(i) {
                 notes.push(larp_core::i18n::format("look.start.fixed_by", &[&o.first.unwrap_or("")]));
             }
@@ -732,12 +899,16 @@ fn view(s: &State) -> View {
         None if pending_any => Some(t("look.pending_restart").to_owned()),
         None => None,
     };
+    s.menu.look.scroll.resize(tabs.len(), 0.0);
+    let layout = ListLayout::new(&lines, picked, s.menu.look.scroll[tab]);
+    s.menu.look.scroll[tab] = layout.scroll;
     View {
         chinese,
         title: t("look.title").to_owned(),
         tabs: tabs.iter().map(|t_| upper(t(t_.name), chinese)).collect(),
         tab,
         lines,
+        layout,
         picked,
         help_title: upper(&help_title, chinese),
         help_text,
@@ -835,7 +1006,7 @@ fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> 
 
 /// Shows the menu as it stands in the new look, from the next present on.
 /// False if it cannot be (the caller shows the classic panel).
-pub(super) fn show(s: &State) -> bool {
+pub(super) fn show(s: &mut State) -> bool {
     if s.opts.is_empty() {
         return false;
     }
@@ -1397,7 +1568,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         let active = i == v.tab;
         let (hh, s) = (ty1 - ty0, slant);
         // Both sides lean as "/": the bottom further left than the top.
-        c.shape((x0 - s, ty0, x1 + s, ty1), WHITE, if active { 1.0 } else { 0.16 }, !active, |px, py| {
+        c.shape((x0 - s, ty0, x1 + s, ty1), WHITE, if active { 1.0 } else { 0.16 }, true, |px, py| {
             let off = s * ((py - ty0) / hh - 0.5);
             (x0 - off - px).max(px - (x1 - off)).max(ty0 - py).max(py - ty1)
         });
@@ -1441,35 +1612,15 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
         c.text(kx - kw / 2.0, tmid, kname, kf, INK);
     }
 
-    // The list: rows always 68 high (the list scrolls), a heading 68 high with 30 before it.
-    let (top, bottom): (f32, f32) = (171.0, 850.0);
-    let mut ys: Vec<(f32, f32)> = Vec::with_capacity(v.lines.len());
-    let mut y = top;
-    for (i, l) in v.lines.iter().enumerate() {
-        if matches!(l, Line::Heading(_)) && i > 0 {
-            y += 30.0;
-        }
-        ys.push((y, y + 68.0));
-        y += 68.0;
-    }
-    let content_end = y;
-    let mut scroll: f32 = 0.0;
-    if let Some(&(_, end)) = ys.get(v.picked) {
-        let at = v.picked;
-        let first = if at > 0 && matches!(v.lines[at - 1], Line::Heading(_)) { at - 1 } else { at };
-        if end > bottom {
-            scroll = end - bottom;
-        }
-        if ys[first].0 - scroll < top {
-            scroll = ys[first].0 - top;
-        }
-    }
-    scroll = scroll.clamp(0.0, (content_end - bottom).max(0.0));
+    let (top, bottom) = (LIST_TOP, LIST_BOTTOM);
+    let ys = &v.layout.bounds;
+    let scroll = v.layout.scroll;
+    let content_end = ys.last().map_or(top, |&(_, end)| end);
     let (lx0, lx1): (f32, f32) = (33.0, 970.0);
     let arrow_right = 925.0;
     let yes_no = (t("menu.choice.on"), t("menu.choice.off"));
     let mut counter = (0, 0);
-    for (i, (l, &(y0, y1))) in v.lines.iter().zip(&ys).enumerate() {
+    for (i, (l, &(y0, y1))) in v.lines.iter().zip(ys).enumerate() {
         if matches!(l, Line::Row { .. }) {
             counter.1 += 1;
             if i == v.picked {
@@ -1618,25 +1769,45 @@ mod tests {
         assert_eq!(untested_tab("shadow_soft_shadows"), 1);
         assert_eq!(untested_tab("rt_local_shadows"), 1);
         assert_eq!(untested_tab("water_quality"), 3);
-        assert_eq!(untested_tab("tex_lod_scale_hd"), 2);
+        assert_eq!(untested_tab("texture_distance_hd_models"), 2);
+        assert_eq!(untested_tab("object_detail_distance"), 2);
         assert_eq!(untested_tab("lighting_quality"), 0);
     }
 
-    fn sample(ask_reset: bool) -> View {
-        let row = |label: &str, control| Line::Row {
+    #[test]
+    fn controls_tab_includes_keyboard_driving_toggle() {
+        let controls = LAYOUT
+            .iter()
+            .find(|(tab, _)| *tab == "look.tab.controls")
+            .expect("controls tab");
+        assert!(
+            controls
+                .1
+                .iter()
+                .any(|(_, items)| items.contains(&"*keyboard_driving"))
+        );
+    }
+
+    fn row(label: &str, control: Control) -> Line {
+        Line::Row {
             label: label.into(),
             value: "b".into(),
             values: vec!["a".into(), "b".into()],
             control,
             dim: false,
             pending: true,
-        };
+        }
+    }
+
+    fn sample(ask_reset: bool) -> View {
+        let lines = vec![Line::Heading("H".into()), row("one", Control::Choice), row("two", Control::Switch(true))];
         View {
+            layout: ListLayout::new(&lines, 1, 0.0),
             chinese: false,
             title: "LARP SETTINGS".into(),
             tabs: (0..7).map(|i| format!("TAB NUMBER {i}")).collect(),
             tab: 5,
-            lines: vec![Line::Heading("H".into()), row("one", Control::Choice), row("two", Control::Switch(true))],
+            lines,
             picked: 1,
             help_title: "T".into(),
             help_text: "some help text that wraps".into(),
@@ -1660,6 +1831,48 @@ mod tests {
     }
 
     #[test]
+    fn moving_up_from_the_bottom_moves_the_highlight_inside_the_list() {
+        use crate::settings::{Opt, SETTINGS, file};
+        let mut state = State {
+            path: Default::default(),
+            file: file::File::parse(""),
+            opts: SETTINGS.iter().map(|def| Opt {
+                def, wanted: None, running: None, queued: None, title: None, env: None,
+            }).collect(),
+            menu: Default::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        // Up on the first Display option wraps to the last one.
+        act_on(&mut state, UP);
+        let last = view(&mut state);
+        assert_eq!(last.layout.bounds[last.picked].1 - last.layout.scroll, LIST_BOTTOM);
+        act_on(&mut state, UP);
+        let up = view(&mut state);
+        assert!(up.picked < last.picked);
+        assert_eq!(up.layout.scroll, last.layout.scroll);
+        assert!(up.layout.bounds[up.picked].1 - up.layout.scroll < LIST_BOTTOM);
+
+        act_on(&mut state, NEXT_PAGE);
+        assert_eq!(view(&mut state).layout.scroll, 0.0);
+        act_on(&mut state, PREV_PAGE);
+        let back = view(&mut state);
+        assert_eq!((back.picked, back.layout.scroll), (up.picked, up.layout.scroll));
+    }
+
+    #[test]
+    fn scrolling_up_keeps_the_heading_with_its_first_row() {
+        let mut lines = vec![row("option", Control::Choice); 24];
+        lines[9] = Line::Heading("section".into());
+        let bottom = ListLayout::new(&lines, 23, 0.0);
+        let up = ListLayout::new(&lines, 10, bottom.scroll);
+        assert_eq!(up.bounds[9].0 - up.scroll, LIST_TOP);
+        let short = ListLayout::new(&lines[..3], 2, up.scroll);
+        assert_eq!(short.scroll, 0.0);
+    }
+
+    #[test]
     fn paints() {
         for ask in [false, true] {
             let (w, h, px) = paint(&sample(ask), 1280, 720).expect("painted");
@@ -1669,6 +1882,15 @@ mod tests {
         // The background is see-through.
         let (_, _, px) = paint(&sample(false), 1280, 720).unwrap();
         assert!(px.iter().any(|p| p[3] == 204));
+    }
+
+    #[test]
+    fn the_tab_shown_is_solid_on_a_see_through_background() {
+        let mut v = sample(false);
+        (v.tab, v.see) = (0, 80);
+        let (w, _, px) = paint(&v, 1920, 1080).expect("painted");
+        // Inside the first tab, left of its name.
+        assert_eq!(px[(80 * w + 84) as usize], [255; 4]);
     }
 
     /// A picture of the look in `LARP_MENU_SHOT` (a .ppm file), to compare with Darner's.

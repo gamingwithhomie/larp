@@ -73,6 +73,32 @@ impl<T> Home<T> {
 /// Reset allocators currently held across all threads' [`Home`] pools.
 static FREE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
+/// Every thread's [`Home`], for [`relieve`]: weak, as a home goes with its
+/// thread. Taken with no other lock of this module held, and under it only
+/// a home's own lock.
+static HOMES: Mutex<Vec<Weak<Home<Arc<Pooled>>>>> = Mutex::new(Vec::new());
+
+/// A new thread's home, entered in `homes`.
+fn new_home<T>(homes: &Mutex<Vec<Weak<Home<T>>>>) -> Arc<Home<T>> {
+    let home = Arc::new(Home::new());
+    homes.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&home));
+    home
+}
+
+/// What the homes in `homes` keep, taken out of them; the homes whose
+/// threads ended leave the list.
+fn drain_homes<T>(homes: &Mutex<Vec<Weak<Home<T>>>>, free_count: &AtomicUsize) -> Vec<T> {
+    let mut drained = Vec::new();
+    homes.lock().unwrap_or_else(|e| e.into_inner()).retain(|home| match home.upgrade() {
+        Some(home) => {
+            drained.append(&mut home.drain_all(free_count));
+            true
+        }
+        None => false,
+    });
+    drained
+}
+
 /// One allocator and what it is used for.
 struct Pooled {
     allocator: ID3D12CommandAllocator,
@@ -175,10 +201,10 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-    use super::{COPY, DIRECT, Home, drain_preserving_capacity};
+    use super::{COPY, DIRECT, Home, drain_homes, drain_preserving_capacity, new_home};
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
@@ -214,6 +240,28 @@ mod tests {
         assert_eq!(heavy.pop(DIRECT, &free_count), Some("heavy-1"));
         assert_eq!(light.pop(COPY, &free_count), Some("light-copy"));
         assert_eq!(free_count.load(Relaxed), 0);
+    }
+
+    /// Relief takes what every live thread's home keeps, counts it out,
+    /// and forgets the homes of threads that ended.
+    #[test]
+    fn relief_drains_every_live_home_and_forgets_ended_ones() {
+        let homes = Mutex::new(Vec::new());
+        let free_count = AtomicUsize::new(0);
+        let (one, two, ended) = (new_home(&homes), new_home(&homes), new_home(&homes));
+        one.push(DIRECT, 1u32, &free_count);
+        one.push(COPY, 2u32, &free_count);
+        two.push(DIRECT, 3u32, &free_count);
+        drop(ended);
+        let mut drained = drain_homes(&homes, &free_count);
+        drained.sort_unstable();
+        assert_eq!(drained, [1, 2, 3]);
+        assert_eq!(free_count.load(Relaxed), 0);
+        assert_eq!(homes.lock().unwrap().len(), 2, "the ended thread's home is forgotten");
+        assert_eq!(one.pop(DIRECT, &free_count), None);
+        // The homes still take allocators back afterwards.
+        two.push(COPY, 4u32, &free_count);
+        assert_eq!(drain_homes(&homes, &free_count), [4]);
     }
 
     #[test]
@@ -286,7 +334,7 @@ fn open_with<T>(
             match found {
                 Some(p) => Ok(p),
                 None => {
-                    let home = taken.home.get_or_insert_with(|| Arc::new(Home::new())).clone();
+                    let home = taken.home.get_or_insert_with(|| new_home(&HOMES)).clone();
                     let p = take(kind, true, Some(&home))?;
                     claim(&p, frame);
                     taken.by_kind[kind].push(p.clone());
@@ -374,13 +422,15 @@ pub(crate) fn closed_list(kind: usize, device: &ID3D12Device) -> windows::core::
 }
 
 /// The host is short of memory (`crate::host::relieve`): the allocators
-/// kept reset for reuse go, with the memory their recordings grew to (a
-/// reset keeps it). Only those: no list is on them and no thread holds
-/// them. How many went. ([`FREE`] is taken last wherever it is taken, so
-/// this may be called with any other lock held.)
+/// kept reset for reuse go, every thread's ([`Home`]), with the memory
+/// their recordings grew to (a reset keeps it). Only those: no list is on
+/// them and no thread holds them. How many went. ([`HOMES`] and a home's
+/// lock are taken last wherever they are taken, so this may be called with
+/// any other lock held.)
 pub(crate) fn relieve() -> usize {
-    let kept = std::mem::take(&mut *FREE.lock().unwrap_or_else(|e| e.into_inner()));
-    kept.iter().map(Vec::len).sum()
+    // (Released with no lock held.)
+    let kept = drain_homes(&HOMES, &FREE_COUNT);
+    kept.len()
 }
 
 const USED: usize = 0;

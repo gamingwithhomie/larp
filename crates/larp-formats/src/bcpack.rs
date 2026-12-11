@@ -2171,6 +2171,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn reader_truncated_read_sets_flag_and_returns_zeroes() {
+        let data = [0xAA, 0xBB];
+        let mut r = super::Reader::new(&data);
+        assert!(!r.truncated());
+        // Read within bounds.
+        let got = r.bytes::<2>();
+        assert_eq!(got, [0xAA, 0xBB]);
+        assert!(!r.truncated());
+        // Read past end — flag set, zeroes returned.
+        let got = r.bytes::<1>();
+        assert_eq!(got, [0]);
+        assert!(r.truncated(), "truncated flag must be set after short read");
+        // Subsequent reads also return zeroes.
+        let got = r.bytes::<4>();
+        assert_eq!(got, [0; 4]);
+        assert!(r.truncated());
+    }
+
     /// The model frequencies end at MODELS * BUCKETS * 2 bytes. Truncation
     /// at that boundary (the start of the rank tables) must be caught.
     #[test]

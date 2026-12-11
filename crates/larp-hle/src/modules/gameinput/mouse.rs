@@ -212,10 +212,14 @@ pub(crate) struct ControlMeta {
 impl ControlMeta {
     /// Names in the order shared by input configuration and F10.
     fn binding_names(&self) -> impl Iterator<Item = &'static str> {
-        let canonical_first = matches!(self.key, "menu" | "view") || self.key.starts_with("flight_");
+        let canonical_first =
+            matches!(self.key, "menu" | "view") || self.key.starts_with("flight_");
         let first = canonical_first.then_some(self.key);
         let last = (!canonical_first).then_some(self.key);
-        first.into_iter().chain(self.aliases.iter().copied()).chain(last)
+        first
+            .into_iter()
+            .chain(self.aliases.iter().copied())
+            .chain(last)
     }
 }
 
@@ -1007,7 +1011,11 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
 
     // Keys that are unbound unless the file names them.
     let optional_keys = |key: &str| -> Vec<u8> {
-        configured(key).unwrap_or_default().into_iter().filter(|&vk| vk != 0).collect()
+        configured(key)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&vk| vk != 0)
+            .collect()
     };
 
     Bindings {

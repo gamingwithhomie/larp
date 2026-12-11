@@ -880,6 +880,51 @@ mod tests {
     }
 
     #[test]
+    fn custom_backup_preserves_canonical_first_bindings() {
+        let store = mouse::isolate_store_for_test("backup-canonical-precedence");
+        let cases = [
+            (["F6", "F8", "F2", "F9", "none"], ["F6", "F8", "F2"]),
+            (["NotAKey", "NotAKey", "NotAKey", "NotAKey", "F3, F3"], ["F7", "F10", "F3"]),
+            (["none", "unbound", "none", "F9", "F3"], ["none", "none", "none"]),
+        ];
+        for ([menu, view, throttle, back, legacy_throttle], names) in cases {
+            let path = store.seed_ini(&format!(
+                "profile = custom\nmenu = {menu}\nstart = F7, F7\nview = {view}\nback = {back}\nselect = F10, F10\n\
+                 flight_throttle_up = {throttle}\nflightthrottleup = {legacy_throttle}\n"
+            ));
+            let state = State {
+                path: path.with_file_name("settings.ini"),
+                file: super::super::file::File::parse(""),
+                opts: Vec::new(),
+                menu: Default::default(),
+                manager: None,
+                live: false,
+                applied: false,
+            };
+            let text = render(&snapshot(&state));
+            let planned = plan(&parse(&text).expect("our own export parses"));
+            assert!(planned.skipped.is_empty(), "{:?}", planned.skipped);
+            assert!(planned.ignored.is_empty(), "{:?}", planned.ignored);
+            let keys = ["menu", "view", "flight_throttle_up"];
+            for (key, name) in keys.into_iter().zip(names) {
+                assert!(
+                    planned.controls.binds.contains(&(key, Some(name.to_owned()))),
+                    "{key} = {name} in {text}"
+                );
+            }
+
+            mouse::import_controls(&planned.controls).unwrap();
+            let saved = mouse::parse_ini_text(&std::fs::read_to_string(&path).unwrap());
+            for (key, name) in keys.into_iter().zip(names) {
+                assert_eq!(saved.get(key).map(String::as_str), Some(name), "{key}");
+            }
+            for alias in ["start", "back", "select", "flightthrottleup"] {
+                assert!(!saved.contains_key(alias), "{alias}");
+            }
+        }
+    }
+
+    #[test]
     fn a_choice_of_every_option_round_trips() {
         // Each option's every value, as the export would write it.
         for def in SETTINGS.iter() {

@@ -1478,10 +1478,11 @@ pub(crate) fn format_binding(control_key: &str) -> String {
     let Some(meta) = CONTROLS.iter().find(|m| m.key == control_key) else {
         return "(unknown)".to_owned();
     };
-    // Match build_bindings: legacy spellings precede the canonical key.
-    // Backups use this formatter too, so showing a different key here would
-    // silently change the effective binding after export/import.
-    let names: Vec<_> = meta.aliases.iter().copied().chain(std::iter::once(meta.key)).collect();
+    let mut names: Vec<_> = meta.aliases.iter().copied().chain(std::iter::once(meta.key)).collect();
+    // Match build_bindings: Menu, View, and flight bindings check the canonical key first.
+    if matches!(meta.key, "menu" | "view") || meta.key.starts_with("flight_") {
+        names.rotate_right(1);
+    }
     match configured_keys(&guard.entries, &names) {
         Some(keys) if keys.is_empty() => "(unbound)".to_owned(),
         Some(keys) => keys.into_iter().map(vk_name).collect::<Vec<_>>().join(", "),

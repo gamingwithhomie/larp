@@ -3615,6 +3615,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     use larp_shader::emit::host::adapter::{Asked, Pick};
 
     let mut last_err: Option<windows::core::Error> = None;
+    let requested = larp_shader::emit::host::adapter::requested();
     let choice = larp_shader::emit::host::choose_device(&requested, |adapter, made| match made {
         Ok(_) => tracing::info!(
             adapter = %adapter.name,
@@ -3636,7 +3637,6 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
         }
     });
 
-    let requested = larp_shader::emit::host::adapter::requested();
     match choice.asked {
         Asked::Invalid => tracing::warn!(
             requested,

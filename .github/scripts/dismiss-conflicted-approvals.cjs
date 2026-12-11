@@ -9,7 +9,7 @@ const DISMISS_BATCH_SIZE = 25;
 const OPEN_PULL_REQUESTS_QUERY = `
 query OpenPullRequests($owner: String!, $name: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {
-    pullRequests(first: 100, states: OPEN, after: $cursor) {
+    pullRequests(first: 100, states: [OPEN], after: $cursor) {
       nodes {
         number
         mergeable

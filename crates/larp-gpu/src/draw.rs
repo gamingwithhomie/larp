@@ -7159,6 +7159,10 @@ impl State {
         count: Option<u64>,
     ) -> Prepare {
         // Skip before the argument clamp can mutate the indirect buffer.
+        if crate::dof::is_off() && crate::pipeline::is_dof_composite(self.pipeline as This) {
+            crate::dof::note_skipped();
+            return Prepare::Dropped;
+        }
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
             {

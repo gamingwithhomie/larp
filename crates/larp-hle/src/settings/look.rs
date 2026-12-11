@@ -83,7 +83,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         "look.tab.display",
         &[
             ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
-            ("look.section.image", &["gamma", "exposure"]),
+            ("look.section.image", &["gamma", "exposure", "depth_of_field"]),
             ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
             ("look.section.effects", &["vignette", "film_grain", "lens_flares"]),
             ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
@@ -1942,6 +1942,21 @@ pub(super) mod tests {
         for key in ["look.section.weather", "setting.weather_fix.label", "setting.weather_fix.about"] {
             assert_ne!(larp_core::i18n::text(key), key, "{key} has no text");
         }
+    }
+
+    #[test]
+    fn display_tab_includes_depth_of_field_toggle() {
+        let display = LAYOUT
+            .iter()
+            .find(|(tab, _)| *tab == "look.tab.display")
+            .expect("display tab");
+        assert!(
+            display
+                .1
+                .iter()
+                .any(|(section, items)| *section == "look.section.image" && items.contains(&"depth_of_field"))
+        );
+        assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == "depth_of_field"));
     }
 
     #[test]

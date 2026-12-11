@@ -2355,7 +2355,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         let pre_barriers = pre_targets.map(uav_barrier_for);
         l.note_rt_write();
         l.noted_barrier();
-        structure_copy_wait(l, false);
+        structure_copy_wait(l, crate::barriers::Wait::StructureCopyBefore);
         // SAFETY: an open list; both structures (and the process-lifetime positions pool)
         // live while the list holds them.
         unsafe {
@@ -2387,7 +2387,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 l4.ResourceBarrier(&[uav_barrier_for(&resource)]);
             }
         }
-        structure_copy_wait(l, true);
+        structure_copy_wait(l, crate::barriers::Wait::StructureCopyAfter);
         l.keep(&from_resource);
         l.keep(&resource);
         keep_span(l, &from_span);
@@ -3887,47 +3887,17 @@ fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY
     h.finish()
 }
 
-/// The global barrier on one side of a structure copy (`CopyRaytracingAccelerationStructure`).
-/// Before the copy (`after` false), the builds and copies that wrote its source land before it
-/// reads. After it, the copy lands before anything recorded later on the queue.
-fn structure_copy_barrier(after: bool) -> D3D12_GLOBAL_BARRIER {
-    if after {
-        D3D12_GLOBAL_BARRIER {
-            SyncBefore: D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE
-                | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
-            SyncAfter: D3D12_BARRIER_SYNC_ALL,
-            AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
-            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-        }
-    } else {
-        D3D12_GLOBAL_BARRIER {
-            SyncBefore: D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE
-                | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
-            SyncAfter: D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE,
-            AccessBefore: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE,
-            AccessAfter: D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ,
-        }
+/// Records the wait `wait` on one side of a structure copy, under Wine only.
+/// vkd3d-proton turns the UAV barriers around the copy into a barrier on the
+/// build and trace stages. The Vulkan spec allows that, but on NVIDIA's
+/// driver it did not hold the copy back: loads that compact many structures
+/// faulted the card (an MMU fault at an address never mapped) until a barrier
+/// named the copy stage. On Windows the UAV barriers are enough, and nothing
+/// is recorded.
+fn structure_copy_wait(l: &HostList, wait: crate::barriers::Wait) {
+    if crate::host::on_wine() {
+        crate::barriers::wait(l, wait);
     }
-}
-
-/// Records [`structure_copy_barrier`] on `l` under Wine. vkd3d-proton turns the UAV barriers
-/// around the copy into a barrier on the build and trace stages. The Vulkan spec allows that,
-/// but on NVIDIA's driver it did not hold the copy back: loads that compact many structures
-/// faulted the card (an MMU fault at an address never mapped) until a barrier named the copy
-/// stage. On Windows the UAV barriers are enough, and nothing is recorded.
-fn structure_copy_wait(l: &HostList, after: bool) {
-    if !crate::host::on_wine() {
-        return;
-    }
-    let global = structure_copy_barrier(after);
-    let group = D3D12_BARRIER_GROUP {
-        Type: D3D12_BARRIER_TYPE_GLOBAL,
-        NumBarriers: 1,
-        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
-    };
-    l.noted_barrier();
-    // SAFETY: an open list; a global barrier names no resource.
-    unsafe { l.list7.Barrier(&[group]) };
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
@@ -5938,27 +5908,6 @@ mod live_parts_tests {
         assert!(COUNTS_BYTES >= u64::from(COUNT_DWORDS) * 4);
         assert!(COUNTS_BYTES >= 34000 + u64::from(POSITION_COUNTS) * 4);
         assert_eq!(POSITION_COUNTS_AT * 4, 34000);
-    }
-
-    #[test]
-    fn structure_copy_barriers_name_the_copy_stage() {
-        use super::structure_copy_barrier;
-        use windows::Win32::Graphics::Direct3D12::*;
-
-        let copy = D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0;
-        let build = D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0;
-
-        // Before the copy: earlier builds and copies of structures, then the copy.
-        let before = structure_copy_barrier(false);
-        assert_eq!(before.SyncBefore.0 & (copy | build), copy | build);
-        assert_eq!(before.SyncAfter.0, copy);
-        assert_eq!(before.AccessAfter, D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ);
-
-        // After the copy: the copy, then anything later on the queue.
-        let after = structure_copy_barrier(true);
-        assert_eq!(after.SyncBefore.0 & copy, copy);
-        assert_eq!(after.SyncAfter, D3D12_BARRIER_SYNC_ALL);
-        assert_eq!(after.AccessBefore, D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE);
     }
 
     #[test]

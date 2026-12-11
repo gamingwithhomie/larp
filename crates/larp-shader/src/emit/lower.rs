@@ -5809,8 +5809,7 @@ pub fn host_amd_on_wine() -> bool {
 }
 
 /// Whether loads take the forms measured on RADV ([`host_amd_on_wine`], waves of 64):
-/// [`Lower::helper_reads_own`] only in loops, a raw base shifted and bounded once
-/// ([`Lower::capped_base`]), a compute table's constants at a visible multiple of 16
+/// [`Lower::helper_reads_own`] only in loops, a compute table's constants at a visible multiple of 16
 /// ([`Lower::table_constants`]), and constant dwords and list words from one base. Elsewhere
 /// the forms before.
 fn tuned_loads() -> bool {
@@ -15129,7 +15128,7 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, wrapped, off, biased)
     }
 
-    /// With [`tuned_loads`], the byte offset `off` through a raw view that begins `shift`
+    /// The byte offset `off` through a raw view that begins `shift`
     /// bytes early (at most `shift_max`, below `CONSTANTS_REACH`), as `(u, k)`: `off` is
     /// `base + k` with `k` below 64 (the dwords of one console load at a constant step, else
     /// 0), and `u` is `base + shift` bounded at [`CAPPED`], made in the current block. Loads
@@ -15139,9 +15138,14 @@ impl<'a> Lower<'a> {
     /// `min(base, CAPPED - shift) + shift`, a sum that cannot wrap, so there is no wrap check.
     /// In compute programs `CAPPED - shift`, live across loads far apart, spills (RADV, 50
     /// programs: +25% SGPR spills, +4% code), so the sum is wrap-checked
-    /// ([`Self::shifted_bounded`]) and then bounded. None without [`tuned_loads`].
+    /// ([`Self::shifted_bounded`]) and then bounded. None for a larger shift.
+    ///
+    /// On every host: the bound stays below 2^31, where NVIDIA's own clamp is needed
+    /// (`Shader::op`), and its only edge is a base within `k` below 2^32 whose sum wraps,
+    /// read as past the view. Measured on RADV and, as #1396's form of the same hoist, on an
+    /// RTX 5070 Ti (exhaustive check of the bound and an in-game A/B, #1396).
     fn capped_base(&mut self, off: V, shift: V, shift_max: u32) -> Option<(V, u32)> {
-        if !tuned_loads() || shift_max > super::shader::CONSTANTS_REACH as u32 {
+        if shift_max > super::shader::CONSTANTS_REACH as u32 {
             return None;
         }
         let c = self.cur;

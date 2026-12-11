@@ -524,29 +524,24 @@ pub(super) mod gpu {
         }
     }
 
-    /// AMD under Wine (`tuned_loads`): the eight dwords of a table view read at a computed
-    /// offset share one shifted, bounded base, so they take fewer bounds (`binary.i32`)
-    /// than with a bound per group of four; elsewhere the form before.
+    /// The eight dwords of a table view read at a computed offset share one shifted,
+    /// bounded base: they take as many bounds (`binary.i32`) as four dwords, not one more
+    /// per group of four.
     #[test]
     fn scalar_raw_reads_from_one_base_share_its_bound() {
-        let mut descriptor = s_load_dwordx4(12, 4);
-        descriptor[1] |= 32; // table slot 1, entry 1
-        let mut body = descriptor.to_vec();
-        // s_buffer_load_dwordx8 s[16:23], s[12:15], register s0.
-        body.extend([0xf42c_0406, 0]);
-        body.push(vop1(0x001, 0, sgpr(23)));
-        let bounds = |tuned: bool| {
-            let wave = lower::TEST_HOST_WAVE32.replace(Some(false));
-            let amd = lower::TEST_HOST_AMD_ON_WINE.replace(Some(tuned));
+        let bounds = |load: u32| {
+            let mut body = s_load_dwordx4(12, 4).to_vec();
+            body[1] |= 32; // table slot 1, entry 1
+            // s_buffer_load_dwordx4/x8 s[16:..], s[12:15], register s0.
+            body.extend([load, 0]);
+            body.push(vop1(0x001, 0, sgpr(19)));
             let (_, ops) = super::super::shader::recording(|| {
                 build_cs_with_table_entry(&body, false, Some((8, ResourceType::Srv)), |_| {})
             });
-            lower::TEST_HOST_AMD_ON_WINE.set(amd);
-            lower::TEST_HOST_WAVE32.set(wave);
             ops.iter().filter(|o| *o == "binary.i32").count()
         };
-        let (before, tuned) = (bounds(false), bounds(true));
-        assert!(tuned < before, "bounds: {tuned} tuned, {before} before");
+        let (four, eight) = (bounds(0xf428_0406), bounds(0xf42c_0406));
+        assert_eq!(eight, four, "bounds: {eight} for eight dwords, {four} for four");
     }
 
     #[test]

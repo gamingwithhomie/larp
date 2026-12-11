@@ -109,6 +109,10 @@ fn build() -> &'static [u8; 32] {
         if larp_shader::emit::ps_keep_waterfall_enabled() {
             hash.update(b"ps_keep_waterfall");
         }
+        // And whether the translator takes AMD-under-Wine load forms (`host_amd_on_wine`).
+        if larp_shader::emit::host_amd_on_wine() {
+            hash.update(b"amd_on_wine");
+        }
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.

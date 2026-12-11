@@ -78,7 +78,7 @@ test('a file renamed out of linux keeps the linux-proton label', async () => {
   assert.ok(added.includes('linux-proton'));
 });
 
-for (const filename of ['linux/run.sh', 'flake.nix', 'flake.lock', 'devenv.nix', '.envrc', 'docs/linux.md']) {
+for (const filename of ['linux/run.sh', 'flake.nix', 'flake.lock', 'devenv.nix', 'devenv.yaml', 'devenv.lock', '.envrc', 'docs/linux.md']) {
   test(filename + ' gets the linux-proton label', async () => {
     const { added } = await classify([{ filename }]);
     assert.ok(added.includes('linux-proton'));

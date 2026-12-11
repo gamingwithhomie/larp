@@ -56,6 +56,15 @@ Its source uses NGX feature `NVSDK_NGX_Feature_Reserved15` and private parameter
 6. Add regression tests for capability selection, runtime/version rejection, matrix validity, camera history resets, and all fallback paths.
 7. Validate on NVIDIA hardware with D3D12 Debug Layer/DRED. Measure GPU cost, input-to-photon latency where measurable, frame-time p50/p95/p99, and visual artefacts against the unchanged present path. Test frame-generation coexistence separately rather than assuming it works.
 
+## F10 settings integration map
+
+When the supported backend exists, keep its switch separate from the existing Reflex Low Latency option:
+
+- `crates/larp-game/src/settings.rs` owns the `Target` enum and ordered `SETTINGS` registry. Reflex 2 must be a layer-owned target (not a field in the title's settings block), with a persisted Off/On choice and an Off default.
+- `crates/larp-hle/src/settings.rs` loads and dispatches the selected value; `crates/larp-hle/src/settings/file.rs` owns INI persistence; `crates/larp-hle/src/settings/menu.rs` renders the F10 overlay.
+- `crates/larp-gpu/src/reflex.rs` is the existing low-latency path and must remain distinct. The new target should call a separate Frame Warp capability/runtime controller.
+- If the required SDK/runtime is absent or unsupported, the menu must report unavailable and refuse activation rather than persist an On value that cannot take effect.
+
 ## Current blockers to clear
 
 - NVIDIA's public page does not yet expose the general Frame Warp SDK download.

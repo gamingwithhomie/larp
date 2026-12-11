@@ -26,6 +26,7 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
@@ -37,6 +38,7 @@ use larp_shader::emit::{HostShader, StaticSampler, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, ResourceType, RootType, UsedResource};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
+use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, PAGE_READONLY,
     UnmapViewOfFile,
@@ -56,6 +58,8 @@ const ENCODING_VERSION: u32 = 1;
 const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_WRITE: u32 = 2;
 const FILE_SHARE_DELETE: u32 = 4;
+const MOVEFILE_REPLACE_EXISTING: u32 = 1;
+const MOVEFILE_WRITE_THROUGH: u32 = 8;
 
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
@@ -67,6 +71,68 @@ const STAGES: [HwStage; 8] = [
     HwStage::Ms,
     HwStage::Cs,
 ];
+
+fn replace_file(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let source_wide = source
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    let destination_wide = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect::<Vec<_>>();
+    // SAFETY: both paths are NUL-terminated and remain alive for this call.
+    let ok = unsafe {
+        MoveFileExW(
+            source_wide.as_ptr(),
+            destination_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn host_translation_stamp(float_bits: u32, nvidia: bool) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&float_bits.to_le_bytes());
+    hash.update(&[u8::from(nvidia)]);
+    *hash.finalize().as_bytes()
+}
+
+fn recover_orphaned_pack(dir: &Path, target: &Path) {
+    if target.exists() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let prefix = format!("{PACK_FILE}.");
+    let mut backups = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(&prefix) && name.ends_with(".old"))
+        })
+        .collect::<Vec<_>>();
+    backups.sort_by_key(|path| {
+        std::fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+    });
+    if let Some(backup) = backups.pop() {
+        if let Err(error) = replace_file(&backup, target) {
+            tracing::warn!(error = %error, path = %backup.display(), "shader pack: failed to recover prior pack");
+        }
+    }
+}
 
 /// Stamp of the current translator binary and translation settings.
 /// Returns `None` if the executable path or binary bytes cannot be read.
@@ -96,6 +162,10 @@ pub(crate) fn translator_stamp() -> Option<[u8; 32]> {
         h.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         h.update(&larp_shader::emit::view_title_limit().to_le_bytes());
         h.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+        h.update(&host_translation_stamp(
+            larp_shader::emit::host_float_bits(),
+            larp_shader::emit::host_nvidia(),
+        ));
         for name in larp_shader::SWITCHES {
             h.update(name.as_bytes());
             h.update(b"=");
@@ -110,22 +180,15 @@ pub(crate) fn translator_stamp() -> Option<[u8; 32]> {
     })
 }
 
-fn pack_enabled(on_wine: bool, setting: Option<&str>) -> bool {
-    !on_wine
-        && setting.is_some_and(|value| {
-            matches!(
-                value.to_ascii_lowercase().as_str(),
-                "1" | "true" | "on" | "yes"
-            )
-        })
+fn pack_enabled(on_wine: bool, requested: bool) -> bool {
+    !on_wine && requested
 }
 
 fn pack_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on_wine = crate::host::on_wine();
-        let setting = std::env::var("LARP_SHADER_PACK").ok();
-        let on = pack_enabled(on_wine, setting.as_deref());
+        let on = pack_enabled(on_wine, larp_core::switch::on("LARP_SHADER_PACK"));
         if on_wine {
             tracing::info!("shader pack: disabled under Wine until its file behavior is validated");
         } else if !on {
@@ -212,7 +275,7 @@ impl MappedPack {
     fn open(path: &Path, expected_stamp: [u8; 32]) -> Option<Self> {
         let file = OpenOptions::new()
             .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
             .open(path)
             .ok()?;
         let file_len = file.metadata().ok()?.len();
@@ -226,8 +289,8 @@ impl MappedPack {
                 file.as_raw_handle() as HANDLE,
                 std::ptr::null(),
                 PAGE_READONLY,
-                0,
-                0,
+                (file_len >> 32) as u32,
+                file_len as u32,
                 std::ptr::null(),
             )
         };
@@ -236,7 +299,7 @@ impl MappedPack {
         }
         let mapping = MappingHandle(mapping);
         // SAFETY: `mapping` is a valid read-only file mapping handle.
-        let view = unsafe { MapViewOfFile(mapping.0, FILE_MAP_READ, 0, 0, 0) };
+        let view = unsafe { MapViewOfFile(mapping.0, FILE_MAP_READ, 0, 0, len) };
         if view.Value.is_null() {
             return None;
         }
@@ -388,6 +451,9 @@ impl PackStore {
             return;
         };
         self.loaded.get_or_init(|| {
+            if let Ok(_guard) = PackFileLock::acquire(dir) {
+                recover_orphaned_pack(dir, &dir.join(PACK_FILE));
+            }
             let opened = MappedPack::open(&dir.join(PACK_FILE), stamp);
             *self.mapped.write().unwrap_or_else(|e| e.into_inner()) = opened;
         });
@@ -434,7 +500,8 @@ impl PackStore {
             .map(|(&k, v)| (k, v.clone()))
             .collect();
         if snapshot.is_empty() {
-            self.dirty.store(false, Ordering::Release);
+            let pending = self.pending.write().unwrap_or_else(|e| e.into_inner());
+            self.dirty.store(!pending.is_empty(), Ordering::Release);
             return;
         }
 
@@ -466,36 +533,19 @@ impl PackStore {
             return;
         }
 
-        let mut mapped = self.mapped.write().unwrap_or_else(|e| e.into_inner());
-        // Drop this process's read-only view before renaming the target out of the way.
-        *mapped = None;
+        *self.mapped.write().unwrap_or_else(|e| e.into_inner()) = None;
         drop(latest);
 
-        let old = dir.join(format!("{PACK_FILE}.{}.{seq}.old", std::process::id()));
-        let moved_old = match std::fs::rename(&target, &old) {
-            Ok(()) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-            Err(e) => {
-                let _ = std::fs::remove_file(&tmp);
-                *mapped = MappedPack::open(&target, stamp);
-                tracing::warn!(error = %e, path = %target.display(), "shader pack: failed to move old pack aside");
-                return;
-            }
-        };
-        if let Err(e) = std::fs::rename(&tmp, &target) {
+        if let Err(e) = replace_file(&tmp, &target) {
             let _ = std::fs::remove_file(&tmp);
-            if moved_old {
-                let _ = std::fs::rename(&old, &target);
-            }
-            *mapped = MappedPack::open(&target, stamp);
+            *self.mapped.write().unwrap_or_else(|e| e.into_inner()) =
+                MappedPack::open(&target, stamp);
             tracing::warn!(error = %e, path = %target.display(), "shader pack: failed to swap new pack into place");
             return;
         }
-        if moved_old {
-            let _ = std::fs::remove_file(&old);
-        }
 
-        *mapped = MappedPack::open(&target, stamp);
+        *self.mapped.write().unwrap_or_else(|e| e.into_inner()) =
+            MappedPack::open(&target, stamp);
 
         let mut pending = self.pending.write().unwrap_or_else(|e| e.into_inner());
         for (k, snap_arc) in &snapshot {
@@ -1241,13 +1291,10 @@ mod tests {
 
     #[test]
     fn disabled_pack_writes_nothing_and_wine_is_gated() {
-        assert!(!pack_enabled(false, None));
-        assert!(pack_enabled(false, Some("1")));
-        assert!(pack_enabled(false, Some("YES")));
-        assert!(!pack_enabled(false, Some("0")));
-        assert!(!pack_enabled(false, Some("OFF")));
-        assert!(!pack_enabled(true, None));
-        assert!(!pack_enabled(true, Some("1")));
+        assert!(!pack_enabled(false, false));
+        assert!(pack_enabled(false, true));
+        assert!(!pack_enabled(true, false));
+        assert!(!pack_enabled(true, true));
 
         let scratch = Scratch::new();
         let stamp = [0x44; 32];
@@ -1259,6 +1306,26 @@ mod tests {
         assert!(disabled.get(&hash, false).is_none());
         disabled.flush();
         assert!(!scratch.0.join(PACK_FILE).exists());
+    }
+
+    #[test]
+    fn host_translation_settings_change_the_pack_identity() {
+        let baseline = host_translation_stamp(0, false);
+        assert_ne!(baseline, host_translation_stamp(1, false));
+        assert_ne!(baseline, host_translation_stamp(0, true));
+    }
+
+    #[test]
+    fn orphaned_old_pack_is_restored_when_the_target_is_missing() {
+        let scratch = Scratch::new();
+        let old = scratch.0.join(format!("{PACK_FILE}.123.4.old"));
+        let target = scratch.0.join(PACK_FILE);
+        std::fs::write(&old, b"prior pack").unwrap();
+
+        recover_orphaned_pack(&scratch.0, &target);
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"prior pack");
+        assert!(!old.exists());
     }
 
     #[test]

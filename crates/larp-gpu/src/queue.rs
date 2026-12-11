@@ -2018,10 +2018,14 @@ mod tests {
             assert!(lock(&WAITING).contains(&(other as usize)));
             assert!(*lock(&STANDS_AT_VALUE.0));
 
-            // Publish the actual value; an ordinary release must now run the
+            // Publish the actual value; a synchronous release must now run the
             // non-presenting queue and clear the global value-wait state.
             OTHER_WORD.store(1, Ordering::Release);
-            release_held(Releaser::Watcher);
+            // The watcher is speculative with LARP_OPT_RELEASE_HELD enabled:
+            // it may return while another pass owns RELEASING. Use the
+            // synchronous release path so this assertion observes a
+            // completed drain, not a race with the background watcher.
+            release_held(Releaser::Fence);
             let after_publication = crate::fence::value(other_done);
             assert_eq!(after_publication, 7, "{case}");
             assert!(!lock(&WAITING).contains(&(other as usize)));

@@ -244,6 +244,27 @@ pub(crate) fn discard(list: &HostList) {
     list.zones.reset();
 }
 
+/// Reports the first failure of each timestamp-instrumentation stage.
+fn stamps_failed(stage: &'static str, bit: u8, error: Option<windows::core::Error>) {
+    static REPORTED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    if REPORTED.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+        return;
+    }
+    if let Some(error) = error {
+        tracing::warn!(
+            stage,
+            hresult = format_args!("{:#010x}", error.code().0 as u32),
+            error = %error,
+            "card time zones: timestamp instrumentation could not be initialized; per-program timing is unavailable for affected lists (first failure at this stage)"
+        );
+    } else {
+        tracing::warn!(
+            stage,
+            "card time zones: timestamp instrumentation returned no object; per-program timing is unavailable for affected lists (first failure at this stage)"
+        );
+    }
+}
+
 /// A heap of `count` timestamps for a list and its read-back buffer: one
 /// for each mark the list may take, the close's, and the one a close that
 /// measures its read-back takes.
@@ -265,16 +286,44 @@ fn stamps(count: u32) -> Option<Stamps> {
     let mut at = std::ptr::null_mut();
     // SAFETY: plain object creation; a read-back buffer may stay mapped.
     unsafe {
-        device
-            .CreateQueryHeap(
-                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: count, NodeMask: 0 },
-                &mut heap,
-            )
-            .ok()?;
-        device
-            .CreateCommittedResource(&readback, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back)
-            .ok()?;
-        back.as_ref()?.Map(0, None, Some(&mut at)).ok()?;
+        if let Err(error) = device.CreateQueryHeap(
+            &D3D12_QUERY_HEAP_DESC {
+                Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
+                Count: count,
+                NodeMask: 0,
+            },
+            &mut heap,
+        ) {
+            stamps_failed("CreateQueryHeap", 1, Some(error));
+            return None;
+        }
+        if heap.is_none() {
+            stamps_failed("CreateQueryHeap", 16, None);
+            return None;
+        }
+        if let Err(error) = device.CreateCommittedResource(
+            &readback,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            &mut back,
+        ) {
+            stamps_failed("CreateCommittedResource", 2, Some(error));
+            return None;
+        }
+        let Some(back_resource) = back.as_ref() else {
+            stamps_failed("CreateCommittedResource", 8, None);
+            return None;
+        };
+        if let Err(error) = back_resource.Map(0, None, Some(&mut at)) {
+            stamps_failed("Map", 4, Some(error));
+            return None;
+        }
+        if at.is_null() {
+            stamps_failed("Map", 32, None);
+            return None;
+        }
     }
     crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
     Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })

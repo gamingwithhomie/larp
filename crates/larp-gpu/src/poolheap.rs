@@ -77,6 +77,8 @@ struct Member {
     object: usize,
     /// The end of its title memory.
     end: usize,
+    /// Pool placement generation when this member was registered.
+    placement: u64,
     /// Its host copy's description (a buffer's: its bytes on 64 KiB), and
     /// the formats a texture's host copy is made castable to
     /// (`crate::formatviews::casts_for`).
@@ -143,10 +145,13 @@ static LAST: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// the pool.
 /// `casts`: the formats a texture's host copy is made castable to.
 pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESOURCE_DESC, casts: Box<[u32]>) {
-    if crate::regions::pool_range_of(address).is_none() {
+    let Some((_, placement)) = crate::regions::pool_range_and_placement(address) else {
         return;
-    }
-    state().get_or_insert_with(State::default).members.insert(address, Member { object, end, desc, casts });
+    };
+    state()
+        .get_or_insert_with(State::default)
+        .members
+        .insert(address, Member { object, end, placement, desc, casts });
 }
 
 /// `object` at `address` ended.
@@ -158,10 +163,50 @@ pub(crate) fn gone(object: usize, address: usize) {
     }
 }
 
+fn evict_state_range(s: &mut State, from: usize, to: usize, evicted_placement: u64) -> bool {
+    let had_any = s
+        .layouts
+        .iter()
+        .any(|l| l.range.1 > from && l.range.0 < to && l.placement <= evicted_placement);
+    s.layouts
+        .retain(|l| l.range.1 <= from || l.range.0 >= to || l.placement > evicted_placement);
+    s.refused
+        .retain(|r| r.1 <= from || r.0 >= to || r.2 > evicted_placement);
+    let stale: Vec<usize> = s
+        .members
+        .range(from..to)
+        .filter(|(_, m)| m.placement <= evicted_placement)
+        .map(|(&k, _)| k)
+        .collect();
+    for k in stale {
+        s.members.remove(&k);
+    }
+    had_any
+}
+
+/// An alias pool reservation `[from, to)` of generation `evicted_placement`
+/// was given back (e.g. on renderer reset): drop only layouts, refused entries,
+/// and members belonging to `<= evicted_placement` so old heaps are not held
+/// alive while a concurrent newer pool reusing the same virtual address is
+/// never evicted.
+pub(crate) fn evict_range(from: usize, to: usize, evicted_placement: u64) {
+    if evicted_placement == 0 {
+        return;
+    }
+    let mut g = state();
+    let Some(s) = g.as_mut() else { return };
+    let had_any = evict_state_range(s, from, to, evicted_placement);
+    if had_any {
+        STALE_BEFORE.fetch_max(evicted_placement.saturating_add(1), Relaxed);
+        STALE_RETRY_AFTER_MS.store(0, Relaxed);
+        STALE_RETRY_SHIFT.store(0, Relaxed);
+    }
+}
+
 /// Where the host copy of the texture at `address`, of host description
-/// `desc`, is placed: the heap and the offset. `None`: it is made with
-/// memory of its own.
-pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+/// `desc`, is placed: the heap, the offset, and the pool placement generation.
+/// `None`: it is made with memory of its own.
+pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64, u64)> {
     let found = place(address, desc);
     if found.is_some() {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
@@ -171,7 +216,7 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3
 
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
 /// bytes (on 64 KiB).
-pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
+pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64, u64)> {
     let found = place(address, &buffer_desc(size));
     if found.is_some() {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
@@ -184,21 +229,144 @@ pub(crate) fn refused() {
     COUNT[REFUSED].fetch_add(1, Relaxed);
 }
 
-/// `resource`, placed in `heap`, holds it until the host destroys it.
-/// `false` where it cannot be made to (said once): the caller lets the
-/// resource go and makes the copy on its own.
-pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap) -> bool {
+/// Private data GUID storing the `u64` alias-pool placement generation on
+/// every `ID3D12Resource` placed in an alias pool heap.
+const PLACEMENT_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x9a1c3f75_7d2e_4f68_a444_62e1d8b5f3ca);
+
+/// Placement generation threshold: any alias-pool resource with
+/// `1 <= placement < STALE_BEFORE` belongs to a superseded alias pool heap
+/// and should be migrated/evicted on the submitting thread so the old ~600 MB
+/// heap can be freed.
+static STALE_BEFORE: AtomicU64 = AtomicU64::new(0);
+static STALE_RETRY_AFTER_MS: AtomicU64 = AtomicU64::new(0);
+static STALE_RETRY_SHIFT: AtomicU64 = AtomicU64::new(0);
+
+fn take_stale_from(
+    pending: &AtomicU64,
+    retry_after: &AtomicU64,
+    now_ms: u64,
+) -> u64 {
+    if now_ms < retry_after.load(Relaxed) {
+        return 0;
+    }
+    pending.swap(0, Relaxed)
+}
+
+fn requeue_stale_into(
+    pending: &AtomicU64,
+    retry_after: &AtomicU64,
+    shift: &AtomicU64,
+    before: u64,
+    now_ms: u64,
+) {
+    if before == 0 {
+        return;
+    }
+    pending.fetch_max(before, Relaxed);
+    let step = shift.fetch_add(1, Relaxed).min(5);
+    let backoff_ms = 250u64 << step; // 250 ms .. 8 s
+    retry_after.store(now_ms.saturating_add(backoff_ms), Relaxed);
+}
+
+/// Returns and clears the highest superseded placement threshold when ready
+/// (respecting retry backoff after a transient migration failure), or 0.
+pub(crate) fn take_stale_before_at(now_ms: u64) -> u64 {
+    take_stale_from(&STALE_BEFORE, &STALE_RETRY_AFTER_MS, now_ms)
+}
+
+/// Preserves `before` for retry with exponential backoff after a transient
+/// allocation or copy-submission failure during alias-pool texture migration.
+pub(crate) fn requeue_stale_before(before: u64, now_ms: u64) {
+    requeue_stale_into(&STALE_BEFORE, &STALE_RETRY_AFTER_MS, &STALE_RETRY_SHIFT, before, now_ms);
+}
+
+/// Resets retry backoff once a sweep finishes without incomplete migrations.
+pub(crate) fn clear_stale_backoff() {
+    STALE_RETRY_AFTER_MS.store(0, Relaxed);
+    STALE_RETRY_SHIFT.store(0, Relaxed);
+}
+
+/// Returns the alias-pool placement generation attached to `resource`, or 0
+/// if `resource` was not placed in an alias pool heap.
+pub(crate) fn resource_placement(resource: &ID3D12Resource) -> u64 {
+    let mut size = std::mem::size_of::<u64>() as u32;
+    let mut value = 0u64;
+    // SAFETY: plain query into an 8-byte stack buffer on a live resource.
+    let ok = unsafe {
+        resource.GetPrivateData(&PLACEMENT_KEY, &mut size, Some((&raw mut value).cast()))
+    };
+    if ok.is_ok() && size as usize == std::mem::size_of::<u64>() {
+        value
+    } else {
+        0
+    }
+}
+
+/// `resource`, placed in `heap` of `placement`, holds it until the host
+/// destroys it. `false` where it cannot be made to (said once): the caller
+/// lets the resource go and makes the copy on its own.
+pub(crate) fn hold(resource: &ID3D12Resource, heap: &ID3D12Heap, placement: u64) -> bool {
+    hold_with(
+        |guid| unsafe { resource.SetPrivateDataInterface(guid, heap) },
+        |guid| {
+            let _ = unsafe { resource.SetPrivateDataInterface(guid, None) };
+        },
+        |guid, size, ptr| unsafe { resource.SetPrivateData(guid, size, Some(ptr)) },
+        placement,
+    )
+}
+
+fn hold_with(
+    set_heap: impl FnOnce(&windows::core::GUID) -> windows::core::Result<()>,
+    clear_heap: impl FnOnce(&windows::core::GUID),
+    set_placement: impl FnOnce(&windows::core::GUID, u32, *const std::ffi::c_void) -> windows::core::Result<()>,
+    placement: u64,
+) -> bool {
     // {8E0B2F64-6C1D-4E57-9A33-51D0C7A4E2B9}
     const KEY: windows::core::GUID = windows::core::GUID::from_u128(0x8e0b2f64_6c1d_4e57_9a33_51d0c7a4e2b9);
-    // SAFETY: a plain call on a live object; the host takes a reference of
-    // its own to the heap and releases it when it destroys the resource.
-    match unsafe { resource.SetPrivateDataInterface(&KEY, heap) } {
-        Ok(()) => true,
+    match set_heap(&KEY) {
+        Ok(()) => {
+            if let Err(e) = set_placement(
+                &PLACEMENT_KEY,
+                std::mem::size_of::<u64>() as u32,
+                (&raw const placement).cast(),
+            ) {
+                clear_heap(&KEY);
+                static SAID_TAG: std::sync::Once = std::sync::Once::new();
+                SAID_TAG.call_once(|| tracing::warn!(error = %e, "alias pool: placement tag could not be attached; releasing heap hold (said once)"));
+                return false;
+            }
+            true
+        }
         Err(e) => {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| tracing::warn!(error = %e, "alias pool: a resource placed in its heap could not be made to hold the heap: made on its own (said once)"));
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod poolheap_hold_tests {
+    use super::hold_with;
+    use windows::Win32::Foundation::E_OUTOFMEMORY;
+
+    #[test]
+    fn placement_write_failure_rolls_back_heap_interface_and_returns_false() {
+        let mut cleared = false;
+        let ok = hold_with(
+            |_| Ok(()),
+            |_| cleared = true,
+            |_, _, _| Err(windows::core::Error::from(E_OUTOFMEMORY)),
+            42,
+        );
+        assert!(!ok);
+        assert!(cleared, "heap private-data interface must be cleared when placement tag fails");
+
+        let mut cleared_ok = false;
+        let ok2 = hold_with(|_| Ok(()), |_| cleared_ok = true, |_, _, _| Ok(()), 42);
+        assert!(ok2);
+        assert!(!cleared_ok);
     }
 }
 
@@ -225,21 +393,24 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
-fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
-    let range = crate::regions::pool_range_of(address)?;
+fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64, u64)> {
+    let (range, placement) = crate::regions::pool_range_and_placement(address)?;
     if !crate::cardmem::share_pool() {
         return None;
     }
-    let placement = crate::regions::pool_placements();
     let mut g = state();
     let s = g.as_mut()?;
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
         // The layouts of placements before this one go, and of reservations
-        // the title freed: their heaps stay with what is still placed in
-        // them.
+        // the title freed: schedule migration/eviction of any lingering
+        // references so the old ~600 MB heaps can be freed.
+        let had_older = s.layouts.iter().any(|l| l.placement < placement);
         let live = crate::regions::pool_ranges();
         s.layouts.retain(|l| l.placement == placement && live.contains(&l.range));
         s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+        if had_older {
+            STALE_BEFORE.fetch_max(placement, Relaxed);
+        }
         if s.refused.contains(&(range.0, range.1, placement)) {
             return None;
         }
@@ -265,7 +436,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
         COUNT[UNLIKE].fetch_add(1, Relaxed);
         return None;
     }
-    Some((layout.heaps[place.heap].clone(), place.offset))
+    Some((layout.heaps[place.heap].clone(), place.offset, placement))
 }
 
 enum Why {
@@ -495,4 +666,95 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+#[cfg(test)]
+mod evict_tests {
+    use super::{Layout, Member, State, evict_state_range};
+    use std::collections::HashMap;
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC;
+
+    #[test]
+    fn evict_range_preserves_newer_generation_at_reused_address() {
+        let range = (0x5000_0000usize, 0x5010_0000usize);
+        let mut s = State::default();
+
+        // Generation 1 layout, refused entry, and member at `range`.
+        s.layouts.push(Layout {
+            range,
+            placement: 1,
+            heaps: Vec::new(),
+            places: HashMap::new(),
+        });
+        s.refused.push((range.0, range.1, 1));
+        s.members.insert(
+            range.0 + 0x1000,
+            Member {
+                object: 11,
+                end: range.0 + 0x2000,
+                placement: 1,
+                desc: D3D12_RESOURCE_DESC::default(),
+                casts: Box::new([]),
+            },
+        );
+
+        // Concurrent new pool (generation 2) reuses the exact same virtual address
+        // before generation 1's delayed `evict_range` acquires `STATE`.
+        s.layouts.push(Layout {
+            range,
+            placement: 2,
+            heaps: Vec::new(),
+            places: HashMap::new(),
+        });
+        s.refused.push((range.0, range.1, 2));
+        s.members.insert(
+            range.0 + 0x3000,
+            Member {
+                object: 22,
+                end: range.0 + 0x4000,
+                placement: 2,
+                desc: D3D12_RESOURCE_DESC::default(),
+                casts: Box::new([]),
+            },
+        );
+
+        // Delayed eviction for generation 1 runs AFTER generation 2 was installed.
+        let had_any = evict_state_range(&mut s, range.0, range.1, 1);
+        assert!(had_any);
+
+        // Generation 1 entries are gone; generation 2 entries at the same VA survive.
+        assert_eq!(s.layouts.len(), 1);
+        assert_eq!(s.layouts[0].placement, 2);
+        assert_eq!(s.refused, vec![(range.0, range.1, 2)]);
+        assert!(!s.members.contains_key(&(range.0 + 0x1000)));
+        assert_eq!(s.members.get(&(range.0 + 0x3000)).map(|m| (m.object, m.placement)), Some((22, 2)));
+    }
+
+    #[test]
+    fn stale_before_requeues_with_backoff_on_failure_and_recovers_without_new_reset() {
+        use super::{requeue_stale_into, take_stale_from};
+        use std::sync::atomic::AtomicU64;
+
+        let pending = AtomicU64::new(2);
+        let retry_after = AtomicU64::new(0);
+        let shift = AtomicU64::new(0);
+
+        // First sweep at t=1000 takes threshold 2, migration fails -> requeued with 250 ms backoff.
+        assert_eq!(take_stale_from(&pending, &retry_after, 1_000), 2);
+        requeue_stale_into(&pending, &retry_after, &shift, 2, 1_000);
+
+        // Before backoff expires (t=1249), sweep skips (does not spin-retry every frame).
+        assert_eq!(take_stale_from(&pending, &retry_after, 1_249), 0);
+
+        // Once backoff expires (t=1250), sweep retries threshold 2 WITHOUT any second renderer reset.
+        assert_eq!(take_stale_from(&pending, &retry_after, 1_250), 2);
+
+        // If a higher generation (4) arrived concurrently before requeue of 2, highest (4) is preserved.
+        pending.store(4, std::sync::atomic::Ordering::Relaxed);
+        requeue_stale_into(&pending, &retry_after, &shift, 2, 1_250);
+        // Second failure uses 500 ms backoff (`250 << 1`), so ready at t=1750.
+        assert_eq!(take_stale_from(&pending, &retry_after, 1_749), 0);
+        assert_eq!(take_stale_from(&pending, &retry_after, 1_750), 4);
+        assert_eq!(take_stale_from(&pending, &retry_after, 2_000), 0);
+    }
 }

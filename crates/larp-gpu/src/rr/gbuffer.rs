@@ -1,12 +1,7 @@
-//! Watches `OMSetRenderTargets` bindings to track the title's G-buffer pass at render
-//! size (or any pass named by `LARP_RR_GBUFFER`), plus optional `LARP_RR_PROBE=<n>`
-//! binding dump to inspect target formats on unknown scenes/builds.
+//! Watches `OMSetRenderTargets` bindings to track the title's G-buffer pass at render size.
 
-use std::collections::BTreeMap;
-use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering::*};
-use std::sync::{Mutex, OnceLock};
 
 use super::Map;
 
@@ -86,55 +81,7 @@ pub(crate) fn pass_key(formats: &[u32]) -> String {
 }
 
 pub(crate) fn active() -> bool {
-    super::ready() || probe_frames().is_some()
-}
-
-fn probe_frames() -> Option<u64> {
-    static FRAMES: OnceLock<Option<u64>> = OnceLock::new();
-    *FRAMES.get_or_init(|| {
-        let val = super::diag_var("LARP_RR_PROBE")?;
-        match val.trim().parse::<u64>().ok()? {
-            0 => None,
-            1 => Some(120),
-            n => Some(n.min(10_000)),
-        }
-    })
-}
-
-fn probe_dir() -> PathBuf {
-    super::diag_var("LARP_RR_PROBE_DIR")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-}
-
-#[derive(Default)]
-struct Entry {
-    count: u64,
-    first_order: usize,
-    last_frame: u64,
-    depth_format: u32,
-    depth_resource: usize,
-    example: Vec<Slot>,
-}
-
-struct Probe {
-    frames: u64,
-    first_frame: Option<u64>,
-    finished: bool,
-    bindings: u64,
-    entries: BTreeMap<String, Entry>,
-}
-
-static PROBE: Mutex<Option<Probe>> = Mutex::new(None);
-const G_BUFFER_LIKE: (usize, u64, u32) = (3, 640, 360);
-
-fn looks_like_gbuffer(slots: &[Slot]) -> bool {
-    let live = slots.iter().filter(|s| s.resource != 0).collect::<Vec<_>>();
-    live.len() >= G_BUFFER_LIKE.0
-        && live
-            .iter()
-            .all(|s| s.width >= G_BUFFER_LIKE.1 && s.height >= G_BUFFER_LIKE.2)
+    super::ready()
 }
 
 fn fits(slots: &[Slot], map: &Map, has_depth: bool) -> Option<[u32; 2]> {
@@ -162,95 +109,10 @@ fn fits(slots: &[Slot], map: &Map, has_depth: bool) -> Option<[u32; 2]> {
     size
 }
 
-fn record_probe(
-    frame: u64,
-    slots: &[Slot],
-    depth_resource: usize,
-    depth_format: u32,
-    key: &str,
-    frames: u64,
-) {
-    let report;
-    {
-        let mut guard = PROBE.lock().unwrap_or_else(|e| e.into_inner());
-        let probe = guard.get_or_insert_with(|| Probe {
-            frames,
-            first_frame: None,
-            finished: false,
-            bindings: 0,
-            entries: BTreeMap::new(),
-        });
-        if probe.finished {
-            return;
-        }
-        if probe.first_frame.is_none() {
-            if !looks_like_gbuffer(slots) {
-                return;
-            }
-            probe.first_frame = Some(frame);
-        }
-        let first = probe.first_frame.unwrap_or(frame);
-        if frame < first + probe.frames {
-            probe.bindings += 1;
-            let order = probe.entries.len() + 1;
-            let entry = probe
-                .entries
-                .entry(key.to_owned())
-                .or_insert_with(|| Entry {
-                    first_order: order,
-                    ..Default::default()
-                });
-            entry.count += 1;
-            entry.last_frame = frame;
-            entry.depth_format = depth_format;
-            entry.depth_resource = depth_resource;
-            entry.example = slots.to_vec();
-            return;
-        }
-        probe.finished = true;
-        let mut rows: Vec<_> = probe.entries.iter().collect();
-        rows.sort_by_key(|(_, e)| (std::cmp::Reverse(e.count), e.first_order));
-        let mut out = String::new();
-        let _ = writeln!(
-            out,
-            "# Ray Reconstruction G-buffer probe: {} bindings across frames {first}..{}",
-            probe.bindings,
-            first + probe.frames
-        );
-        for (k, e) in rows {
-            let _ = writeln!(
-                out,
-                "{}  (count={}, order={}, last_frame={}, depth={:#x} f{})",
-                k, e.count, e.first_order, e.last_frame, e.depth_resource, e.depth_format
-            );
-            for (i, s) in e.example.iter().enumerate() {
-                let _ = writeln!(
-                    out,
-                    "  slot {i}: res={:#x} view=f{} tex=f{} {}x{}",
-                    s.resource, s.view_format, s.format, s.width, s.height
-                );
-            }
-        }
-        report = Some((first, first + probe.frames - 1, out));
-    }
-    if let Some((start, end, body)) = report {
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let path = probe_dir().join(format!("rr-gbuffer-{secs}.txt"));
-        match std::fs::write(&path, body) {
-            Ok(()) => {
-                tracing::info!(path = %path.display(), frames = format_args!("{start}..={end}"), "LARP_RR_PROBE: wrote G-buffer bindings")
-            }
-            Err(e) => tracing::warn!(path = %path.display(), "LARP_RR_PROBE: write failed: {e}"),
-        }
-    }
-}
-
 /// Inspects an `OMSetRenderTargets` binding with `(resource_address, rtv_view_format)` per slot.
-pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format: u32) {
+pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize) {
     let map = if super::ready() && depth_resource != 0 {
-        super::map().and_then(Result::ok).filter(|map| {
+        super::map().ok().filter(|map| {
             slots.len() == map.pass.len()
                 && slots
                     .iter()
@@ -266,10 +128,10 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
     } else {
         None
     };
-    let want_probe = probe_frames();
-    if map.is_none() && want_probe.is_none() {
+    let Some(map) = map else {
         return;
-    }
+    };
+
     let resolved: Vec<Slot> = slots
         .iter()
         .map(|&(resource, view_format)| {
@@ -306,15 +168,14 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
             }
         })
         .collect();
+
     let frame = crate::queue::presented() + 1;
     let formats: Vec<u32> = resolved
         .iter()
         .map(|s| if s.resource == 0 { 0 } else { s.view_format })
         .collect();
     let key = pass_key(&formats);
-    if let Some(map) = map
-        && let Some(size) = fits(&resolved, map, depth_resource != 0)
-    {
+    if let Some(size) = fits(&resolved, map, depth_resource != 0) {
         static LOGGED: AtomicBool = AtomicBool::new(false);
         if !LOGGED.swap(true, Relaxed) {
             let slot_desc: Vec<(usize, u32, u32)> = resolved
@@ -332,11 +193,6 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
                 slots: resolved.iter().map(|s| s.resource).collect(),
                 size,
             });
-    }
-    if let Some(frames) = want_probe
-        && crate::dlss::evaluated_count() > 0
-    {
-        record_probe(frame, &resolved, depth_resource, depth_format, &key, frames);
     }
 }
 

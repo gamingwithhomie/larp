@@ -762,11 +762,6 @@ pub fn rr_at_start() -> bool {
     rr_available() && asked_upscaler() == DLSS
 }
 
-/// How many upscaler dispatches NGX accepted, for the G-buffer probe.
-pub(crate) fn evaluated_count() -> u64 {
-    EVALUATED.load(Relaxed)
-}
-
 /// NGX's calls are not thread-safe: every one goes under this.
 static LOCK: Mutex<()> = Mutex::new(());
 
@@ -1203,7 +1198,6 @@ static FORCED: AtomicU64 = AtomicU64::new(0);
 /// resets asked, dispatches with nothing recorded (no host list or
 /// resource), dispatches without an exposure texture, queries by type
 /// (phase count, jitter, memory, other), and descriptions not known.
-static EVALUATED: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static RESETS: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
@@ -2099,7 +2093,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         list.hold(Box::new(feature));
         crate::rr::took(rr);
         if !rr {
-            EVALUATED.fetch_add(1, Relaxed);
             RESETS.fetch_add(u64::from(final_reset), Relaxed);
         }
         code = FFX_OK;

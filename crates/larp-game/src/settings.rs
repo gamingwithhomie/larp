@@ -565,7 +565,7 @@ pub const SETTINGS: &[Setting] = &[
         target: Target::RayReconstruction,
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Now,
-        env: Some("LARP_RR"),
+        env: None,
     },
     Setting {
         key: "reflex",

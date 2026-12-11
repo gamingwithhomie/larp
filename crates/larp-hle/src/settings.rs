@@ -1471,7 +1471,7 @@ mod tests {
             .find(|s| s.target == Target::RayReconstruction)
             .expect("ray reconstruction setting exists");
         assert_eq!(def.key, "ray_reconstruction");
-        assert_eq!(def.env, Some("LARP_RR"));
+        assert_eq!(def.env, None);
         assert!(!Target::RayReconstruction.in_block());
         assert_eq!(Target::RayReconstruction.layer_default(), Some("off"));
         let value = |raw: &str| parse(def, raw).flatten().map(|idx| def.choices[idx].value);

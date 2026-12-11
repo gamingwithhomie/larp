@@ -1,5 +1,5 @@
 //! DLSS Ray Reconstruction (`NVSDK_NGX_Feature_SuperSamplingDenoising = 13`) in place of
-//! DLSS Super Resolution when `LARP_RR=1` or `settings.ini` enables `ray_reconstruction`.
+//! DLSS Super Resolution when `settings.ini` enables `ray_reconstruction` or the F10 setting is on.
 //!
 //! Converts the title's G-buffer targets into linear diffuse albedo (`RGBA16F`),
 //! integrated specular albedo (`RGBA16F`, `EnvBRDFApprox2`), and world-space normals + linear
@@ -23,7 +23,7 @@ const FFX_HDR: u32 = 1 << 0;
 const FRESH_FRAMES: u64 = 4;
 const GIVE_UP_AFTER: u64 = 30;
 
-/// Override from `settings.rs`: 0 = unset (use env), 1 = off, 2 = on.
+/// Current value from the F10/settings control: 0 = unset/off, 1 = off, 2 = on.
 static ASKED_OVERRIDE: AtomicU8 = AtomicU8::new(0);
 static GIVEN_UP: AtomicBool = AtomicBool::new(false);
 static FAILED_IN_A_ROW: AtomicU64 = AtomicU64::new(0);
@@ -33,39 +33,6 @@ static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
 static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
 static VIEW: Mutex<Option<View>> = Mutex::new(None);
-
-fn env_flag(name: &str) -> Option<bool> {
-    flag(std::env::var(name).ok().as_deref())
-}
-
-fn flag(value: Option<&str>) -> Option<bool> {
-    let t = value?.trim();
-    if t.eq_ignore_ascii_case("1") || t.eq_ignore_ascii_case("on") || t.eq_ignore_ascii_case("true")
-    {
-        Some(true)
-    } else if t.eq_ignore_ascii_case("0")
-        || t.eq_ignore_ascii_case("off")
-        || t.eq_ignore_ascii_case("false")
-    {
-        Some(false)
-    } else {
-        None
-    }
-}
-
-/// A diagnostic override's value: read only in a `diagnostics` build, so a
-/// release binary has no switch beyond `LARP_RR` and the settings menu.
-pub(crate) fn diag_var(name: &str) -> Option<String> {
-    if cfg!(feature = "diagnostics") {
-        std::env::var(name).ok()
-    } else {
-        None
-    }
-}
-
-fn diag_flag(name: &str) -> Option<bool> {
-    flag(diag_var(name).as_deref())
-}
 
 pub fn ask(on: Option<bool>) {
     let code = match on {
@@ -80,14 +47,7 @@ pub fn ask(on: Option<bool>) {
 }
 
 pub fn asked() -> bool {
-    match ASKED_OVERRIDE.load(Relaxed) {
-        1 => false,
-        2 => true,
-        _ => {
-            static ENV: OnceLock<bool> = OnceLock::new();
-            *ENV.get_or_init(|| env_flag("LARP_RR").unwrap_or(false))
-        }
-    }
+    ASKED_OVERRIDE.load(Relaxed) == 2
 }
 
 pub(crate) fn ready() -> bool {
@@ -127,25 +87,7 @@ pub fn status() -> String {
 }
 
 pub(crate) fn preset() -> u32 {
-    static PRESET: OnceLock<u32> = OnceLock::new();
-    *PRESET.get_or_init(|| {
-        let raw = diag_var("LARP_RR_PRESET").unwrap_or_default();
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "default" => 0,
-            "a" => 1,
-            "b" => 2,
-            "c" => 3,
-            "d" => 4,
-            "e" => 5,
-            "f" => 6,
-            "g" => 7,
-            "j" => 10,
-            "k" => 11,
-            "l" => 12,
-            "m" => 13,
-            _ => 6,
-        }
-    })
+    6
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -334,19 +276,11 @@ impl Map {
     }
 }
 
-pub(crate) fn map() -> Option<Result<&'static Map, String>> {
-    static MAP: OnceLock<Option<Result<Map, String>>> = OnceLock::new();
-    MAP.get_or_init(|| {
-        let raw = diag_var("LARP_RR_GBUFFER");
-        let spec = raw.as_deref().unwrap_or(BUILT_IN).trim();
-        if spec.eq_ignore_ascii_case("none") {
-            None
-        } else {
-            Some(Map::parse(spec))
-        }
-    })
-    .as_ref()
-    .map(|r| r.as_ref().map_err(Clone::clone))
+pub(crate) fn map() -> Result<&'static Map, String> {
+    static MAP: OnceLock<Result<Map, String>> = OnceLock::new();
+    MAP.get_or_init(|| Map::parse(BUILT_IN))
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 fn srgb(format: u32) -> bool {
@@ -449,14 +383,10 @@ pub(crate) fn note_hit_distance(resource: usize) {
 }
 
 pub(crate) fn view() -> Option<View> {
-    if diag_flag("LARP_RR_CAMERA") == Some(false) {
-        return None;
-    }
-    let mut v = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
-    if diag_flag("LARP_RR_TRANSLATION") == Some(false) {
-        v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
-    }
-    Some(v)
+    VIEW.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .copied()
 }
 
 pub(crate) fn switching(by_rr: bool) -> bool {
@@ -574,9 +504,8 @@ pub(crate) fn gather(
         return None;
     }
     let map = match map() {
-        None => return fallback("LARP_RR_GBUFFER=none disables G-buffer detection"),
-        Some(Err(why)) => return fallback(&format!("LARP_RR_GBUFFER invalid: {why}")),
-        Some(Ok(map)) => map,
+        Ok(map) => map,
+        Err(why) => return fallback(&format!("built-in G-buffer map invalid: {why}")),
     };
     if flags & FFX_HDR == 0 {
         return fallback("colour input is not HDR");
@@ -603,15 +532,13 @@ pub(crate) fn gather(
     }
     let mut held = Vec::new();
     let mut hit_tex = None;
-    if diag_flag("LARP_RR_HIT") != Some(false) {
-        let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((res, frame)) = noted
-            && now.saturating_sub(frame) <= FRESH_FRAMES
-            && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
-            && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)
-        {
-            hit_tex = Some(tex);
-        }
+    let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((res, frame)) = noted
+        && now.saturating_sub(frame) <= FRESH_FRAMES
+        && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
+        && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)
+    {
+        hit_tex = Some(tex);
     }
     let mut slot_tex = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
         let &addr = bound
@@ -746,27 +673,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_release_build_reads_no_diagnostic_switch() {
-        // `diag_var` never looks at the environment outside a `diagnostics`
-        // build, so the release binary's only switch is `LARP_RR` and the
-        // settings menu.
-        if cfg!(feature = "diagnostics") {
-            return;
-        }
-        for name in [
-            "LARP_RR_PRESET",
-            "LARP_RR_GBUFFER",
-            "LARP_RR_PROBE",
-            "LARP_RR_PROBE_DIR",
-            "LARP_RR_HIT",
-            "LARP_RR_CAMERA",
-            "LARP_RR_TRANSLATION",
-        ] {
-            assert_eq!(diag_var(name), None, "{name}");
-        }
-    }
-
-    #[test]
     fn ray_reconstruction_is_not_ready_on_a_host_that_is_not_nvidias() {
         assert!(ready_from(true, true, true, false));
         assert!(
@@ -782,18 +688,6 @@ mod tests {
             !ready_from(true, true, true, true),
             "given up after refusals"
         );
-    }
-
-    #[test]
-    fn a_switch_reads_on_and_off_in_any_case() {
-        assert_eq!(flag(Some("on")), Some(true));
-        assert_eq!(flag(Some(" ON ")), Some(true));
-        assert_eq!(flag(Some("1")), Some(true));
-        assert_eq!(flag(Some("off")), Some(false));
-        assert_eq!(flag(Some("False")), Some(false));
-        assert_eq!(flag(Some("0")), Some(false));
-        assert_eq!(flag(Some("maybe")), None);
-        assert_eq!(flag(None), None);
     }
 
     #[test]

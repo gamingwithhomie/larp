@@ -3084,8 +3084,7 @@ impl State {
                     (record.resource as usize, format)
                 })
                 .collect();
-            let depth_format = self.depth_view.and_then(|record| record.depth_desc()).map_or(0, |d| d.Format.0 as u32);
-            crate::rr::gbuffer::bound(&slots, self.depth, depth_format);
+            crate::rr::gbuffer::bound(&slots, self.depth);
         }
     }
 

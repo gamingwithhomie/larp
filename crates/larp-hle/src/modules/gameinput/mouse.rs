@@ -4857,6 +4857,30 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    // Preserve the old F10 writer's encoding guarantees through the shared store.
+    #[test]
+    fn editing_utf16_controls_keeps_other_bindings_and_reads_the_saved_value() {
+        let dir = std::env::temp_dir().join(format!("larp-live-controls-utf16-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("controls.ini");
+        let text = "jump = E\r\nkeyboard_driving = 0\r\nsensitivity = 2\r\n";
+        for big_endian in [false, true] {
+            let mut bytes = if big_endian { vec![0xFE, 0xFF] } else { vec![0xFF, 0xFE] };
+            bytes.extend(text.encode_utf16().flat_map(|word| {
+                if big_endian { word.to_be_bytes() } else { word.to_le_bytes() }
+            }));
+            std::fs::write(&path, bytes).unwrap();
+            let raw = read_controls(&path).expect("UTF-16 controls decoded");
+            assert_eq!(parse_ini_text(&raw).get("sensitivity").map(String::as_str), Some("2"));
+            let edited = upsert_ini_key(&raw, "keyboard_driving", &[], "1");
+            save_atomic(&path, &edited, true).unwrap();
+            let after = read_controls(&path).unwrap();
+            assert_eq!(after, "jump = E\r\nkeyboard_driving = 1\r\nsensitivity = 2\r\n");
+            assert_eq!(parse_ini_text(&after).get("keyboard_driving").map(String::as_str), Some("1"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn editing_controls_keeps_the_utf8_bom_and_updates_the_first_key_once() {
         let raw = "\u{FEFF}invert_y = off\r\njump = E\r\ninvert_y = on\r\n";

@@ -68,6 +68,12 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_PROMPTS"),
     },
     Start {
+        key: "xbox_trigger_effects",
+        store: Store::Menu,
+        values: OFF_ON,
+        first: Some("LARP_XBOX_TRIGGER_EFFECTS"),
+    },
+    Start {
         key: "ds_triggers",
         store: Store::Menu,
         values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
@@ -209,14 +215,18 @@ pub(super) fn name(text: &'static str) -> &'static str {
 
 /// The restart hint for a vehicle edit depends on whether its hook was installed.
 pub(super) fn live_now(o: &Start) -> bool {
+    live_now_with_haptics(o, crate::modules::gameinput::dualsense_haptics_live())
+}
+
+fn live_now_with_haptics(o: &Start, haptics_live: bool) -> bool {
     match o.store {
         Store::VehicleAutoCenter => crate::vehicle::auto_center_hook_active(),
         Store::Sensitivity | Store::InvertY | Store::WheelInvert => true,
         Store::Menu => matches!(
             o.key,
-            "display_mode" | "graphics_preset" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
+            "display_mode" | "graphics_preset" | "xbox_trigger_effects" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain"
         ) || o.key.starts_with("panel_")
-            || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live()),
+            || (o.key == "ds_haptics" && haptics_live),
     }
 }
 
@@ -435,6 +445,10 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         // Also at once, as Alt+Enter does.
         let now = larp_gpu::set_borderless(value == "borderless");
         println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
+        return;
+    }
+    if o.key == "xbox_trigger_effects" {
+        crate::modules::gameinput::set_xbox_trigger_effects(value == "1");
         return;
     }
     if o.key == "ds_trigger_strength" {
@@ -679,6 +693,13 @@ pub(super) fn set_heap(mb: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xbox_trigger_setting_is_live() {
+        let xbox = STARTS.iter().find(|o| o.key == "xbox_trigger_effects").unwrap();
+        assert!(live_now_with_haptics(xbox, false));
+        assert!(live_now_with_haptics(xbox, true));
+    }
 
     /// An empty or blank variable chooses nothing, as its readers take it:
     /// the menu's choice is used at the start and the row is not shown as

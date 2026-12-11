@@ -882,10 +882,12 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
     style
 }
 
-/// What `LARP_PROMPTS=auto` shows for the last device used. SDL Switch
-/// Pro and paired Joy-Con input selects Nintendo labels. Generic pads
-/// retain the existing PlayStation startup fallback; until any input,
-/// `at_start` is used.
+/// What `LARP_PROMPTS=auto` shows under `LARP_CONTROLS=auto` for the last
+/// device used: key caps for keyboard/mouse, PlayStation symbols for native
+/// DualSense/DS4, Nintendo labels for an SDL Switch Pro or paired Joy-Con, and stock Xbox
+/// prompts (`None`) for Xbox or unclassified pads. A pad read through those paths must not inherit
+/// PlayStation symbols merely because a Sony pad was connected at startup.
+/// `at_start` is used only until a device is used.
 fn follow_last_input(
     last: Option<larp_hle::modules::gameinput::LastInput>,
     at_start: Option<larp_game::prompts::Style>,
@@ -897,7 +899,7 @@ fn follow_last_input(
         Some(LastInput::KeyboardMouse) => Some(Style::KeyCaps),
         Some(LastInput::PlayStationPad) => Some(Style::PlayStation),
         Some(LastInput::NintendoPad) => Some(Style::Nintendo),
-        Some(LastInput::Pad) => (at_start == Some(Style::PlayStation)).then_some(Style::PlayStation),
+        Some(LastInput::Pad) => None,
     }
 }
 
@@ -988,12 +990,14 @@ mod prompt_style_tests {
         }
         for previous in [None, Some(Style::KeyCaps), Some(Style::PlayStation), Some(Style::Nintendo)] {
             assert_eq!(follow_last_input(Some(LastInput::NintendoPad), previous), Some(Style::Nintendo));
-            assert_eq!(
-                follow_last_input(Some(LastInput::Pad), previous),
-                (previous == Some(Style::PlayStation)).then_some(Style::PlayStation),
-            );
+            assert_eq!(follow_last_input(Some(LastInput::Pad), previous), None, "Xbox input after Nintendo");
         }
-        assert_eq!(follow_last_input(Some(LastInput::Pad), Some(Style::Nintendo)), None);
+        // Started on key caps with no pad, then picked up an Xbox pad.
+        assert_eq!(follow_last_input(Some(LastInput::Pad), Some(Style::KeyCaps)), None);
+        assert_eq!(follow_last_input(Some(LastInput::Pad), None), None);
+        // Native HID marks Sony input explicitly. An Xbox pad used after
+        // a Sony startup must still switch the prompts back to Xbox.
+        assert_eq!(follow_last_input(Some(LastInput::Pad), Some(Style::PlayStation)), None);
     }
 
     #[test]
@@ -1024,7 +1028,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 19] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -1037,6 +1041,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "keys" => Some("keys"),
             _ => None,
         }),
+        ("xbox_trigger_effects", "LARP_XBOX_TRIGGER_EFFECTS", |v| (v == "1").then_some("1")),
         ("ds_triggers", "LARP_DS_TRIGGERS", |v| match v {
             "0" => Some("0"),
             "1" => Some("1"),

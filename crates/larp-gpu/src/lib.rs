@@ -132,6 +132,7 @@ mod tdr;
 mod texture;
 mod titleviews;
 pub mod planes;
+mod spike;
 mod stall;
 pub mod streamed;
 pub mod tablefill;

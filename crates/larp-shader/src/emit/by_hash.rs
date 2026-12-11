@@ -541,7 +541,7 @@ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bo
         && program.wave64
         && matches!(
             program.io,
-            crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 32
+            crate::native::StageIo::Cs(cs) if cs.group_threads() > 32
         )
 }
 
@@ -921,6 +921,20 @@ mod tests {
             tags.clear();
             let _ = rules_digest(UNLISTED, Some(&gfx), Rules::default(), true, Some(&mut tags));
             assert!(!tags.contains(&13), "{stage:?} must not emit tag 13");
+        }
+    }
+
+    #[test]
+    fn tag13_gate_saturates_huge_thread_counts() {
+        // Sizes whose product passes `u32::MAX` used to panic in debug
+        // builds and wrap (65536 x 65536 wraps to 0) in release ones.
+        const UNLISTED: u64 = 0xDEAD_BEEF_CAFE_0002;
+        for threads in [[u32::MAX, u32::MAX, u32::MAX], [65536, 65536, 1], [u32::MAX, 2, 1]] {
+            let p = cs_program(true, threads);
+            let mut tags = Vec::new();
+            let d = rules_digest(UNLISTED, Some(&p), Rules::default(), true, Some(&mut tags));
+            assert!(tags.contains(&13), "threads {threads:?} must saturate past 32 and emit tag 13");
+            assert_ne!(d, NO_RULES);
         }
     }
 

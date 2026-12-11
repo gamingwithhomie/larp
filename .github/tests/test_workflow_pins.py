@@ -35,31 +35,34 @@ _HEX_ESCAPE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|x([0-9a-fA-F
 
 # Block-style keys at (optional list-item) line start. Keys may be singly or
 # doubly quoted, may have whitespace before the colon, and may be preceded
-# by an anchor/tag token (``&p permissions:``).
+# by any sequence of anchor/tag properties in either order.
+_NODE_PROPERTIES = r"(?:(?:&\S+|!\S+)\s+)*"
 USES_BLOCK = re.compile(
-    r"^\s*(?:-\s*)?(?:[&!]\S+\s+)?[\"']?uses[\"']?\s*:\s*(.*)$"
+    r"^\s*(?:-\s*)?" + _NODE_PROPERTIES + r"[\"']?uses[\"']?\s*:\s*(.*)$"
 )
-USES_EXPLICIT = re.compile(r"^\s*(?:-\s*)?\?\s*[\"']?uses[\"']?\s*(?:[:#\s]|$)")
+USES_EXPLICIT = re.compile(
+    r"^\s*(?:-\s*)?\?\s*" + _NODE_PROPERTIES + r"[\"']?uses[\"']?\s*(?:[:#\s]|$)"
+)
 # Compact flow mappings: the key follows ``{`` or ``,`` on the same line,
 # e.g. ``- {uses: actions/checkout@v4}``.
 USES_FLOW = re.compile(
-    r"(?<=[{,])\s*(?:[&!]\S+\s+)?[\"']?uses[\"']?\s*:\s*([^,}]*)"
+    r"(?<=[{,])\s*" + _NODE_PROPERTIES + r"[\"']?uses[\"']?\s*:\s*([^,}]*)"
 )
 
 PERM_FLOW_START = re.compile(
-    r"^(\s*)(?:-\s*)?(?:[&!]\S+\s+)?[\"']?permissions[\"']?\s*:\s*\{(.*)\}\s*(?:#.*)?$"
+    r"^(\s*)(?:-\s*)?" + _NODE_PROPERTIES + r"[\"']?permissions[\"']?\s*:\s*\{(.*)\}\s*(?:#.*)?$"
 )
 PERM_INLINE = re.compile(
-    r"^(\s*)(?:-\s*)?(?:[&!]\S+\s+)?[\"']?permissions[\"']?\s*:\s*([^#]*?)\s*(?:#.*)?$"
+    r"^(\s*)(?:-\s*)?" + _NODE_PROPERTIES + r"[\"']?permissions[\"']?\s*:\s*([^#]*?)\s*(?:#.*)?$"
 )
 PERM_BLOCK = re.compile(
-    r"^(\s*)(?:-\s*)?(?:[&!]\S+\s+)?[\"']?permissions[\"']?\s*:\s*(?:#.*)?$"
+    r"^(\s*)(?:-\s*)?" + _NODE_PROPERTIES + r"[\"']?permissions[\"']?\s*:\s*(?:#.*)?$"
 )
 PERM_EXPLICIT = re.compile(
-    r"^(\s*)(?:-\s*)?\?\s*[\"']?permissions[\"']?\s*(?:[:#\s]|$)"
+    r"^(\s*)(?:-\s*)?\?\s*" + _NODE_PROPERTIES + r"[\"']?permissions[\"']?\s*(?:[:#\s]|$)"
 )
 PERM_FLOW_TOKEN = re.compile(
-    r"(?<=[{,])\s*(?:[&!]\S+\s+)?[\"']?permissions[\"']?\s*:\s*"
+    r"(?<=[{,])\s*" + _NODE_PROPERTIES + r"[\"']?permissions[\"']?\s*:\s*"
 )
 PERM_SCOPE = re.compile(
     r"^(\s*)[\"']?([A-Za-z0-9_-]+)[\"']?\s*:\s*([^#\s,}]+)[,\}]?\s*(?:#.*)?$"
@@ -355,6 +358,54 @@ class WorkflowPinTest(unittest.TestCase):
         self.assertTrue(permission_writes("\ufeffpermissions: write-all\n"))
         self.assertEqual(permission_writes("\ufeffpermissions: read-all\n"), [])
         self.assertTrue(permission_writes(r'"per\u006dissions": write-all' + "\n"))
+
+    def test_anchor_and_tag_properties_before_keys_in_either_order(self) -> None:
+        pinned = "a" * 40
+        for properties in ("&a !!str", "!!str &a"):
+            with self.subTest(properties=properties):
+                # Block-style action keys and flow-style action keys.
+                self.assertTrue(
+                    find_unpinned(
+                        "x.yml",
+                        f"      - {properties} uses: actions/checkout@v4\n",
+                    )
+                )
+                self.assertFalse(
+                    find_unpinned(
+                        "x.yml",
+                        f"      - {properties} uses: actions/checkout@{pinned}\n",
+                    )
+                )
+                self.assertTrue(
+                    find_unpinned(
+                        "x.yml",
+                        f"      - {{{properties} uses: actions/checkout@v4}}\n",
+                    )
+                )
+
+                # PERM_INLINE, PERM_BLOCK, PERM_FLOW_START and PERM_FLOW_TOKEN.
+                self.assertTrue(permission_writes(f"{properties} permissions: write-all\n"))
+                self.assertTrue(
+                    permission_writes(
+                        f"{properties} permissions:\n  contents: write\n"
+                    )
+                )
+                self.assertEqual(
+                    permission_writes(
+                        f"{properties} permissions:\n  contents: read\n"
+                    ),
+                    [],
+                )
+                self.assertTrue(
+                    permission_writes(
+                        f"{properties} permissions: {{contents: write}}\n"
+                    )
+                )
+                self.assertTrue(
+                    permission_writes(
+                        f"x: {{{properties} permissions: {{contents: write}}}}\n"
+                    )
+                )
 
     def test_detector(self) -> None:
         pinned = "a" * 40

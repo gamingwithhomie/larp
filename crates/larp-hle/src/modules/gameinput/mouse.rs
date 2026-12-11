@@ -3980,16 +3980,19 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut right_trigger,
             &mut left_y,
         );
-        let up_held = cfg
-            .buttons
-            .iter()
-            .any(|&(vk, bit)| bit == UP && bound_vk_held(keys, mb, vk));
-        let phone_open = WHEEL_PHONE_BACK.load(Ordering::Relaxed)
-            && !cinematic
-            && WHEEL_PHONE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .step(Instant::now(), true, up_held, phone_input_held(&cfg, keys, mb));
+        let phone_enabled = WHEEL_PHONE_BACK.load(Ordering::Relaxed) && !cinematic;
+        let up_held = phone_enabled
+            && cfg
+                .buttons
+                .iter()
+                .any(|&(vk, bit)| bit == UP && bound_vk_held(keys, mb, vk));
+        let phone_input = phone_enabled && phone_input_held(&cfg, keys, mb);
+        // Always step while driving: entering a cinematic/non-gameplay camera must
+        // clear the open-phone heuristic, not leave it stale for the next drive frame.
+        let phone_open = WHEEL_PHONE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .step(Instant::now(), phone_enabled, up_held, phone_input);
         apply_wheel_phone_back(&cfg, keys, phone_open, &mut buttons, &mut left_y);
     } else if flying {
         apply_flight_overrides(
@@ -4595,6 +4598,15 @@ mod tests {
         assert!(!p.step(at(15_200), true, false, true), "other input does not reopen it");
         assert!(p.step(at(15_300), true, true, false), "a new press does");
         assert!(!p.step(at(15_400), false, false, false), "leaving the wheel closes it");
+        assert!(p.step(at(15_500), true, true, false), "a new phone press opens it again");
+        assert!(
+            !p.step(at(15_600), false, false, false),
+            "entering a cinematic camera disables and resets phone-back state"
+        );
+        assert!(
+            !p.step(at(15_700), true, false, false),
+            "returning from a cinematic camera must not revive stale phone state"
+        );
         let b = build_bindings(&preset_entries(Profile::Classic));
         // The handbrake (Space, A) and radio (Q, D-pad Left) keys are not phone input.
         assert!(!phone_input_held(&b, &[ks(0x20)], 0));

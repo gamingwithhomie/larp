@@ -842,10 +842,42 @@ fn barrier_in_wide(
     let Some(regions) = lower::branch_regions(st, true) else {
         return true;
     };
-    let reaches = |from: usize, to: usize| match st.exits[from] {
-        structure::LaneExit::Jump(target) => target == to,
-        structure::LaneExit::Branch { taken, not_taken, .. } => taken == to || not_taken == to,
-        _ => false,
+    let can_reach = |starts: &[usize], target: usize| -> bool {
+        let mut seen = vec![false; st.exits.len()];
+        let mut stack = Vec::new();
+        for &from in starts {
+            match st.exits.get(from) {
+                Some(&structure::LaneExit::Jump(t)) => stack.push(t),
+                Some(&structure::LaneExit::Branch { taken, not_taken, .. }) => {
+                    stack.push(taken);
+                    stack.push(not_taken);
+                }
+                Some(&structure::LaneExit::Indirect) => return true,
+                _ => {}
+            }
+        }
+        while let Some(u) = stack.pop() {
+            if u == target {
+                return true;
+            }
+            if u >= seen.len() {
+                return true;
+            }
+            if seen[u] {
+                continue;
+            }
+            seen[u] = true;
+            match st.exits[u] {
+                structure::LaneExit::Jump(t) => stack.push(t),
+                structure::LaneExit::Branch { taken, not_taken, .. } => {
+                    stack.push(taken);
+                    stack.push(not_taken);
+                }
+                structure::LaneExit::Indirect => return true,
+                _ => {}
+            }
+        }
+        false
     };
     regions.into_iter().filter(|(b, _)| wide.contains(b)).any(|(d, region)| {
         region
@@ -853,9 +885,12 @@ fn barrier_in_wide(
             .enumerate()
             .any(|(blk, &inside)| inside && p.blocks.get(blk).is_some_and(barrier))
             || (p.blocks.get(d).is_some_and(barrier)
-                && (region.get(d).copied().unwrap_or(true)
-                    || (0..st.exits.len())
-                        .any(|b| (b == d || region.get(b).copied().unwrap_or(true)) && reaches(b, d))))
+                && (region.get(d).copied().unwrap_or(true) || {
+                    let starts: Vec<usize> = (0..st.exits.len())
+                        .filter(|&b| b == d || region.get(b).copied().unwrap_or(true))
+                        .collect();
+                    can_reach(&starts, d)
+                }))
     })
 }
 
@@ -1836,5 +1871,68 @@ mod widen_tests {
         wide.clear();
         wide.insert(0);
         assert!(super::barrier_in_wide(&b.p, &b.st, &wide));
+    }
+
+    #[test]
+    fn barrier_in_wide_catches_backedge_through_post_dominator() {
+        // CFG shape from review: d (barrier) -> body/q, body -> q, q -> d or exit.
+        // q post-dominates d so branch_regions excludes q from d's region, yet q can
+        // branch back to d on the next iteration.
+        let body = scc_in_loop(false, true);
+        let base = build_fixture(&body, 64, false);
+        let barrier_block = base
+            .p
+            .blocks
+            .iter()
+            .find(|blk| blk.insts.iter().any(|i| i.name() == "s_barrier"))
+            .expect("barrier block")
+            .clone();
+        let plain_block = base
+            .p
+            .blocks
+            .iter()
+            .find(|blk| !blk.insts.iter().any(|i| i.name() == "s_barrier"))
+            .expect("plain block")
+            .clone();
+
+        let p = ir::Program {
+            blocks: vec![barrier_block, plain_block.clone(), plain_block.clone(), plain_block],
+            wave64: false,
+            vgprs: base.p.vgprs,
+            inputs: base.p.inputs.clone(),
+        };
+        let when = base
+            .st
+            .exits
+            .iter()
+            .find_map(|e| match e {
+                structure::LaneExit::Branch { when, .. } => Some(when.clone()),
+                _ => None,
+            })
+            .expect("branch condition");
+        let mut st = base.st.clone();
+        st.exits = vec![
+            structure::LaneExit::Branch { when: when.clone(), taken: 1, not_taken: 2 },
+            structure::LaneExit::Jump(2),
+            structure::LaneExit::Branch { when, taken: 0, not_taken: 3 },
+            structure::LaneExit::End,
+        ];
+        // Verify q=2 is indeed excluded from d=0's branch region.
+        let regions = super::lower::branch_regions(&st, true).expect("structured regions");
+        let (_, region0) = regions.iter().find(|(b, _)| *b == 0).expect("region for d=0");
+        assert!(!region0[2], "post-dominator q=2 must be outside d=0's region");
+
+        let wide: std::collections::HashSet<usize> = [0].into_iter().collect();
+        assert!(
+            super::barrier_in_wide(&p, &st, &wide),
+            "backedge through post-dominator q=2 back to barrier header d=0 must be refused",
+        );
+
+        // Negative control: without the backedge from q=2 to d=0, d=0 runs once unconditionally.
+        st.exits[2] = structure::LaneExit::Jump(3);
+        assert!(
+            !super::barrier_in_wide(&p, &st, &wide),
+            "acyclic post-dominator q=2 -> exit must not refuse widening",
+        );
     }
 }

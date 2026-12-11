@@ -242,6 +242,8 @@ run_case wine-builtin-d3dcompiler --
 mv "$WORK/native-d3dcompiler.dll" "$NATIVE_D3DCOMPILER"
 assert_eq "Wine builtin compiler: launcher identifies the compiler in use" "yes" \
   "$(grep -Fq 'using Wine builtin compiler for RT helper shaders' "$LOG/err" && echo yes || echo no)"
+assert_eq "Wine builtin compiler: launcher names the D3D12 tier prerequisite" "yes" \
+  "$(grep -Fq 'requires a D3D12 tier 1.1 device' "$LOG/err" && echo yes || echo no)"
 assert_eq "Wine builtin compiler: launcher does not claim host ray tracing is disabled" "" \
   "$(grep -F 'host ray tracing will stay disabled' "$LOG/err" || true)"
 

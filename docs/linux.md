@@ -9,7 +9,7 @@ This repository contains **zero** game files, Windows system DLLs, MSVC/Windows 
 - **Game files**: your own Xbox Series title directory (for example, `game_scarlett_master.exe` and its archives).
 - **Proton**: installed locally through Steam (`Proton - Experimental` recommended).
 - **Windows cross-compilation SDK**: downloaded locally at build time by `cargo-xwin` into your user cache (never committed to the repo).
-- **Native `d3dcompiler_47.dll`**: fetched locally into your Proton prefix at setup time via `winetricks` (`linux/setup.sh`). If winetricks installs the known 2013 version, setup upgrades its 64-bit DLL from Microsoft's Windows SDK because it cannot compile shader model 5.1.
+- **Optional native `d3dcompiler_47.dll` override**: `linux/setup.sh` can install Microsoft's compiler into your Proton prefix via `winetricks`. Wine's builtin compiler is supported for the RT helper shaders; use the native override only if builtin shader compilation fails.
 - **Optional NVIDIA DLSS / AMD FSR DLLs**: `nvngx_dlssg.dll` / `nvngx_dlssd.dll` come from your installed NVIDIA driver's Wine directory, while `nvngx_dlss.dll` (or AMD FidelityFX DLLs) must be supplied from your own game or SDK copy.
 
 Runtime caches, saves, logs, and the Proton prefix are always kept outside the repository because of `.larp-root` (`~/.local/share/larp` and `~/.cache/larp` by default, or `LARP_HOME` if configured).
@@ -55,7 +55,7 @@ Install **Proton - Experimental** through Steam (or set `PROTONPATH=/path/to/pro
 
    Pass `--diag` for diagnostics builds or `--tracy` for Tracy builds.
 
-2. **Prepare runtime directories, Proton prefix, native `d3dcompiler_47.dll`, and NVIDIA DLSS links:**
+2. **Prepare runtime directories, Proton prefix, optional native `d3dcompiler_47.dll` override, and NVIDIA DLSS links:**
 
    ```bash
    ./linux/setup.sh

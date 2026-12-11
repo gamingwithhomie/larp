@@ -5345,7 +5345,7 @@ pub(crate) fn report(frames: f64) {
 }
 
 #[cfg(test)]
-mod meshlet_bounds_tests {
+mod helper_shader_gpu_tests {
     #[test]
     fn decode_and_positions_shaders_compile() {
         use super::{D3DCompile, DECODE, ID3DBlob, PCSTR, POSITIONS, s};
@@ -5377,42 +5377,63 @@ mod meshlet_bounds_tests {
     }
 
     #[test]
-    fn decode_and_positions_enforce_bounds_and_nan_sanitize_on_gpu() {
-        use super::{DECODE, DECODE_ROOT, POSITIONS, POSITIONS_ROOT, Pass, pass};
+    fn rt_helper_shaders_dispatch_and_read_back_on_gpu() {
+        use super::{
+            COPY, COPY_ROOT, DECODE, DECODE_ROOT, INSTANCES, INSTANCES_ROOT, POSITIONS,
+            POSITIONS_ROOT, TRIANGLES, TRIANGLES_ROOT, Pass, pass,
+        };
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
-        let Some(host) = crate::host::host() else {
-            eprintln!("skipped: no host GPU here");
-            return;
+        // Avoid host() here: it rejects lavapipe for missing mesh-shader features,
+        // while these compute-only helper kernels need only a D3D12 device.
+        let mut created: Option<ID3D12Device> = None;
+        let device_result = unsafe {
+            D3D12CreateDevice(
+                None,
+                windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0,
+                &mut created,
+            )
         };
-        let decode = pass(&host.device, "test decode", DECODE, &DECODE_ROOT)
+        if let Err(error) = device_result {
+            if std::env::var_os("REQUIRE_RT_HELPER_GPU_TEST").is_some() {
+                panic!("required D3D12 helper-test device unavailable: {error:?}");
+            }
+            eprintln!("skipped: no D3D12 device for helper shaders: {error:?}");
+            return;
+        }
+        let device = created.expect("D3D12CreateDevice returned no device");
+
+        let decode = pass(&device, "test decode", DECODE, &DECODE_ROOT)
             .expect("DECODE PSO");
-        let positions = pass(&host.device, "test positions", POSITIONS, &POSITIONS_ROOT)
+        let positions = pass(&device, "test positions", POSITIONS, &POSITIONS_ROOT)
             .expect("POSITIONS PSO");
+        let instances = pass(&device, "test instances", INSTANCES, &INSTANCES_ROOT)
+            .expect("INSTANCES PSO");
+        let triangles = pass(&device, "test triangles", TRIANGLES, &TRIANGLES_ROOT)
+            .expect("TRIANGLES PSO");
+        let copy = pass(&device, "test copy", COPY, &COPY_ROOT).expect("COPY PSO");
 
         let queue_desc = D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
         };
-        // SAFETY: standalone D3D12 objects created on the live host device for this test.
+        // SAFETY: standalone D3D12 objects created on the test device.
         let (queue, alloc, list, fence): (
             ID3D12CommandQueue,
             ID3D12CommandAllocator,
             ID3D12GraphicsCommandList,
             ID3D12Fence,
         ) = unsafe {
-            let q = host.device.CreateCommandQueue(&queue_desc).unwrap();
-            let a = host
-                .device
+            let q = device.CreateCommandQueue(&queue_desc).unwrap();
+            let a = device
                 .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
                 .unwrap();
-            let l: ID3D12GraphicsCommandList = host
-                .device
+            let l: ID3D12GraphicsCommandList = device
                 .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None)
                 .unwrap();
             l.Close().unwrap();
-            let f = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let f = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
             (q, a, l, f)
         };
 
@@ -5436,7 +5457,7 @@ mod meshlet_bounds_tests {
             let mut out: Option<ID3D12Resource> = None;
             // SAFETY: valid buffer creation parameters.
             unsafe {
-                host.device
+                device
                     .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out)
                     .unwrap();
             }
@@ -5524,6 +5545,189 @@ mod meshlet_bounds_tests {
                 std::ptr::copy_nonoverlapping(rptr.cast::<u8>(), res.as_mut_ptr(), out_len);
                 readback.Unmap(0, None);
                 res
+            }
+        };
+
+        let queue_desc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        };
+        // A separate command stream keeps the single-buffer and multi-buffer helpers isolated.
+        let (multi_queue, multi_alloc, multi_list, multi_fence): (
+            ID3D12CommandQueue,
+            ID3D12CommandAllocator,
+            ID3D12GraphicsCommandList,
+            ID3D12Fence,
+        ) = unsafe {
+            let q = device.CreateCommandQueue(&queue_desc).unwrap();
+            let a = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let l: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap();
+            l.Close().unwrap();
+            let f = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            (q, a, l, f)
+        };
+        let mut multi_fence_val = 0u64;
+        let mut run_multi_pass = |p: &Pass,
+                                  inputs: &[&[u8]],
+                                  constants: &[u32],
+                                  output_initials: &[&[u8]],
+                                  groups: u32|
+         -> Vec<Vec<u8>> {
+            let input_sizes: Vec<u64> = inputs
+                .iter()
+                .map(|bytes| bytes.len().max(256) as u64)
+                .collect();
+            let output_sizes: Vec<u64> = output_initials
+                .iter()
+                .map(|bytes| bytes.len().max(256) as u64)
+                .collect();
+            let uploads: Vec<ID3D12Resource> = inputs
+                .iter()
+                .zip(&input_sizes)
+                .map(|(bytes, &size)| {
+                    let upload = make_buf(
+                        D3D12_HEAP_TYPE_UPLOAD,
+                        size,
+                        D3D12_RESOURCE_FLAG_NONE,
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                    );
+                    // SAFETY: mapped upload memory covers the committed buffer.
+                    unsafe {
+                        let mut ptr = std::ptr::null_mut();
+                        upload.Map(0, None, Some(&mut ptr)).unwrap();
+                        std::ptr::write_bytes(ptr.cast::<u8>(), 0, size as usize);
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+                        upload.Unmap(0, None);
+                    }
+                    upload
+                })
+                .collect();
+            let seeds: Vec<ID3D12Resource> = output_initials
+                .iter()
+                .zip(&output_sizes)
+                .map(|(bytes, &size)| {
+                    let seed = make_buf(
+                        D3D12_HEAP_TYPE_UPLOAD,
+                        size,
+                        D3D12_RESOURCE_FLAG_NONE,
+                        D3D12_RESOURCE_STATE_GENERIC_READ,
+                    );
+                    // SAFETY: mapped upload memory covers the committed buffer.
+                    unsafe {
+                        let mut ptr = std::ptr::null_mut();
+                        seed.Map(0, None, Some(&mut ptr)).unwrap();
+                        std::ptr::write_bytes(ptr.cast::<u8>(), 0xEE, size as usize);
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+                        seed.Unmap(0, None);
+                    }
+                    seed
+                })
+                .collect();
+            let outputs: Vec<ID3D12Resource> = output_sizes
+                .iter()
+                .map(|&size| {
+                    make_buf(
+                        D3D12_HEAP_TYPE_DEFAULT,
+                        size,
+                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )
+                })
+                .collect();
+            let readbacks: Vec<ID3D12Resource> = output_sizes
+                .iter()
+                .map(|&size| {
+                    make_buf(
+                        D3D12_HEAP_TYPE_READBACK,
+                        size,
+                        D3D12_RESOURCE_FLAG_NONE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )
+                })
+                .collect();
+
+            // SAFETY: buffers remain alive through submission; each readback is mapped only after the fence.
+            unsafe {
+                multi_alloc.Reset().unwrap();
+                multi_list.Reset(&multi_alloc, Some(&p.pso)).unwrap();
+                for ((output, seed), &size) in outputs.iter().zip(&seeds).zip(&output_sizes) {
+                    multi_list.CopyBufferRegion(output, 0, seed, 0, size);
+                }
+                let to_uav: Vec<_> = outputs
+                    .iter()
+                    .map(|output| {
+                        crate::host::transition(
+                            output,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )
+                    })
+                    .collect();
+                multi_list.ResourceBarrier(&to_uav);
+                multi_list.SetComputeRootSignature(&p.root);
+                multi_list.SetComputeRoot32BitConstants(
+                    0,
+                    constants.len() as u32,
+                    constants.as_ptr().cast(),
+                    0,
+                );
+                for (i, upload) in uploads.iter().enumerate() {
+                    multi_list.SetComputeRootShaderResourceView(
+                        1 + i as u32,
+                        upload.GetGPUVirtualAddress(),
+                    );
+                }
+                for (i, output) in outputs.iter().enumerate() {
+                    multi_list.SetComputeRootUnorderedAccessView(
+                        1 + inputs.len() as u32 + i as u32,
+                        output.GetGPUVirtualAddress(),
+                    );
+                }
+                multi_list.Dispatch(groups, 1, 1);
+                let to_copy: Vec<_> = outputs
+                    .iter()
+                    .map(|output| {
+                        crate::host::transition(
+                            output,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        )
+                    })
+                    .collect();
+                multi_list.ResourceBarrier(&to_copy);
+                for ((output, readback), &size) in outputs
+                    .iter()
+                    .zip(&readbacks)
+                    .zip(&output_sizes)
+                {
+                    multi_list.CopyBufferRegion(readback, 0, output, 0, size);
+                }
+                multi_list.Close().unwrap();
+                let cmd: ID3D12CommandList = windows::core::Interface::cast(&multi_list).unwrap();
+                multi_queue.ExecuteCommandLists(&[Some(cmd)]);
+                multi_fence_val += 1;
+                multi_queue.Signal(&multi_fence, multi_fence_val).unwrap();
+                while multi_fence.GetCompletedValue() < multi_fence_val {
+                    std::thread::yield_now();
+                }
+
+                readbacks
+                    .iter()
+                    .zip(output_initials)
+                    .map(|(readback, initial)| {
+                        let mut ptr = std::ptr::null_mut();
+                        readback.Map(0, None, Some(&mut ptr)).unwrap();
+                        let mut bytes = vec![0u8; initial.len()];
+                        std::ptr::copy_nonoverlapping(
+                            ptr.cast::<u8>(),
+                            bytes.as_mut_ptr(),
+                            bytes.len(),
+                        );
+                        readback.Unmap(0, None);
+                        bytes
+                    })
+                    .collect()
             }
         };
 
@@ -5695,6 +5899,112 @@ mod meshlet_bounds_tests {
             ));
             assert_eq!(out, vec![0x7FC0_0000; 3], "failed to sanitize {bad_offset:?}");
         }
+
+        // Exercise the remaining structured-buffer helpers on the same D3D12 path.
+        let words_bytes = |words: &[u32]| -> Vec<u8> {
+            words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        };
+
+        // TRIANGLES reads vertex, index, and transform streams through t0-t2.
+        let tri_vertices = words_bytes(&[
+            0.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(),
+            1.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(),
+            0.0f32.to_bits(), 1.0f32.to_bits(), 0.0f32.to_bits(),
+        ]);
+        let tri_indices = [0u16, 1, 2, 0]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        let tri_transform = words_bytes(&[
+            1.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(),
+            0.0f32.to_bits(), 1.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(),
+            0.0f32.to_bits(), 0.0f32.to_bits(), 1.0f32.to_bits(), 0.0f32.to_bits(),
+        ]);
+        let tri_initial = vec![0xEE; 12 * 4];
+        let tri_result = run_multi_pass(
+            &triangles,
+            &[&tri_vertices, &tri_indices, &tri_transform],
+            &[1, 0, 0, 1, 6, 12, 3, 0, 2, 0, 1, 0, 1, 0, 0, 0],
+            &[&tri_initial],
+            1,
+        );
+        let tri_words = to_u32s(tri_result.into_iter().next().unwrap());
+        assert_eq!(&tri_words[..3], &[1, 0, 1]);
+        assert_eq!(
+            &tri_words[3..12],
+            &[
+                0.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(),
+                1.0f32.to_bits(), 0.0f32.to_bits(), 0.0f32.to_bits(),
+                0.0f32.to_bits(), 1.0f32.to_bits(), 0.0f32.to_bits(),
+            ],
+            "TRIANGLES must read structured vertex/index/transform buffers and write transformed vertices",
+        );
+
+        // INSTANCES resolves one BLAS title address and counts a missing one.
+        let first_instance = [
+            0x1111_1111, 0x2222_2222, 0x3333_3333, 0x4444_4444,
+            0x5555_5555, 0x6666_6666, 0x7777_7777, 0x8888_8888,
+            0x9999_9999, 0xAAAA_AAAA, 0xBBBB_BBBB, 0xCCCC_CCCC,
+            0xAB12_3456, 0xF123_4567, 0x5566_7788, 0x1122_3344,
+        ];
+        let second_instance = [
+            0x0101_0101, 0x0202_0202, 0x0303_0303, 0x0404_0404,
+            0x0505_0505, 0x0606_0606, 0x0707_0707, 0x0808_0808,
+            0x0909_0909, 0x0A0A_0A0A, 0x0B0B_0B0B, 0x0C0C_0C0C,
+            0xCD65_4321, 0xA765_4321, 0xEEFF_0011, 0xAABB_CCDD,
+        ];
+        let mut instance_words = first_instance.to_vec();
+        instance_words.extend_from_slice(&second_instance);
+        let instance_src = words_bytes(&instance_words);
+        let instance_table = words_bytes(&[
+            0x5566_7788,
+            0x1122_3344,
+            0x4433_2211,
+            0x8877_6655,
+        ]);
+        let instance_copies = words_bytes(&[0x1234]);
+        let instance_out_initial = vec![0xEE; 32 * 4];
+        let misses_initial = 0u32.to_le_bytes();
+        let array_initial = vec![0xEE; 2 * 4];
+        let instance_result = run_multi_pass(
+            &instances,
+            &[&instance_src, &instance_table, &instance_copies],
+            &[2, 1, 0, 0],
+            &[&instance_out_initial, &misses_initial, &array_initial],
+            1,
+        );
+        let instance_out = to_u32s(instance_result[0].clone());
+        let mut expected_first = first_instance;
+        expected_first[13] &= 0x0FFF_FFFF;
+        expected_first[14] = 0x4433_2211;
+        expected_first[15] = 0x8877_6655;
+        let mut expected_second = second_instance;
+        expected_second[12] &= 0x00FF_FFFF;
+        expected_second[13] &= 0x0FFF_FFFF;
+        expected_second[14] = 0;
+        expected_second[15] = 0;
+        let mut expected_instances = expected_first.to_vec();
+        expected_instances.extend_from_slice(&expected_second);
+        assert_eq!(instance_out, expected_instances);
+        assert_eq!(to_u32s(instance_result[1].clone()), vec![1]);
+        assert_eq!(to_u32s(instance_result[2].clone()), vec![0x1234, u32::MAX]);
+
+        // COPY reads and writes the same structured UAV without overlapping its ranges.
+        let pool_initial = words_bytes(&[
+            1,
+            2,
+            3,
+            4,
+            0xDEAD_BEEF,
+            0xFEED_CAFE,
+            0x1234_5678,
+            0x8765_4321,
+        ]);
+        let copy_result = run_multi_pass(&copy, &[], &[0, 16, 1, 1], &[&pool_initial], 1);
+        assert_eq!(
+            to_u32s(copy_result.into_iter().next().unwrap()),
+            vec![1, 2, 3, 4, 1, 2, 3, 4],
+        );
     }
 }
 

@@ -1022,6 +1022,7 @@ mod tests {
             manager: None,
             live: false,
             applied: false,
+            targeting: Default::default(),
         }
     }
 

@@ -99,7 +99,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving"]),
-            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
+            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain", "gyro_aim", "gyro_sensitivity", "gyro_free_aim"]),
         ],
     ),
     (
@@ -1824,6 +1824,7 @@ mod tests {
             path: path.with_extension("settings.ini"),
             file: super::super::file::File::parse(""),
             opts: Vec::new(), menu: menu::Menu::default(), manager: None, live: false, applied: false,
+            targeting: Default::default(),
         };
         check(&mut s, &path);
     }
@@ -2006,6 +2007,7 @@ mod tests {
             manager: None,
             live: false,
             applied: false,
+            targeting: Default::default(),
         };
         // Up on the first Display option wraps to the last one.
         act_on(&mut state, UP);

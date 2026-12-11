@@ -64,6 +64,10 @@ Folder and file variables (`LARP_DATA_DIR`, `LARP_CACHE_DIR`, `LARP_GAME_DIR`, `
 | `LARP_HAPTICS_GAIN_DB` | float dB, `-24` to `+24` | `8.0` | Gain in dB applied to the `PadHaptics` USB actuator stream; a value outside the range is clamped to it. Also adjustable live (`0` to `+14 dB`) in `F10 → Controls`. |
 | `LARP_HAPTICS_LOG` | `0`, `1` | `0` | Logs `PadHaptics` mixer frame rates, drops, and peak levels every 5 seconds. |
 | `LARP_PAD_EFFECTS_LOG` | `0`, `1` | `0` | Logs PS5 R2 vehicle throttle notch state transitions. |
+| `LARP_GYRO_AIM` | `0`, `1`, `off`, `on` | `0` (`off`) | Gyroscope aiming with any controller SDL3 reports a gyro for (needs `SDL3.dll`), while aiming on foot (reticle, scope, or zoomed camera) or from a vehicle (drive-by weapon / mounted turret). Also live-toggleable in `F10` (new menu: `Controls` -> `Pad`; classic menu: the `Controls` tab). Game build 1.0.2.1 only. |
+| `LARP_GYRO_SENS` | float (`0.25`..`5.0`) | `2.0` | Gyroscope aiming rotation multiplier (scales automatically with scope zoom). `settings.ini` and `F10` (live) take the listed steps `0.5`..`5.0`. |
+| `LARP_GYRO_FREE_AIM` | `0`, `1`, `off`, `on` | `1` (`on`) | While gyro aiming is actively moving the camera (same supported aiming predicate as the look hook, with a gyro controller active), forces Free Aim (aim assist / lock-on off) so it does not fight the gyro; your own targeting setting is restored immediately when aiming ends or in menus/unsupported cameras, kept in `gyro_targeting_restore.txt` beside larp's settings so a restart or crash cannot lose it. Also live-toggleable in `F10`. |
+| `LARP_GYRO_INVERT_Y` | `0`, `1` | `0` | Inverts vertical gyroscope pitch when `1`. |
 
 The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process ID so the child can find its temporary `controls.ini`. Only the test binary reads it.
 

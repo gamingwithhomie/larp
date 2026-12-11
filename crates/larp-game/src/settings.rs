@@ -80,6 +80,15 @@ pub enum Target {
     /// The title's stuck weather put right (`larp_hle::weather`): 0 off,
     /// 1 on.
     WeatherFix,
+    /// SDL3 gyroscope aiming while an aiming reticle / aiming state is active
+    /// (`larp_hle::gyro`): 0 off, 1 on.
+    GyroAim,
+    /// Gyroscope aiming sensitivity multiplier (`larp_hle::gyro`): 0.25 to 5.0
+    /// from `LARP_GYRO_SENS`; the ini and menu take the listed choices (0.5 to 5.0).
+    GyroSensitivity,
+    /// Force Free Aim (disable console auto-aim / lock-on) while gyro aiming
+    /// is enabled (`larp_hle::gyro` + `larp_hle::settings`): 0 off, 1 on.
+    GyroFreeAim,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -115,6 +124,9 @@ impl Target {
             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
             Target::Fov(_) => Some("the title's own"),
             Target::WeatherFix => Some("off"),
+            Target::GyroAim => Some("off"),
+            Target::GyroSensitivity => Some("2.0"),
+            Target::GyroFreeAim => Some("on"),
         }
     }
 
@@ -143,6 +155,9 @@ impl Target {
             | Target::FilmGrain
             | Target::LensFlares
             | Target::Fov(_)
+            | Target::GyroAim
+            | Target::GyroSensitivity
+            | Target::GyroFreeAim
             | Target::Language => false,
         }
     }
@@ -635,6 +650,47 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Start("the hook is placed once, before the title starts"),
         env: Some("LARP_WEATHER_FIX"),
+    },
+    Setting {
+        key: "gyro_aim",
+        page: Page::Picture,
+        label: "Gyro aiming",
+        about: "Controller gyroscope aiming via SDL3 whenever an aiming reticle, scope, or aiming state is active on screen (DualSense, DualShock 4, Switch Pro, Steam Controller). Game build 1.0.2.1 only.",
+        target: Target::GyroAim,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_GYRO_AIM"),
+    },
+    Setting {
+        key: "gyro_sensitivity",
+        page: Page::Picture,
+        label: "Gyro sensitivity",
+        about: "Gyroscope aim rotation multiplier (1.0 is natural 1:1, 2.0 is default). Scales automatically with scope zoom.",
+        target: Target::GyroSensitivity,
+        choices: &[
+            c("0.5", 0.5),
+            c("0.75", 0.75),
+            c("1.0", 1.0),
+            c("1.25", 1.25),
+            c("1.5", 1.5),
+            c("2.0", 2.0),
+            c("2.5", 2.5),
+            c("3.0", 3.0),
+            c("4.0", 4.0),
+            c("5.0", 5.0),
+        ],
+        when: When::Now,
+        env: Some("LARP_GYRO_SENS"),
+    },
+    Setting {
+        key: "gyro_free_aim",
+        page: Page::Picture,
+        label: "Gyro disables auto-aim",
+        about: "Forces Free Aim and disables console aim-assist lock-on while gyro aiming is enabled so auto-aim does not fight gyro movement. Restores your targeting setting when turned off.",
+        target: Target::GyroFreeAim,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_GYRO_FREE_AIM"),
     },
     Setting {
         key: "scaling_mode",

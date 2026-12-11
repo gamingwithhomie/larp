@@ -87,8 +87,9 @@ const RUNTIME_ONLY: [&str; 24] = [
     "LARP_KEYBOARD_DRIVING",
     "LARP_VEHICLE_AUTO_CENTER",
 ];
-/// Nor do those with these prefixes.
-const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+/// Nor do those with these prefixes (`LARP_GYRO_`: controller gyro aiming,
+/// read only by the input layer).
+const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_GYRO_"];
 /// Nor do these folders and files, which say where larp keeps or finds
 /// things outside the title's pipelines: its data, the blobs' folder (which
 /// is in the identity as the folder itself), captures, the input script,
@@ -721,6 +722,16 @@ mod tests {
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
         assert_eq!(names, [&b"LARP_PRELOADX"[..], b"LARP_SHADER_REPLACE", b"Larp_Pipeline_Blobs", b"VKD3D_CONFIG"]);
+    }
+
+    /// Turning gyro aiming on or tuning it by its variables keeps the warm
+    /// manifest: they reach only the input layer.
+    #[test]
+    fn gyro_variables_leave_the_identity_alone() {
+        for var in ["LARP_GYRO_AIM", "LARP_GYRO_SENS", "LARP_GYRO_FREE_AIM", "LARP_GYRO_INVERT_Y"] {
+            assert!(!affects_blobs(OsStr::new(var)), "{var}");
+        }
+        assert!(affects_blobs(OsStr::new("LARP_GYROX")));
     }
 
     #[test]

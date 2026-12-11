@@ -45,6 +45,9 @@ jobs:
       - name: Test PR guardrail cache classification
         run: node --test .github/tests/pr-guardrails-cache.test.cjs
 
+      - name: Test conflicted-PR approval dismissal
+        run: node --test .github/tests/dismiss-conflicted-approvals.test.cjs
+
       - name: Validate locales JSON files
         run: |
           if [ -d locales ]; then

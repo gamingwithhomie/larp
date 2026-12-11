@@ -876,10 +876,10 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
 
 /// What `LARP_PROMPTS=auto` shows under `LARP_CONTROLS=auto` for the last
 /// device used: key caps for the keyboard and mouse, PlayStation symbols for
-/// a native DualSense/DS4, and for another pad (XInput or SDL, which do not
-/// say what it is) PlayStation symbols when a PlayStation pad was there at
-/// start, else the stock Xbox prompts (`None`). `at_start` until anything is
-/// used.
+/// a DualSense/DS4 (read over native HID, or by SDL, which tells its type),
+/// and for another pad (XInput, which does not say what it is) PlayStation
+/// symbols when a PlayStation pad was there at start, else the stock Xbox
+/// prompts (`None`). `at_start` until anything is used.
 fn follow_last_input(
     last: Option<larp_hle::modules::gameinput::LastInput>,
     at_start: Option<larp_game::prompts::Style>,
@@ -1013,7 +1013,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 21] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -1050,15 +1050,21 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "1" => Some("1"),
             _ => None,
         }),
-        ("haptics_gain", "LARP_HAPTICS_GAIN_DB", |v| match v {
+        ("ds_speaker", "LARP_DS_SPEAKER", |v| match v {
+            "1" => Some("1"),
             "0" => Some("0"),
-            "4" => Some("4"),
-            "6" => Some("6"),
-            "8" => Some("8"),
-            "10" => Some("10"),
-            "12" => Some("12"),
-            "14" => Some("14"),
             _ => None,
+        }),
+        ("ds_police_radio", "LARP_DS_POLICE_RADIO", |v| match v {
+            "1" => Some("1"),
+            "0" => Some("0"),
+            _ => None,
+        }),
+        ("ds_speaker_gain", "LARP_DS_SPEAKER_GAIN_DB", |v| {
+            larp_hle::settings::DS_SPEAKER_GAIN_DB.iter().find(|(k, _)| *k == v).map(|(k, _)| *k)
+        }),
+        ("haptics_gain", "LARP_HAPTICS_GAIN_DB", |v| {
+            larp_hle::settings::HAPTICS_GAIN_DB.iter().find(|(k, _)| *k == v).map(|(k, _)| *k)
         }),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
         ("fg_backend", "LARP_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),

@@ -35,8 +35,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{
-    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PADS, Packets, PadState, RIGHT,
-    RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
+    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, LastInput, MENU, PADS, Packets, PadState,
+    RIGHT, RIGHT_SHOULDER, RIGHT_STICK, Rumbler, Source, UP, VIEW, X, Y, host, lock,
 };
 
 /// The thread's period. XInput is read at each poll (`super::POLL`, 8 ms);
@@ -138,6 +138,25 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    get_gamepad_type: c"SDL_GetGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
+    get_gamepad_connection_state: c"SDL_GetGamepadConnectionState" => unsafe extern "C" fn(Gamepad) -> c_int,
+}
+
+/// Whether SDL's pad type `kind` and `connection` state make a wired
+/// DualSense (`SDL_GAMEPAD_TYPE_PS5`, `SDL_JOYSTICK_CONNECTION_WIRED`): one
+/// whose actuators the haptics player may drive, and so play its rumble.
+fn wired_dualsense(kind: c_int, connection: c_int) -> bool {
+    const PS5: c_int = 6;
+    const WIRED: c_int = 1;
+    kind == PS5 && connection == WIRED
+}
+
+/// Whether SDL's pad type `kind` is a PlayStation pad (`SDL_GAMEPAD_TYPE_PS4`
+/// or `_PS5`): its presses pick PlayStation prompts, as a native HID read's do.
+fn playstation_pad(kind: c_int) -> bool {
+    const PS4: c_int = 5;
+    const PS5: c_int = 6;
+    kind == PS4 || kind == PS5
 }
 
 impl Api {
@@ -215,6 +234,8 @@ struct Snapshot {
     down: u32,
     /// The changes of the slot's state the thread has seen.
     changes: u32,
+    /// A DualSense or DualShock 4 (SDL's pad type).
+    playstation: bool,
 }
 
 /// Between the thread and the source.
@@ -237,7 +258,8 @@ impl Source for Sdl {
             self.packets.gone(slot);
             return None;
         };
-        self.packets.read(slot, pad.changes, pad.down, &pad.state);
+        let input = if pad.playstation { LastInput::PlayStationPad } else { LastInput::Pad };
+        self.packets.read(slot, pad.changes, pad.down, &pad.state, input);
         Some(pad.state)
     }
 
@@ -322,6 +344,10 @@ struct Pad {
     gamepad: Gamepad,
     name: String,
     raw: Raw,
+    /// A wired DualSense: the haptics player may play its rumble.
+    wired_dualsense: bool,
+    /// A DualSense or DualShock 4, wired or not.
+    playstation: bool,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
 }
@@ -480,11 +506,22 @@ impl Thread<'_> {
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
             tracing::info!(slot, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
+            // SAFETY: an open gamepad.
+            let kind = unsafe { (self.api.get_gamepad_type)(gamepad) };
+            let playstation = playstation_pad(kind);
+            // SAFETY: an open gamepad.
+            let wired_dualsense =
+                wired_dualsense(kind, unsafe { (self.api.get_gamepad_connection_state)(gamepad) });
+            if wired_dualsense {
+                tracing::info!(slot, "host pads: a wired DualSense: its rumble is played with its haptics while they play");
+            }
             self.pads[slot] = Some(Pad {
                 id,
                 gamepad,
                 name,
                 raw,
+                wired_dualsense,
+                playstation,
                 rumble: None,
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
@@ -492,6 +529,7 @@ impl Thread<'_> {
                 state: raw.state(),
                 down: raw.down(),
                 changes: self.changes[slot],
+                playstation,
             });
         }
     }
@@ -511,6 +549,7 @@ impl Thread<'_> {
                     state: raw.state(),
                     down: raw.down(),
                     changes: self.changes[slot],
+                    playstation: pad.playstation,
                 });
             }
         }
@@ -536,8 +575,17 @@ impl Thread<'_> {
                 .rumble
                 .filter(|(_, sent)| sent.elapsed() >= RUMBLE_RESEND)
                 .map(|(speeds, _)| speeds);
-            let Some(speeds @ (low, high)) = asked[slot].or(held) else {
+            let Some(speeds) = asked[slot].or(held) else {
                 continue;
+            };
+            // A wired DualSense whose actuators the haptics player drives:
+            // the player plays the rumble, mixed with the haptics (as the
+            // PS5 does), and SDL's motors stay still (its rumble emulation
+            // would switch the audio haptics off).
+            let speeds @ (low, high) = if pad.wired_dualsense && asked[slot].is_some() {
+                super::haptics::take_rumble(true, speeds)
+            } else {
+                speeds
             };
             let stop = speeds == (0, 0);
             // SAFETY: an open gamepad.
@@ -615,5 +663,25 @@ mod tests {
         // Guide (5), Misc1 (15), Paddles (16..=19), Misc2+ (21..=25).
         assert_eq!(buttons_from(|b| matches!(b, 5 | 15..=19 | 21..=25)), 0);
         assert_eq!(buttons_from(|b| b == 0 || b == 6 || b == 20), A | MENU | VIEW);
+    }
+
+    /// SDL's PS5 pad type (6) on a cable (1) is a wired DualSense; over
+    /// Bluetooth (2), unknown (0) or another type, not.
+    #[test]
+    fn a_playstation_pad_is_told_by_its_type() {
+        assert!(playstation_pad(6), "a DualSense");
+        assert!(playstation_pad(5), "a DualShock 4");
+        assert!(!playstation_pad(3), "an Xbox One pad");
+        assert!(!playstation_pad(1), "a standard pad");
+        assert!(!playstation_pad(0), "an unknown pad");
+    }
+
+    #[test]
+    fn a_wired_dualsense_is_told_by_its_type_and_connection() {
+        assert!(wired_dualsense(6, 1));
+        assert!(!wired_dualsense(6, 2));
+        assert!(!wired_dualsense(6, 0));
+        assert!(!wired_dualsense(5, 1), "a DualShock 4");
+        assert!(!wired_dualsense(3, 1), "an Xbox pad");
     }
 }

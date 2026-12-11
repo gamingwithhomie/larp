@@ -40,6 +40,35 @@ fn value_on(name: &str, value: Option<&OsStr>) -> bool {
     }
 }
 
+/// Read the default-on switch `name` from the environment: on when unset or
+/// empty, off for an off word, on for an on word, on with a warning for any
+/// other word, and off with a warning for a value that is not text (as
+/// [`on`] reads it). Each call reads the variable again and warns again, so a
+/// caller that needs a fixed answer caches it.
+pub fn on_unless_off(name: &str) -> bool {
+    on_unless_off_in(name, std::env::var_os(name).as_deref())
+}
+
+/// Read a default-on switch from a value already read (an F10 menu value,
+/// say), as [`on_unless_off`] does; `name` is only for the warning.
+pub fn on_unless_off_in(name: &str, value: Option<&OsStr>) -> bool {
+    if value.and_then(OsStr::to_str).is_some_and(|text| unquoted_once(text).is_empty()) {
+        return true;
+    }
+    match said(value) {
+        Said::Unset | Said::On => true,
+        Said::Off => false,
+        Said::Unknown(value) => {
+            tracing::warn!("{name}: {value:?} is not a switch word, read as on; use 1 or 0");
+            true
+        }
+        Said::NonUtf8(value) => {
+            tracing::warn!("{name}: {value:?} is not Unicode text, read as off; use 1 or 0");
+            false
+        }
+    }
+}
+
 /// Read the word variable `name` from the environment: the one of `words`
 /// it is set to, `None` when unset or empty, and `None` with a warning for
 /// any other value (the caller decides what `None` means). Each call reads the variable again and warns again, so
@@ -120,7 +149,7 @@ fn said(value: Option<&OsStr>) -> Said<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Said, exact_on_in, said, value_on, word_in};
+    use super::{Said, exact_on_in, on_unless_off_in, said, value_on, word_in};
     use std::ffi::OsStr;
 
     fn said_str(value: &str) -> Said<'_> {
@@ -253,6 +282,32 @@ mod tests {
             Some("2"),
         ] {
             assert!(!on(value), "{value:?} must not enable an exact-word switch");
+        }
+    }
+
+    #[test]
+    fn on_unless_off_reads_unset_and_empty_as_on_and_only_off_words_as_off() {
+        let on = |value: Option<&str>| on_unless_off_in("LARP_TEST", value.map(OsStr::new));
+        assert!(on(None), "unset: the default, on");
+        assert!(on(Some("")), "empty: the default, on");
+        assert!(on(Some(" 1 ")), "\"1\"");
+        assert!(on(Some("on")), "\"on\"");
+        assert!(!on(Some("0")), "\"0\", the documented off");
+        assert!(!on(Some(" Off")), "\"off\"");
+        assert!(!on(Some("false")), "\"false\"");
+        assert!(!on(Some("no")), "\"no\"");
+        assert!(on(Some("\"\"")), "quoted empty: the default, on");
+        assert!(!on(Some("\"0\"")), "quoted \"0\"");
+        assert!(on(Some("garbage")), "an unknown word reads as on");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn on_unless_off_reads_a_value_that_is_not_utf16_text_as_off() {
+        use std::os::windows::ffi::OsStringExt;
+        for wide in [&[0x30, 0xD800][..], &[0xD800][..], &[0x31, 0xD800][..]] {
+            let value = std::ffi::OsString::from_wide(wide);
+            assert!(!on_unless_off_in("LARP_TEST", Some(&value)), "{wide:?} reads as off");
         }
     }
 

@@ -26,7 +26,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATES, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
 };
 use windows::core::Interface;
 
@@ -289,11 +290,18 @@ fn ensure_ring<'a>(
 /// of `swap_format`: Streamline requires full alpha precision (never 2-bit
 /// `R10G10B10A2_UNORM`) and does not support FP16 in DLSS-G, so HDR10 uses
 /// `R8G8B8A8_UNORM`.
-pub(crate) fn ui_format(swap_format: DXGI_FORMAT) -> DXGI_FORMAT {
+pub(crate) fn supports_streamline_format(swap_format: DXGI_FORMAT) -> bool {
+    swap_format != DXGI_FORMAT_R16G16B16A16_FLOAT
+}
+
+pub(crate) fn ui_format(swap_format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    if !supports_streamline_format(swap_format) {
+        return None;
+    }
     if swap_format == DXGI_FORMAT_R10G10B10A2_UNORM {
-        DXGI_FORMAT_R8G8B8A8_UNORM
+        Some(DXGI_FORMAT_R8G8B8A8_UNORM)
     } else {
-        swap_format
+        Some(swap_format)
     }
 }
 
@@ -301,6 +309,9 @@ pub(crate) fn ui_format(swap_format: DXGI_FORMAT) -> DXGI_FORMAT {
 /// with `ALLOW_RENDER_TARGET` so it can receive either a direct `CopyResource`
 /// or a scaled `planes::record` blit) for Streamline's `BUFFER_HUDLESS_COLOR`.
 pub(crate) fn plane_copy(size: [u32; 2], format: DXGI_FORMAT) -> Option<HudlessCopy> {
+    if !supports_streamline_format(format) {
+        return None;
+    }
     let in_flight = in_flight_window(crate::slfg::live(), crate::slfg::buffers());
     let count = ring_len(in_flight);
     let seq = PRESENT_SEQ.load(Ordering::Relaxed);
@@ -318,7 +329,7 @@ pub(crate) fn plane_copy(size: [u32; 2], format: DXGI_FORMAT) -> Option<HudlessC
 /// for rendering the premultiplied `over` interface planes into
 /// `BUFFER_UI_COLOR_AND_ALPHA` at the swap chain's exact resolution.
 pub(crate) fn ui_target(size: [u32; 2], swap_format: DXGI_FORMAT) -> Option<(HudlessCopy, DXGI_FORMAT)> {
-    let format = ui_format(swap_format);
+    let format = ui_format(swap_format)?;
     let in_flight = in_flight_window(crate::slfg::live(), crate::slfg::buffers());
     let count = ring_len(in_flight);
     let seq = PRESENT_SEQ.load(Ordering::Relaxed);
@@ -608,9 +619,12 @@ mod tests {
     #[test]
     fn ui_format_avoids_two_bit_alpha_for_streamline() {
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-        assert_eq!(ui_format(DXGI_FORMAT_R8G8B8A8_UNORM), DXGI_FORMAT_R8G8B8A8_UNORM);
-        assert_eq!(ui_format(DXGI_FORMAT_B8G8R8A8_UNORM), DXGI_FORMAT_B8G8R8A8_UNORM);
-        assert_eq!(ui_format(DXGI_FORMAT_R10G10B10A2_UNORM), DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(ui_format(DXGI_FORMAT_R8G8B8A8_UNORM), Some(DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert_eq!(ui_format(DXGI_FORMAT_B8G8R8A8_UNORM), Some(DXGI_FORMAT_B8G8R8A8_UNORM));
+        assert_eq!(ui_format(DXGI_FORMAT_R10G10B10A2_UNORM), Some(DXGI_FORMAT_R8G8B8A8_UNORM));
+        assert_eq!(ui_format(DXGI_FORMAT_R16G16B16A16_FLOAT), None);
+        assert!(!supports_streamline_format(DXGI_FORMAT_R16G16B16A16_FLOAT));
+        assert!(supports_streamline_format(DXGI_FORMAT_R8G8B8A8_UNORM));
     }
 
     #[test]

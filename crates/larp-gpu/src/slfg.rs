@@ -444,7 +444,8 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
                 target: "streamline",
                 "{text} (suppressed on subsequent presents: Wine/dxvk-nvapi lacks NvAPI_D3D_SetReflexSync)"
             );
-        });
+            },
+        );
         return;
     }
     static SAID: AtomicU64 = AtomicU64::new(0);
@@ -904,8 +905,9 @@ struct State {
     /// `slDLSSGSetOptions` (tracks per-frame presence of both HUD-less and UI
     /// buffers on tagged frames so single-plane transitions turn it off).
     recomp: bool,
-    /// True if `slDLSSGSetOptions` rejected `enable_user_interface_recomposition`.
-    ui_recomp_rejected: bool,
+    /// Format pair for which `slDLSSGSetOptions` rejected UI recomposition.
+    /// A later format transition gets a fresh attempt instead of inheriting the rejection.
+    ui_recomp_rejected: Option<(u32, u32)>,
     /// True once a `BUFFER_HUDLESS_COLOR` tag has been handed to Streamline, so
     /// frames without one explicitly clear it with a null tag.
     hudless_seen: bool,
@@ -1146,17 +1148,40 @@ struct OptionsKey {
     recomp: bool,
 }
 
+fn effective_formats(current: OptionsKey, requested: OptionsKey) -> (u32, u32) {
+    let hudless = match (requested.on, requested.hudless_format) {
+        (true, format) if format != 0 => format,
+        _ => current.hudless_format,
+    };
+    let ui = match (requested.on, requested.ui_format) {
+        (true, format) if format != 0 => format,
+        _ => current.ui_format,
+    };
+    (hudless, ui)
+}
+
 /// Decides whether `slDLSSGSetOptions` must be called and which
 /// `hud_less_buffer_format`, `ui_buffer_format` and `enable_user_interface_recomposition`
 /// to advertise: keeps the last seen formats across untagged frames (menus, loads)
 /// so options do not flap, while updating `recomp` whenever tagged frames gain or
 /// lose the separate UI buffer (e.g. multi-plane <-> single-plane transitions).
 fn options_need_update(current: OptionsKey, requested: OptionsKey) -> (bool, u32, u32, bool) {
-    let desired_hudless =
-        if requested.on && requested.hudless_format != 0 { requested.hudless_format } else { current.hudless_format };
-    let desired_ui = if requested.on && requested.ui_format != 0 { requested.ui_format } else { current.ui_format };
+    options_need_update_with_rejection(current, requested, None)
+}
+
+fn options_need_update_with_rejection(
+    current: OptionsKey,
+    requested: OptionsKey,
+    rejected: Option<(u32, u32)>,
+) -> (bool, u32, u32, bool) {
+    let (desired_hudless, desired_ui) = effective_formats(current, requested);
+
+
     let desired_recomp = if requested.on {
-        requested.recomp && desired_hudless != 0 && desired_ui != 0
+        requested.recomp
+            && desired_hudless != 0
+            && desired_ui != 0
+            && ui_recomp_allowed((desired_hudless, desired_ui), rejected)
     } else {
         current.recomp
     };
@@ -1169,15 +1194,20 @@ fn options_need_update(current: OptionsKey, requested: OptionsKey) -> (bool, u32
     (changed, desired_hudless, desired_ui, desired_recomp)
 }
 
+fn ui_recomp_allowed(formats: (u32, u32), rejected: Option<(u32, u32)>) -> bool {
+    rejected != Some(formats)
+}
+
 /// Calls `try_set(on, generated, recomp)`. If `on && recomp` fails, retries
-/// once with `recomp = false` and records `ui_recomp_rejected = true` only when
+/// once with `recomp = false` and records the rejected format pair only when
 /// disabling recomposition actually makes the call succeed — avoiding false
 /// rejection when a higher `generated` count is what `slDLSSGSetOptions` rejected.
 fn try_set_with_recomp_fallback(
     on: bool,
     generated: u32,
     recomp: bool,
-    ui_recomp_rejected: &mut bool,
+    formats: (u32, u32),
+    ui_recomp_rejected: &mut Option<(u32, u32)>,
     mut try_set: impl FnMut(bool, u32, bool) -> i32,
 ) -> (i32, bool) {
     let ok = |code: i32| code == abi::RESULT_OK || code == abi::RESULT_WARN_OUT_OF_VRAM;
@@ -1190,7 +1220,7 @@ fn try_set_with_recomp_fallback(
                 result = abi::result_name(code),
                 "Streamline: slDLSSGSetOptions rejected UI recomposition; continuing with UI alpha tagging alone"
             );
-            *ui_recomp_rejected = true;
+            *ui_recomp_rejected = Some(formats);
             return (retry, false);
         }
     }
@@ -1210,7 +1240,9 @@ fn switch(
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = on && wanted != 0;
-    let requested_recomp = on && want_recomp && !state.ui_recomp_rejected;
+    let formats = (hudless_format, ui_format);
+    let requested_recomp =
+        on && want_recomp && ui_recomp_allowed(formats, state.ui_recomp_rejected);
     if on && state.native_most == 0 {
         crate::mfg::try_unlock_loaded_providers();
         let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
@@ -1236,7 +1268,7 @@ fn switch(
         }
     }
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
-    let (changed, desired_hudless, desired_ui, desired_recomp) = options_need_update(
+    let (changed, desired_hudless, desired_ui, desired_recomp) = options_need_update_with_rejection(
         OptionsKey {
             on: state.on,
             generated: state.generated,
@@ -1244,7 +1276,8 @@ fn switch(
             ui_format: state.ui_format,
             recomp: state.recomp,
         },
-        OptionsKey { on, generated, hudless_format, ui_format, recomp: requested_recomp },
+        OptionsKey { on, generated, hudless_format, ui_format, recomp: want_recomp },
+        state.ui_recomp_rejected,
     );
     if !changed {
         return;
@@ -1268,7 +1301,14 @@ fn switch(
     };
     let was_on = state.on;
     let try_recomp = on && desired_recomp;
-    let (code, recomp) = try_set_with_recomp_fallback(on, generated, try_recomp, &mut state.ui_recomp_rejected, try_set);
+    let (code, recomp) = try_set_with_recomp_fallback(
+        on,
+        generated,
+        try_recomp,
+        (desired_hudless, desired_ui),
+        &mut state.ui_recomp_rejected,
+        try_set,
+    );
     tracing::info!(
         on,
         times = if on { generated + 1 } else { 1 },
@@ -1313,9 +1353,18 @@ fn switch(
             fallbacks.push(1);
         }
         for fallback in fallbacks {
-            let fallback_recomp = desired_recomp && !state.ui_recomp_rejected;
+            let formats = (desired_hudless, desired_ui);
+            let fallback_recomp =
+                desired_recomp && ui_recomp_allowed(formats, state.ui_recomp_rejected);
             let (code, recomp) =
-                try_set_with_recomp_fallback(true, fallback, fallback_recomp, &mut state.ui_recomp_rejected, try_set);
+                try_set_with_recomp_fallback(
+                    true,
+                    fallback,
+                    fallback_recomp,
+                    formats,
+                    &mut state.ui_recomp_rejected,
+                    try_set,
+                );
             tracing::warn!(
                 requested_times = generated + 1,
                 fallback_times = fallback + 1,
@@ -1611,32 +1660,103 @@ mod tests {
     }
 
     #[test]
+    fn rejected_recomposition_is_scoped_to_the_effective_format_pair() {
+        let current = OptionsKey {
+            on: true,
+            generated: 1,
+            hudless_format: 28,
+            ui_format: 28,
+            recomp: false,
+        };
+        // Untagged frames retain the last formats, so the rejected pair stays disabled.
+        let untagged = OptionsKey {
+            on: true,
+            generated: 1,
+            hudless_format: 0,
+            ui_format: 0,
+            recomp: true,
+        };
+        assert_eq!(
+            options_need_update_with_rejection(current, untagged, Some((28, 28))),
+            (false, 28, 28, false)
+        );
+
+        // A new HUD-less format is a new configuration and gets recomposition retried.
+        let changed = OptionsKey {
+            hudless_format: 24,
+            ..untagged
+        };
+        assert_eq!(
+            options_need_update_with_rejection(current, changed, Some((28, 28))),
+            (true, 24, 28, true)
+        );
+    }
+
+    #[test]
     fn recomp_fallback_only_marks_rejected_when_disabling_recomp_fixes_the_error() {
         // Case 1: card rejects generated=3 regardless of recomp; recomp must NOT be marked rejected
         // so the subsequent step-down to generated=1 keeps UI recomposition enabled.
-        let mut rejected = false;
-        let (code, recomp) = try_set_with_recomp_fallback(true, 3, true, &mut rejected, |_, count, _| {
-            if count > 1 { 1 } else { abi::RESULT_OK }
-        });
+        let mut rejected = None;
+        let (code, recomp) = try_set_with_recomp_fallback(
+            true,
+            3,
+            true,
+            (28, 28),
+            &mut rejected,
+            |_, count, _| {
+                if count > 1 { 1 } else { abi::RESULT_OK }
+            },
+        );
         assert_ne!(code, abi::RESULT_OK);
         assert!(recomp);
-        assert!(!rejected);
+        assert_eq!(rejected, None);
 
-        let (code, recomp) = try_set_with_recomp_fallback(true, 1, true, &mut rejected, |_, count, _| {
-            if count > 1 { 1 } else { abi::RESULT_OK }
-        });
+        let (code, recomp) = try_set_with_recomp_fallback(
+            true,
+            1,
+            true,
+            (28, 28),
+            &mut rejected,
+            |_, count, _| {
+                if count > 1 { 1 } else { abi::RESULT_OK }
+            },
+        );
         assert_eq!(code, abi::RESULT_OK);
         assert!(recomp);
-        assert!(!rejected);
+        assert_eq!(rejected, None);
 
         // Case 2: card genuinely rejects recomp=true but accepts recomp=false at the same generated count.
-        let mut rejected = false;
-        let (code, recomp) = try_set_with_recomp_fallback(true, 1, true, &mut rejected, |_, _, r| {
-            if r { 1 } else { abi::RESULT_OK }
-        });
+        let mut rejected = None;
+        let (code, recomp) = try_set_with_recomp_fallback(
+            true,
+            1,
+            true,
+            (28, 28),
+            &mut rejected,
+            |_, _, r| {
+                if r { 1 } else { abi::RESULT_OK }
+            },
+        );
         assert_eq!(code, abi::RESULT_OK);
         assert!(!recomp);
-        assert!(rejected);
+        assert_eq!(rejected, Some((28, 28)));
+        assert!(!ui_recomp_allowed((28, 28), rejected));
+        assert!(ui_recomp_allowed((24, 28), rejected));
+
+        // A different HUD-less/UI format pair gets a fresh recomposition attempt.
+        let (code, recomp) = try_set_with_recomp_fallback(
+            true,
+            1,
+            true,
+            (24, 28),
+            &mut rejected,
+            |_, _, _| {
+                abi::RESULT_OK
+            },
+        );
+        assert_eq!(code, abi::RESULT_OK);
+        assert!(recomp);
+        assert_eq!(rejected, Some((28, 28)));
     }
 
     #[test]

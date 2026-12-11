@@ -18182,7 +18182,7 @@ impl Host {
         // plane and render `over` into a matching-size UI colour+alpha target.
         let single_copy = if streamline { crate::hudless::presented(&shown.texture) } else { None };
         let (hudless, single_blit, plane_hudless, plane_ui) = match streamline_hudless_plan(
-            streamline,
+            streamline && crate::hudless::supports_streamline_format(format),
             over.is_empty(),
             whole,
             single_copy.is_some(),

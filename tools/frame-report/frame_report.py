@@ -85,7 +85,7 @@ _CONTINUATION_FRAGMENTS = (
     "the card's own in use", "of a budget of", "the PC's shared with the card in use", "MB of",
 )
 _WORD_ENDINGS = frozenset({
-    "begun", "behind", "budget", "builds", "card", "change", "compute", "copy", "dropped", "for", "fps", "frame",
+    "about", "begun", "behind", "budget", "builds", "card", "change", "compute", "copy", "dropped", "for", "fps", "frame",
     "frames", "from", "graphics", "in", "largest", "longest", "median", "memory", "ms", "next", "not", "of", "one",
     "over", "per", "percentile", "presents", "queue", "ray-tracing", "sent", "shared", "shortest", "structure",
     "submission", "system", "the", "to", "use", "wait", "with", "yet", "mb",
@@ -146,6 +146,8 @@ def _join_needs_space(previous, physical):
     before, after = previous[-1], physical[0]
     if before in ",;:":
         return after.isalnum()
+    if before == "%" and after.isalpha():
+        return True
     if before.isdigit() and after.isalpha():
         return True
     if previous.endswith("'s") and after.isalnum():

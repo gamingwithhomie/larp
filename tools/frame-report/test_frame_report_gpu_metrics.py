@@ -1,3 +1,4 @@
+import textwrap
 import unittest
 
 import frame_report
@@ -45,6 +46,33 @@ class GpuMetricTests(unittest.TestCase):
         self.assertEqual(result["gpu_wait_ms"], 0.0)
         self.assertEqual(result["gpu_busy_pct"], 81.0)
         self.assertEqual(result["gpu"], 12.5)
+
+    def test_gpu_busy_survives_tee_wrap_boundaries(self):
+        marker = (
+            "2026-01-01T00:00:00Z times between presents over 10 frames: "
+            "median 30, 95th percentile 40, longest 50"
+        )
+        fps = (
+            "30.0 fps, 33.3 ms/frame (4.0 ms preparing: copies 0.0 ms 0.0 MB; "
+            "0.0 ms on the GPU; 0.0 ms copying back 0.0 MB), 100 draws/frame; "
+            "dropped per frame: 0 without a host pipeline (0 being made), "
+            "10 indirect executions; the card about 81% busy"
+        )
+        split_about = fps.index("about") + len("about")
+        split_percent = fps.index("81%") + len("81%")
+        cases = {
+            "width_120": textwrap.wrap(fps, width=120),
+            "after_about": [fps[:split_about], fps[split_about:].lstrip()],
+            "after_percent": [fps[:split_percent], fps[split_percent:].lstrip()],
+        }
+        self.assertEqual(cases["width_120"][-1], "busy")
+        for name, chunks in cases.items():
+            with self.subTest(boundary=name):
+                rows = list(frame_report.windows([marker, *chunks]))
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["gpu_busy_pct"], 81.0)
+                result = frame_report.summarize(rows)
+                self.assertEqual(result["coverage"]["gpu_busy_pct"], 1)
 
     def test_legacy_logs_keep_gpu_metrics_unknown(self):
         lines = [

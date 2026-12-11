@@ -4689,6 +4689,32 @@ thread_local! {
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
+static AMBIENT_LOADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn affected_ambient_adapter(wine: bool, id: Option<(u32, u32)>) -> bool {
+    wine && id == Some((0x10de, 0x2c02))
+}
+
+/// Enable the light-map workaround only on the RTX 5080 under Wine.
+pub fn set_ambient_adapter(wine: bool, id: Option<(u32, u32)>) {
+    AMBIENT_LOADS.store(affected_ambient_adapter(wine, id), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn ambient_loads() -> bool {
+    AMBIENT_LOADS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+#[test]
+fn ambient_adapter_scope() {
+    let gpu = Some((0x10de, 0x2c02));
+    assert!(affected_ambient_adapter(true, gpu));
+    for id in [None, Some((0x1002, 0x2c02)), Some((0x10de, 0x2684))] {
+        assert!(!affected_ambient_adapter(true, id));
+    }
+    assert!(!affected_ambient_adapter(false, gpu));
+}
+
 /// Whether the host GPU is NVIDIA's; see [`set_host_nvidia`].
 static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -16524,6 +16550,57 @@ impl<'a> Lower<'a> {
         self.s.m.bin(c, Bin::Or, old, x)
     }
 
+    /// CS_AmbientMap samples this RGB input with linear clamp at level zero. On the
+    /// affected host the ambient output intermittently saturates red. Interpolate the
+    /// four contributing texels without changing the map's range or output stores.
+    fn ambient_rgb(&mut self, h: V, uv: [V; 2]) -> [V; 3] {
+        let c = self.cur;
+        let (it, ft) = (self.s.t.i32, self.s.t.f32);
+        let (z, one) = (self.s.m.i32(0), self.s.m.i32(1));
+        let (zero, unit) = (self.s.m.f32(0), self.s.m.f32(1f32.to_bits()));
+        let dims = self.s.m.named_struct("dx.types.Dimensions", vec![it; 4]);
+        let dims = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, z]);
+        let axes = [0, 1].map(|i| {
+            let n = self.s.m.extract(c, dims, i);
+            let last = self.s.m.bin(c, Bin::Sub, n, one);
+            let size = self.s.m.cast(c, Cast::UiToFp, n, ft);
+            let uv = self.unary(7, uv[i as usize]);
+            let half = self.s.m.f32((-0.5f32).to_bits());
+            let pos = self.fmad(uv, size, half);
+            let floor = self.unary(27, pos);
+            let base = self.s.m.cast(c, Cast::FpToSi, floor, it);
+            let next = self.s.m.bin(c, Bin::Add, base, one);
+            let ix = [base, next].map(|x| {
+                let x = self.s.op(c, "binary.i32", Attr::ReadNone, it, 37, &[x, z]);
+                self.s.op(c, "binary.i32", Attr::ReadNone, it, 38, &[x, last])
+            });
+            // Eight fractional bits of subtexel precision; keep exact endpoints.
+            let frac = self.s.m.bin(c, Bin::Sub, pos, floor);
+            let scale = self.s.m.f32(256f32.to_bits());
+            let scaled = self.s.m.bin(c, Bin::Mul, frac, scale);
+            let rounded = self.unary(26, scaled);
+            let inv = self.s.m.f32((1f32 / 256.).to_bits());
+            let w = self.s.m.bin(c, Bin::Mul, rounded, inv);
+            (ix, w, self.s.m.bin(c, Bin::Sub, unit, w), self.s.m.cmp(c, pred::OEQ, w, zero), self.s.m.cmp(c, pred::OEQ, w, unit))
+        });
+        let u = self.s.m.undef(it);
+        let taps = [0, 1, 2, 3].map(|i| self.s.op(c, "textureLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 66,
+            &[h, z, axes[0].0[i % 2], axes[1].0[i / 2], u, z, z, u]));
+        [0, 1, 2].map(|ch| {
+            let [a,b,d,e] = taps.map(|t| self.s.m.extract(c, t, ch));
+            let mut mix = |axis: usize, a, b| {
+                let (_, w, other, at_zero, at_one) = axes[axis];
+                let p = self.s.m.bin(c, Bin::Mul, a, other);
+                let m = self.fmad(b, w, p);
+                let m = self.s.m.select(c, at_one, b, m);
+                self.s.m.select(c, at_zero, a, m)
+            };
+            let top = mix(0, a, b);
+            let bottom = mix(0, d, e);
+            mix(1, top, bottom)
+        })
+    }
+
     fn image(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         let Fields::Image {
             data,
@@ -16916,6 +16993,16 @@ impl<'a> Lower<'a> {
                 .map(|j| addr_u32(self, coord_base + j))
                 .collect::<Result<Vec<_>, _>>()?;
             let mut cs = make_coords(self, &raw);
+            if inst.machine.offset == 0x27c && super::by_hash::current_lowering().ambient_light_map
+                && name == "image_sample_lz" && kind == 2 && *dmask == 7 && !*d16 && !*unorm
+            {
+                let Operand::Vector { reg, .. } = *data else { return Err("an image result"); };
+                for (i, v) in self.ambient_rgb(h, [cs[0], cs[1]]).into_iter().enumerate() {
+                    let bits = self.as_int(v);
+                    self.write(inst, Reg::V(reg + i as u8), bits, guard);
+                }
+                return Ok(());
+            }
             if op == 81 && shs.len() > 1 {
                 return Err("a level query with a sampler chosen by control flow");
             }

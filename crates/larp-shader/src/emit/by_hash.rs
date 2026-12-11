@@ -342,6 +342,8 @@ const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
+    /// CS_AmbientMap's mip-zero light-map sample on the affected adapter.
+    pub ambient_light_map: bool,
     /// [`ALIKE`].
     pub alike: bool,
     /// [`HALF_WAVE_LDS`].
@@ -390,6 +392,7 @@ pub(super) fn set_test_lowering(l: Option<Lowering>) -> Option<Lowering> {
 
 fn lowering_of(h: u64) -> Lowering {
     Lowering {
+        ambient_light_map: h == 0x9888_8f39_b68d_bfde && super::ambient_loads(),
         alike: ALIKE.contains(&h),
         halves: HALF_WAVE_LDS.contains(&h),
         batch: BATCHED_LANE_READS.contains(&h),
@@ -410,6 +413,7 @@ thread_local! {
     /// The lowering details of the program being emitted on this thread ([`enter_lowering`]).
     static LOWERING: std::cell::Cell<Lowering> =
         const { std::cell::Cell::new(Lowering {
+            ambient_light_map: false,
             alike: false,
             halves: false,
             batch: false,
@@ -663,7 +667,7 @@ fn rules_digest_with_scoped(
     let l = lowering_of(h);
     if l != Lowering::default() {
         let Lowering {
-            alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
+            ambient_light_map, alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
             bounded_scalar_reads, rounded_points, uint_buffer,
         } = l;
         push_tag!(4);
@@ -679,6 +683,9 @@ fn rules_digest_with_scoped(
         }
         f.bool(ordered_views);
         f.bool(exchanged_adds);
+        if ambient_light_map {
+            f.u64(11);
+        }
         if let Some((user_data, dword)) = uint_buffer {
             f.u64(8);
             f.u64(u64::from(user_data));

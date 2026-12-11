@@ -3490,6 +3490,8 @@ fn create() -> windows::core::Result<Host> {
         let nvidia = vendor == Some(0x10de);
         let amd = vendor == Some(0x1002);
         larp_shader::emit::set_host_nvidia(nvidia);
+        let id = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        larp_shader::emit::set_ambient_adapter(on_wine(), id.map(|d| (d.VendorId, d.DeviceId)));
         let ps_keep_waterfall_default =
             ps_keep_waterfall_default_for(amd, on_wine(), barycentrics_supported(&device) == Some(false));
         larp_shader::emit::set_ps_keep_waterfall_default(ps_keep_waterfall_default);

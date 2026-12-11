@@ -441,7 +441,7 @@ fn report(why: &str, queues: Vec<String>) -> (String, Vec<String>) {
     // (Xid 13 and its kin) removes no device, so the dump a device
     // removal would have made never comes, and a session lost with the
     // submit thread idle between submissions says nothing else.
-    let removal = crate::host::removal_context();
+    let removal = crate::host::stall_context();
     let host = format!("host state at the stall: {removal}");
     let locks = crate::watch::locks_state();
     let taker = |w: usize| {

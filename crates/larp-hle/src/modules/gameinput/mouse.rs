@@ -2229,6 +2229,7 @@ pub(super) fn discard_motion() {
     ARMED_AIMING.store(false, Ordering::Relaxed);
     RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
     *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = DragSticks::default();
+    *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState::default();
     crate::mousehook::clear_motion();
     reset_look_filter();
 }
@@ -3522,7 +3523,7 @@ static STEER: Mutex<SteerState> = Mutex::new(SteerState { raw: 0.0, last_us: 0 }
 
 /// Parses `smooth_steering` / `LARP_SMOOTH_STEERING`:
 /// `0`/`off`/`false`/`no` -> `None`; `1`/`on`/`true`/`yes` -> default `120 ms`;
-/// numeric ms > 1 -> clamped `30..=500 ms`.
+/// any other finite number `> 0.0` -> clamped `30..=500 ms`.
 fn parse_smooth_steering_ms(raw: &str) -> Option<f32> {
     let s = raw.trim();
     if s.is_empty() || s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("no") {
@@ -3545,10 +3546,33 @@ fn smooth_steering_ms() -> Option<f32> {
 }
 
 fn set_smooth_steering_ms(ms: Option<f32>) {
+    let mut s = STEER.lock().unwrap_or_else(|e| e.into_inner());
     SMOOTH_STEERING_MS_BITS.store(ms.map_or(0, f32::to_bits), Ordering::Release);
     if ms.is_none() {
-        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState::default();
+        *s = SteerState::default();
     }
+}
+
+fn poll_smooth_steering_with_hook(
+    left_x: f32,
+    now_us: u64,
+    driving: bool,
+    wheel_open: bool,
+    map_open: bool,
+    left_drag_active: bool,
+    after_outer_read: impl FnOnce(),
+) -> f32 {
+    if smooth_steering_ms().is_none() {
+        return left_x;
+    }
+    after_outer_read();
+    let mut s = STEER.lock().unwrap_or_else(|e| e.into_inner());
+    // Re-check under STEER so a concurrent disable cannot be repopulated by an in-flight poll.
+    let Some(ramp_ms) = smooth_steering_ms() else {
+        *s = SteerState::default();
+        return left_x;
+    };
+    apply_smooth_steering_gate(&mut s, left_x, now_us, ramp_ms, driving, wheel_open, map_open, left_drag_active)
 }
 
 fn apply_smooth_steering_gate(
@@ -3980,19 +4004,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         };
         (left_x, left_y) = walk_stick(left_x, left_y, scale);
     }
-    if let Some(ramp_ms) = smooth_steering_ms() {
-        let mut s = STEER.lock().unwrap_or_else(|e| e.into_inner());
-        left_x = apply_smooth_steering_gate(
-            &mut s,
-            left_x,
-            super::now(),
-            ramp_ms,
-            driving,
-            wheel_open,
-            map_open,
-            left_drag.is_some(),
-        );
-    }
+    left_x = poll_smooth_steering_with_hook(
+        left_x,
+        super::now(),
+        driving,
+        wheel_open,
+        map_open,
+        left_drag.is_some(),
+        || {},
+    );
     if let Some(l) = left_drag {
         (left_x, left_y) = l;
     }
@@ -6586,6 +6606,16 @@ mod tests {
     }
 
     #[test]
+    fn discard_motion_clears_smooth_steering_state() {
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = *STEER.lock().unwrap_or_else(|e| e.into_inner());
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState { raw: 0.85, last_us: 1_000_000 };
+        discard_motion();
+        assert_eq!(*STEER.lock().unwrap_or_else(|e| e.into_inner()), SteerState::default());
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = prev;
+    }
+
+    #[test]
     fn wheel_scroll_steps_radial_panels_when_enabled_and_wheel_open() {
         // Default off: always D-pad Left / Right regardless of wheel_open.
         assert_eq!(wheel_scroll_buttons(1, false, false), LEFT);
@@ -6728,6 +6758,40 @@ mod tests {
 
         *s = prev_steer;
         drop(s);
+        SMOOTH_STEERING_MS_BITS.store(prev_bits, Ordering::Release);
+    }
+
+    #[test]
+    fn smooth_steering_concurrent_disable_during_poll_keeps_state_reset() {
+        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_bits = SMOOTH_STEERING_MS_BITS.load(Ordering::Relaxed);
+        let prev_steer = *STEER.lock().unwrap_or_else(|e| e.into_inner());
+
+        set_smooth_steering_ms(Some(DEFAULT_STEERING_RAMP_MS));
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState { raw: 0.85, last_us: 1_000_000 };
+
+        let paused = Arc::new(std::sync::Barrier::new(2));
+        let resume = Arc::new(std::sync::Barrier::new(2));
+        let paused_worker = Arc::clone(&paused);
+        let resume_worker = Arc::clone(&resume);
+
+        let handle = std::thread::spawn(move || {
+            poll_smooth_steering_with_hook(1.0, 1_016_000, true, false, false, false, move || {
+                paused_worker.wait();
+                resume_worker.wait();
+            })
+        });
+
+        // Wait until the poll thread passed its outer enabled check, then disable before it locks STEER.
+        paused.wait();
+        set_smooth_steering_ms(None);
+        resume.wait();
+
+        let out = handle.join().expect("poll worker should not panic");
+        assert_eq!(out, 1.0);
+        assert_eq!(*STEER.lock().unwrap_or_else(|e| e.into_inner()), SteerState::default());
+
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = prev_steer;
         SMOOTH_STEERING_MS_BITS.store(prev_bits, Ordering::Release);
     }
 }

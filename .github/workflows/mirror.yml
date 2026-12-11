@@ -13,13 +13,16 @@ permissions:
 
 jobs:
   mirror-git:
+    if: github.event_name != 'release' || github.actor == 'gamingwithhomie'
     name: Mirror branches & tags to Codeberg
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: main
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Push branches & tags to Codeberg (skips if CODEBERG_TOKEN not set)
         env:
@@ -27,17 +30,50 @@ jobs:
           MIRROR2_URL: ${{ secrets.MIRROR2_URL }}
           MIRROR2_TOKEN: ${{ secrets.MIRROR2_TOKEN }}
         run: |
+          git fetch origin main amd-test linux-test --tags || true
+          git fetch origin '+refs/heads/release/*:refs/remotes/origin/release/*' || true
+          git fetch origin '+refs/heads/arc/*:refs/remotes/origin/arc/*' || true
+          TAG_TO_MIRROR=""
+          if [ "$GITHUB_EVENT_NAME" = "release" ] || [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            TAG_TO_MIRROR="$GITHUB_REF_NAME"
+            if [[ ! "$TAG_TO_MIRROR" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?$ ]]; then
+              echo "::error::Refusing to mirror a non-version release tag."
+              exit 1
+            fi
+            TAG_COMMIT="$(git rev-parse "refs/tags/${TAG_TO_MIRROR}^{commit}")"
+            PROTECTED_REFS=(
+              refs/remotes/origin/main
+              refs/remotes/origin/amd-test
+              refs/remotes/origin/linux-test
+            )
+            while IFS= read -r ref; do
+              PROTECTED_REFS+=("$ref")
+            done < <(git for-each-ref --format='%(refname)' refs/remotes/origin/release refs/remotes/origin/arc)
+            REACHABLE=false
+            for ref in "${PROTECTED_REFS[@]}"; do
+              if git show-ref --verify --quiet "$ref" && git merge-base --is-ancestor "$TAG_COMMIT" "$ref"; then
+                REACHABLE=true
+                break
+              fi
+            done
+            if [ "$REACHABLE" != true ]; then
+              echo "::error::Refusing to mirror a tag not reachable from a protected branch."
+              exit 1
+            fi
+          fi
+
           if [ -z "$CODEBERG_TOKEN" ]; then
             echo "CODEBERG_TOKEN secret not configured yet; skipping Codeberg git mirror."
           else
             git remote add codeberg "https://gamingwithhomie:${CODEBERG_TOKEN}@codeberg.org/gamingwithhomie/larp.git"
-            git fetch origin main amd-test linux-test --tags || true
             for b in main amd-test linux-test; do
               if git show-ref --verify --quiet "refs/remotes/origin/$b"; then
                 git push codeberg "refs/remotes/origin/${b}:refs/heads/${b}" || true
               fi
             done
-            git push codeberg --tags || true
+            if [ -n "$TAG_TO_MIRROR" ]; then
+              git push codeberg "refs/tags/${TAG_TO_MIRROR}:refs/tags/${TAG_TO_MIRROR}" || true
+            fi
           fi
 
           if [ -n "$MIRROR2_URL" ] && [ -n "$MIRROR2_TOKEN" ]; then
@@ -48,16 +84,56 @@ jobs:
                 git push mirror2 "refs/remotes/origin/${b}:refs/heads/${b}" || true
               fi
             done
-            git push mirror2 --tags || true
+            if [ -n "$TAG_TO_MIRROR" ]; then
+              git push mirror2 "refs/tags/${TAG_TO_MIRROR}:refs/tags/${TAG_TO_MIRROR}" || true
+            fi
           fi
 
   mirror-release:
-    if: github.event_name == 'release'
+    if: github.event_name == 'release' && github.actor == 'gamingwithhomie'
     needs: mirror-git
     name: Mirror GitHub Release assets to Codeberg
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify release tag is reachable from a protected branch
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.-]+)?$ ]]; then
+            echo "::error::Refusing to mirror a non-version release tag."
+            exit 1
+          fi
+          git fetch origin main amd-test linux-test --tags
+          git fetch origin '+refs/heads/release/*:refs/remotes/origin/release/*' || true
+          git fetch origin '+refs/heads/arc/*:refs/remotes/origin/arc/*' || true
+          TAG_COMMIT="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+          PROTECTED_REFS=(
+            refs/remotes/origin/main
+            refs/remotes/origin/amd-test
+            refs/remotes/origin/linux-test
+          )
+          while IFS= read -r ref; do
+            PROTECTED_REFS+=("$ref")
+          done < <(git for-each-ref --format='%(refname)' refs/remotes/origin/release refs/remotes/origin/arc)
+          REACHABLE=false
+          for ref in "${PROTECTED_REFS[@]}"; do
+            if git show-ref --verify --quiet "$ref" && git merge-base --is-ancestor "$TAG_COMMIT" "$ref"; then
+              REACHABLE=true
+              break
+            fi
+          done
+          if [ "$REACHABLE" != true ]; then
+            echo "::error::Refusing to mirror release assets for a tag not reachable from a protected branch."
+            exit 1
+          fi
+
       - name: Mirror release notes & zip assets to Codeberg
         env:
           CODEBERG_TOKEN: ${{ secrets.CODEBERG_TOKEN }}

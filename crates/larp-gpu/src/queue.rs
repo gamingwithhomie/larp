@@ -1989,7 +1989,7 @@ mod tests {
             }
         };
 
-        for other_kind in [2u32, 0u32] {
+        for (other_kind, case) in [(2u32, "cross-kind COMPUTE"), (0u32, "same-kind DIRECT")] {
             PRESENTING_WORD.store(0, Ordering::Release);
             OTHER_WORD.store(0, Ordering::Release);
 
@@ -2003,33 +2003,31 @@ mod tests {
             queue_value_wait(other, &OTHER_WORD);
             assert_eq!(signal(other, other_done, 7), S_OK);
 
-            let other_addr = OTHER_WORD.as_ptr() as usize;
-            let mut other_ready = false;
-            {
-                let _guard = releasing(Releaser::Present);
-                // Present on `presenting`: only `presenting`'s unmet Held::Value is forced.
-                drain_held_with_value(Some(presenting as usize), |_, _| {}, |w| {
-                    (other_ready && w.place().0 == other_addr).then_some([0; 2])
-                });
+            // Exercise the actual PresentX release path beyond the old
+            // 120-present threshold. The presenter may pass its own value
+            // wait, but the other queue must remain held.
+            for _ in 0..256 {
+                release_held_at_present(presenting, false);
             }
-            assert_eq!(crate::fence::value(presenting_done), 5);
-            assert_eq!(crate::fence::value(other_done), 0);
+            let after_presents = (
+                crate::fence::value(presenting_done),
+                crate::fence::value(other_done),
+            );
+            assert_eq!(after_presents, (5, 0), "{case}");
             assert!(!lock(&WAITING).contains(&(presenting as usize)));
             assert!(lock(&WAITING).contains(&(other as usize)));
             assert!(*lock(&STANDS_AT_VALUE.0));
 
-            // Satisfy `other`'s value wait through the seam: normal pass drains it and clears STANDS_AT_VALUE.
-            other_ready = true;
-            {
-                let _guard = releasing(Releaser::Watcher);
-                drain_held_with_value(None, |_, _| {}, |w| {
-                    (other_ready && w.place().0 == other_addr).then_some([0; 2])
-                });
-            }
-            assert_eq!(crate::fence::value(other_done), 7);
+            // Publish the actual value; an ordinary release must now run the
+            // non-presenting queue and clear the global value-wait state.
+            OTHER_WORD.store(1, Ordering::Release);
+            release_held(Releaser::Watcher);
+            let after_publication = crate::fence::value(other_done);
+            assert_eq!(after_publication, 7, "{case}");
             assert!(!lock(&WAITING).contains(&(other as usize)));
             assert!(!*lock(&STANDS_AT_VALUE.0));
 
+            println!("{case}: {after_presents:?} after 256 PresentX calls, {after_publication} after value publication");
             assert_eq!(release_com(presenting), 0);
             assert_eq!(release_com(other), 0);
             assert_eq!(release_com(presenting_done), 0);

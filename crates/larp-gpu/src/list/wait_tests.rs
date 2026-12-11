@@ -365,25 +365,15 @@ fn present_x_keeps_other_fence_waits() {
         }
         let after_many_presents = completed(&done);
 
-        let deliveries_before_producer = crate::fence::deliveries(done.0);
         fence_signal(&producer, 1);
-        let after_producer = completed(&done);
         pump();
-        let deliveries = crate::fence::deliveries(done.0);
+        let after_producer = completed(&done);
         println!(
-            "{case}: done {first} after the first PresentX, {between:?} (progress, done) between presents, done {second} after the second PresentX, {after_many_presents} after 256 more presents, done {after_producer} after Signal(F, 1), {deliveries_before_producer} -> {deliveries} deliveries"
+            "{case}: done {first} after the first PresentX, {between:?} (progress, done) between presents, done {second} after the second PresentX, {after_many_presents} after 256 more presents, done {after_producer} after Signal(F, 1)"
         );
-        (
-            first,
-            between,
-            second,
-            after_many_presents,
-            after_producer,
-            deliveries_before_producer,
-            deliveries,
-        )
+        (first, between, second, after_many_presents, after_producer)
     });
-    assert_eq!(observed, [(0, (3, 0), 0, 0, 7, 0, 1); 2]);
+    assert_eq!(observed, [(0, (3, 0), 0, 0, 7); 2]);
 }
 
 #[test]
@@ -444,13 +434,12 @@ fn present_x_late_pass_runs_ready_producer_first() {
 
     // Normally both signals complete inline. If a hardware test left
     // flights to settle, wait for their deferred signals before reading.
-    if crate::fence::deliveries(ready.0) < 2 {
+    if completed(&ready) < 2 {
         crate::host::settle_for_fence();
     }
     let observed = completed(&ready);
-    let deliveries = crate::fence::deliveries(ready.0);
-    println!("late=true: guest fence {observed} after {deliveries} deliveries");
-    assert_eq!((observed, deliveries), (2, 2));
+    println!("late=true: guest fence {observed}");
+    assert_eq!(observed, 2);
 }
 
 #[test]

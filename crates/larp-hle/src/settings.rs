@@ -20,6 +20,7 @@
 
 mod extra;
 mod file;
+pub mod language;
 mod look;
 mod menu;
 pub mod recommend;
@@ -387,8 +388,11 @@ fn env_with(
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
         Target::Language => {
+            if larp_core::i18n::has_command_line_language() {
+                return None;
+            }
             let trimmed = text.trim();
-            if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
+            if larp_core::i18n::system_tag(trimmed) {
                 Some(-1.0)
             } else {
                 larp_core::i18n::language_tag(trimmed)
@@ -835,9 +839,15 @@ pub fn load(path: PathBuf) {
     }
     for o in &mut opts {
         o.running = o.wanted;
-        if o.def.target != Target::Language || o.written().is_some() {
-            ours(o.def.target, o.written());
+        if o.def.target == Target::Language {
+            if larp_core::i18n::has_command_line_language() {
+                o.running = None;
+            }
+            if o.env.is_some() || o.running.is_none() {
+                continue;
+            }
         }
+        ours(o.def.target, o.written());
     }
     let set: Vec<String> = opts
         .iter()

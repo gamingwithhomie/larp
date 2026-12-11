@@ -1033,7 +1033,10 @@ pub(super) fn show(s: &mut State) -> bool {
     if paint(&v, 320, 180).is_none() {
         return false;
     }
-    larp_gpu::overlay::show_painted(Arc::new(move |w, h| paint(&v, w, h)));
+    let language = larp_core::i18n::language();
+    larp_gpu::overlay::show_painted(Arc::new(move |w, h| {
+        larp_core::i18n::with_language(Some(language), || paint(&v, w, h))
+    }));
     true
 }
 

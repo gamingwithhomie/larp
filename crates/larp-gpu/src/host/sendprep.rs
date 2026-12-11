@@ -293,20 +293,20 @@ fn reaches_min_weight(hosts: &[Vec<&super::HostList>]) -> bool {
 /// Splits `lists` into safe closed groups when worthwhile and sends each group
 /// atomically under a single `host.submitted` lock hold via `execute_late_locked`.
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
+    host.send_late(queue, |submitted| execute_locked(host, submitted, lists, queue));
+}
+
+fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], queue: usize) -> usize {
     let n = lists.len();
     if n < 2 || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
-        let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let (taken, order) = crate::list::detach(lists);
-        host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
-        return;
+        return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
     }
-    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
     if !reaches_min_weight(&hosts) {
         drop(hosts);
         let (taken, order) = crate::list::detach(lists);
-        host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
-        return;
+        return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
     }
     let (written, by_copy) = {
         let line = super::line();
@@ -314,10 +314,12 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     };
     let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
     let bounds = plan_bounds(&sums);
+    let mut total_lists = 0;
     for pair in bounds.windows(2) {
         let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
-        host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
+        total_lists += host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
     }
+    total_lists
 }
 
 #[cfg(test)]

@@ -968,8 +968,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        let cull = p.shaders.iter().any(|s| s.cull) && crate::cullfirst::on();
         match budgeted_wait(
-            p.lasting(),
+            p.lasting() || cull,
             p.base.is_some(),
             p.dropped_once.load(Ordering::Relaxed),
             pipeline_wait_budget(),
@@ -995,7 +996,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     wait_for(p, frame);
                 } else {
                     wait(p, frame);
-                    if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
+                    if p.made.get().is_none() && (p.lasting() || cull) && p.asked.load(Ordering::Relaxed) == frame {
                         wait_lasting(p, frame);
                     }
                 }
@@ -3259,6 +3260,7 @@ mod tests {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            cull: false,
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
@@ -3289,6 +3291,7 @@ mod tests {
         Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            cull: false,
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),

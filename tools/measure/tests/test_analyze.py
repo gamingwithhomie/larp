@@ -918,8 +918,8 @@ class AnalyzeTests(unittest.TestCase):
         result = mock.Mock(returncode=0, stdout="CPU\n" + json.dumps([gpu]))
         with mock.patch.object(analyze.sys, "platform", "win32"), \
                 mock.patch.object(analyze.subprocess, "run", side_effect=[OSError(), result]) as run:
-            host = analyze.host_info()
-        self.assertEqual((host["gpu"], host["driver"]), (gpu["Name"], gpu["DriverVersion"]))
+            _, detected_gpu, detected_driver = analyze._host_hardware()
+        self.assertEqual((detected_gpu, detected_driver), (gpu["Name"], gpu["DriverVersion"]))
         self.assertEqual(run.call_count, 2)
         self.assertIn("Win32_VideoController", run.call_args.args[0][-1])
 

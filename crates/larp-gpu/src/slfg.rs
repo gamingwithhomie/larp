@@ -828,6 +828,8 @@ struct State {
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
+    /// The depth without the wires of a frame's meshes (`crate::fgwires`).
+    meshes: crate::fgwires::Apart,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -887,6 +889,14 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let sizes = inputs.as_ref().map(|f| [f.render, f.vectors_size, size]);
+    // With `LARP_FG_WIRES` on, frame generation is given a depth without the
+    // wires of the frame's meshes (`crate::fgwires`): written by a list of
+    // ours sent here, on the queue of the present, behind the lists that
+    // wrote the copy it reads.
+    let wires = crate::fgwires::wanted() != crate::fgwires::Wanted::Nothing;
+    let bare = inputs.as_ref().filter(|_| wires).zip(crate::host::host_if_initialized()).and_then(|(f, host)| {
+        state.meshes.depth_for(&host.device, &f.guides(), |list, fence, value| host.run_own(list, fence, value))
+    });
     let tagged = inputs.as_ref().is_some_and(|f| {
         let constants = f.constants(previous_sizes != sizes);
         // SAFETY: constants for this frame and viewport.
@@ -895,7 +905,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
             return false;
         }
-        let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
+        let mut depth = abi::Resource::texture(bare.as_ref().map_or(&f.depth, |meshes| meshes.depth()).as_raw(), INPUT_STATE);
         let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
         // Where the picture is in the back buffer: all of it, or the middle
         // with bars where the window's aspect differs (`planes::aspect_viewport`).
@@ -942,7 +952,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     }
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
-        state.kept.push(f.keep);
+        state.kept.push(Box::new((f.keep, bare)));
         if state.kept.len() > 4 {
             state.kept.remove(0);
         }

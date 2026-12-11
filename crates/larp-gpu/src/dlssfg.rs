@@ -1370,6 +1370,8 @@ struct Presenting {
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
     feature: Option<Arc<Feature>>,
+    /// The wire meshes' textures (`crate::fgwires`), once a frame of DLSS's generation wanted them.
+    wires: Option<Arc<crate::fgwires::Context>>,
     /// What a feature that could not be made was asked for: not asked again.
     refused: Option<Made>,
     /// Things lists of ours name, each until our fence passes its value.
@@ -1573,6 +1575,7 @@ impl Presenting {
             lists: Vec::new(),
             pictures: None,
             feature: None,
+            wires: None,
             refused: None,
             retiring: Vec::new(),
             waiting: VecDeque::new(),
@@ -1781,6 +1784,38 @@ impl Presenting {
         }
     }
 
+    /// The wire meshes' textures (`crate::fgwires`) for a depth texture like
+    /// `depth` and pictures of this size and format; none where they are
+    /// switched off or could not be made (said once, and not tried again).
+    fn wires_for(&mut self, host: &Host, depth: &ID3D12Resource, size: [u32; 2], format: DXGI_FORMAT) -> Option<Arc<crate::fgwires::Context>> {
+        static REFUSED: AtomicBool = AtomicBool::new(false);
+        let picture = match crate::fgwires::wanted() {
+            crate::fgwires::Wanted::Nothing => return None,
+            crate::fgwires::Wanted::Depth => None,
+            crate::fgwires::Wanted::Both => Some((size, format)),
+        };
+        if REFUSED.load(Relaxed) {
+            return None;
+        }
+        if let Some(fits) = self.wires.as_ref().filter(|w| w.fits(depth, picture)) {
+            return Some(fits.clone());
+        }
+        match crate::fgwires::Context::make(&host.device, depth, picture, 1) {
+            Ok(made) => {
+                let made = Arc::new(made);
+                if let Some(old) = self.wires.replace(made.clone()) {
+                    self.retire(Box::new(old));
+                }
+                Some(made)
+            }
+            Err(why) => {
+                REFUSED.store(true, Relaxed);
+                crate::fgwires::said_failed(&why);
+                None
+            }
+        }
+    }
+
     /// Our pictures for a frame of this size and format, with `count`
     /// generated ones, and our copies for the planes `over` it.
     fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
@@ -1969,6 +2004,9 @@ struct Evaluation<'a> {
     feature: &'a NgxFeature,
     pictures: &'a Pictures,
     inputs: &'a Inputs,
+    /// The depth it is given: the copy of the title's, or that without the
+    /// wires of its meshes (`crate::fgwires`).
+    depth: &'a ID3D12Resource,
     view: &'a View,
     clip_to_earlier: [[f32; 4]; 4],
     earlier_to_clip: [[f32; 4]; 4],
@@ -1979,9 +2017,9 @@ struct Evaluation<'a> {
     hudless: Option<&'a ID3D12Resource>,
 }
 
-/// Evaluates NGX's generated frame `index` (from 1) on `list`; the result
-/// code.
-fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32 {
+/// Evaluates NGX's generated frame `index` (from 1) on `list`, into `output`
+/// (in the state of unordered access); the result code.
+fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32, output: &ID3D12Resource) -> u32 {
     let Some(ngx) = crate::dlss::ngx() else { return 0xBAD0_0000 };
     let map = Map { params: e.feature.params as *mut Params, layout: ngx.layout };
     let (inputs, view) = (e.inputs, e.view);
@@ -1994,7 +2032,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     let _held = crate::dlss::lock();
     map.set_resource(c"DLSSG.Backbuffer", e.pictures.kept.as_raw());
     map.set_resource(c"DLSSG.MVecs", inputs.copies.vectors.as_raw());
-    map.set_resource(c"DLSSG.Depth", inputs.copies.depth.as_raw());
+    map.set_resource(c"DLSSG.Depth", e.depth.as_raw());
     map.set_resource(
         c"DLSSG.HUDLess",
         e.hudless.map_or(std::ptr::null_mut(), |t| t.as_raw() as *mut c_void),
@@ -2002,7 +2040,7 @@ fn evaluate(list: &ID3D12GraphicsCommandList, e: &Evaluation, index: u32) -> u32
     map.set_resource(c"DLSSG.UI", std::ptr::null_mut());
     map.set_resource(c"DLSSG.UIAlpha", std::ptr::null_mut());
     map.set_resource(c"DLSSG.BidirectionalDistortionField", std::ptr::null_mut());
-    map.set_resource(c"DLSSG.OutputInterpolated", e.pictures.generated[index as usize - 1].as_raw());
+    map.set_resource(c"DLSSG.OutputInterpolated", output.as_raw());
     map.set_resource(c"DLSSG.OutputReal", std::ptr::null_mut());
     map.set_resource(c"DLSSG.OutputDisableInterpolation", std::ptr::null_mut());
     map.set_u32(c"DLSSG.MultiFrameCount", e.count);
@@ -2466,6 +2504,9 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
+    // DLSS's generation is given a depth without the wires of the frame's
+    // meshes, and the wires are put back over its frames (`crate::fgwires`).
+    let wires = if generator == Generator::Dlss { p.wires_for(host, &inputs.copies.depth, size, format) } else { None };
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2515,10 +2556,33 @@ pub(crate) fn present(
                 zones.mark(list, feature.made_for.generator.card_name());
                 match &feature.of {
                     Of::Ngx(ngx) => {
+                        let guides = crate::fgwires::Guides {
+                            depth: &inputs.copies.depth,
+                            vectors: &inputs.copies.vectors,
+                            render: inputs.render,
+                            vectors_size: inputs.vectors_size,
+                            vectors_scale: inputs.vectors_scale,
+                            planes: inputs.planes,
+                            depth_inverted: inputs.depth_inverted,
+                        };
+                        // The frame's meshes: none where the passes are not
+                        // recorded, and the generation is as it was.
+                        let meshes = wires.as_deref().filter(|w| {
+                            w.prepare(&host.device, list, &guides).map_err(|why| crate::fgwires::said_failed(&why)).is_ok()
+                        });
+                        // The wires come from the pictures without the
+                        // interface, where there is one like ours.
+                        let kept = pictures.kept.GetDesc();
+                        let bare = hudless.as_ref().filter(|h| {
+                            let h = h.GetDesc();
+                            (h.Width, h.Height, h.Format) == (kept.Width, kept.Height, kept.Format)
+                        });
+                        let redrawn = meshes.filter(|w| w.begin(reset));
                         let evaluation = Evaluation {
                             feature: ngx,
                             pictures: &pictures,
                             inputs: &inputs,
+                            depth: meshes.map_or(&inputs.copies.depth, |w| w.depth()),
                             view: &view,
                             clip_to_earlier: single(&view.clip_to_clip_of(&earlier)),
                             earlier_to_clip: single(&earlier.clip_to_clip_of(&view)),
@@ -2527,11 +2591,25 @@ pub(crate) fn present(
                             hudless: hudless.as_ref(),
                         };
                         for index in 1..=each {
-                            let result = evaluate(list, &evaluation, index);
+                            let output = &pictures.generated[index as usize - 1];
+                            // With the wires redrawn NGX writes the picture, or
+                            // a texture of the passes' the redraw writes it from.
+                            let through = redrawn.and_then(|w| Some((w, w.open(list, output)?)));
+                            let result = evaluate(list, &evaluation, index, through.map_or(output, |(_, made)| made));
+                            if let Some((w, made)) = through {
+                                w.close(list, made);
+                            }
                             if !succeeded(result) {
                                 failure = Some(evaluation_failure(result));
                                 break;
                             }
+                            if let Some((w, _)) = through {
+                                let time = crate::fgwires::time_of(index, each);
+                                w.redraw(&host.device, list, &guides, time, bare.unwrap_or(&pictures.kept), bare.map(|_| &pictures.kept), output);
+                            }
+                        }
+                        if let Some(w) = meshes {
+                            w.keep(list, bare.unwrap_or(&pictures.kept));
                         }
                     }
                     Of::Fsr(context) => {
@@ -2613,7 +2691,7 @@ pub(crate) fn present(
         }
     });
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), wires)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -3157,6 +3235,19 @@ impl ForStreamline {
     /// dispatch's projection alone, with identity clip-to-clip transforms).
     pub(crate) fn has_camera(&self) -> bool {
         self.camera.is_some()
+    }
+
+    /// The frame's depth and motion vectors for the wire meshes' passes (`crate::fgwires`).
+    pub(crate) fn guides(&self) -> crate::fgwires::Guides<'_> {
+        crate::fgwires::Guides {
+            depth: &self.depth,
+            vectors: &self.vectors,
+            render: self.render,
+            vectors_size: self.vectors_size,
+            vectors_scale: self.vectors_scale,
+            planes: [self.projection.near, self.projection.far],
+            depth_inverted: self.depth_inverted,
+        }
     }
 
     /// Streamline's common constants of the frame. The title's vectors

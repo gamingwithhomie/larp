@@ -43,7 +43,7 @@ jobs:
           exit "$status"
 
       - name: Test PR guardrail cache classification
-        run: node --test .github/tests/pr-guardrails-cache.test.cjs
+        run: node --test .github/tests/pr-guardrails-cache.test.cjs .github/tests/anti-malware-guard.test.cjs
 
       - name: Validate locales JSON files
         run: |

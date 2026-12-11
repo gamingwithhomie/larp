@@ -6350,12 +6350,29 @@ fn line_state(line: &Line) -> String {
 mod stall_line_tests {
     use super::*;
 
+    fn test_fence_ref() -> crate::fence::FenceRef {
+        let mut fence = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null(),
+                0,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut fence,
+            ),
+            0
+        );
+        let retained = crate::fence::FenceRef::retain(fence);
+        crate::object::release(fence);
+        retained
+    }
+
     #[test]
     fn stall_line_snapshot_reports_pending_work() {
         let line = Line {
             line: vec![
                 Late::Write(0x1000, crate::queue::Written::Value(7), 4, 3),
-                Late::Signal(0x2000, 9),
+                Late::Signal(test_fence_ref(), 9),
             ],
             written: vec![(0x1000, 0x1004)],
             by_copy: vec![(0, 0x1000, 0x1004)],

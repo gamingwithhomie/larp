@@ -116,7 +116,7 @@ float4 texel(Corner c) : SV_Target {
 
 pub(super) fn shader_source() -> &'static str {
     static COMBINED: OnceLock<String> = OnceLock::new();
-    COMBINED.get_or_init(|| [SOURCE, hud_plane::SOURCE].concat())
+    COMBINED.get_or_init(|| format!("{SOURCE}{}", hud_plane::source()))
 }
 
 /// Live exposure offset in EV (`LARP_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
@@ -304,8 +304,8 @@ impl Pass {
                 hud_plane::unmoved();
             }
             if let Some((split, layout)) = split {
-                let width = plane.GetDesc().Width;
-                split.bind(device, list, &self.root, cpu.ptr, self.step as usize, gpu, layout, width);
+                let desc = plane.GetDesc();
+                split.bind(device, list, &self.root, cpu.ptr, self.step as usize, gpu, layout, (desc.Width, desc.Height));
             } else {
                 list.SetGraphicsRootSignature(&self.root);
             }
@@ -747,7 +747,7 @@ mod tests {
             });
             let size = [64, 8];
             let format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            let make_texture = || {
+            let make_texture = |size: [u32; 2]| {
                 let mut resource: Option<ID3D12Resource> = None;
                 device
                     .CreateCommittedResource(
@@ -779,12 +779,12 @@ mod tests {
                     .unwrap();
                 resource.unwrap()
             };
-            let source = make_texture();
-            let target = make_texture();
+            let source = make_texture(size);
+            let target = make_texture(size);
             let rtvs: ID3D12DescriptorHeap = device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                    NumDescriptors: 2,
+                    NumDescriptors: 3,
                     ..Default::default()
                 })
                 .unwrap();
@@ -935,6 +935,59 @@ mod tests {
                     list.Reset(&allocator, None).unwrap();
                 }
             }
+
+            // A line of text at the right edge (a vehicle's "take" prompts) whose letters leave two clear
+            // columns at the first right seam, 672 of 768: the whole line moves with its group.
+            let line_size = [768, 192];
+            let line = make_texture(line_size);
+            let line_rtv = D3D12_CPU_DESCRIPTOR_HANDLE {
+                ptr: target_rtv.ptr + device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV) as usize,
+            };
+            device.CreateRenderTargetView(&line, None, line_rtv);
+            allocator.Reset().unwrap();
+            list.Reset(&allocator, None).unwrap();
+            list.ClearRenderTargetView(line_rtv, &[0.0; 4], None);
+            for (left, right) in [(640, 671), (673, 700), (705, 750)] {
+                list.ClearRenderTargetView(line_rtv, &[1.0; 4], Some(&[RECT { left, top: 150, right, bottom: 170 }]));
+            }
+            list.ResourceBarrier(&[transition(&line, rt, read)]);
+            list.ClearRenderTargetView(target_rtv, &[0.0, 0.0, 0.0, 1.0], None);
+            pass.draw_plane(&device, &list, target_rtv, size, &line, format, &pipeline, Some(Layout::CenterHud([0.25, 0.75])), true, false);
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            queue.Signal(&fence, 6).unwrap();
+            let start = Instant::now();
+            while fence.GetCompletedValue() < 6 {
+                assert!(start.elapsed() < Duration::from_secs(5), "HUD submission timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            device.GetDeviceRemovedReason().unwrap();
+            drop(crate::hud_plane::recorded_into(&list));
+            let shift = crate::hud_plane::backdrop_shift;
+            let at = |x: f32| shift(x / line_size[0] as f32);
+            assert_eq!([at(650.0), at(690.0), at(740.0), at(384.0)], [Some(-0.25), Some(-0.25), Some(-0.25), None]);
+
+            // The next frame holds only a group past 740: its first right seam, 672, is clear again, so
+            // the covered marks of the line above must not carry over.
+            allocator.Reset().unwrap();
+            list.Reset(&allocator, None).unwrap();
+            list.ResourceBarrier(&[transition(&line, read, rt)]);
+            list.ClearRenderTargetView(line_rtv, &[0.0; 4], None);
+            list.ClearRenderTargetView(line_rtv, &[1.0; 4], Some(&[RECT { left: 740, top: 150, right: 760, bottom: 170 }]));
+            list.ResourceBarrier(&[transition(&line, rt, read)]);
+            list.ClearRenderTargetView(target_rtv, &[0.0, 0.0, 0.0, 1.0], None);
+            pass.draw_plane(&device, &list, target_rtv, size, &line, format, &pipeline, Some(Layout::CenterHud([0.25, 0.75])), true, false);
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            queue.Signal(&fence, 7).unwrap();
+            let start = Instant::now();
+            while fence.GetCompletedValue() < 7 {
+                assert!(start.elapsed() < Duration::from_secs(5), "HUD submission timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            device.GetDeviceRemovedReason().unwrap();
+            drop(crate::hud_plane::recorded_into(&list));
+            assert_eq!([at(650.0), at(700.0), at(750.0)], [None, Some(-0.25), Some(-0.25)]);
 
             let reads_cuts = crate::host::compile(
                 "Buffer<uint> cuts : register(t1); RWBuffer<uint> dest : register(u0);

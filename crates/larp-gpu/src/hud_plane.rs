@@ -4,8 +4,19 @@ use windows::core::{Interface, s};
 
 use crate::hud_layout::{Frame, HudState};
 
-pub(super) const SOURCE: &str = include_str!("hud_plane.hlsl");
 pub(super) const DESCRIPTORS: u32 = 3;
+/// The split's seam candidates (half on each side), and the plane rows each `cover_seams` group checks.
+const CANDIDATES: u32 = 16;
+const SEAM_ROWS: u32 = 8;
+/// The cuts buffer's words: the two cuts and the fade flag, then a covered mark per candidate.
+const CUT_WORDS: u32 = 3 + CANDIDATES;
+
+pub(super) fn source() -> String {
+    format!(
+        "#define CANDIDATES {CANDIDATES}\n#define SEAM_ROWS {SEAM_ROWS}\n{}",
+        include_str!("hud_plane.hlsl")
+    )
+}
 
 const COMPUTE_RANGES: [D3D12_DESCRIPTOR_RANGE; 2] = [
     D3D12_DESCRIPTOR_RANGE {
@@ -101,13 +112,13 @@ fn placement(
 
 pub(super) struct Split {
     pub(super) compute_root: ID3D12RootSignature,
-    pipeline: ID3D12PipelineState,
+    cover: ID3D12PipelineState,
+    pick: ID3D12PipelineState,
     cuts: ID3D12Resource,
 }
 
 impl Split {
     pub(super) fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
-        let cs = crate::host::compile(crate::planes::shader_source(), s!("find_splits"), s!("cs_5_1"))?;
         let table = D3D12_ROOT_PARAMETER {
             ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
             Anonymous: D3D12_ROOT_PARAMETER_0 {
@@ -119,6 +130,22 @@ impl Split {
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         };
         let compute_root = crate::host::root_signature_from_params(device, &[table, CONSTANTS])?;
+        let pipeline = |entry| -> windows::core::Result<ID3D12PipelineState> {
+            let cs = crate::host::compile(crate::planes::shader_source(), entry, s!("cs_5_1"))?;
+            // SAFETY: the description and compute shader bytecode outlive the call.
+            unsafe {
+                device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&compute_root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: cs.as_ptr().cast(),
+                        BytecodeLength: cs.len(),
+                    },
+                    ..Default::default()
+                })
+            }
+        };
+        let cover = pipeline(s!("cover_seams"))?;
+        let pick = pipeline(s!("pick_cuts"))?;
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             CreationNodeMask: 1,
@@ -127,7 +154,7 @@ impl Split {
         };
         let resource = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: 12,
+            Width: u64::from(CUT_WORDS) * 4,
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
@@ -140,18 +167,9 @@ impl Split {
             Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             ..Default::default()
         };
-        // SAFETY: the descriptions and compute shader bytecode outlive their calls.
+        let mut cuts: Option<ID3D12Resource> = None;
+        // SAFETY: the descriptions outlive the call.
         unsafe {
-            let pipeline =
-                device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                    pRootSignature: std::mem::transmute_copy(&compute_root),
-                    CS: D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: cs.as_ptr().cast(),
-                        BytecodeLength: cs.len(),
-                    },
-                    ..Default::default()
-                })?;
-            let mut cuts: Option<ID3D12Resource> = None;
             device.CreateCommittedResource(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
@@ -160,15 +178,16 @@ impl Split {
                 None,
                 &mut cuts,
             )?;
-            let cuts = cuts.ok_or_else(windows::core::Error::empty)?;
-            crate::hostmem::committed(crate::hostmem::Pool::HudLayers, &heap, &cuts);
-            crate::residency::set_resource(device, &cuts, crate::residency::Priority::Elevated);
-            Ok(Self {
-                compute_root,
-                pipeline,
-                cuts,
-            })
         }
+        let cuts = cuts.ok_or_else(windows::core::Error::empty)?;
+        crate::hostmem::committed(crate::hostmem::Pool::HudLayers, &heap, &cuts);
+        crate::residency::set_resource(device, &cuts, crate::residency::Priority::Elevated);
+        Ok(Self {
+            compute_root,
+            cover,
+            pick,
+            cuts,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -181,7 +200,7 @@ impl Split {
         step: usize,
         gpu: D3D12_GPU_DESCRIPTOR_HANDLE,
         layout: Layout,
-        plane_width: u64,
+        (plane_width, plane_height): (u64, u32),
     ) {
         let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_UINT,
@@ -199,7 +218,7 @@ impl Split {
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                 Buffer: D3D12_BUFFER_UAV {
-                    NumElements: 3,
+                    NumElements: CUT_WORDS,
                     ..Default::default()
                 },
             },
@@ -230,7 +249,10 @@ impl Split {
                 list.SetComputeRootSignature(&self.compute_root);
                 list.SetComputeRootDescriptorTable(0, gpu);
                 list.SetComputeRoot32BitConstants(1, 3, constants.as_ptr().cast(), 0);
-                list.SetPipelineState(&self.pipeline);
+                list.SetPipelineState(&self.cover);
+                list.Dispatch(plane_height.div_ceil(SEAM_ROWS), 1, 1);
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
+                list.SetPipelineState(&self.pick);
                 list.Dispatch(1, 1, 1);
                 let readback = Readback::take(device, list, layout, plane_width);
                 let read = if readback.is_some() {
@@ -525,7 +547,8 @@ mod tests {
         for (entry, model) in [
             (s!("corner"), s!("vs_5_1")),
             (s!("texel_hud"), s!("ps_5_1")),
-            (s!("find_splits"), s!("cs_5_1")),
+            (s!("cover_seams"), s!("cs_5_1")),
+            (s!("pick_cuts"), s!("cs_5_1")),
         ] {
             crate::host::compile(crate::planes::shader_source(), entry, model).unwrap();
         }

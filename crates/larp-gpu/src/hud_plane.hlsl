@@ -7,7 +7,7 @@ cbuffer Layout : register(b1) {
     uint mode;
 };
 
-groupshared uint covered[16];
+groupshared uint covered[CANDIDATES];
 groupshared bool preserve_panel;
 groupshared float4 background;
 
@@ -44,42 +44,58 @@ bool clear_column_pixel(uint x, uint y) {
 uint seam(uint i, uint width) {
     const float candidates[8] = { 0.25, 0.28, 0.22, 0.31, 0.19, 0.35, 0.15, 0.10 };
     float span = band_right - band_left;
-    uint x = clamp((uint)round(candidates[i % 8] * span * width), 1u, width - 1);
-    return i < 8 ? x : width - x;
+    uint x = clamp((uint)round(candidates[i % (CANDIDATES / 2)] * span * width), 1u, width - 1);
+    return i < CANDIDATES / 2 ? x : width - x;
 }
 
-// Adjacent background columns protect bilinear samples on both sides of a cut.
-[numthreads(16, 8, 1)]
-void find_splits(uint3 id : SV_GroupThreadID, uint index : SV_GroupIndex) {
+// A cut needs clear columns wider than a space between words (height / 64 on each side), or it could
+// split a line of text; they also protect bilinear samples on both sides of it. One group per SEAM_ROWS rows.
+[numthreads(64, 1, 1)]
+void cover_seams(uint3 group : SV_GroupID, uint index : SV_GroupIndex) {
     uint width, height;
     plane.GetDimensions(width, height);
-    if (width < 4) {
-        if (index == 0) { found_splits[0] = 0; found_splits[1] = width; found_splits[2] = 0; }
-        return;
-    }
-    uint x = seam(id.x, width);
-    if (id.y == 0) covered[id.x] = 0;
+    if (index < CANDIDATES) covered[index] = 0;
     if (index == 0) inspect_edges(width, height);
     GroupMemoryBarrierWithGroupSync();
-    if (index == 0) found_splits[2] = background.a != 0 ? 1 : 0;
-    if (preserve_panel) {
-        if (index == 0) { found_splits[0] = 0; found_splits[1] = width; }
+    if (width < 4 || preserve_panel)
         return;
-    }
-    for (uint y = id.y; y < height; y += 8) {
-        if (!clear_column_pixel(x - 1, y) || !clear_column_pixel(x, y)) {
-            InterlockedOr(covered[id.x], 1);
-            break;
-        }
+    uint reach = max(height / 64, 1u);
+    uint span = 2 * reach + 1;
+    uint top = group.x * SEAM_ROWS;
+    uint rows = min(SEAM_ROWS, height - min(top, height));
+    for (uint i = index; i < CANDIDATES * span * rows; i += 64) {
+        uint candidate = i / (span * rows);
+        uint at = i % (span * rows);
+        uint column = seam(candidate, width) + at % span;
+        if (column >= reach && column - reach < width && !clear_column_pixel(column - reach, top + at / span))
+            InterlockedOr(covered[candidate], 1);
     }
     GroupMemoryBarrierWithGroupSync();
-    if (index < 2) {
-        uint cut = index == 0 ? 0 : width;
-        for (uint i = index * 8; i < (index + 1) * 8; ++i) {
+    if (index < CANDIDATES && covered[index] != 0)
+        InterlockedOr(found_splits[3 + index], 1);
+}
+
+// After cover_seams: from each side the first candidate no group covered, else the plane's edge. The
+// marks are cleared for the next frame's cover_seams.
+[numthreads(CANDIDATES, 1, 1)]
+void pick_cuts(uint index : SV_GroupIndex) {
+    uint width, height;
+    plane.GetDimensions(width, height);
+    covered[index] = found_splits[3 + index];
+    found_splits[3 + index] = 0;
+    if (index == 0) inspect_edges(width, height);
+    GroupMemoryBarrierWithGroupSync();
+    if (index >= 2)
+        return;
+    uint side = CANDIDATES / 2;
+    uint cut = index == 0 ? 0 : width;
+    if (width >= 4 && !preserve_panel) {
+        for (uint i = index * side; i < (index + 1) * side; ++i) {
             if (covered[i] == 0) { cut = seam(i, width); break; }
         }
-        found_splits[index] = cut;
     }
+    found_splits[index] = cut;
+    if (index == 0) found_splits[2] = width >= 4 && background.a != 0 ? 1 : 0;
 }
 
 float4 center_hud(float2 uv) {

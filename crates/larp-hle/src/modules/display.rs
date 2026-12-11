@@ -137,8 +137,10 @@ fn last_error() -> HRESULT {
 /// presents from now is saved whole as a PNG file in [`photo_folder`]. The
 /// title takes photo mode's photos this way; when this failed it said it
 /// could not save them. One is taken at a time: while an earlier one is
-/// still to be saved this fails with [`PHOTO_BUSY`] and takes nothing, so
-/// the title is never told of a photo that is not saved. The result (`XAppCaptureTakeScreenshotResult`: the
+/// still to be saved this fails with [`PHOTO_BUSY`] and takes nothing.
+/// `S_OK` means only that the request was accepted: a later readback or
+/// disk-write failure is logged, and cannot be reported back to the title.
+/// The result (`XAppCaptureTakeScreenshotResult`: the
 /// local id, 250 chars, then at 252 the formats it is in) names it, in SDR.
 /// The title's own gallery does not see it: nothing here reads a
 /// screenshot back.

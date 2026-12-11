@@ -2083,7 +2083,7 @@ mod replacement_fallback_tests {
             || {},
             &[
                 Shader::for_test("vertex", "0000000000000001", translated(HwStage::Vs, vs_code, 0, false), None),
-                unreplaced_ps,
+                unreplaced_ps.clone(),
             ],
             Some(&g),
             false,

@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 19] = [
+const RUNTIME_ONLY: [&str; 20] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -59,6 +59,7 @@ const RUNTIME_ONLY: [&str; 19] = [
     "LARP_QUAD_PREWARM",
     "LARP_QUAD_VARIANT_WAIT",
     "LARP_PIPELINE_WAIT_MS",
+    "LARP_PIPELINE_WAIT_DROPS",
     "LARP_PIPELINE_HOLD_PRIORITY",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_WORKER_STACK_MB",
@@ -700,12 +701,29 @@ mod tests {
             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
             "LARP_KEEP_WORLD_LOAD", "LARP_QUAD_PREWARM", "LARP_QUAD_VARIANT_WAIT", "LARP_PIPELINE_BLOBS_MEMORY_MB",
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
+            "LARP_PIPELINE_WAIT_DROPS",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_WARM_MANIFEST", "larp_log", "PATH", "LARPX",
             "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();
         assert_eq!(names, [&b"LARP_PRELOADX"[..], b"LARP_SHADER_REPLACE", b"Larp_Pipeline_Blobs", b"VKD3D_CONFIG"]);
+    }
+
+    #[test]
+    fn changing_pipeline_wait_drops_reuses_the_warm_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for value in ["1", "4"] {
+            let mut toggled = base.clone();
+            toggled.env.extend(blob_env([(
+                OsString::from("LARP_PIPELINE_WAIT_DROPS"),
+                OsString::from(value),
+            )].into_iter()));
+            let entries = decode(&bytes, &toggled.identity())
+                .unwrap_or_else(|| panic!("LARP_PIPELINE_WAIT_DROPS={value} invalidated the manifest"));
+            assert_eq!(entries.get(&name(1)), Some(&name(2)));
+        }
     }
 
     #[test]

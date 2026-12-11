@@ -3711,9 +3711,11 @@ const TRIANGLES_ROOT: RootShape = RootShape { constants: 16, srvs: 3, uavs: 1 };
 const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 
 /// Whether a failed compile of a pass of ours, `errors` its error text, is the compiler's
-/// failing and not our source's: Microsoft's 2013 compiler does not know `cs_5_1`, a Wine
-/// builtin lacks `RWByteAddressBuffer` methods (`Load4`, `InterlockedAdd`), and Wine 9's builtin
-/// fails every compile with E_NOTIMPL and no error text.
+/// failing and not our source's. Microsoft's 2013 compiler says `unrecognized compiler target`
+/// (it does not know `cs_5_1`). A Wine builtin (vkd3d-shader) lacks `RWByteAddressBuffer`
+/// methods and says `Method 'Load4' is not defined on type …` or `Method 'InterlockedAdd' is not
+/// defined on type …`: the `is not defined on type` match catches both, and `Load4` is also
+/// matched by name. Wine 9's builtin fails every compile with E_NOTIMPL and no error text.
 fn compiler_hint(errors: Option<&str>) -> bool {
     errors.is_none_or(|e| {
         e.trim().is_empty()
@@ -5114,12 +5116,9 @@ mod live_parts_tests {
         let compiler = [
             // Microsoft's 2013 d3dcompiler_47, every shader.
             Some("error X3506: unrecognized compiler target 'cs_5_1'"),
-            // Proton Experimental 11's builtin, COPY and INSTANCES.
+            // Proton Experimental 11's builtin, COPY (INSTANCES has its own test below).
             Some(
                 "<anonymous>:7:41: E5005: Method 'Load4' is not defined on type 'RWByteAddressBuffer'.",
-            ),
-            Some(
-                "<anonymous>:42:10: E5005: Method 'InterlockedAdd' is not defined on type 'RWByteAddressBuffer'.",
             ),
             // Ubuntu Wine 9.0's builtin, every shader: E_NOTIMPL and no error blob.
             None,
@@ -5139,6 +5138,22 @@ mod live_parts_tests {
         for errors in source {
             assert!(!compiler_hint(Some(errors)), "{errors}");
         }
+    }
+
+    /// INSTANCES fails on `misses.InterlockedAdd` under a Wine builtin, in the same words from
+    /// Proton Experimental 11, GE-Proton11-11 and GE-Proton9-25. Only the `is not defined on
+    /// type` match catches it. The SDK compiler, given a real misuse (`misses` declared
+    /// read-only), must not get the hint: the method's name alone does not blame the compiler.
+    #[test]
+    fn compiler_hint_blames_the_compiler_for_a_missing_interlocked_add() {
+        use super::compiler_hint;
+
+        assert!(compiler_hint(Some(
+            "<anonymous>:42:10: E5005: Method 'InterlockedAdd' is not defined on type 'RWByteAddressBuffer'."
+        )));
+        assert!(!compiler_hint(Some(
+            "(42,13-45): error X3088: ByteAddressBuffer<uint> object does not have method 'InterlockedAdd'"
+        )));
     }
 
     #[test]

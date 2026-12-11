@@ -730,6 +730,7 @@ mod launcher_stderr_tests {
         std::fs::write(root_logs.join("play.log"), b"stdout\n").unwrap();
         std::fs::write(root_logs.join("PLAY.LOG.ERR"), b"stderr\n").unwrap();
         std::fs::write(root_logs.join("unrelated.err"), b"not a log\n").unwrap();
+        std::fs::write(root_logs.join("other.log.err"), b"not the launcher sidecar\n").unwrap();
         std::fs::write(bin_logs.join("play.log.err"), b"bin stderr\n").unwrap();
 
         let mut entries = Vec::new();

@@ -190,12 +190,18 @@ fn auto_stream_budget(asked: u64, process_budget: Option<u64>, physical: u64) ->
     if asked != 0 {
         return asked;
     }
+    // A successful WDDM query with a zero process budget means the process
+    // is exhausted, not that telemetry is unavailable. Reduce the title's
+    // console-sized pool to the conservative minimum instead of leaving it
+    // untouched.
+    if process_budget == Some(0) {
+        return AUTO_FLOOR;
+    }
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
     // `None` means the WDDM query was unavailable, so discrete adapters may
-    // fall back to their physical capacity. `Some(0)` is a real exhausted
-    // process budget and must not be mistaken for a failed query.
+    // fall back to their physical capacity.
     let process_budget = process_budget.unwrap_or(physical);
     let third = (process_budget.min(physical) / 3) & !0xFFFF;
     if third == 0 {
@@ -303,6 +309,10 @@ fn budget_from(from: u8) -> &'static str {
 /// multiple of 64 KiB, as the title counts its use (a small page is
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
+fn lower_pool_budget(own: u64, asked: u64) -> Option<u64> {
+    (own != 0 && asked != 0 && asked < own).then_some(asked)
+}
+
 fn lower_budget() {
     let requested = ASKED.load(Relaxed) & !0xFFFF;
     let (asked, from, source) = if requested != 0 {
@@ -344,7 +354,7 @@ fn lower_budget() {
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
-    if own == 0 || asked >= own {
+    if lower_pool_budget(own, asked).is_none() {
         tracing::warn!(
             asked_mb = asked >> 20,
             title_mb = own >> 20,
@@ -1569,7 +1579,8 @@ mod tests {
         // A missing WDDM process query falls back to physical capacity on a
         // discrete adapter; a valid zero budget remains conservative.
         assert_eq!(auto_stream_budget(0, None, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_stream_budget(0, Some(0), 8 << 30), 0);
+        assert_eq!(auto_stream_budget(0, Some(0), 8 << 30), AUTO_FLOOR);
+        assert_eq!(auto_stream_budget(0, Some(0), 16 << 30), AUTO_FLOOR);
         assert_eq!(auto_stream_budget(0, Some(8 << 30), 8 << 30), ((8 << 30) / 3) & !0xFFFF);
 
         // A third under the floor is raised to it: a 6 GB card's process
@@ -1627,6 +1638,17 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_wddm_budget_lowers_the_title_pool_to_the_floor() {
+        const GIB: u64 = 1 << 30;
+
+        let asked =
+            auto_stream_budget_for_adapter(0, Some(0), Some(8 * GIB), 128 << 20, Some(true));
+        assert_eq!(asked, AUTO_FLOOR);
+        assert_eq!(lower_pool_budget(4 * GIB, asked), Some(AUTO_FLOOR));
+        assert_eq!(lower_pool_budget(AUTO_FLOOR, asked), None);
+    }
+
+    #[test]
     fn uma_780m_trace_matches_expected_old_and_new_budgets() {
         const MIB: u64 = 1 << 20;
         const QUANTUM: u64 = 1 << 16;
@@ -1660,10 +1682,6 @@ mod tests {
         );
         assert_eq!(
             auto_stream_budget_for_adapter(0, None, None, 128 << 20, Some(true)),
-            0
-        );
-        assert_eq!(
-            auto_stream_budget_for_adapter(0, Some(0), Some(8 * GIB), 8 * GIB, Some(true)),
             0
         );
         // A card cap remains usable on a discrete adapter when local telemetry

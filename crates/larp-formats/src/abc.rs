@@ -760,21 +760,28 @@ mod tests {
 
     #[test]
     fn u32_reader_takes_the_full_32_bits_but_no_more() {
-        let mut at = 0;
-        assert_eq!(
-            read_u32(&[0xff, 0xff, 0xff, 0xff, 0x0f], &mut at),
-            Some(u32::MAX)
-        );
-        assert_eq!(at, 5);
+        for (bytes, expected) in [
+            (&[0x00][..], 0),
+            (&[0x7f], 0x7f),
+            (&[0x80, 0x01], 0x80),
+            (&[0xff, 0xff, 0xff, 0xff, 0x07], 0x7fff_ffff),
+            (&[0x80, 0x80, 0x80, 0x80, 0x08], 0x8000_0000),
+            (&[0x80, 0x80, 0x80, 0x80, 0x04], 0x4000_0000),
+            (&[0xff, 0xff, 0xff, 0xff, 0x0f], u32::MAX),
+        ] {
+            let mut at = 0;
+            assert_eq!(read_u32(bytes, &mut at), Some(expected), "{bytes:02x?}");
+            assert_eq!(at, bytes.len(), "{bytes:02x?}");
+        }
 
-        let mut at = 0;
-        assert_eq!(
-            read_u32(&[0x80, 0x80, 0x80, 0x80, 0x04], &mut at),
-            Some(0x4000_0000)
-        );
-
-        let mut at = 0;
-        assert_eq!(read_u32(&[0xff, 0xff, 0xff, 0xff, 0x10], &mut at), None);
+        for bytes in [
+            &[0xff, 0xff, 0xff, 0xff, 0x10][..],
+            &[0xff, 0xff, 0xff, 0xff, 0x80],
+            &[0x80, 0x80, 0x80, 0x80, 0x80],
+        ] {
+            let mut at = 0;
+            assert_eq!(read_u32(bytes, &mut at), None, "{bytes:02x?}");
+        }
     }
 
     #[test]
@@ -799,15 +806,25 @@ mod tests {
     #[test]
     fn int_and_uint_pool_entries_may_use_the_full_32_bits() {
         // #5922: int entries are s32 and uint entries u32 (only the counts
-        // are u30), so -1 and 2^30 are ordinary pool values. The writer
-        // emits empty int/uint/double pools; splice one entry into each.
+        // are u30). Cover negative/positive signed boundaries and unsigned
+        // values above the U30 limit. The writer emits empty pools; splice
+        // three int entries, two uint entries and an empty double pool.
         let mut abc = Abc::new();
         abc.sprite_asset(b"platform_xbsx.input_icons.Main_Button_30")
             .unwrap();
         let good = abc.do_abc().unwrap();
-        assert_eq!(&good[9..12], &[0, 0, 0], "empty int/uint/double pool counts");
+        assert_eq!(
+            &good[9..12],
+            &[0, 0, 0],
+            "empty int/uint/double pool counts"
+        );
         let mut body = good[..9].to_vec();
-        body.extend([2, 0xff, 0xff, 0xff, 0xff, 0x0f, 2, 0x80, 0x80, 0x80, 0x80, 0x04, 0]);
+        body.extend([
+            4, // int count: -1, i32::MIN, i32::MAX
+            0xff, 0xff, 0xff, 0xff, 0x0f, 0x80, 0x80, 0x80, 0x80, 0x08, 0xff, 0xff, 0xff, 0xff,
+            0x07, 3, // uint count: 2^30, u32::MAX
+            0x80, 0x80, 0x80, 0x80, 0x04, 0xff, 0xff, 0xff, 0xff, 0x0f, 0, // no doubles
+        ]);
         body.extend(&good[12..]);
         assert_eq!(
             rename_asset_classes(&body, &[b"absent.Main_Button_30"]),

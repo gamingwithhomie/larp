@@ -2407,7 +2407,7 @@ pub(super) fn discard_motion() {
     RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
     *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = DragSticks::default();
     crate::mousehook::clear_motion();
-    GAME_MENU_MOUSE.lock().unwrap_or_else(|e| e.into_inner()).reset();
+    clear_game_menu_mouse();
     reset_look_filter();
 }
 
@@ -3833,6 +3833,14 @@ struct GameMenuMouse {
 }
 
 impl GameMenuMouse {
+    fn is_active(&self) -> bool {
+        self.was_open
+            || self.swallow_mb != 0
+            || self.active_pulse.is_some()
+            || self.gap_until.is_some()
+            || !self.queued.is_empty()
+    }
+
     fn reset(&mut self) {
         self.was_open = false;
         self.swallow_mb = 0;
@@ -3954,6 +3962,79 @@ static GAME_MENU_MOUSE: Mutex<GameMenuMouse> = Mutex::new(GameMenuMouse {
     active_pulse: None,
     gap_until: None,
 });
+
+/// Lock-free fast-path flag set while a game menu is open or still draining a
+/// closing-click swallow / pulse timer, so normal gameplay polls skip locking
+/// `GAME_MENU_MOUSE` and calling `Instant::now()`.
+static GAME_MENU_MOUSE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Monotonic generation bumped under `GAME_MENU_MOUSE` by `clear_game_menu_mouse()`
+/// so a concurrent `mnk_pad` poll with a stale `game_menu_mouse == true` snapshot
+/// cannot re-arm `was_open` or emit pulses after `discard_motion()`.
+static GAME_MENU_MOUSE_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn clear_game_menu_mouse() {
+    let mut gm = GAME_MENU_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+    GAME_MENU_MOUSE_GEN.fetch_add(1, Ordering::AcqRel);
+    gm.reset();
+    GAME_MENU_MOUSE_ACTIVE.store(false, Ordering::Release);
+}
+
+/// Masks LMB / RMB out of normal gameplay bindings while the game-menu mouse
+/// handler owns them as synthetic `A` (confirm) and `B` (back).
+fn game_menu_gameplay_mb(mb: u32, game_menu_mouse: bool) -> u32 {
+    if game_menu_mouse {
+        mb & !(MB_LEFT | MB_RIGHT)
+    } else {
+        mb
+    }
+}
+
+/// Advances `GAME_MENU_MOUSE` for one poll, returning
+/// `(dpad_bits, effective_mb, menu_just_closed, menu_active)`.
+fn poll_game_menu_mouse(
+    active: bool,
+    clear_gen: u64,
+    raw_mb: u32,
+    wheel_delta: i32,
+    dx: f32,
+    dy: f32,
+) -> (u32, u32, bool, bool) {
+    poll_game_menu_mouse_with_hook(
+        active,
+        clear_gen,
+        raw_mb,
+        wheel_delta,
+        dx,
+        dy,
+        Instant::now,
+        || {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn poll_game_menu_mouse_with_hook(
+    active: bool,
+    clear_gen: u64,
+    raw_mb: u32,
+    wheel_delta: i32,
+    dx: f32,
+    dy: f32,
+    now: impl FnOnce() -> Instant,
+    before_lock: impl FnOnce(),
+) -> (u32, u32, bool, bool) {
+    if !active && !GAME_MENU_MOUSE_ACTIVE.load(Ordering::Acquire) {
+        return (0, raw_mb, false, false);
+    }
+    before_lock();
+    let mut gm = GAME_MENU_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+    if active && GAME_MENU_MOUSE_GEN.load(Ordering::Acquire) != clear_gen {
+        GAME_MENU_MOUSE_ACTIVE.store(gm.is_active(), Ordering::Release);
+        return (0, raw_mb, false, false);
+    }
+    let (dpad, eff_mb, just_closed) = gm.step(active, raw_mb, wheel_delta, dx, dy, now());
+    GAME_MENU_MOUSE_ACTIVE.store(gm.is_active(), Ordering::Release);
+    (dpad, eff_mb, just_closed, active)
+}
 
 fn drag_range() -> f32 {
     match DRAG_RANGE_BITS.load(Ordering::Relaxed) {
@@ -4148,6 +4229,7 @@ fn is_armed_aiming(on_foot: bool, wheel_open: bool, unarmed: Option<bool>, left_
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
 
+    let menu_gen = GAME_MENU_MOUSE_GEN.load(Ordering::Acquire);
     let direct_active = crate::mousehook::active();
     let captured = CAPTURED.load(Ordering::Relaxed);
     let map_open = crate::mapmouse::is_map_active();
@@ -4173,14 +4255,13 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         0
     };
 
-    let (menu_dpad, mb, menu_just_closed) = {
-        let mut gm = GAME_MENU_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
-        gm.step(game_menu_mouse, raw_mb, menu_wheel, dx, dy, Instant::now())
-    };
+    let (menu_dpad, mb, menu_just_closed, game_menu_mouse) =
+        poll_game_menu_mouse(game_menu_mouse, menu_gen, raw_mb, menu_wheel, dx, dy);
     if menu_just_closed {
         crate::mousehook::clear_motion();
         reset_look_filter();
     }
+    let pad_mb = game_menu_gameplay_mb(mb, game_menu_mouse);
 
     // Where the player sits, read only when a seat feature is on.
     let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
@@ -4197,7 +4278,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // temporarily pause direct camera look and steer the analog stick directly with the mouse,
     // yielding to Windows Alt system chords (`Alt+Enter`, `Alt+Tab`, `Alt+F4`).
     let (rs_mouse_held, left_drag_held, right_drag_held) =
-        mouse_stick_holds(&cfg, keys, mb, direct_active, captured, map_open);
+        mouse_stick_holds(&cfg, keys, pad_mb, direct_active, captured, map_open);
     // The mouse is on a stick now, not the direct camera.
     let mouse_on_pad = rs_mouse_held || left_drag_held || right_drag_held || flight_mouse;
     let was_on_pad = RIGHT_STICK_MOUSE_ACTIVE.swap(mouse_on_pad, Ordering::Relaxed);
@@ -4210,9 +4291,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
     let mut buttons = if flying {
-        eval_flight_buttons(&cfg, keys, mb, direct_active)
+        eval_flight_buttons(&cfg, keys, pad_mb, direct_active)
     } else {
-        eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
+        eval_buttons(&cfg, keys, pad_mb, driving, cinematic, direct_active)
     };
 
     if game_menu_mouse {
@@ -4232,30 +4313,25 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // mouse buttons; the hard LMB/RMB claims only stand while that trigger
     // is not itself bound to a mouse button and, in the pilot's seat, while no
     // flight binding (e.g. `flight_fire = Mouse1`) claims that key or button.
-    // While in a title menu (LMB=A, RMB=B), suppress LMB/RMB triggers.
-    let trigger_mb = if game_menu_mouse {
-        mb & !(MB_LEFT | MB_RIGHT)
-    } else {
-        mb
-    };
+    // While in a title menu (LMB=A, RMB=B), `pad_mb` masks out LMB/RMB.
     let mut left_trigger =
-        trigger_for_seat(keys, trigger_mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
+        trigger_for_seat(keys, pad_mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
     let mut right_trigger =
-        trigger_for_seat(keys, trigger_mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
-    if !driving && !flying && any_bound_vk_held(keys, trigger_mb, &cfg.soft_trigger_vks) {
+        trigger_for_seat(keys, pad_mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
+    if !driving && !flying && any_bound_vk_held(keys, pad_mb, &cfg.soft_trigger_vks) {
         let scale = match SOFT_TRIGGER_SCALE_BITS.load(Ordering::Relaxed) {
             0 => DEFAULT_SOFT_TRIGGER_SCALE,
             bits => f32::from_bits(bits),
         };
         apply_soft_trigger(true, scale, &mut left_trigger, &mut right_trigger);
     }
-    let mut left_y = held_f32(keys, mb, &cfg.move_up) - held_f32(keys, mb, &cfg.move_down);
-    let mut left_x = held_f32(keys, mb, &cfg.move_right) - held_f32(keys, mb, &cfg.move_left);
+    let mut left_y = held_f32(keys, pad_mb, &cfg.move_up) - held_f32(keys, pad_mb, &cfg.move_down);
+    let mut left_x = held_f32(keys, pad_mb, &cfg.move_right) - held_f32(keys, pad_mb, &cfg.move_left);
     if driving {
         apply_driving_overrides(
             &cfg,
             keys,
-            mb,
+            pad_mb,
             wheel_open,
             cinematic,
             &mut buttons,
@@ -4267,7 +4343,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         apply_flight_overrides(
             &cfg,
             keys,
-            mb,
+            pad_mb,
             &mut buttons,
             &mut left_trigger,
             &mut right_trigger,
@@ -4302,7 +4378,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let weapon_extras = LMB_MELEE.load(Ordering::Relaxed) || ads_multiplier() != 1.0;
     let on_foot = weapon_extras && crate::vehicle::seat() == crate::vehicle::Seat::None;
     let unarmed = if weapon_extras && on_foot { crate::vehicle::is_unarmed() } else { None };
-    apply_lmb_melee(on_foot && !game_menu_mouse, wheel_open, mb, LMB_MELEE.load(Ordering::Relaxed), unarmed, &mut buttons);
+    apply_lmb_melee(on_foot && !game_menu_mouse, wheel_open, pad_mb, LMB_MELEE.load(Ordering::Relaxed), unarmed, &mut buttons);
     ARMED_AIMING.store(
         is_armed_aiming(on_foot && !game_menu_mouse, wheel_open, unarmed, left_trigger),
         Ordering::Relaxed,
@@ -4340,10 +4416,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // Keyboard fallback for right stick (I/J/K/L by default), normalized to a
     // unit circle so diagonal minigame sweeps do not exceed full stick deflection.
     if rx == 0.0 && ry == 0.0 {
-        (rx, ry) = keyboard_right_stick(&cfg, keys, mb, flying);
+        (rx, ry) = keyboard_right_stick(&cfg, keys, pad_mb, flying);
     }
 
-    if !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
+    if !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, pad_mb, vk)) {
         let scale = match WALK_SCALE_BITS.load(Ordering::Relaxed) {
             0 => DEFAULT_WALK_SCALE,
             bits => f32::from_bits(bits),
@@ -7304,5 +7380,109 @@ mod tests {
         t += Duration::from_millis(8);
         let _ = gm.step(false, 0, 0, 0.0, 0.0, t);
         assert_eq!(gm.wheel_rem, 0);
+    }
+
+    #[test]
+    fn game_menu_mouse_fast_path_skips_lock_and_clock_when_inactive() {
+        let _guard = INPUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_game_menu_mouse();
+        assert!(!GAME_MENU_MOUSE_ACTIVE.load(Ordering::Acquire));
+
+        let menu_gen = GAME_MENU_MOUSE_GEN.load(Ordering::Acquire);
+        let mut clock_called = false;
+        let mut lock_hook_called = false;
+        let res = poll_game_menu_mouse_with_hook(
+            false,
+            menu_gen,
+            MB_LEFT | MB_X1,
+            0,
+            0.0,
+            0.0,
+            || {
+                clock_called = true;
+                Instant::now()
+            },
+            || {
+                lock_hook_called = true;
+            },
+        );
+        assert_eq!(res, (0, MB_LEFT | MB_X1, false, false));
+        assert!(!clock_called, "inactive fast path must skip Instant::now()");
+        assert!(!lock_hook_called, "inactive fast path must skip locking GAME_MENU_MOUSE");
+
+        // Opening the menu arms GAME_MENU_MOUSE_ACTIVE; closing while holding LMB
+        // keeps it armed until LMB is released so the closing click is swallowed.
+        let t0 = Instant::now();
+        let res = poll_game_menu_mouse_with_hook(true, menu_gen, MB_LEFT, -120, 0.0, 0.0, || t0, || {});
+        assert_eq!(res, (DOWN, MB_LEFT, false, true));
+        assert!(GAME_MENU_MOUSE_ACTIVE.load(Ordering::Acquire));
+
+        let res = poll_game_menu_mouse_with_hook(false, menu_gen, MB_LEFT, 0, 0.0, 0.0, || t0, || {});
+        assert_eq!(res, (0, 0, true, false));
+        assert!(GAME_MENU_MOUSE_ACTIVE.load(Ordering::Acquire));
+
+        // Releasing LMB drains swallow_mb and clears GAME_MENU_MOUSE_ACTIVE back to false.
+        let res = poll_game_menu_mouse_with_hook(false, menu_gen, 0, 0, 0.0, 0.0, || t0, || {});
+        assert_eq!(res, (0, 0, false, false));
+        assert!(!GAME_MENU_MOUSE_ACTIVE.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn game_menu_mouse_discard_motion_generation_blocks_stale_activation() {
+        let _guard = INPUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_game_menu_mouse();
+
+        // Snapshot generation before a concurrent `discard_motion()` resets menu state.
+        let stale_gen = GAME_MENU_MOUSE_GEN.load(Ordering::Acquire);
+        let t0 = Instant::now();
+        let res = poll_game_menu_mouse_with_hook(
+            true,
+            stale_gen,
+            MB_LEFT,
+            -120,
+            0.0,
+            -MENU_MOVE_STEP_Y,
+            || t0,
+            || {
+                discard_motion();
+            },
+        );
+        assert_eq!(res, (0, MB_LEFT, false, false));
+        assert!(!GAME_MENU_MOUSE_ACTIVE.load(Ordering::Acquire));
+        let gm = GAME_MENU_MOUSE.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!gm.is_active(), "stale poll must not re-arm was_open or queue pulses");
+    }
+
+    #[test]
+    fn game_menu_mouse_masks_lmb_rmb_from_custom_buttons_and_driving_overrides() {
+        let mut entries = preset_entries(Profile::Modern);
+        entries.insert("x".to_owned(), "MOUSE1".to_owned());
+        entries.insert("y".to_owned(), "MOUSE2".to_owned());
+        entries.insert("move_up".to_owned(), "MOUSE1".to_owned());
+        entries.insert("move_down".to_owned(), "MOUSE2".to_owned());
+        let cfg = build_bindings(&entries);
+
+        let raw = MB_LEFT | MB_RIGHT | MB_X1;
+        let pad_mb_menu = game_menu_gameplay_mb(raw, true);
+        assert_eq!(pad_mb_menu, MB_X1);
+
+        // With menu mouse active, custom Mouse1/Mouse2 button binds and driving
+        // gas/brake overrides must not fire alongside synthetic A/B.
+        let mut buttons = eval_buttons(&cfg, &[], pad_mb_menu, true, false, false);
+        assert_eq!(buttons & (X | Y), 0);
+        let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
+        apply_driving_overrides(&cfg, &[], pad_mb_menu, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        assert_eq!(lt, 0.0);
+        assert_eq!(rt, 0.0);
+        assert_eq!(ly, 0.0);
+
+        // Outside menu mouse, Mouse1/Mouse2 reach gameplay bindings normally.
+        let pad_mb_play = game_menu_gameplay_mb(MB_LEFT | MB_RIGHT, false);
+        let mut buttons_play = eval_buttons(&cfg, &[], pad_mb_play, true, false, false);
+        assert_eq!(buttons_play & (X | Y), X | Y);
+        let (mut lt_play, mut rt_play, mut ly_play) = (0.0, 0.0, 0.0);
+        apply_driving_overrides(&cfg, &[], pad_mb_play, false, false, &mut buttons_play, &mut lt_play, &mut rt_play, &mut ly_play);
+        assert_eq!(lt_play, 1.0);
+        assert_eq!(rt_play, 1.0);
     }
 }

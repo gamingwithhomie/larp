@@ -631,6 +631,95 @@ mod tests {
         assert!(!waits(slot));
     }
 
+    /// The title's pool in the test below: each slot pushed back, and whether
+    /// it still read as waiting when pushed (last in, first out).
+    static STEP_POOL: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
+
+    /// The test's `desc_view_pool_free`. Records, never asserts: a panic
+    /// here would cross `extern "system"`.
+    extern "system" fn step_push(slot: u64) -> u64 {
+        let still_waiting = waits(slot);
+        STEP_POOL.lock().unwrap_or_else(|e| e.into_inner()).push((slot, still_waiting));
+        0
+    }
+
+    /// One slot, step by step. Submission 5, in flight, may name a view slot
+    /// (a buffer view's) that the title frees, and so may lists of the next
+    /// two frames that are not yet submitted. A new view asking the pool for a
+    /// slot meanwhile gets another one. The freed slot goes back to the pool,
+    /// and the next request gets it (last in, first out), only once the last
+    /// submission started [`FRAMES`] frames after the free has finished: its
+    /// fence, here 9. Not with 8 finished, not before that frame even with
+    /// every submission finished, and only once. Until then it reads as
+    /// waiting, which is what keeps its host descriptor, kept resource and
+    /// stride entry (`HostHeap::make_from`).
+    #[test]
+    fn a_new_view_gets_a_freed_slot_only_after_the_last_submission_that_may_name_it_finished() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(PUSH.load(SeqCst), 0, "no push placed outside this test");
+        let mut records = [[0xDEAD_BEEFu32; 8]; 2];
+        let freed = records[0].as_mut_ptr() as u64;
+        let spare = records[1].as_mut_ptr() as u64;
+        let set = |frame: u64, started: u64, finished: u64| {
+            CLOCK[0].store(frame, SeqCst);
+            CLOCK[1].store(started, SeqCst);
+            CLOCK[2].store(finished, SeqCst);
+        };
+        let take = || STEP_POOL.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        *STEP_POOL.lock().unwrap_or_else(|e| e.into_inner()) = vec![(spare, false)];
+        set(10, 5, 4);
+        CLOCK_ON.store(true, SeqCst);
+        placed(step_push as *const () as usize);
+
+        defer(freed);
+        assert_eq!(records[0][0], 0, "defer clears the tag word");
+        assert!(waits(freed));
+        assert_eq!(take(), Some((spare, false)), "a new view gets the spare slot");
+        assert_eq!(
+            take(),
+            None,
+            "the freed slot is not in the pool while submission 5 may name it"
+        );
+
+        // Lists of frames 10 to 12 may still name it: no fence yet, even with
+        // every submission started so far finished.
+        for (frame, started) in [(10, 6), (11, 7), (12, 8)] {
+            set(frame, started, started);
+            send();
+            assert!(waits(freed), "frame {frame}");
+            assert_eq!(take(), None, "frame {frame}");
+        }
+        // Frame 13: the lists that may name it are all started, the last as
+        // submission 9, its fence.
+        set(13, 9, 8);
+        send();
+        assert!(waits(freed), "submission 9 has not finished");
+        assert_eq!(take(), None);
+        // Later submissions start; the fence stays 9.
+        set(14, 12, 8);
+        send();
+        assert!(waits(freed), "the fence moved with later submissions");
+        assert_eq!(take(), None);
+        // Submission 9 finishes: the slot goes back once, no longer waiting,
+        // and is the next one handed out.
+        set(14, 12, 9);
+        send();
+        assert!(!waits(freed));
+        assert_eq!(
+            take(),
+            Some((freed, false)),
+            "pushed once its fence passed, after it stopped waiting"
+        );
+        send();
+        assert_eq!(take(), None, "pushed once");
+
+        PUSH.store(0, SeqCst);
+        CLOCK_ON.store(false, SeqCst);
+        assert!(QUEUE.lock().unwrap_or_else(|e| e.into_inner()).entries.is_empty());
+        assert_eq!(WAITING_COUNT.load(SeqCst), 0);
+        assert!(!HAS_WAITING.load(SeqCst));
+    }
+
     /// Records in the churn below, and the title threads freeing them.
     const CHURN_SLOTS: usize = 1024;
     const CHURN_TITLES: usize = 4;

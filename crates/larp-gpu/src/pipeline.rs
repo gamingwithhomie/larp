@@ -1105,6 +1105,14 @@ pub(crate) fn live_quads_report() {
     );
 }
 
+pub(crate) fn note_gameplay_frames(frames: u64) {
+    make::note_gameplay_frames(frames);
+}
+
+pub(crate) fn note_non_gameplay_window() {
+    make::note_non_gameplay_window();
+}
+
 #[cfg(test)]
 mod stream_tests {
     use super::{PIPELINE_IIDS, StreamDesc, create_stream, release, subobject_data_size, subobject_end};

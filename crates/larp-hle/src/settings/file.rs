@@ -467,24 +467,27 @@ mod tests {
         }
     }
 
-    /// Every start reason the settings table can carry has an arm of its own.
-    /// A reason with no arm falls through to raw English inside the localised
-    /// line, which is what #5260's row did: the two tests around this one are
-    /// lists of pairs, so a reason added later walks past both. The English
-    /// catalog holds the same sentence as the reason, so the rendered text
-    /// cannot tell the two apart — only the match can.
+    /// Every static start reason in the shared settings table must resolve
+    /// to an existing locale key. HLE-only dynamic reasons are covered by the
+    /// targeted tests above.
     #[test]
     fn every_start_reason_in_the_table_has_a_localised_sentence() {
-        let unmapped: Vec<&str> = SETTINGS
+        let unmapped: Vec<(&str, Option<&str>)> = SETTINGS
             .iter()
-            .filter_map(|s| match s.when {
-                When::Start(why) if start_reason_key(why).is_none() => Some(why),
+            .filter_map(|setting| match setting.when {
+                When::Start(why) => {
+                    let key = start_reason_key(why);
+                    match key {
+                        Some(key) if larp_core::i18n::lookup(key).is_some() => None,
+                        other => Some((why, other)),
+                    }
+                }
                 _ => None,
             })
             .collect();
         assert!(
             unmapped.is_empty(),
-            "start reasons with no localised sentence: {unmapped:?}"
+            "start reasons without a resolvable locale key: {unmapped:?}"
         );
     }
 }

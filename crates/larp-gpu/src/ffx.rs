@@ -52,6 +52,21 @@ pub const DISPATCH_FRAMEGENERATION_PREPARE_CAMERAINFO: u64 = 0x0002_000A;
 pub const QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE: u64 = 0x0002_0007;
 pub const DISPATCH_FRAMEGENERATION_PREPARE_V2: u64 = 0x0002_000C;
 pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000E;
+/// `FFX_API_DESC_TYPE_OVERRIDE_VERSION`: selects a specific AMD FidelityFX
+/// provider by its `version_id` from [`versions`]. AMD runtime only.
+pub const OVERRIDE_VERSION: u64 = 5;
+
+/// `ffxOverrideVersion` (`ffx_api.h`): optional chained header passed to
+/// `ffxCreateContext` to pin an AMD FidelityFX provider version.
+#[repr(C)]
+pub struct OverrideVersion {
+    pub header: Header,
+    pub version: u64,
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<OverrideVersion>() == 24);
+};
 
 /// `FfxApiResourceState`: the state a resource named in a description is
 /// in, and is left in, around the call that records with it.
@@ -356,25 +371,82 @@ pub fn prepare(library: Library) -> Result<String, String> {
     ANSWER[library.index()].get_or_init(|| load(library)).clone()
 }
 
+/// Resolves `<exe_dir>\<dir_name>` as a fallback folder beside `larp.exe`.
+fn beside_exe(dir_name: &str) -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("the executable's folder is not known ({e})"))?;
+    let beside = exe.parent().map(|d| d.join(dir_name)).ok_or("the executable has no folder")?;
+    Ok(beside.display().to_string())
+}
+
 /// The DLL to load for `library`, or why there is none to look for.
 fn library_path(library: Library) -> Result<String, String> {
-    let named = |var: &str| std::env::var(var).ok().filter(|p| !p.trim().is_empty());
+    library_path_in(library, |var| larp_core::config::env_path(var).and_then(|p| p.to_str().map(str::to_owned)))
+}
+
+/// [`library_path`] with the folder variables read by `named` (none for
+/// unset), without the spaces and quotes cmd keeps.
+fn library_path_in(library: Library, named: impl Fn(&str) -> Option<String>) -> Result<String, String> {
     match library {
         Library::Amd => {
-            let folder =
-                named("LARP_FSR_PATH").ok_or("LARP_FSR_PATH unset (the folder of amd_fidelityfx_loader_dx12.dll)")?;
-            Ok(format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/'])))
+            let folder = match named("LARP_FSR_PATH") {
+                Some(folder) => folder,
+                None => beside_exe("fsr")?,
+            };
+            let dll = format!(r"{}\amd_fidelityfx_loader_dx12.dll", folder.trim_end_matches(['\\', '/']));
+            if named("LARP_FSR_PATH").is_none() && !std::path::Path::new(&dll).is_file() {
+                return Err("LARP_FSR_PATH unset (and no fsr\\ folder beside the executable)".to_owned());
+            }
+            Ok(dll)
         }
         Library::Ditto => {
             let folder = match named("LARP_DITTOSR_PATH") {
                 Some(folder) => folder,
-                None => {
-                    let exe = std::env::current_exe().map_err(|e| format!("the executable's folder is not known ({e})"))?;
-                    let beside = exe.parent().map(|d| d.join("dittosr")).ok_or("the executable has no folder")?;
-                    beside.display().to_string()
-                }
+                None => beside_exe("dittosr")?,
             };
             Ok(format!(r"{}\amd_fidelityfx_dx12.dll", folder.trim_end_matches(['\\', '/'])))
+        }
+    }
+}
+
+/// The effect libraries AMD's loader asks for by name alone.
+const EFFECTS: [&str; 2] = [
+    "amd_fidelityfx_upscaler_dx12.dll",
+    "amd_fidelityfx_framegeneration_dx12.dll",
+];
+
+/// The effect libraries ([`EFFECTS`]) that sit in the folder of the loader at
+/// `loader`.
+fn effects_beside(loader: &str) -> Vec<std::path::PathBuf> {
+    let Some(folder) = std::path::Path::new(loader).parent() else {
+        return Vec::new();
+    };
+    EFFECTS
+        .iter()
+        .map(|name| folder.join(name))
+        .filter(|path| path.is_file())
+        .collect()
+}
+
+/// Loads the effect libraries that sit beside the loader at `loader`, so the
+/// loader finds them already loaded. It asks for them by name alone, and a
+/// bare name is looked for beside `larp.exe`, not beside the loader: from any
+/// other folder the runtime offered no upscaler and no frame generation.
+fn load_effects_beside(loader: &str) {
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
+    };
+    for path in effects_beside(loader) {
+        let w = wide(&path.display().to_string());
+        // SAFETY: a terminated path; the module stays loaded for the run.
+        let module = unsafe {
+            LoadLibraryExW(
+                w.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_WITH_ALTERED_SEARCH_PATH,
+            )
+        };
+        if module.is_null() {
+            tracing::warn!("FidelityFX: {} could not be loaded", path.display());
         }
     }
 }
@@ -386,9 +458,12 @@ fn load(library: Library) -> Result<String, String> {
     if !std::path::Path::new(&path).is_file() {
         return Err(format!("no {path}"));
     }
+    if library == Library::Amd {
+        load_effects_beside(&path);
+    }
     let w = wide(&path);
-    // SAFETY: a terminated path. The altered search finds the effect
-    // libraries the loader loads from its own folder.
+    // SAFETY: a terminated path. The altered search finds the libraries the
+    // loader itself links to in its own folder.
     let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
     if module.is_null() {
         return Err(format!("{path} could not be loaded"));
@@ -425,5 +500,44 @@ fn load(library: Library) -> Result<String, String> {
         // (DittoSR lists no frame generation versions: its own context is
         // made where its ini has `frame_gen=1`.)
         Library::Ditto => Ok(format!("DittoSR {path}; upscaler versions {upscaler}")),
+    }
+}
+
+#[cfg(test)]
+mod effects_tests {
+    use super::{EFFECTS, effects_beside};
+
+    /// The effect libraries are taken from the loader's folder, and only the
+    /// ones that are there.
+    #[test]
+    fn the_effects_come_from_the_loaders_folder() {
+        let folder = std::env::temp_dir().join(format!("larp-ffx-effects-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).expect("the folder");
+        std::fs::write(folder.join(EFFECTS[1]), b"").expect("an effect library");
+        let loader = folder.join("amd_fidelityfx_loader_dx12.dll");
+        let found = effects_beside(&loader.display().to_string());
+        std::fs::remove_dir_all(&folder).expect("the folder removed");
+        assert_eq!(found, [folder.join(EFFECTS[1])]);
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::{Library, library_path_in};
+
+    #[test]
+    fn a_quoted_folder_variable_names_the_folder_inside_the_quotes() {
+        // As `library_path` reads it: cmd keeps the quotes of
+        // `set LARP_DITTOSR_PATH="D:\My Games\dittosr"`.
+        let quoted = |var: &str| {
+            (var == "LARP_DITTOSR_PATH")
+                .then(|| larp_core::config::env_path_value(r#" "D:\My Games\dittosr\" "#.as_ref()))
+                .flatten()
+                .map(|p| p.display().to_string())
+        };
+        assert_eq!(
+            library_path_in(Library::Ditto, quoted).as_deref(),
+            Ok(r"D:\My Games\dittosr\amd_fidelityfx_dx12.dll")
+        );
     }
 }

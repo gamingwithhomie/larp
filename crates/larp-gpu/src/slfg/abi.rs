@@ -1,11 +1,25 @@
-//! The part of NVIDIA Streamline's C ABI this crate calls (SDK 2.14, the
-//! `sl_*.h` headers of the SDK's `include` folder), written down by hand from
-//! those headers: structures that begin with a chained header (next, type id,
-//! version), the features, buffer types and options used here, and the
-//! signatures of the exported and per-feature functions. No NVIDIA header or
-//! binary is part of this repository; the library is loaded at run time
+//! The part of NVIDIA Streamline's C ABI this crate calls, mirrored by hand
+//! from the public 2.14.16 headers. These declarations cover chained structures,
+//! features, buffer types, options, and function signatures.
+//! No NVIDIA header or binary is vendored; the library is loaded at run time
 //! (`super::load`). The offsets the SDK asserts in `sl.api/sl.cpp` are asserted
 //! again in the tests below.
+//!
+//! External provenance: NVIDIA-RTX/Streamline tag `v2.14.16`, peeled commit
+//! `625db07d4bca5abc67d781c42af7e7fb0761f1b6`:
+//! - `include/sl_core_types.h:241`: feature IDs, including `kFeatureLatewarp = 6`.
+//! - `include/sl_reflex.h:116-130`: camera-structure GUIDs and member order;
+//!   `include/sl_reflex.h:188-200`: `PFun_slReflexSetCameraData` /
+//!   `PFun_slReflexGetPredictedCameraData` signatures.
+//! - `include/sl_consts.h:139`: `float4x4` is four rows in row-major order.
+//!   The Reflex header itself does not specify handedness or depth convention;
+//!   those semantics must be validated by the caller, not inferred from ABI.
+//! - `include/sl_matrix_helpers.h:109`: matrix helpers operate on those rows;
+//!   their camera transforms store translation in row 3.
+//!
+//! The tests pin the mirrored GUIDs, sizes, offsets, and versions. The
+//! upstream header revision is the external source of truth; these tests
+//! alone would only prove internal consistency.
 #![allow(dead_code)]
 
 use std::ffi::{c_char, c_void};

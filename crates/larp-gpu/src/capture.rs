@@ -1994,7 +1994,7 @@ mod probe_shape_tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod photo_capture_tests {
     use super::{PHOTO_WAIT, PhotoSlot, PhotoState, Texel, photo_rows, png};
     use std::path::PathBuf;
     use windows::Win32::Graphics::Dxgi::Common::*;

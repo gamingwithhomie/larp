@@ -243,7 +243,7 @@ pub fn run(
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
-    dlss(&hash, &image)?;
+    dlss(&hash, &image, &cfg)?;
     if larp_hle::modules::d3d12x::virtual_hud()
         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
         && let Some(&output) = larp_core::NATIVE_OUTPUT.get()
@@ -425,7 +425,7 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
 /// detoured to the FidelityFX path. Everything is checked first (the build's
 /// hooks, the imports, NGX, AMD's runtime and DittoSR's on the host device);
 /// each one missing is said, and with none the title is left as it is.
-fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
+fn dlss(hash: &str, image: &larp_loader::LoadedImage, cfg: &larp_core::Config) -> Result<()> {
     use larp_hle::dlss;
     const DLL: &str = "amd_fidelityfx_loader_xbox";
     let mode = larp_game::hooks::hooks(hash).and_then(|h| h.upscaler_mode);
@@ -495,13 +495,9 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         for line in larp_hle::dlssfg::prepare() {
             println!("dlss           {line}");
         }
-        let data_dir = larp_hle::runtime::title()
-            .settings_file()
-            .parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.parent())
-            .map(std::path::Path::to_path_buf);
-        println!("dlss 5         {}", larp_hle::dlssnr::prepare(data_dir.as_deref()));
+        // Where the user's runtimes are looked for: the configured data
+        // directory's parent (`Config::runtime_root`).
+        println!("dlss 5         {}", larp_hle::dlssnr::prepare(cfg.runtime_root()));
     }
     Ok(())
 }

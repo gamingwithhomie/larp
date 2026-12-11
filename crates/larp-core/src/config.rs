@@ -39,6 +39,15 @@ impl Config {
     pub fn data_subdir(&self, sub: &str) -> Result<PathBuf> {
         subdir(&self.data_dir, sub)
     }
+
+    /// The folder the data directory sits in (`LARP_DATA_DIR`'s parent: in
+    /// a release, `Larp\` beside `data\`), where optional runtimes the user
+    /// supplies are looked for (`runtime\nvngx_dlssnr.dll` for DLSS 5). Taken
+    /// from the configured data directory, not from where a file under it
+    /// happens to sit; none for a data directory with no parent.
+    pub fn runtime_root(&self) -> Option<&Path> {
+        self.data_dir.parent().filter(|p| !p.as_os_str().is_empty())
+    }
 }
 
 fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
@@ -112,6 +121,27 @@ mod tests {
 
     fn env(v: &str) -> Option<&OsStr> {
         Some(OsStr::new(v))
+    }
+
+    fn with_data(data_dir: &str) -> Config {
+        Config { game_dir: None, cache_dir: PathBuf::from("cache"), data_dir: PathBuf::from(data_dir) }
+    }
+
+    #[test]
+    fn runtime_root_is_the_data_directorys_parent() {
+        let root = Path::new("C:\\Games\\Larp");
+        let cfg = with_data(&root.join("data").to_string_lossy());
+        assert_eq!(cfg.runtime_root(), Some(root));
+        // The settings file's place (`<data>/<title id>/settings.ini`) is not
+        // what decides it.
+        let settings = cfg.data_dir.join("7952987A").join("settings.ini");
+        assert_eq!(settings.parent().and_then(Path::parent), Some(cfg.data_dir.as_path()));
+    }
+
+    #[test]
+    fn a_data_directory_with_no_parent_has_no_runtime_root() {
+        assert_eq!(with_data("data").runtime_root(), None);
+        assert_eq!(with_data("").runtime_root(), None);
     }
 
     #[test]

@@ -12,7 +12,7 @@ that needs the network, and an unreachable commit can later be collected.
 
 Detection is deliberately heuristic and fails closed for forms it cannot
 verify: quoted or space-before-colon keys, compact flow mappings
-(``- {uses: ...}`` / ``build: {permissions: {...}}``), anchored/tagged keys,
+(``- {uses: ...}`` / ``build: {permissions: {...}}``), anchored/tagged/alias keys,
 explicit ``? uses`` / ``? permissions`` keys, and ``uses`` values that are
 anchors, tags, aliases, block scalars, GitHub expressions, or otherwise not
 a single verifiable token are all recognised. A leading BOM is stripped and
@@ -64,6 +64,20 @@ PERM_EXPLICIT = re.compile(
 PERM_FLOW_TOKEN = re.compile(
     r"(?<=[{,])\s*" + _NODE_PROPERTIES + r"[\"']?permissions[\"']?\s*:\s*"
 )
+ALIAS_KEY = re.compile(
+    r"^\s*(?:-\s*)?(?:\?\s*)?\*[^\s,{}\[\]]+\s*:"
+    r"|(?<=[{,])\s*(?:\?\s*)?\*[^\s,{}\[\]]+\s*:"
+)
+ALIAS_EXPLICIT_KEY = re.compile(r"^\s*(?:-\s*)?\?\s*\*[^\s,{}\[\]]+\s*$")
+USES_EXPLICIT_FLOW = re.compile(r"(?<=[{,])\s*\?\s*" + _NODE_PROPERTIES + r"uses\s*(?:[:#\s]|$)")
+PERM_EXPLICIT_FLOW = re.compile(r"(?<=[{,])\s*\?\s*" + _NODE_PROPERTIES + r"permissions\s*(?:[:#\s]|$)")
+EXPLICIT_KEY_START = re.compile(r"^\s*(?:-\s*)?\?\s*(?:#.*)?$")
+EXPLICIT_KEY_CONTINUATION = re.compile(
+    r"^\s*(?:(?:&\S+|!\S+)\s+)*(uses|permissions)\s*(?:[:#\s]|$)"
+)
+NODE_PROPERTY_ONLY = re.compile(
+    r"^\s*(?:-\s*)?(?:[{},]\s*)?(?:(?:&\S+|!\S+)\s*)+(?:#.*)?$"
+)
 PERM_SCOPE = re.compile(
     r"^(\s*)[\"']?([A-Za-z0-9_-]+)[\"']?\s*:\s*([^#\s,}]+)[,\}]?\s*(?:#.*)?$"
 )
@@ -82,6 +96,24 @@ def _normalise(text: str) -> list[str]:
             return match.group(0)
 
     return [_HEX_ESCAPE.sub(decode, line) for line in text.splitlines()]
+
+
+def _has_explicit_key_continuation(lines: list[str], index: int, key: str) -> bool:
+    if not EXPLICIT_KEY_START.match(lines[index]):
+        return False
+    base_indent = len(lines[index]) - len(lines[index].lstrip())
+    for candidate in lines[index + 1 :]:
+        if not candidate.strip() or candidate.lstrip().startswith("#"):
+            continue
+        if candidate.lstrip().startswith(":"):
+            return False
+        indent = len(candidate) - len(candidate.lstrip())
+        if indent <= base_indent:
+            return False
+        match = EXPLICIT_KEY_CONTINUATION.match(candidate)
+        if match and match.group(1) == key:
+            return True
+    return False
 
 
 def _uses_problem(name: str, number: int, raw: str) -> str | None:
@@ -118,11 +150,22 @@ def _uses_problem(name: str, number: int, raw: str) -> str | None:
 
 def find_unpinned(name: str, text: str) -> list[str]:
     problems: list[str] = []
-    for number, line in enumerate(_normalise(text), 1):
+    lines = _normalise(text)
+    for number, line in enumerate(lines, 1):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
-        if USES_EXPLICIT.match(line):
+        if ALIAS_KEY.search(line) or ALIAS_EXPLICIT_KEY.match(line):
+            problems.append(f"{name}:{number}: alias mapping key is unverifiable")
+            continue
+        if (
+            USES_EXPLICIT.match(line)
+            or USES_EXPLICIT_FLOW.search(line)
+            or _has_explicit_key_continuation(lines, number - 1, "uses")
+        ):
             problems.append(f"{name}:{number}: explicit uses key is unverifiable")
+            continue
+        if NODE_PROPERTY_ONLY.match(line):
+            problems.append(f"{name}:{number}: standalone YAML node property is unverifiable")
             continue
         block = USES_BLOCK.match(line)
         if block:
@@ -175,7 +218,7 @@ def permission_writes(text: str) -> list[str]:
     """Flag write-capable scopes and permissions we cannot verify as read-only.
 
     Handles workflow-level and job-level blocks, inline comments, quoted
-    keys/values, space before the colon, compact flow mappings, anchored
+    keys/values, space before the colon, compact flow mappings, anchored, tagged and alias
     keys, explicit keys and the ``permissions: write-all`` shorthand. An
     absent block returns [].
     """
@@ -188,12 +231,31 @@ def permission_writes(text: str) -> list[str]:
             # Blank/comment lines; inside a block they are skipped below.
             index += 1
             continue
+        if ALIAS_KEY.search(line) or ALIAS_EXPLICIT_KEY.match(line):
+            writes.append(
+                f"{len(line) - len(line.lstrip())}: alias mapping key is unverifiable"
+            )
+            index += 1
+            continue
 
         explicit = PERM_EXPLICIT.match(line)
         if explicit:
             writes.append(
                 f"{len(explicit.group(1))}: ? permissions: unverifiable explicit key"
             )
+            index += 1
+            continue
+        if (
+            PERM_EXPLICIT_FLOW.search(line)
+            or _has_explicit_key_continuation(lines, index, "permissions")
+        ):
+            writes.append(
+                f"{len(line) - len(line.lstrip())}: explicit permissions key is unverifiable"
+            )
+            index += 1
+            continue
+        if NODE_PROPERTY_ONLY.match(line):
+            writes.append(f"{len(line) - len(line.lstrip())}: standalone YAML node property is unverifiable")
             index += 1
             continue
 
@@ -491,6 +553,65 @@ class WorkflowPinTest(unittest.TestCase):
             find_unpinned("x.yml", r'      - "\u0075ses": actions/checkout@v4' + "\n")
         )
 
+
+    def test_alias_mapping_keys_fail_closed(self) -> None:
+        pinned = "a" * 40
+        for action in (
+            "key: &a uses\nsteps:\n  - *a: actions/checkout@v4\n",
+            "steps:\n  - {*a: actions/checkout@v4}\n",
+            f"steps:\n  - *a: actions/checkout@{pinned}\n",
+        ):
+            with self.subTest(action=action):
+                self.assertTrue(find_unpinned("x.yml", action))
+
+        for permissions in (
+            "key: &p permissions\njobs:\n  build:\n    *p:\n      contents: write\n",
+            "jobs:\n  build: {*p: {contents: write}}\n",
+            "jobs:\n  build: {*p: {contents: read}}\n",
+        ):
+            with self.subTest(permissions=permissions):
+                self.assertTrue(permission_writes(permissions))
+
+        self.assertFalse(find_unpinned("x.yml", "steps:\n  - *action\n"))
+        self.assertEqual(permission_writes("defaults: *p\n"), [])
+        self.assertTrue(
+            find_unpinned("x.yml", "steps:\n  - ? *a\n    : actions/checkout@v4\n")
+        )
+        self.assertTrue(
+            permission_writes("jobs:\n  build:\n    ? *p\n    :\n      contents: write\n")
+        )
+        for properties in ("!!str", "&a !!str", "!!str &a"):
+            self.assertTrue(
+                find_unpinned(
+                    "x.yml",
+                    f"steps:\n  - ? {properties} uses\n    : actions/checkout@v4\n",
+                )
+            )
+            self.assertTrue(
+                permission_writes(f"? {properties} permissions\n: write-all\n")
+            )
+        self.assertTrue(
+            find_unpinned(
+                "x.yml", "steps:\n  - ?\n    !!str uses\n    : actions/checkout@v4\n"
+            )
+        )
+        self.assertTrue(
+            permission_writes("?\n  !!str permissions\n: write-all\n")
+        )
+        self.assertTrue(
+            find_unpinned(
+                "x.yml", "steps:\n  - &a\n    !!str\n    uses: actions/checkout@v4\n"
+            )
+        )
+        self.assertTrue(
+            permission_writes("permissions:\n  &p\n  !!str\n  contents: write\n")
+        )
+        self.assertTrue(
+            find_unpinned("x.yml", "steps: [{? !!str uses : actions/checkout@v4}]\n")
+        )
+        self.assertTrue(
+            permission_writes("jobs: {build: {? !!str permissions : write-all}}\n")
+        )
 
 if __name__ == "__main__":
     unittest.main()

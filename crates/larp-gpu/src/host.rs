@@ -4669,6 +4669,8 @@ fn scratch_middle_tier_tradeoff_is_visible_for_escalating_lists() {
         [SCRATCH_FIRST, SCRATCH_MIDDLE, SCRATCH_CHUNK],
     );
 
+    // If the list stops after this growth, the 1 MiB tier retains 3 MiB
+    // less than the previous 4 MiB allocation.
     let one_growth_with_middle = first + middle;
     let one_growth_without_middle = SCRATCH_FIRST + SCRATCH_CHUNK;
     assert_eq!(one_growth_with_middle, 5 * (1 << 18));

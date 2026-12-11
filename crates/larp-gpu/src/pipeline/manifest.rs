@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 26] = [
+const RUNTIME_ONLY: [&str; 28] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -71,6 +71,8 @@ const RUNTIME_ONLY: [&str; 26] = [
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
+    "LARP_HEAP_DIRECT",
+    "LARP_OBJECT_DIRECT",
     // The CPU convolution reverb's bypass (`larp_hle` `dsp`) and the title's
     // recording-thread count (`apps/larp` `subrender`): neither reaches a
     // pipeline's description, so live A/B of either keeps the manifest.

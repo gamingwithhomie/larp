@@ -52,6 +52,21 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+/// `LARP_OBJECT_DIRECT=1` (opt-in, default off): buffer objects written in place.
+mod objdirect;
+
+/// `LARP_OBJECT_DIRECT`'s line with the frame line, when in use.
+pub(crate) fn object_direct_line(frames: f64) {
+    objdirect::line(frames);
+}
+
+/// Diagnostics, `LARP_OBJECT_DIRECT`: at a submission, the next copies
+/// written in place compared against title memory.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn object_check_sweep() {
+    objdirect::check::sweep();
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
@@ -132,6 +147,9 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// Of such a copy, with `LARP_OBJECT_DIRECT`: in card memory the CPU
+    /// maps, written in place at closes ([`objdirect`]); `None` otherwise.
+    object_direct: Option<Box<objdirect::Direct>>,
     /// Of such a copy: its buffer is a piece of a card heap
     /// ([`uploaded_buffer`]), which was not made zeroed: it holds what a
     /// former buffer left there until the object's bytes go up to it. A
@@ -165,6 +183,9 @@ struct Lines {
     /// end. Made at the first view that needs it and kept while the copy
     /// stands.
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
+    /// Where the CPU maps the copy's buffer, when it is in card memory
+    /// the CPU maps (`LARP_HEAP_DIRECT`, `crate::heapfeed`); 0 otherwise.
+    mapped: usize,
 }
 
 /// Bytes of a fed heap's host heap below its copy's buffer: two 64 KiB
@@ -2166,6 +2187,7 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
+            object_direct: None,
             unzeroed: false,
             tail_zeroed: AtomicBool::new(false),
             readback: None,
@@ -2282,7 +2304,20 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let host = host()?;
+        // `LARP_HEAP_DIRECT=1` (opt-in, default off): in card memory the CPU maps,
+        // announcements written in place (`crate::heapfeed`); else, or where
+        // that cannot be had, the card's own memory fed through the copy queue.
+        let mapped = crate::heapfeed::direct_wanted()
+            .then(|| host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size, LEAD))
+            .flatten();
+        let (buffer, heap, mapped) = match mapped {
+            Some((buffer, heap, data)) => (buffer, heap, data as usize),
+            None => {
+                let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+                (buffer, heap, 0)
+            }
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2290,8 +2325,14 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
+        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()), mapped });
         Some(shadow)
+    }
+
+    /// The fed heap's bytes as the CPU maps them, when they are in card
+    /// memory the CPU maps ([`Shadow::fed_copy`], `LARP_HEAP_DIRECT`).
+    pub(crate) fn fed_mapping(&self) -> Option<*mut u8> {
+        self.lines.as_ref().map(|l| l.mapped).filter(|&m| m != 0).map(|m| m as *mut u8)
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -2391,8 +2432,9 @@ impl Shadow {
     }
 
     /// The copy of the buffer object `object` (`crate::bufobj`): a buffer
-    /// in the card's memory of the object's size on 64 KiB that no CPU
-    /// maps, counted apart from the copies of memory the GPU owns.
+    /// in the card's memory of the object's size on 64 KiB, counted apart
+    /// from the copies of memory the GPU owns. With `LARP_OBJECT_DIRECT`,
+    /// a fresh CPU-mapped buffer is tried first for in-place writes.
     ///
     /// It is a piece of one of the layer's card heaps (`crate::heaps`,
     /// pieces up to 32 MiB), not a committed buffer of its own: a committed
@@ -2418,14 +2460,23 @@ impl Shadow {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
         let host = host()?;
-        let committed = || host.uav_buffer(crate::hostmem::Pool::Copies, size);
-        // Where small copies are packed, a small one is: its place is new
-        // and zeroed, so it serves a `zeroed` one as well.
-        let packed = crate::copyheaps::buffer(size, |heap, offset| host.uav_buffer_from(heap, offset, size));
-        let (buffer, made_zeroed) = match packed {
-            Some(buffer) => (buffer, true),
-            // No piece without the zeros its tail takes.
-            None => uploaded_buffer(&host.device, size, zeroed || host.zeros().is_none(), committed)?,
+        // Direct buffers use fresh zeroed memory, including their tail.
+        let direct = if crate::bufobj::direct_wanted() {
+            host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
+        } else {
+            None
+        };
+        let (buffer, object_direct, made_zeroed) = match direct {
+            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), true),
+            None => {
+                let committed = || host.uav_buffer(crate::hostmem::Pool::Copies, size);
+                let packed = crate::copyheaps::buffer(size, |heap, offset| host.uav_buffer_from(heap, offset, size));
+                let (buffer, made_zeroed) = match packed {
+                    Some(buffer) => (buffer, true),
+                    None => uploaded_buffer(&host.device, size, zeroed || host.zeros().is_none(), committed)?,
+                };
+                (buffer, None, made_zeroed)
+            }
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
@@ -2434,6 +2485,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.object_direct = object_direct;
         shadow.unzeroed = !made_zeroed;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -4139,6 +4191,11 @@ fn first_sends(
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    // `LARP_OBJECT_DIRECT`: a close's bytes written in place where the marks
+    // allow it (falls through to the queued upload otherwise).
+    if matches!(why, Upload::Written) && shadow.object_direct.is_some() && objdirect::written(shadow) {
+        return;
+    }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -4296,6 +4353,7 @@ fn owned_upload_held(
     let first = shadow.unzeroed && !shadow.tail_zeroed.swap(true, Ordering::Relaxed);
     let tail = if first { unfilled_tail(shadow.host_shape().0, len) } else { 0 };
     sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, tail, arena });
+    objdirect::queued(shadow);
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -4322,6 +4380,7 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let sends = std::mem::take(&mut s.sends);
     for send in &sends {
         s.staging.taken(send.arena, number);
+        objdirect::taken(&send.copy, number);
     }
     sends
 }

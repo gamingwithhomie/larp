@@ -173,6 +173,8 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
 | `LARP_STACKS_AT_KILL` | `0`, `1` | `0` | `1` prints every thread's stack when the title's 30 s watchdog kills the run (write to address 0, `+0x23cf683`), to name what the frame loop was stuck in. |
 | `LARP_TITLE_WATCHDOG` | `0` | unset (left alone) | `0` tells the title's 30 s watchdog to quit (1.0.2.1 only), so a long stall is not ended as a crash at `+0x23cf683`. A real hang then stays a hang. |
 | `LARP_GPU_TIMING` | `0`, `1` (and the other words `LARP_D3D12_DEBUG` takes) | `0` | `1` turns late submission off, in every build: each submission is sent to the card, waited for and copied back before the next one is prepared, which is slower but keeps the title and the card in step (for telling whether a fault needs late submission). In a diagnostics build each list is also run and timed on its own, and slow ones are logged with their commands. `0` and the other off words leave late submission on. |
+| `LARP_HEAP_DIRECT` | `1`, `on`, `true` to enable | `0` (off) | Opt-in. Allocates the fed graphics heap in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`, requires Windows 11 24H2+ with large BAR / ReBAR) and writes safe stripes in place instead of staging through the D3D12 copy queue. Falls back to the copy queue automatically when unsupported or when a stripe is in flight. Does not affect shader or pipeline caches. |
+| `LARP_OBJECT_DIRECT` | `1`, `on`, `true` to enable | `0` (off) | Opt-in. Allocates CPU-written buffer objects in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`) and writes closed write-lock ranges in place whenever no queued upload or in-flight submission references the object. Falls back to the copy queue automatically when unsupported or busy. Does not affect shader or pipeline caches. |
 | `LARP_MEMORY_ORPHANS` | `0`, `1` | `0` | Experimental (#468): releases the host copies of buffers the game has freed that only the address table of memory-reading shaders still holds, once idle for 8 frames, instead of keeping them until all 1,023 numbers are in use. Not yet checked in play; the `memory:` lines in the log (once a minute) show what it lets go. |
 | `LARP_HOST_RAM_FLOOR_MB` | `<MiB>`, `0` | `768` | Least free physical RAM (MiB) for making a new card-side shadow copy; below it copies stay on the host instead. `0` = off. Uploads that return host memory are never gated. |
 | `LARP_NO_ADVISOR` | `0`, `1` | `0` | Silences startup NVIDIA shader heap and XMP/EXPO RAM speed warnings. |
@@ -215,3 +217,15 @@ The F10 unit tests set `LARP_TEST_F10_CONTROLS_CHILD` to the parent test process
 | `LARP_TEXTURE_AT_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Caches up to 16,384 canonicalized `(address, desc)` lookups per thread in `resource::texture_at`. Repeated hits avoid the `PLACED_TEXTURES` mutex at a cost of up to ~1 MiB per recording thread. Tested on RTX 5090 under Linux (Proton / vkd3d-proton) and native Windows D3D12. The Windows run showed no consistent 1% low improvement in a GPU-bound scene. [Windows measurements](https://github.com/gamingwithhomie/larp/pull/1279#issuecomment-7464163000) |
 | `LARP_COPY_MEMO` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in per-list 64-slot thread-local weak memo (`Weak<Shadow>`) for repeated `shadow::find` lookups within a command list's `draw::State::bind` scope (invalidated on list close/reset, stage sequence, or frame change, without pinning idle streaming windows above `Arc::strong_count == 1`). Tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090; native Windows D3D12, AMD, and Intel are not yet validated. |
 | `LARP_HEAP_COALESCE` | `0`, `off`, `false`, `no` to disable | `1` (on) | Temporary rollback switch (scheduled for removal after v1.2.x validation): disables small (`<= 4 KiB`) fed-heap write coalescing before upload staging. |
+
+### Direct GPU-upload write experiment lifecycle
+
+`LARP_HEAP_DIRECT` and `LARP_OBJECT_DIRECT` remain default-off. Evaluate them
+independently and together against both-off on the same commit, scene and warm
+cache, reporting CPU write time, allocation count, copy-queue bytes/waits,
+frame-time p50/p95/p99 and 1% lows. Validate with the D3D12 Debug Layer and DRED.
+Promotion requires repeatable frame-time improvement with clean world-entry and
+sustained-play runs on supported Windows NVIDIA GPU-upload hardware. A flag
+without a repeatable benefit, or with unresolved corruption/device removals,
+should be removed before promoting this experiment. Hardware reports for
+locally patched commits must identify those commits separately.

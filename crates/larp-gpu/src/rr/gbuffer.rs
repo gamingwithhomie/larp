@@ -78,7 +78,7 @@ pub(crate) fn active() -> bool {
 fn probe_frames() -> Option<u64> {
     static FRAMES: OnceLock<Option<u64>> = OnceLock::new();
     *FRAMES.get_or_init(|| {
-        let val = std::env::var("LARP_RR_PROBE").ok()?;
+        let val = super::diag_var("LARP_RR_PROBE")?;
         match val.trim().parse::<u64>().ok()? {
             0 => None,
             1 => Some(120),
@@ -88,7 +88,7 @@ fn probe_frames() -> Option<u64> {
 }
 
 fn probe_dir() -> PathBuf {
-    std::env::var_os("LARP_RR_PROBE_DIR")
+    super::diag_var("LARP_RR_PROBE_DIR")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)

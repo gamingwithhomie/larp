@@ -34,8 +34,11 @@ static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
 static VIEW: Mutex<Option<View>> = Mutex::new(None);
 
 fn env_flag(name: &str) -> Option<bool> {
-    let v = std::env::var(name).ok()?;
-    let t = v.trim();
+    flag(std::env::var(name).ok().as_deref())
+}
+
+fn flag(value: Option<&str>) -> Option<bool> {
+    let t = value?.trim();
     if t.eq_ignore_ascii_case("1") || t.eq_ignore_ascii_case("on") || t.eq_ignore_ascii_case("true") {
         Some(true)
     } else if t.eq_ignore_ascii_case("0") || t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("false") {
@@ -43,6 +46,16 @@ fn env_flag(name: &str) -> Option<bool> {
     } else {
         None
     }
+}
+
+/// A diagnostic override's value: read only in a `diagnostics` build, so a
+/// release binary has no switch beyond `LARP_RR` and the settings menu.
+pub(crate) fn diag_var(name: &str) -> Option<String> {
+    if cfg!(feature = "diagnostics") { std::env::var(name).ok() } else { None }
+}
+
+fn diag_flag(name: &str) -> Option<bool> {
+    flag(diag_var(name).as_deref())
 }
 
 pub fn ask(on: Option<bool>) {
@@ -69,7 +82,19 @@ pub fn asked() -> bool {
 }
 
 pub(crate) fn ready() -> bool {
-    asked() && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed)
+    ready_from(
+        asked(),
+        larp_shader::emit::host_nvidia(),
+        crate::dlss::rr_available(),
+        GIVEN_UP.load(Relaxed),
+    )
+}
+
+/// Whether RR may run: asked for, on an NVIDIA host, with NGX offering the
+/// feature and its runtime, and not given up on. Ray Reconstruction is NGX's,
+/// so it is claimed on a native NVIDIA D3D12 device and nowhere else.
+fn ready_from(asked: bool, nvidia: bool, available: bool, given_up: bool) -> bool {
+    asked && nvidia && available && !given_up
 }
 
 pub fn status() -> String {
@@ -94,7 +119,7 @@ pub fn status() -> String {
 pub(crate) fn preset() -> u32 {
     static PRESET: OnceLock<u32> = OnceLock::new();
     *PRESET.get_or_init(|| {
-        let raw = std::env::var("LARP_RR_PRESET").unwrap_or_default();
+        let raw = diag_var("LARP_RR_PRESET").unwrap_or_default();
         match raw.trim().to_ascii_lowercase().as_str() {
             "default" => 0,
             "a" => 1,
@@ -265,7 +290,7 @@ impl Map {
 pub(crate) fn map() -> Option<Result<&'static Map, String>> {
     static MAP: OnceLock<Option<Result<Map, String>>> = OnceLock::new();
     MAP.get_or_init(|| {
-        let raw = std::env::var("LARP_RR_GBUFFER").ok();
+        let raw = diag_var("LARP_RR_GBUFFER");
         let spec = raw.as_deref().unwrap_or(BUILT_IN).trim();
         if spec.eq_ignore_ascii_case("none") {
             None
@@ -340,11 +365,11 @@ pub(crate) fn note_hit_distance(resource: usize) {
 }
 
 pub(crate) fn view() -> Option<View> {
-    if env_flag("LARP_RR_CAMERA") == Some(false) {
+    if diag_flag("LARP_RR_CAMERA") == Some(false) {
         return None;
     }
     let mut v = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
-    if env_flag("LARP_RR_TRANSLATION") == Some(false) {
+    if diag_flag("LARP_RR_TRANSLATION") == Some(false) {
         v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
     }
     Some(v)
@@ -473,7 +498,7 @@ pub(crate) fn gather(
     }
     let mut held = Vec::new();
     let mut hit_tex = None;
-    if env_flag("LARP_RR_HIT") != Some(false) {
+    if diag_flag("LARP_RR_HIT") != Some(false) {
         let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((res, frame)) = noted
             && now.saturating_sub(frame) <= FRESH_FRAMES
@@ -589,6 +614,48 @@ pub(crate) fn gather(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_release_build_reads_no_diagnostic_switch() {
+        // `diag_var` never looks at the environment outside a `diagnostics`
+        // build, so the release binary's only switch is `LARP_RR` and the
+        // settings menu.
+        if cfg!(feature = "diagnostics") {
+            return;
+        }
+        for name in [
+            "LARP_RR_PRESET",
+            "LARP_RR_GBUFFER",
+            "LARP_RR_PROBE",
+            "LARP_RR_PROBE_DIR",
+            "LARP_RR_HIT",
+            "LARP_RR_CAMERA",
+            "LARP_RR_TRANSLATION",
+        ] {
+            assert_eq!(diag_var(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn ray_reconstruction_is_not_ready_on_a_host_that_is_not_nvidias() {
+        assert!(ready_from(true, true, true, false));
+        assert!(!ready_from(true, false, true, false), "an AMD or other host");
+        assert!(!ready_from(false, true, true, false), "not asked for");
+        assert!(!ready_from(true, true, false, false), "NGX has no such feature");
+        assert!(!ready_from(true, true, true, true), "given up after refusals");
+    }
+
+    #[test]
+    fn a_switch_reads_on_and_off_in_any_case() {
+        assert_eq!(flag(Some("on")), Some(true));
+        assert_eq!(flag(Some(" ON ")), Some(true));
+        assert_eq!(flag(Some("1")), Some(true));
+        assert_eq!(flag(Some("off")), Some(false));
+        assert_eq!(flag(Some("False")), Some(false));
+        assert_eq!(flag(Some("0")), Some(false));
+        assert_eq!(flag(Some("maybe")), None);
+        assert_eq!(flag(None), None);
+    }
 
     #[test]
     fn built_in_map_matches_default_gbuffer() {

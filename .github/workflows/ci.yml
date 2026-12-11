@@ -77,6 +77,49 @@ jobs:
           fi
           echo "No forbidden binaries found in PR diff."
 
+      - name: Download-and-run commands in added PR lines (any file, comments and docs included)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git diff --unified=0 --no-color "$BASE" "$HEAD" > "$RUNNER_TEMP/pr.diff"
+          python3 - "$RUNNER_TEMP/pr.diff" <<'PY'
+          import re, sys
+          # Workflows are skipped: they hold these patterns themselves and need tier-1 review anyway.
+          SKIP = ('.github/workflows/',)
+          ZW = re.compile(r'[​-‍⁠﻿]')
+          PATTERNS = [
+              r'\biex\s*\(', r'\|\s*iex\b', r'\binvoke-expression\b',
+              r'\b(irm|iwr|invoke-restmethod|invoke-webrequest)\b.{0,120}(\||\biex\b|invoke-expression|scriptblock)',
+              r'\b(downloadstring|downloadfile|downloaddata)\s*\(',
+              r'\b(powershell|pwsh)(\.exe)?\b.*?\s-(e|ec|enc|encodedcommand)\s+[A-Za-z0-9+/=]{16,}',
+              r'\[(system\.)?convert\]::frombase64string',
+              r'\(\s*["\'][^"\'\n]*\{\d\}[^"\'\n]*["\']\s*-f\s',
+              r'&\s*\(\s*(gcm|get-command)\b', r'\bstart-bitstransfer\b',
+              r'\bcertutil(\.exe)?\s+.*-(urlcache|decode)\b', r'\bbitsadmin(\.exe)?\s+.*/transfer\b',
+              r'\bmshta(\.exe)?\s+(https?:|vbscript:|javascript:)', r'\b(rundll32|regsvr32)(\.exe)?\b.*(https?:|/i:)',
+              r'\b(curl|wget)\b[^|]*\|\s*(ba|z|da)?sh\b', r'\b(ba|z)?sh\s+<\(\s*(curl|wget)\b',
+          ]
+          RX = [re.compile(p, re.I) for p in PATTERNS]
+          path, errors = None, []
+          for line in open(sys.argv[1], encoding='utf-8', errors='replace'):
+              if line.startswith('+++ '):
+                  path = line[6:].strip() if line.startswith('+++ b/') else None
+              elif line.startswith('+') and path and not path.startswith(SKIP):
+                  text = re.sub(r'`(?=[a-z])', '', ZW.sub('', line[1:]), flags=re.I)
+                  for rx in RX:
+                      if rx.search(text):
+                          errors.append(f'::error file={path}::Added line matches a download-and-run pattern ({rx.pattern}). '
+                                        'If it is intended (for example a docs warning), a maintainer must review it.')
+                          break
+          for e in errors:
+              print(e)
+          if not errors:
+              print('No download-and-run patterns in added lines.')
+          sys.exit(1 if errors else 0)
+          PY
+
       - name: Supply-chain and Trojan-Source security guard
         run: |
           python3 - <<'PY'

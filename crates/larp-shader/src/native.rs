@@ -117,9 +117,12 @@ const VS_OUTPUTS: usize = 0xc8;
 const VS_OUTPUT_COUNT: usize = 0x188;
 const CS_RSRC2: usize = 0x24;
 const CS_THREADS: usize = 0x28;
-/// The most threads one compute group holds, on the console's GPU and in
-/// D3D12 (`D3D12_CS_THREAD_GROUP_MAX_THREADS_PER_GROUP`). A native program
-/// declaring more is malformed.
+/// D3D12 compute thread-group limits (`D3D12_CS_THREAD_GROUP_MAX_X`,
+/// `_MAX_Y`, `_MAX_Z`, `_MAX_THREADS_PER_GROUP`). A native program
+/// declaring more than these is malformed.
+const MAX_GROUP_X: u32 = 1024;
+const MAX_GROUP_Y: u32 = 1024;
+const MAX_GROUP_Z: u32 = 64;
 const MAX_GROUP_THREADS: u32 = 1024;
 const RECORD_LDS: usize = 0x4c;
 const MS_CLIP_CNTL: usize = 0x194;
@@ -358,12 +361,16 @@ pub(crate) fn group_threads(threads: &[u32; 3]) -> u32 {
     threads.iter().fold(1, |a, &b| a.saturating_mul(b))
 }
 
-/// A parsed thread-group size, refused when the group holds more than
-/// [`MAX_GROUP_THREADS`] threads. Every parsed group therefore has a product
-/// that fits `u32` with room to spare, so the sites that multiply the
-/// dimensions plainly stay exact ([`group_threads`] also saturates, for
+/// A parsed thread-group size, refused when any axis passes its D3D12
+/// limit (`X <= 1024`, `Y <= 1024`, `Z <= 64`) or the group holds more
+/// than [`MAX_GROUP_THREADS`] threads. Every parsed group therefore has a
+/// product that fits `u32` with room to spare, so the sites that multiply
+/// the dimensions plainly stay exact ([`group_threads`] also saturates, for
 /// programs built here rather than parsed).
 fn group_size(threads: [u32; 3]) -> Result<[u32; 3], ShaderError> {
+    if threads[0] > MAX_GROUP_X || threads[1] > MAX_GROUP_Y || threads[2] > MAX_GROUP_Z {
+        return Err(Malformed("CS thread group dimension passes D3D12 limit"));
+    }
     if group_threads(&threads) > MAX_GROUP_THREADS {
         return Err(Malformed("CS thread group holds more than 1024 threads"));
     }
@@ -782,13 +789,15 @@ mod tests {
     }
 
     #[test]
-    fn parse_keeps_groups_up_to_1024_threads() {
+    fn parse_keeps_valid_groups() {
         for valid in [
             [64, 1, 1],
             [8, 8, 1],
             [32, 32, 1],
             [1024, 1, 1],
-            [1, 1, 1024],
+            [1, 1024, 1],
+            [1, 1, 64],
+            [16, 1, 64],
             [0, 1, 1],
         ] {
             let parsed = programs(&cs_fssm(valid)).expect("valid group parses");
@@ -805,16 +814,23 @@ mod tests {
     }
 
     #[test]
-    fn parse_rejects_groups_past_1024_threads() {
+    fn parse_rejects_invalid_groups() {
         for invalid in [
-            // Each dimension within 1024, the group past it.
+            // Each dimension within its D3D12 limit, the group past 1024.
             [32, 32, 2],
             [1024, 2, 1],
             [1024, 1024, 1],
-            [1024, 1024, 1024],
-            // Single dimensions past 1024.
+            [16, 2, 64],
+            [1024, 1024, 64],
+            // Single dimensions past D3D12 limits (X/Y: 1024, Z: 64),
+            // including total <= 1024 and zero-axis cases.
             [1025, 1, 1],
+            [1, 1025, 1],
+            [1, 1, 65],
+            [1, 1, 1024],
             [1, 1, 65536],
+            [1025, 0, 1],
+            [0, 0, 65],
             // Products that wrap `u32` (65536 x 65536 wraps to 0).
             [65536, 65536, 1],
             [u32::MAX, u32::MAX, u32::MAX],

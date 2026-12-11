@@ -395,9 +395,9 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
-    /// Unreplaced translation kept when a replacement passed admission yet
-    /// failed host PSO creation on a healthy device (`None` on normal builds).
-    fallback: Option<Box<Translated>>,
+    /// Whether this stage uses the shader's cached unreplaced translation after
+    /// its replacement was refused by host PSO creation.
+    fallback: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
 }
@@ -550,8 +550,8 @@ impl Plan {
 
 impl Stage {
     pub(crate) fn translated(&self) -> &Translated {
-        if let Some(fallback) = &self.fallback {
-            return fallback;
+        if self.fallback {
+            return self.shader.translate_unreplaced(self.quad).expect("fallback translation was cached before pipeline construction");
         }
         if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
             .expect("host pipelines are made from translated shaders")
@@ -679,7 +679,6 @@ impl HostPipeline {
             shaders,
             g,
             quad,
-            |s, q| s.translate_unreplaced(q),
         )
     }
 
@@ -693,7 +692,6 @@ impl HostPipeline {
         shaders: &[Arc<Shader>],
         g: Option<&GraphicsState>,
         quad: bool,
-        unreplaced: impl Fn(&Shader, bool) -> Option<Translated>,
     ) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
@@ -771,17 +769,13 @@ impl HostPipeline {
                 if !should_retry_without_replacement(healthy, any_replaced) {
                     return None;
                 }
-                let fallbacks: Vec<Option<Box<Translated>>> = stages
+                let fallbacks: Vec<bool> = stages
                     .iter()
                     .map(|&(s, _, q)| {
-                        if translation(s, q).is_some_and(|t| t.replaced) {
-                            unreplaced(s, q).map(Box::new)
-                        } else {
-                            None
-                        }
+                        translation(s, q).is_some_and(|t| t.replaced) && s.translate_unreplaced(q).is_some()
                     })
                     .collect();
-                if !fallbacks.iter().any(Option::is_some) {
+                if !fallbacks.iter().any(|&fallback| fallback) {
                     return None;
                 }
                 tracing::warn!(
@@ -806,7 +800,7 @@ impl HostPipeline {
         has_quad_stage: bool,
         g: Option<&GraphicsState>,
         quad: bool,
-        mut fallbacks: Option<Vec<Option<Box<Translated>>>>,
+        fallbacks: Option<Vec<bool>>,
     ) -> Result<HostPipeline, BuildOutcome> {
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
@@ -825,10 +819,11 @@ impl HostPipeline {
                 .iter()
                 .enumerate()
                 .map(|(k, &(shader, visibility, quad))| {
-                    let t = fallbacks
-                        .as_ref()
-                        .and_then(|v| v[k].as_deref())
-                        .or_else(|| translation(shader, quad))?;
+                    let t = if fallbacks.as_ref().is_some_and(|v| v[k]) {
+                        shader.translate_unreplaced(quad)?
+                    } else {
+                        translation(shader, quad)?
+                    };
                     Some((t.host.user_data_dwords(), visibility))
                 })
                 .collect::<Option<Vec<_>>>()
@@ -838,11 +833,13 @@ impl HostPipeline {
             vec![None; stages.len()]
         };
         for (k, &(shader, visibility, quad)) in stages.iter().enumerate() {
-            let fb = fallbacks.as_mut().and_then(|v| v[k].take());
-            let translated = fb
-                .as_deref()
-                .or_else(|| translation(shader, quad))
-                .ok_or(BuildOutcome::Refused)?;
+            let fallback = fallbacks.as_ref().is_some_and(|v| v[k]);
+            let translated = if fallback {
+                shader.translate_unreplaced(quad)
+            } else {
+                translation(shader, quad)
+            }
+            .ok_or(BuildOutcome::Refused)?;
             let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
@@ -852,10 +849,10 @@ impl HostPipeline {
                 root_uavs: Vec::new(),
                 walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
-                heap_structures: fb.is_none() && crate::shader_replace::heap_structures(&shader.hash),
+                heap_structures: !fallback && crate::shader_replace::heap_structures(&shader.hash),
                 quad,
                 plan: Plan::of(translated),
-                fallback: None,
+                fallback,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 && stage.user_data.is_none() {
@@ -957,7 +954,6 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
-            stage.fallback = fb;
             bound.push(stage);
         }
         if is_amd {
@@ -1997,11 +1993,12 @@ mod replacement_fallback_tests {
         )
         .expect("ps_mismatched");
 
-        let vs = Shader::for_test("vertex", "0000000000000001", translated(HwStage::Vs, vs_code.clone(), 0, false));
+        let vs = Shader::for_test("vertex", "0000000000000001", translated(HwStage::Vs, vs_code.clone(), 0, false), None);
         let ps = Shader::for_test(
             "pixel",
             "0000000000000002",
             translated(HwStage::Ps, ps_mismatched.clone(), 0, true),
+            Some(translated(HwStage::Ps, ps_original.clone(), 1, false)),
         );
 
         let mut g = GraphicsState::default();
@@ -2013,7 +2010,6 @@ mod replacement_fallback_tests {
 
         // Distinct user_data size on the translated fallback proves the retry
         // rebuilds bindings, root signature, and blob identity from it.
-        let ps_orig_dxil = ps_original.clone();
         let fallback_pso = HostPipeline::make_on(
             &device,
             false,
@@ -2023,9 +2019,6 @@ mod replacement_fallback_tests {
             &[vs.clone(), ps.clone()],
             Some(&g),
             false,
-            |s, _| {
-                (s.stage == "pixel").then(|| translated(HwStage::Ps, ps_orig_dxil.clone(), 1, false))
-            },
         )
         .expect("healthy device should fall back to translated PS after replacement is refused");
         let fallback_blob = super::super::blobs::take_last_name().expect("fallback blob name");
@@ -2034,12 +2027,32 @@ mod replacement_fallback_tests {
         assert_eq!(fallback_pso.stages[1].translated().host.dxil, ps_original);
         assert_eq!(fallback_pso.stages[1].user_data, Some((0, 4)));
         assert!(!fallback_pso.stages[1].heap_structures);
+        let cached_fallback = ps.translate_unreplaced(false).expect("fallback translation cached on Shader");
+        assert!(std::ptr::eq(fallback_pso.stages[1].translated(), cached_fallback));
+
+        // A second distinct PSO for the same shader must share the cached translation.
+        let original_sample_mask = g.sample_mask;
+        g.sample_mask ^= 1;
+        let repeated_pso = HostPipeline::make_on(
+            &device,
+            false,
+            false,
+            false,
+            || {},
+            &[vs.clone(), ps.clone()],
+            Some(&g),
+            false,
+        )
+        .expect("second PSO should reuse the cached fallback translation");
+        assert!(std::ptr::eq(cached_fallback, repeated_pso.stages[1].translated()));
+        g.sample_mask = original_sample_mask;
 
         // Compare against building directly with the unreplaced PS: blob identity must match.
         let direct_ps = Shader::for_test(
             "pixel",
             "0000000000000002",
-            translated(HwStage::Ps, ps_original, 1, false),
+            translated(HwStage::Ps, ps_original.clone(), 1, false),
+            None,
         );
         let _direct_pso = HostPipeline::make_on(
             &device,
@@ -2050,7 +2063,6 @@ mod replacement_fallback_tests {
             &[vs, direct_ps],
             Some(&g),
             false,
-            |_, _| None,
         )
         .expect("direct unreplaced PS builds");
         let direct_blob = super::super::blobs::take_last_name().expect("direct blob name");
@@ -2061,24 +2073,23 @@ mod replacement_fallback_tests {
             "pixel",
             "0000000000000003",
             translated(HwStage::Ps, ps_mismatched, 0, false),
+            None,
         );
-        let called = std::sync::atomic::AtomicUsize::new(0);
         let refused = HostPipeline::make_on(
             &device,
             false,
             false,
             false,
             || {},
-            &[Shader::for_test("vertex", "0000000000000001", translated(HwStage::Vs, vs_code, 0, false)), unreplaced_ps],
+            &[
+                Shader::for_test("vertex", "0000000000000001", translated(HwStage::Vs, vs_code, 0, false), None),
+                unreplaced_ps,
+            ],
             Some(&g),
             false,
-            |_, _| {
-                called.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                None
-            },
         );
         assert!(refused.is_none());
-        assert_eq!(called.load(std::sync::atomic::Ordering::Relaxed), 0, "unreplaced mismatch must not retry");
+        assert!(unreplaced_ps.unreplaced.get().is_none(), "unreplaced mismatch must not attempt a fallback translation");
         assert!(!should_retry_without_replacement(false, true));
         assert!(!should_retry_without_replacement(true, false));
         assert!(should_retry_without_replacement(true, true));

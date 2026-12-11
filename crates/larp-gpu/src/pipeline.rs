@@ -265,6 +265,25 @@ impl Shader {
         )
     }
 
+    /// The shader's translation without any replacement (`crate::shader_replace`),
+    /// used when a replacement passes admission yet fails host PSO creation.
+    pub(crate) fn translate_unreplaced(&self, quad: bool) -> Option<Translated> {
+        translate(&self.container, quad).ok()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(stage: &'static str, hash: &str, translated: Translated) -> Arc<Self> {
+        let cell = OnceLock::new();
+        let _ = cell.set(Some(translated));
+        Arc::new(Shader {
+            stage,
+            hash: hash.to_owned(),
+            container: Vec::new(),
+            translated: cell,
+            quad: OnceLock::new(),
+        })
+    }
+
     /// A pixel program's quad mask variant, made on first use: its translation
     /// that begins by killing the pixels the draw's quad sample mask leaves out
     /// and is depth-tested after it runs

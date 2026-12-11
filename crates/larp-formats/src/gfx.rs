@@ -451,12 +451,20 @@ impl<'a> Movie<'a> {
     /// exported under its class name, with `abc` (a `DoABC` body, as
     /// [`crate::abc::Abc`] makes) defining those classes. The new tags
     /// go before the first `ShowFrame` (or the end, in a movie without
-    /// one); every other tag is as it was. `None`
+    /// one). `live_classes` names existing asset classes replaced by `abc`:
+    /// their old ABC QNames are moved aside, and their original asset
+    /// bindings are emitted after the replacement classes are defined.
+    /// Every other tag is as it was. `None`
     /// when a sprite is not one `DefineSprite` of its movie, places anything
     /// but shapes each defined once there, uses `PlaceObject3`, or the ids
     /// run out.
     #[must_use]
-    pub fn with_sprite_copies(&self, copies: &[SpriteCopy], abc: &[u8]) -> Option<Vec<u8>> {
+    pub fn with_sprite_copies(
+        &self,
+        copies: &[SpriteCopy],
+        abc: &[u8],
+        live_classes: &[&[u8]],
+    ) -> Option<Vec<u8>> {
         let mut next = self.highest_character()?.checked_add(1)?;
         let mut take = || {
             let id = next;
@@ -471,14 +479,18 @@ impl<'a> Movie<'a> {
             let mut sprite = body.to_vec();
             let mut renamed: HashMap<u16, u16> = HashMap::new();
             for tag in tags(body, 4..body.len())? {
+                // The character is read from the placement's own body, as
+                // `placements` reads it, never from the tag after it.
+                let own = body.get(tag.body.clone())?;
                 let at = match tag.code {
-                    PLACE_OBJECT => tag.body.start,
-                    PLACE_OBJECT_2 if body.get(tag.body.start)? & PLACE_NAMES_CHARACTER != 0 => tag.body.start + 3,
+                    PLACE_OBJECT => 0,
+                    PLACE_OBJECT_2 if own.first()? & PLACE_NAMES_CHARACTER != 0 => 3,
                     PLACE_OBJECT_2 => continue,
                     PLACE_OBJECT_3 | DEFINE_BUTTON | DEFINE_BUTTON_2 => return None,
                     _ => continue,
                 };
-                let shape = u16_at(body, at)?;
+                let shape = u16_at(own, at)?;
+                let at = tag.body.start + at;
                 let new = match renamed.get(&shape) {
                     Some(&new) => new,
                     None => {
@@ -519,9 +531,29 @@ impl<'a> Movie<'a> {
             .or_else(|| self.tags.iter().find(|tag| tag.code == END))?
             .start;
         let mut out = Vec::with_capacity(self.bytes.len() + added.len());
-        out.extend(self.bytes.get(..show_frame)?);
-        out.extend(added);
-        out.extend(self.bytes.get(show_frame..)?);
+        let mut bindings = Vec::new();
+        out.extend(self.bytes.get(..self.first)?);
+        for tag in &self.tags {
+            if tag.start == show_frame {
+                out.extend(&added);
+                out.append(&mut bindings);
+            }
+            let raw = self.bytes.get(tag.start..tag.body.end)?;
+            if !live_classes.is_empty()
+                && tag.start < show_frame
+                && matches!(tag.code, EXPORT_ASSETS | SYMBOL_CLASS)
+            {
+                bindings.extend(raw);
+            } else if !live_classes.is_empty() && tag.code == DO_ABC {
+                let renamed = crate::abc::rename_asset_classes(
+                    self.bytes.get(tag.body.clone())?,
+                    live_classes,
+                )?;
+                out.extend(tag_bytes(DO_ABC, &renamed)?);
+            } else {
+                out.extend(raw);
+            }
+        }
         let len = u32::try_from(out.len()).ok()?.to_le_bytes();
         out.get_mut(4..8)?.copy_from_slice(&len);
         Some(out)
@@ -754,9 +786,9 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        Change, Contour, DEFINE_SHAPE_3, DEFINE_SPRITE, Depth, END, Edge, Movie, PLACE_OBJECT_2,
-        PLACE_OBJECT_3, Placement, Point, REMOVE_OBJECT_2, SHOW_FRAME, SYMBOL_CLASS, ShapeBody,
-        Sprite, SpriteCopy, Tag, names_movie, shape, tags,
+        Change, Contour, DEFINE_SHAPE_3, DEFINE_SPRITE, Depth, END, Edge, Movie, PLACE_OBJECT,
+        PLACE_OBJECT_2, PLACE_OBJECT_3, Placement, Point, REMOVE_OBJECT_2, SHOW_FRAME,
+        SYMBOL_CLASS, ShapeBody, Sprite, SpriteCopy, Tag, names_movie, shape, tags,
     };
 
     fn tag(code: u16, body: &[u8]) -> Vec<u8> {
@@ -1059,6 +1091,32 @@ mod tests {
     }
 
     #[test]
+    fn a_short_placement_does_not_take_a_shape_from_the_tag_after_it() {
+        // Each placement's body ends before its character. The next tag's
+        // header (DefineShape3, length 8) reads as shape 2056, which the movie
+        // defines, so reading past the placement would copy that shape and
+        // write the new id over the next tag's header.
+        let next = tag(DEFINE_SHAPE_3, &[0x08, 0x08, 0, 0, 0, 0, 0, 0]);
+        for placement in [tag(PLACE_OBJECT, &[]), tag(PLACE_OBJECT_2, &[0b10, 1, 0])] {
+            let own = [placement, next.clone(), tag(END, &[])].concat();
+            let sprite = [&[5, 0, 1, 0][..], &own].concat();
+            let bytes = movie(&[
+                tag(DEFINE_SHAPE_3, &[0x08, 0x08, 0, 0, 0, 0, 0, 0]),
+                tag(DEFINE_SPRITE, &sprite),
+                tag(END, &[]),
+            ]);
+            let parsed = Movie::parse(&bytes).unwrap();
+            let copy = SpriteCopy {
+                from: &parsed,
+                sprite: 5,
+                class: b"a.B".to_vec(),
+            };
+
+            assert_eq!(parsed.with_sprite_copies(&[copy], &[], &[]), None);
+        }
+    }
+
+    #[test]
     fn classes_are_read_name_by_name_and_a_cut_table_is_refused() {
         let table = [&[2, 0, 5, 0][..], b"first\0", &[6, 0], b"second\0"].concat();
         let good = movie(&[tag(SYMBOL_CLASS, &table), tag(END, &[])]);
@@ -1182,7 +1240,7 @@ mod tests {
 
         let combined = Movie::parse(&base)
             .unwrap()
-            .with_sprite_copies(&[copy], &[])
+            .with_sprite_copies(&[copy], &[], &[])
             .unwrap();
 
         let combined = Movie::parse(&combined).unwrap();

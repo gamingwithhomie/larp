@@ -78,7 +78,7 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(len(times), 11)
 
     def test_metrics_computed_from_csv_when_summary_lacks_them(self):
-        summary = support.make_summary()
+        summary = support.make_summary(measure_sec=2, seconds=2.2533)
         for key in ("fps", "median_ms", "p95_ms", "p99_ms", "max_ms",
                     "frames_over_250ms", "frames_over_500ms", "frames_over_1000ms"):
             del summary[key]
@@ -241,6 +241,45 @@ class AnalyzeTests(unittest.TestCase):
         self.assertIsNotNone(report)
         self.assertIn("csv_unreadable", report["flags"])
 
+    def test_gpu_is_the_adapter_larp_ran_on(self):
+        line = ("2026-12-06T12:00:01.000000Z \x1b[32m INFO\x1b[0m \x1b[2mlarp_gpu::host\x1b[0m\x1b[2m:\x1b[0m host device: "
+                "selected high-performance adapter \x1b[3madapter\x1b[0m\x1b[2m=\x1b[0mAMD Radeon RX 7600 "
+                "\x1b[3mvendor\x1b[0m\x1b[2m=\x1b[0m0x1002 \x1b[3mvram_mb\x1b[0m\x1b[2m=\x1b[0m8176\n")
+        _, report, _, _ = self.run_case(log_text=line + support.GOOD_LOG)
+        # nvidia-smi's GPU (the fake host's) is not the one larp used, so its driver is not this GPU's either.
+        self.assertEqual(report["host"]["gpu"], "AMD Radeon RX 7600")
+        self.assertIsNone(report["host"]["driver"])
+        same = line.replace("AMD Radeon RX 7600", "Test GPU")
+        _, report, _, _ = self.run_case(log_text=same + support.GOOD_LOG)
+        self.assertEqual(report["host"]["driver"], support.FAKE_HOST["driver"])
+        _, report, _, _ = self.run_case()
+        self.assertEqual(report["host"]["gpu"], "Test GPU")
+
+    def test_gpu_and_driver_come_from_larps_gpu_line(self):
+        # host.rs card_line's own test strings; larp prints this line for the device's card on every path,
+        # the default-adapter fallback (no adapter trace) included.
+        nvidia = ("gpu            NVIDIA GeForce RTX 5060 Laptop GPU (vendor 0x10de, device 0x2d19), driver 32.0.15.9144 "
+                  "(NVIDIA 591.44), 7899 MB of its own memory, the system's budget for this process 7131 MB\n")
+        amd = ("gpu            AMD Radeon RX 7800 XT (vendor 0x1002, device 0x747e), driver 31.0.24033.1003, "
+               "16368 MB of its own memory, budget not given by the system\n")
+        unknown = ("gpu            Test GPU (vendor 0x10de, device 0x2d19), driver version not given by the system, "
+                   "7899 MB of its own memory, budget not given by the system\n")
+        trace = ("2026-12-06T12:00:01Z INFO larp_gpu::host: host device: selected high-performance adapter "
+                 "adapter=AMD Radeon RX 7600 vendor=0x1002 vram_mb=8176\n")
+        for log, gpu, driver in (
+            (nvidia, "NVIDIA GeForce RTX 5060 Laptop GPU", "591.44"),
+            (amd, "AMD Radeon RX 7800 XT", "31.0.24033.1003"),
+            # The line wins over the adapter trace, and an unknown driver stays unknown even when nvidia-smi
+            # on the analysis PC names the same model.
+            (trace + amd, "AMD Radeon RX 7800 XT", "31.0.24033.1003"),
+            (unknown, "Test GPU", None),
+            ("\x1b[0m" + nvidia, "NVIDIA GeForce RTX 5060 Laptop GPU", "591.44"),
+        ):
+            with self.subTest(log=log[:40]):
+                _, report, _, _ = self.run_case(log_text=log + support.GOOD_LOG)
+                self.assertEqual(report["host"]["gpu"], gpu)
+                self.assertEqual(report["host"]["driver"], driver)
+
     # -- fail: crash / device removal ---------------------------------------
 
     def test_crash_in_log(self):
@@ -281,6 +320,35 @@ class AnalyzeTests(unittest.TestCase):
         self.assertEqual(report["status"], "fail")
         self.assertIn("device_removed", report["flags"])
 
+    def test_shader_heap_advice_is_not_a_device_removal(self):
+        locales = Path(__file__).resolve().parents[3] / "locales"
+        for path in locales.glob("*.json"):
+            warning = json.loads(path.read_text(encoding="utf-8"))["messages"].get("advisor.nv_heap_warn")
+            if warning is None:  # Untranslated messages use the English catalog.
+                continue
+            for prefix in ("", "larp.exe : ", ".\\larp.exe : "):
+                with self.subTest(locale=path.stem, prefix=prefix):
+                    code, report, _, _ = self.run_case(log_text=prefix + warning + "\n" + support.GOOD_LOG)
+                    self.assertEqual(code, 0)
+                    self.assertNotIn("device_removed", report["flags"])
+
+    def test_real_removal_after_shader_heap_advice(self):
+        log = "larp.exe : [advisor] NVIDIA shader heap is at default 512 MiB (can cause 0x887A0005 Device Lost crashes).\n"
+        code, report, _, _ = self.run_case(log_text=log + support.GOOD_LOG + "ERROR Present failed: 0x887A0005\n")
+        self.assertEqual(code, 1)
+        self.assertIn("device_removed", report["flags"])
+
+    def test_powershell_wrapped_advice_with_repeated_hresult(self):
+        lines = [r".\larp.exe : [advisor] Le tas de shaders NVIDIA est à 512 Mio par défaut",
+                 "(risque de plantage Device Lost 0x887A0005).", "At launch.ps1:3 char:1",
+                 r"+ .\larp.exe 2>&1 | Tee-Object", "+ ~~~~~~~~~",
+                 "    + CategoryInfo          : NotSpecified: ([advisor] Le ta...st 0x887A0005).:String) [], RemoteException",
+                 "    + FullyQualifiedErrorId : NativeCommandError", ""]
+        for sep in ("\n", "\r\n"):
+            log = sep.join(lines)
+            self.assertFalse(analyze.parse_log_text(log)["device_removed"])
+            self.assertTrue(analyze.parse_log_text(log + "Present failed: 0x887A0005")["device_removed"])
+
     def test_device_removal_in_larp_gpu_wording(self):
         for line in (
             "2026-12-06T12:00:30.000000Z ERROR larp_gpu::draw: host device: removed while buffer views of the heap "
@@ -316,6 +384,23 @@ class AnalyzeTests(unittest.TestCase):
         ):
             with self.subTest(line=line):
                 log = support.GOOD_LOG.replace("title exited with 0", "title exited with 3") + line
+                code, report, _, _ = self.run_case(log_text=log)
+                self.assertEqual(code, 1)
+                self.assertIn("crash", report["flags"])
+
+    def test_larp_ending_the_process_itself_is_crash(self):
+        # The process ends with no title exit line: a host GPU failure's TerminateProcess, and the `abort` of a
+        # trapped unimplemented import or a lost hook return address. Their stderr lines are all the log keeps.
+        for line in (
+            "larp: host GPU failure: no thread to land submissions sent ahead: Access is denied. (os error 5)\n",
+            "larp: unimplemented import xapi.dll!XFoo called\n",
+            (
+                "larp: the map mouse hook returned on thread title-7 with no call of it pending "
+                "(its return address is lost); ending\n"
+            ),
+        ):
+            with self.subTest(line=line):
+                log = support.GOOD_LOG.replace("2026-12-06T12:05:00Z INFO title exited with 0\n", line)
                 code, report, _, _ = self.run_case(log_text=log)
                 self.assertEqual(code, 1)
                 self.assertIn("crash", report["flags"])
@@ -476,6 +561,22 @@ class AnalyzeTests(unittest.TestCase):
         code, report, _, _ = self.run_case(summary=summary, args=["--measure-sec", "300"])
         self.assertEqual(code, 2)
         self.assertIn("incomplete_timing", report["flags"])
+
+    def test_short_csv_cannot_validate_full_length_summary(self):
+        for csv_text in (
+            support.make_csv([500.0] * 20),
+            support.make_csv([500.0] * 20, header=support.CSV_HEADER_NO_TIME, with_time=False),
+        ):
+            with self.subTest(header=csv_text.splitlines()[0]):
+                code, report, _, _ = self.run_case(summary=support.make_summary(seconds=300), csv_text=csv_text)
+                self.assertEqual(code, 2)
+                self.assertIn("incomplete_timing", report["flags"])
+                self.assertEqual(report["capture"]["seconds"], 10.0)
+
+    def test_csv_endpoint_within_timing_tolerance(self):
+        code, report, _, _ = self.run_case(csv_text=support.make_csv([500.0] * 596))
+        self.assertEqual(code, 0)
+        self.assertEqual(report["capture"]["seconds"], 298.0)
 
     def test_missing_measure_sec_is_inconclusive(self):
         summary = support.make_summary()

@@ -1227,6 +1227,12 @@ fn try_set_with_recomp_fallback(
     (code, recomp)
 }
 
+fn active_dlssg_flags() -> u32 {
+    // NVIDIA DLSS-G: retain resources across temporary disable and let the SDK
+    // suspend generation automatically when the tagged UI is a full-screen menu.
+    abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF | abi::DLSSG_ENABLE_FULLSCREEN_MENU_DETECTION
+}
+
 fn switch(
     functions: &Functions,
     state: &mut State,
@@ -1288,7 +1294,7 @@ fn switch(
     let try_set = |enable: bool, gen_count: u32, recomp: bool| -> i32 {
         let mut options = abi::DlssgOptions::new(if enable { abi::DLSSG_ON } else { abi::DLSSG_OFF });
         options.num_frames_to_generate = gen_count.max(1);
-        options.flags = abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF;
+        options.flags = active_dlssg_flags();
         options.num_back_buffers = buffers();
         options.color_width = size[0];
         options.color_height = size[1];
@@ -1311,6 +1317,7 @@ fn switch(
     );
     tracing::info!(
         on,
+        requested_multiplier = if wanted != 0 { wanted + 1 } else { 1 },
         times = if on { generated + 1 } else { 1 },
         hudless_format = desired_hudless,
         ui_format = desired_ui,
@@ -1513,6 +1520,13 @@ pub(crate) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dlssg_keeps_resources_and_detects_fullscreen_menus() {
+        let flags = active_dlssg_flags();
+        assert_ne!(flags & abi::DLSSG_RETAIN_RESOURCES_WHEN_OFF, 0);
+        assert_ne!(flags & abi::DLSSG_ENABLE_FULLSCREEN_MENU_DETECTION, 0);
+    }
 
     #[test]
     fn a_barred_picture_is_its_part_of_the_back_buffer() {

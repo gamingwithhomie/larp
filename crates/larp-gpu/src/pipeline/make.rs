@@ -1071,9 +1071,9 @@ enum BudgetedWait {
 ///   `LARP_QUAD_VARIANT_WAIT=1` ([`quad_variant_waits`], #1640) — and even then
 ///   skip the budget under `LARP_PIPELINE_WAIT_MS` (#1277) because
 ///   `draw::State::quad_pipeline` falls back to the base pipeline.
-/// - Without `LARP_PIPELINE_WAIT_MS` (unset or `0`), all other pipelines use
+/// - Without `LARP_PIPELINE_WAIT_MS` (unset), all other pipelines use
 ///   `DefaultPath`.
-/// - Under `LARP_PIPELINE_WAIT_MS > 0`:
+/// - With a budget set, including `0`:
 ///   - First miss (`dropped_frame == NO_DROPPED_FRAME`) spends up to `budget`
 ///     so fast PSOs still complete in-frame.
 ///   - Same-frame repeats (`frame <= dropped_frame`, also covering any earlier
@@ -1176,11 +1176,12 @@ fn run_budgeted_wait(
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     let ms = raw?.trim().parse::<u64>().ok()?;
-    (ms > 0).then(|| Duration::from_millis(ms))
+    Some(Duration::from_millis(ms))
 }
 
 /// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
-/// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
+/// non-lasting graphics pipelines. `0` = zero-ms wait budget on first miss
+/// (skip that frame); unset keeps the default wait path.
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -2471,6 +2472,9 @@ fn wait(p: &Pending, frame: u64) {
 /// Waits up to `budget` per title frame (shared across all threads) for a
 /// worker to finish `p`, never calling `make_here()` on the title thread.
 fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
+    if budget.is_zero() {
+        return;
+    }
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {
@@ -3640,12 +3644,36 @@ mod tests {
     fn parse_wait_budget_handles_opt_in_values() {
         assert_eq!(parse_wait_budget(None), None);
         assert_eq!(parse_wait_budget(Some("")), None);
-        assert_eq!(parse_wait_budget(Some("0")), None);
-        assert_eq!(parse_wait_budget(Some(" 0 ")), None);
+        assert_eq!(parse_wait_budget(Some("0")), Some(Duration::ZERO));
+        assert_eq!(parse_wait_budget(Some(" 0 ")), Some(Duration::ZERO));
         assert_eq!(parse_wait_budget(Some("-5")), None);
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn zero_wait_budget_returns_immediately_without_blocking() {
+        let spent: Mutex<FrameSpent> = Mutex::new((None, Duration::ZERO));
+        run_with_frame_budget(&spent, Duration::ZERO, 1, |_| {
+            panic!("zero budget must not enter wait closure");
+        });
+
+        let p = pending("vertex", "zero_budget");
+        wait_budgeted(&p, 0, Duration::ZERO);
+        assert!(p.made.get().is_none());
+        assert_eq!(
+            budgeted_wait(false, false, NO_DROPPED_FRAME, 10, Some(Duration::ZERO), false),
+            BudgetedWait::Wait(Duration::ZERO)
+        );
+        assert_eq!(
+            budgeted_wait(false, false, 10, 10, Some(Duration::ZERO), false),
+            BudgetedWait::SkipInFlight
+        );
+        assert_eq!(
+            budgeted_wait(false, false, 10, 11, Some(Duration::ZERO), false),
+            BudgetedWait::DefaultPath
+        );
     }
 
     #[test]

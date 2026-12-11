@@ -129,9 +129,11 @@ const FATAL: [i32; 6] = [
 /// line at `rax`; `monitorx`/`mwaitx` (`0f 01 fa`/`fb`) are wait hints, so
 /// a spin loop around them works with mwaitx as a yield.
 unsafe fn emulate_amd_only(info: *mut EXCEPTION_POINTERS) -> bool {
-    // SAFETY: the system passes valid exception pointers; the faulting
-    // instruction's first byte is readable, as the CPU just fetched it, and
-    // so is the rest of its page.
+    // SAFETY: the system passes valid exception pointers. The faulting
+    // instruction's first byte was readable when the CPU fetched it, and
+    // with it the rest of its page; that it still is rests on the title
+    // not unmapping or protecting code another of its threads is running
+    // (as `console_insn::emulate`, which reads it first, rests on it).
     unsafe {
         let record = &*(*info).ExceptionRecord;
         let context = &mut *(*info).ContextRecord;

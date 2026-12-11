@@ -17,15 +17,23 @@
 //! the title has not asked for the camera lately (menus, the map), the mouse
 //! goes to the right stick as before. Nothing is hooked unless the hook's
 //! prologue matches that build's bytes.
+//!
+//! In `LARP_CONTROLS=native` the direct camera is always the one (no
+//! stand-in pad turns a stick there), and it hands the mouse over to the one
+//! consumer `crate::controls::owner` names (the weapon wheel's pointer, a
+//! lockpick minigame's stick, the map, a menu); it also notes the look
+//! block's zoom, which `weapon:next` / `weapon:prev` read to zoom a scope.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
 use larp_loader::callhook::{self, Regs};
 
 use crate::modules::gameinput::mouse;
+
+mod look;
 
 const PREFERRED: usize = 0x1_4000_0000;
 const LOOK_PULL: usize = 0x00e4_e3d0;
@@ -47,10 +55,6 @@ const HUD_SHOP_MENU: u32 = crate::namehash::joaat("shop_menu");
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
-/// The camera counts as live while the title asked for it this recently.
-const LIVE_US: u64 = 100_000;
-/// A second look camera that asks within this time gets the same motion.
-const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
 const RADIAL_HINT_MAX_AGE_US: u64 = 50_000;
 
@@ -61,14 +65,22 @@ static AFTER: AtomicUsize = AtomicUsize::new(0);
 /// walking the HUD table on the camera thread.
 static RADIAL_WHEEL_CACHED: AtomicBool = AtomicBool::new(false);
 static RADIAL_WHEEL_CACHED_US: AtomicU64 = AtomicU64::new(0);
-/// Mouse counts not yet given to the camera.
-static CAM_DX: AtomicI32 = AtomicI32::new(0);
-static CAM_DY: AtomicI32 = AtomicI32::new(0);
+/// The mouse's running totals (counts since the hook went in, never reset);
+/// each look block's cursor into them is in [`LOOK`]. Read as two loads: a
+/// torn read splits one message's motion over two calls, never loses it.
+static TOTAL_X: AtomicI64 = AtomicI64::new(0);
+static TOTAL_Y: AtomicI64 = AtomicI64::new(0);
 /// When the title last asked for the camera (µs since [`START`]; 0: never).
 static LAST_LOOK_US: AtomicU64 = AtomicU64::new(0);
-/// `(block, when, dx, dy)` of the last hand-out, for the second camera.
-static BLEND_LATCH: Mutex<(usize, u64, i32, i32)> = Mutex::new((0, 0, 0, 0));
+/// The hand-out (`look`); held only for one call's bookkeeping.
+static LOOK: Mutex<look::Look> = Mutex::new(look::Look::new());
+/// The last look block's zoom (`[block + 0x20]`, f32 bits; about 1 on foot,
+/// lower through a scope or binoculars) and when (µs; 0: never).
+static ZOOM_BITS: AtomicU32 = AtomicU32::new(0);
+static ZOOM_US: AtomicU64 = AtomicU64::new(0);
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+/// How long a noted zoom counts.
+const ZOOM_MAX_AGE_US: u64 = 500_000;
 
 fn parse_direct_camera(value: Option<&str>) -> bool {
     match value.map(|v| v.trim().to_ascii_lowercase()) {
@@ -78,10 +90,29 @@ fn parse_direct_camera(value: Option<&str>) -> bool {
     }
 }
 
+/// Whether the direct camera is wanted: with mouse and keyboard on, unless
+/// opted out (`stick` and the like); always in `native` mode, where no
+/// stand-in pad would turn a stick instead (an opt-out is reported).
+fn wanted(mode: mouse::ControlsMode, value: Option<&str>) -> bool {
+    match mode {
+        mouse::ControlsMode::Pad => false,
+        mouse::ControlsMode::Native => true,
+        _ => parse_direct_camera(value),
+    }
+}
+
 /// Direct 1:1 mouse camera is on by default when mouse and keyboard are active,
 /// unless opted out via `LARP_MOUSE_CAMERA=stick|0|off|false|emulated`.
 static WANTED: LazyLock<bool> = LazyLock::new(|| {
-    mouse::mnk_enabled() && parse_direct_camera(std::env::var("LARP_MOUSE_CAMERA").ok().as_deref())
+    // Read in `install`, after the native controls went in or did not.
+    let mode = mouse::effective_mode();
+    let value = std::env::var("LARP_MOUSE_CAMERA").ok();
+    if mode == mouse::ControlsMode::Native && !parse_direct_camera(value.as_deref()) {
+        tracing::warn!(
+            "mouse camera: the stick camera is not available with the native controls (it needs the stand-in pad); the direct camera is used"
+        );
+    }
+    mouse::mnk_enabled() && wanted(mode, value.as_deref())
 });
 /// Radians per count at `sensitivity = 1.0` (`LARP_MOUSE_CAMERA_SENS`).
 static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
@@ -148,15 +179,27 @@ fn cached_radial_wheel_active() -> bool {
 /// Raw mouse motion (counts), from `WM_INPUT` while the mouse is captured.
 pub fn add_motion(dx: i32, dy: i32) {
     if BASE.load(Ordering::Relaxed) != 0 {
-        CAM_DX.fetch_add(dx, Ordering::Relaxed);
-        CAM_DY.fetch_add(dy, Ordering::Relaxed);
+        TOTAL_X.fetch_add(i64::from(dx), Ordering::AcqRel);
+        TOTAL_Y.fetch_add(i64::from(dy), Ordering::AcqRel);
     }
+}
+
+fn totals() -> look::Totals {
+    look::Totals { x: TOTAL_X.load(Ordering::Acquire), y: TOTAL_Y.load(Ordering::Acquire) }
+}
+
+/// The last look block's zoom, when the title asked for the camera lately.
+pub fn look_zoom() -> Option<f32> {
+    let at = ZOOM_US.load(Ordering::Acquire);
+    (at != 0 && now_us().saturating_sub(at) < ZOOM_MAX_AGE_US)
+        .then(|| f32::from_bits(ZOOM_BITS.load(Ordering::Relaxed)))
+        .filter(|z| z.is_finite())
 }
 
 /// Drops motion not yet given to the camera (the mouse was let go).
 pub fn clear_motion() {
-    CAM_DX.store(0, Ordering::Relaxed);
-    CAM_DY.store(0, Ordering::Relaxed);
+    let totals = totals();
+    LOOK.lock().unwrap_or_else(|e| e.into_inner()).clear(totals);
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
@@ -167,28 +210,46 @@ pub fn camera_live() -> bool {
         return false;
     }
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
-    last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
+    last != 0 && look::Micros(now_us()).within_live_of(look::Micros(last)) && !cached_radial_wheel_active()
 }
 
-/// The motion since the last hand-out; repeated for the second camera that
-/// asks within [`BLEND_US`]. Motion gathered while the camera was not asked
-/// for (menus, the map) is dropped, so the view does not jump afterwards.
-fn take_motion(block: usize) -> (i32, i32) {
+/// The motion for the look block at `address`: all of it since that block's
+/// own last call (`look`).
+fn take_motion(address: usize) -> look::Turn {
     let now = now_us();
-    let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
-    let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
-    let (last_block, last_us, last_dx, last_dy) = *latch;
-    if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
-        return (last_dx, last_dy);
+    LAST_LOOK_US.store(now, Ordering::Relaxed);
+    let Some(block) = look::Block::new(address) else {
+        return look::Turn::NONE;
+    };
+    let totals = totals();
+    LOOK.lock().unwrap_or_else(|e| e.into_inner()).take(block, look::Micros(now), totals).turn()
+}
+
+/// What a look call does with the mouse's motion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Gate {
+    /// Not captured: dropped, and the camera counts as asked for.
+    Released,
+    /// The weapon wheel, `right_stick_mouse`, or (native) another owner has it: dropped.
+    Elsewhere,
+    /// The camera turns.
+    Camera,
+}
+
+/// `camera_owns` is always true outside `native` (`crate::controls::owner`),
+/// so there the gate is the one `mnk` had.
+pub(crate) fn gate(captured: bool, wheel_or_stick: bool, camera_owns: bool) -> Gate {
+    if !captured {
+        Gate::Released
+    } else if wheel_or_stick || !camera_owns {
+        Gate::Elsewhere
+    } else {
+        Gate::Camera
     }
-    let dx = CAM_DX.swap(0, Ordering::AcqRel);
-    let dy = CAM_DY.swap(0, Ordering::AcqRel);
-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
-    *latch = (block, now, dx, dy);
-    (dx, dy)
 }
 
 unsafe extern "C" fn look_entered(regs: *mut Regs) {
+    crate::controls::trace::thread_seen(crate::controls::trace::Site::Look);
     // SAFETY: `callhook`'s saved volatile registers and stack return slot.
     let regs = unsafe { &mut *regs };
     let block = regs.rcx;
@@ -205,24 +266,36 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     };
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
+    // SAFETY: `block` is the live `LookInputBlock` its callee just filled
+    // (`+0x00..+0x38`), checked in `look_entered`.
+    let zoom = unsafe { (block as *const u8).add(0x20).cast::<f32>().read_unaligned() };
+    ZOOM_BITS.store(zoom.to_bits(), Ordering::Relaxed);
+    ZOOM_US.store(now_us(), Ordering::Release);
 
-    if !mouse::mouse_captured() {
-        clear_motion();
-        LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+    let wheel_or_stick = cached_radial_wheel_active() || mouse::right_stick_mouse_active();
+    match gate(mouse::mouse_captured(), wheel_or_stick, crate::controls::owner::camera_owns()) {
+        Gate::Released => {
+            clear_motion();
+            LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+            return;
+        }
+        Gate::Elsewhere => {
+            clear_motion();
+            if wheel_or_stick {
+                // Keep `LAST_LOOK_US` fresh while the title is actively calling `look_pull`
+                // so releasing Alt / drag / radial wheel hands back directly to `camera_live()`
+                // without a 1-poll fallback into `smooth_mouse_stick`.
+                LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+            }
+            return;
+        }
+        Gate::Camera => {}
+    }
+    let turn = take_motion(block as usize);
+    if turn.is_none() {
         return;
     }
-    if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
-        clear_motion();
-        // Keep `LAST_LOOK_US` fresh while the title is actively calling `look_pull`
-        // so releasing Alt / drag / radial wheel hands back directly to `camera_live()`
-        // without a 1-poll fallback into `smooth_mouse_stick`.
-        LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
-        return;
-    }
-    let (dx, dy) = take_motion(block as usize);
-    if dx == 0 && dy == 0 {
-        return;
-    }
+    let look::Turn { dx, dy } = turn;
     let _ = std::panic::catch_unwind(|| {
         let base = BASE.load(Ordering::Relaxed);
         let sens = *CAMERA_SENS * mouse::camera_look_sensitivity();
@@ -379,7 +452,35 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::{Gate, gate, parse_direct_camera, wanted};
+    use crate::modules::gameinput::mouse::ControlsMode;
+
+    #[test]
+    fn the_gate_is_mnks_outside_native_and_hands_over_inside() {
+        // Outside native the owner is always the camera: mnk's gate.
+        for wheel_or_stick in [false, true] {
+            assert_eq!(gate(false, wheel_or_stick, true), Gate::Released);
+        }
+        assert_eq!(gate(true, true, true), Gate::Elsewhere);
+        assert_eq!(gate(true, false, true), Gate::Camera);
+        // Native: another owner (wheel pointer, minigame, map, menu) keeps the camera still.
+        assert_eq!(gate(true, false, false), Gate::Elsewhere);
+        assert_eq!(gate(false, false, false), Gate::Released);
+    }
+
+    #[test]
+    fn native_always_wants_the_direct_camera_and_other_modes_keep_their_opt_out() {
+        for v in [None, Some("direct"), Some("stick"), Some("off")] {
+            assert!(wanted(ControlsMode::Native, v), "{v:?}");
+            assert!(!wanted(ControlsMode::Pad, v), "{v:?}");
+        }
+        for mode in [ControlsMode::Auto, ControlsMode::Mnk] {
+            assert!(wanted(mode, None));
+            assert!(wanted(mode, Some("direct")));
+            assert!(!wanted(mode, Some("stick")));
+            assert!(!wanted(mode, Some("0")));
+        }
+    }
 
     /// The HUD names hash to the values the title's HUD manager keys by.
     #[test]

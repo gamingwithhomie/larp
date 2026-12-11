@@ -161,9 +161,7 @@ pub fn run(
             PromptsAsked::Xbox => None,
             PromptsAsked::Forced(style) => Some(style),
         };
-        let live = asked == PromptsAsked::Auto
-            && larp_hle::modules::gameinput::mouse::controls_mode()
-                == larp_hle::modules::gameinput::mouse::ControlsMode::Auto;
+        let live = follows_last_input(asked, larp_hle::modules::gameinput::mouse::controls_mode());
         let plan: Option<(Vec<Style>, larp_game::prompts::hook::Pick, &str)> = if live {
             Some((
                 vec![Style::KeyCaps, Style::PlayStation],
@@ -183,6 +181,16 @@ pub fn run(
             })
         };
         if let Some((styles, pick, label)) = plan {
+            // LARP_CONTROLS=native: the native bindings' keys once those
+            // controls are in, never controls.ini's (they drive the stand-in
+            // pad, which that mode does not use; it is back only where the
+            // native controls cannot go in, and so are those keys).
+            let mode = larp_hle::modules::gameinput::mouse::controls_mode();
+            if styles.iter().any(|&style| wants_native_keys(style, mode)) {
+                larp_game::prompts::use_key_source(larp_game::prompts::KeySource {
+                    caps: larp_hle::controls::prompts::caps,
+                });
+            }
             if styles.contains(&Style::KeyCaps)
                 && larp_hle::modules::gameinput::mouse::mnk_enabled()
             {
@@ -305,6 +313,12 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // The native keyboard & mouse controls (`LARP_CONTROLS=native`): all of
+    // them or none, after the build's table is checked against the image.
+    // Before the mouse camera and the vehicle controls, which ask whether
+    // they went in (not in, the session is `mnk` for those too).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::controls::install(&hash, image.base(), image.info().size_of_image as usize) };
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
@@ -835,6 +849,7 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
             ControlsMode::Mnk => "mnk",
             ControlsMode::Pad => "pad",
             ControlsMode::Auto => "auto",
+            ControlsMode::Native => "native",
         },
         style = match style {
             Some(larp_game::prompts::Style::KeyCaps) => "key caps",
@@ -866,6 +881,16 @@ fn follow_last_input(
     }
 }
 
+/// Whether the prompts follow the last device used: `LARP_PROMPTS=auto` with
+/// the controls taking keys and a controller at once (`auto`, `native`).
+fn follows_last_input(
+    asked: PromptsAsked,
+    mode: larp_hle::modules::gameinput::mouse::ControlsMode,
+) -> bool {
+    use larp_hle::modules::gameinput::mouse::ControlsMode;
+    asked == PromptsAsked::Auto && matches!(mode, ControlsMode::Auto | ControlsMode::Native)
+}
+
 /// [`auto_prompt_style`]'s choice; the pad checks are asked only when needed
 /// (an empty XInput slot is slow to answer).
 fn pick_prompt_style(
@@ -886,13 +911,38 @@ fn pick_prompt_style(
     }
 }
 
+/// Whether the key caps come from the native controls' bindings: key caps
+/// with `LARP_CONTROLS=native`.
+fn wants_native_keys(
+    style: larp_game::prompts::Style,
+    mode: larp_hle::modules::gameinput::mouse::ControlsMode,
+) -> bool {
+    style == larp_game::prompts::Style::KeyCaps
+        && mode == larp_hle::modules::gameinput::mouse::ControlsMode::Native
+}
+
 #[cfg(test)]
 mod prompt_style_tests {
-    use super::{PromptsAsked, follow_last_input, pick_prompt_style, prompts_asked};
+    use super::{
+        PromptsAsked, follow_last_input, follows_last_input, pick_prompt_style, prompts_asked,
+        wants_native_keys,
+    };
     use larp_hle::modules::gameinput::LastInput;
     use larp_game::prompts::Style;
     use larp_hle::modules::gameinput::mouse::ControlsMode;
     use std::ffi::OsStr;
+
+    #[test]
+    fn prompts_follow_the_last_device_under_the_native_controls_too() {
+        for mode in [ControlsMode::Native, ControlsMode::Auto] {
+            assert!(follows_last_input(PromptsAsked::Auto, mode), "{mode:?}");
+            assert!(!follows_last_input(PromptsAsked::Xbox, mode), "{mode:?}");
+            assert!(!follows_last_input(PromptsAsked::Forced(Style::KeyCaps), mode), "{mode:?}");
+        }
+        for mode in [ControlsMode::Mnk, ControlsMode::Pad] {
+            assert!(!follows_last_input(PromptsAsked::Auto, mode), "{mode:?}");
+        }
+    }
 
     #[test]
     fn prompts_variable_maps_each_word_to_its_style() {
@@ -963,6 +1013,32 @@ mod prompt_style_tests {
     }
 
     #[test]
+    fn native_mode_keeps_a_controllers_prompts_as_auto_does() {
+        // Chosen once at start, as in auto: a PlayStation pad's symbols, an
+        // Xbox pad's own pictures, key caps with no controller.
+        assert_eq!(pick_prompt_style(ControlsMode::Native, || true, || true), Some(Style::PlayStation));
+        assert_eq!(pick_prompt_style(ControlsMode::Native, || false, || true), None);
+        assert_eq!(pick_prompt_style(ControlsMode::Native, || false, || false), Some(Style::KeyCaps));
+        for (ps, xinput) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert_eq!(
+                pick_prompt_style(ControlsMode::Native, || ps, || xinput),
+                pick_prompt_style(ControlsMode::Auto, || ps, || xinput),
+                "{ps} {xinput}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_native_key_caps_take_the_native_bindings_keys() {
+        assert!(wants_native_keys(Style::KeyCaps, ControlsMode::Native));
+        assert!(!wants_native_keys(Style::PlayStation, ControlsMode::Native));
+        for mode in [ControlsMode::Auto, ControlsMode::Mnk, ControlsMode::Pad] {
+            assert!(!wants_native_keys(Style::KeyCaps, mode), "{mode:?}");
+            assert!(!wants_native_keys(Style::PlayStation, mode), "{mode:?}");
+        }
+    }
+
+    #[test]
     fn mnk_never_asks_about_pads() {
         let style = pick_prompt_style(
             ControlsMode::Mnk,
@@ -989,6 +1065,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
+            "native" => Some("native"),
             _ => None,
         }),
         ("prompts", "LARP_PROMPTS", |v| match v {

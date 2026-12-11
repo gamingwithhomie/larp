@@ -28,6 +28,7 @@ macro_rules! assert_layout {
     }};
 }
 
+pub mod controls;
 pub mod firstperson;
 pub mod fov;
 mod host;

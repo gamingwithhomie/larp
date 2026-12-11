@@ -26,6 +26,7 @@ use crate::{HleExport, HleModule};
 
 pub mod mouse;
 mod haptics;
+pub(crate) mod layout;
 mod taps;
 mod playstation;
 mod ps5_trigger;
@@ -327,7 +328,7 @@ impl PadActivity {
     fn maps_keys(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64) -> bool {
         match mode {
             mouse::ControlsMode::Auto => !self.0.iter().any(|until| now < until.load(Ordering::Relaxed)),
-            mouse::ControlsMode::Mnk => true,
+            mouse::ControlsMode::Mnk | mouse::ControlsMode::Native => true,
             // Preserve the legacy keyboard stand-in in pad mode.
             mouse::ControlsMode::Pad => !ever_used,
         }
@@ -346,6 +347,28 @@ fn observe_host_pad(slot: usize, pad: &PadState) {
 
 fn maps_keys() -> bool {
     ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
+}
+
+/// Whether a controller has the turn over keys and mouse now, for the
+/// native controls' bindings (`crate::controls::bind`): one pressed
+/// something lately (as `auto` gives it the keys' place), or was the
+/// device used last.
+pub(crate) fn pad_turn() -> bool {
+    pad_has_turn(!ACTIVITY.maps_keys(mouse::ControlsMode::Auto, false, now()), last_input())
+}
+
+fn pad_has_turn(pressed_lately: bool, last: Option<LastInput>) -> bool {
+    pressed_lately || matches!(last, Some(LastInput::Pad | LastInput::PlayStationPad))
+}
+
+#[cfg(test)]
+#[test]
+fn a_controller_has_the_turn_while_pressed_lately_or_used_last() {
+    use LastInput::{KeyboardMouse, Pad, PlayStationPad};
+    assert!(!pad_has_turn(false, None) && !pad_has_turn(false, Some(KeyboardMouse)));
+    assert!(pad_has_turn(false, Some(Pad)) && pad_has_turn(false, Some(PlayStationPad)));
+    // A key held with the pad in use: the pad keeps it, as in `auto`.
+    assert!(pad_has_turn(true, Some(KeyboardMouse)));
 }
 
 #[cfg(test)]
@@ -373,6 +396,7 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
     assert!(activity.observe(0, &pressed, 100));
     assert!(!activity.maps_keys(Auto, true, 101));
     assert!(activity.maps_keys(Mnk, true, 101));
+    assert!(activity.maps_keys(mouse::ControlsMode::Native, true, 101), "native maps keys as mnk does");
     // Polling a held, unchanged packet renews its priority.
     assert!(!activity.observe(0, &pressed, 290_100));
     activity.observe(1, &pressed, 300_000);
@@ -471,6 +495,12 @@ trait Source: Send {
 type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
 
 fn fallback(keys: &[KeyState]) -> PadState {
+    if native_controls() {
+        use crate::controls::{output, owner};
+        let mut pad = native_pad(keys, output::taken(), &output::pad());
+        mouse::native_poll(&mut pad, owner::aiming());
+        return pad;
+    }
     if mouse::mnk_enabled() {
         return mouse::mnk_pad(keys);
     }
@@ -492,6 +522,161 @@ fn fallback(keys: &[KeyState]) -> PadState {
         left_y: on(b'W') - on(b'S'),
         right_x: on(b'L') - on(b'J'),
         right_y: on(b'I') - on(b'K'),
+    }
+}
+
+/// `LARP_CONTROLS=native` with the native controls in (`crate::controls`).
+fn native_controls() -> bool {
+    mouse::controls_mode() == mouse::ControlsMode::Native && crate::controls::installed()
+}
+
+/// Keys that press the pad in `native` mode until the native controls take
+/// them (start-up screens): Enter A, Backspace B, Y Y, the arrows the D-pad.
+/// In `crate::controls::output::STAND_IN_KEYS`' order (bit i of its mask).
+const NATIVE_STAND_IN: [(u8, u32); 7] = [
+    (0x0D, A),
+    (0x08, B),
+    (b'Y', Y),
+    (0x26, UP),
+    (0x28, DOWN),
+    (0x25, LEFT),
+    (0x27, RIGHT),
+];
+
+/// The title's pad-writer button indexes (`pad:` targets) as pad buttons.
+const NATIVE_PAD_BUTTONS: [(u32, u32); 14] = [
+    (2, LEFT_SHOULDER),
+    (3, RIGHT_SHOULDER),
+    (4, Y),
+    (5, B),
+    (6, A),
+    (7, X),
+    (8, VIEW),
+    (9, LEFT_STICK),
+    (10, RIGHT_STICK),
+    (11, MENU),
+    (12, UP),
+    (13, RIGHT),
+    (14, DOWN),
+    (15, LEFT),
+];
+
+/// What the keyboard presses on the pad in `native` mode: the stand-in keys
+/// the native controls have not `taken` (bit i: `NATIVE_STAND_IN[i]`), and
+/// the step's `pad:` targets (buttons, triggers, the left stick; its y is
+/// the title's, + down). The right stick goes in the title's own write.
+fn native_pad(keys: &[KeyState], taken: u32, out: &crate::controls::output::PadOut) -> PadState {
+    let stand_in = NATIVE_STAND_IN
+        .iter()
+        .enumerate()
+        .filter(|&(i, (vk, _))| taken & (1 << i) == 0 && keys.iter().any(|k| k.virtual_key == *vk))
+        .fold(0, |all, (_, (_, bit))| all | bit);
+    let pad = NATIVE_PAD_BUTTONS
+        .iter()
+        .filter(|(index, _)| out.buttons & (1 << index) != 0)
+        .fold(0, |all, (_, bit)| all | bit);
+    let (x, y) = out.left.unwrap_or((0.0, 0.0));
+    PadState {
+        buttons: stand_in | pad,
+        left_trigger: out.left_trigger,
+        right_trigger: out.right_trigger,
+        left_x: x,
+        left_y: -y,
+        ..Default::default()
+    }
+}
+
+/// A pad with the native controls' on top: each button pressed if either
+/// presses it, each trigger and stick axis the further of the two, so a
+/// real controller's input is never lowered or replaced.
+fn with_native(pad: PadState, keys: &PadState) -> PadState {
+    use crate::controls::output::further;
+    PadState {
+        buttons: pad.buttons | keys.buttons,
+        left_trigger: pad.left_trigger.max(keys.left_trigger),
+        right_trigger: pad.right_trigger.max(keys.right_trigger),
+        left_x: further(pad.left_x, keys.left_x),
+        left_y: further(pad.left_y, keys.left_y),
+        right_x: further(pad.right_x, keys.right_x),
+        right_y: further(pad.right_y, keys.right_y),
+    }
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+    use crate::controls::output::{PadOut, STAND_IN_KEYS};
+
+    fn key(vk: u8) -> KeyState {
+        KeyState { virtual_key: vk, ..Default::default() }
+    }
+
+    #[test]
+    fn the_stand_in_table_is_the_native_controls_one() {
+        assert_eq!(NATIVE_STAND_IN.map(|(vk, _)| vk), STAND_IN_KEYS);
+    }
+
+    #[test]
+    fn stand_in_keys_press_the_pad_until_each_is_taken_and_never_both() {
+        let keys = [key(b'W'), key(b' '), key(0x0D), key(0x26), key(0xA0)];
+        let none = PadOut::default();
+        // Nothing taken (start-up): the stand-in keys only (Enter A, Up the D-pad).
+        assert_eq!(native_pad(&keys, 0, &none), PadState { buttons: A | UP, left_x: 0.0, ..Default::default() });
+        // Enter taken (a section binds it): Up still presses the D-pad.
+        assert_eq!(native_pad(&keys, 1 << 0, &none).buttons, UP);
+        // Native input live: every stand-in key taken, nothing from keys.
+        assert_eq!(native_pad(&keys, 0x7F, &none), PadState::default());
+        assert_eq!(native_pad(&[key(0x08), key(b'Y')], 1 << 3, &none).buttons, B | Y);
+    }
+
+    #[test]
+    fn the_stand_in_pad_reads_keys_by_their_place_and_the_title_keeps_the_hosts_names() {
+        // QWERTZ: the key printed Z is at the US Y place, and Y at the US Z place.
+        let held = [
+            KeyState { virtual_key: b'Z', scan_code: 0x15, ..Default::default() },
+            KeyState { virtual_key: 0x0D, scan_code: 0x1C, ..Default::default() },
+        ];
+        let placed = layout::by_place(&held);
+        // The key at Y's place presses Y; Enter is A on every layout.
+        assert_eq!(native_pad(&placed, 0, &PadOut::default()).buttons, Y | A);
+        // Read as the host names it, the same key would not press Y.
+        assert_eq!(native_pad(&held, 0, &PadOut::default()).buttons, A);
+        // The title's keyboard reading is the host's own list, unchanged.
+        assert_eq!(held.map(|k| k.virtual_key), [b'Z', 0x0D]);
+    }
+
+    #[test]
+    fn pad_targets_press_the_pad_and_a_real_pad_is_never_lowered() {
+        let out = PadOut {
+            buttons: 1 << 2 | 1 << 6 | 1 << 15,
+            right_trigger: 1.0,
+            left: Some((0.0, -1.0)),
+            ..Default::default()
+        };
+        let typed = native_pad(&[], 0x7F, &out);
+        assert_eq!(typed.buttons, LEFT_SHOULDER | A | LEFT);
+        // The title's up (y -1) is the pad's up (+1).
+        assert_eq!((typed.left_x, typed.left_y, typed.right_trigger), (0.0, 1.0, 1.0));
+        let real = PadState {
+            buttons: X,
+            left_x: -0.6,
+            left_y: -0.4,
+            left_trigger: 0.3,
+            right_trigger: 0.5,
+            right_x: 0.9,
+            ..Default::default()
+        };
+        let merged = with_native(real, &typed);
+        assert_eq!(merged.buttons, X | LEFT_SHOULDER | A | LEFT);
+        assert_eq!((merged.left_x, merged.left_y), (-0.6, 1.0));
+        assert_eq!((merged.left_trigger, merged.right_trigger), (0.3, 1.0));
+        assert_eq!(merged.right_x, 0.9);
+        // Nothing from keys: the real pad as it is.
+        assert_eq!(with_native(real, &native_pad(&[], 0x7F, &PadOut::default())), real);
+        // Unlike the other modes' merge, which puts a held key's value in the stick's place.
+        let half = PadState { left_y: 0.5, ..Default::default() };
+        assert_eq!(with_keys(PadState { left_y: -0.9, ..Default::default() }, &half).left_y, 0.5);
+        assert_eq!(with_native(PadState { left_y: -0.9, ..Default::default() }, &half).left_y, -0.9);
     }
 }
 
@@ -1092,10 +1277,13 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
+        // larp's own readers (the settings menu, the bindings, the stand-in
+        // pad) name keys by their place; the title gets them as reported.
+        let placed = layout::by_place(&keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
-        let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
-        let events = self.state().poll(&self.devices, pads, keys, blocked);
+        let blocked = menu_input(&pads, &placed) || larp_gpu::pipeline::holding_input();
+        let events = self.state().poll(&self.devices, pads, keys, placed, blocked);
         stats::polled();
         self.deliver(events);
     }
@@ -1141,6 +1329,7 @@ impl State {
         devices: &[Device; DEVICES],
         mut pads: [Option<PadState>; PADS],
         mut keys: Vec<KeyState>,
+        mut placed: Vec<KeyState>,
         blocked: bool,
     ) -> Vec<Event> {
         let now = now();
@@ -1148,9 +1337,13 @@ impl State {
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
+            placed.clear();
         }
         if !keys.is_empty() {
             note_input(LastInput::KeyboardMouse);
+        }
+        if mouse::controls_mode() == mouse::ControlsMode::Native {
+            crate::controls::sampling::set_keys(placed.iter().map(|k| k.virtual_key));
         }
         let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();
@@ -1159,7 +1352,8 @@ impl State {
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
-        let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        let typed = if mapped { fallback(&placed) } else { PadState::default() };
+        let merge: fn(PadState, &PadState) -> PadState = if native_controls() { with_native } else { with_keys };
         let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
@@ -1169,7 +1363,7 @@ impl State {
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
             let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
-            let pad = pad.map(|p| with_keys(p, &keys));
+            let pad = pad.map(|p| merge(p, &keys));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
@@ -1853,7 +2047,8 @@ mod host {
 
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
+        GetAsyncKeyState, GetKeyboardLayout, HKL, MAPVK_VK_TO_CHAR, MAPVK_VK_TO_VSC_EX,
+        MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW,
     };
     use windows_sys::Win32::UI::Input::XboxController::{
         XINPUT_GAMEPAD, XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK,
@@ -2053,17 +2248,32 @@ mod host {
         }
     }
 
-    /// Keys held down while our process has focus, none without it.
+    /// Keys held down while our process has focus, none without it; their
+    /// scan codes from the keyboard layout of the window they go to.
     pub(super) fn keys() -> Vec<KeyState> {
-        if !focused() {
+        let Some(layout) = focused_layout() else {
             return Vec::new();
-        }
+        };
+        super::layout::follow(layout.addr(), || printed(layout));
         // Left/right modifier keys only, as devices report them; no mouse buttons (below 0x08).
         let held = (0x08..=0xFE_u8)
             .filter(|vk| !(0x10..=0x12).contains(vk))
             // SAFETY: plain queries.
             .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0);
-        key_states(held)
+        key_states(held, layout)
+    }
+
+    /// What `layout` prints at each place: the virtual key at each scan code
+    /// and the character it types without Shift.
+    fn printed(layout: HKL) -> larp_core::keyboard::Printed {
+        larp_core::keyboard::Printed::read(|scan| {
+            // SAFETY: plain queries; an unknown code gives 0.
+            unsafe {
+                let vk = MapVirtualKeyExW(u32::from(scan), MAPVK_VSC_TO_VK_EX, layout);
+                let typed = if vk == 0 { 0 } else { MapVirtualKeyExW(vk, MAPVK_VK_TO_CHAR, layout) };
+                (vk, typed)
+            }
+        })
     }
 
     #[cfg(test)]
@@ -2072,7 +2282,8 @@ mod host {
 
         #[test]
         fn key_states_preserve_order_and_virtual_keys() {
-            let keys = key_states([b'A', b'B', b'Z'].into_iter());
+            // SAFETY: plain query (this thread's layout).
+            let keys = key_states(b"ABZ".iter().copied(), unsafe { GetKeyboardLayout(0) });
 
             assert_eq!(
                 keys.iter().map(|key| key.virtual_key).collect::<Vec<_>>(),
@@ -2080,12 +2291,119 @@ mod host {
             );
             assert!(keys.iter().all(|key| key.code_point == 0 && !key.dead_key));
         }
+
+        /// The host's own layout tables, through the code the poll runs: on each, the key
+        /// a layout has at a place is read back as that place's US key, and French and
+        /// German print what their keyboards do. A layout the host does not have (it
+        /// answers with its default one, as under Wine) is checked for the first only.
+        #[test]
+        fn on_the_hosts_layouts_a_key_reads_as_its_place_and_caps_show_what_it_prints() {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                GetKeyboardLayoutList, KLF_NOTELLSHELL, LoadKeyboardLayoutW, UnloadKeyboardLayout,
+            };
+            // (layout name, its language, what it prints at the US W, A, Q, Y, [ places)
+            let layouts: [(&str, usize, Option<[char; 5]>); 5] = [
+                ("0000040C", 0x040C, Some(['Z', 'Q', 'A', 'Y', '^'])),
+                ("00000407", 0x0407, Some(['W', 'A', 'Q', 'Z', 'Ü'])),
+                ("00010409", 0x0409, None),
+                ("00000419", 0x0419, Some(['W', 'A', 'Q', 'Y', 'Х'])),
+                ("00000409", 0x0409, Some(['W', 'A', 'Q', 'Y', '['])),
+            ];
+            let mut had = [std::ptr::null_mut(); 64];
+            // SAFETY: the list has room for the count given.
+            let count = unsafe { GetKeyboardLayoutList(had.len() as i32, had.as_mut_ptr()) };
+            let had = &had[..usize::try_from(count).unwrap_or(0)];
+            for (name, language, glyphs) in layouts {
+                let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+                // SAFETY: a NUL-terminated name; the shell is not told, and the layout
+                // is unloaded below unless the player had it.
+                let layout = unsafe { LoadKeyboardLayoutW(wide.as_ptr(), KLF_NOTELLSHELL) };
+                if layout.is_null() {
+                    continue;
+                }
+                for (scan, us) in larp_core::keyboard::PLACES {
+                    // SAFETY: plain query.
+                    let vk = unsafe { MapVirtualKeyExW(u32::from(scan), MAPVK_VSC_TO_VK_EX, layout) };
+                    let Some(vk) = u8::try_from(vk).ok().filter(|vk| *vk != 0) else {
+                        continue;
+                    };
+                    let held = key_states([vk].into_iter(), layout);
+                    let placed = super::super::layout::by_place(&held);
+                    assert_eq!(placed[0].virtual_key, us, "{name}: key {vk:#x} at scan {scan:#x}");
+                    // The title is still given the key as the host names it.
+                    assert_eq!(held[0].virtual_key, vk);
+                }
+                if let Some(glyphs) = glyphs.filter(|_| layout.addr() & 0xFFFF == language) {
+                    let printed = printed(layout);
+                    let shown = [b'W', b'A', b'Q', b'Y', 0xDB].map(|key| printed.glyph(key));
+                    assert_eq!(shown, glyphs.map(Some), "{name}");
+                }
+                if !had.contains(&layout) {
+                    // SAFETY: a layout this test loaded.
+                    unsafe { UnloadKeyboardLayout(layout) };
+                }
+            }
+        }
+
+        #[test]
+        fn the_hosts_codes_with_the_extended_fix_tell_the_nav_keys_from_the_numpad() {
+            // SAFETY: plain queries (this thread's layout).
+            let code = |vk: u8| {
+                extended_scan(vk, unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC_EX, GetKeyboardLayout(0)) })
+            };
+            for vk in EXTENDED_KEYS {
+                assert_eq!(code(vk) >> 8, 0xE0, "vk {vk:#x}: {:#x}", code(vk));
+            }
+            // The numpad's keys keep their plain codes (Num8 is Up's code without the prefix).
+            for (num, nav) in [(0x68, 0x26), (0x62, 0x28), (0x64, 0x25), (0x66, 0x27), (0x69, 0x21)] {
+                assert_eq!(code(num) >> 8, 0, "vk {num:#x}");
+                assert_eq!(code(num), code(nav) & 0xFF, "vk {num:#x}");
+            }
+        }
     }
 
-    fn key_states(held: impl Iterator<Item = u8>) -> Vec<KeyState> {
+    /// Keys whose scan code has the 0xE0 prefix on a PC keyboard: the
+    /// navigation block (Page Up/Down, End, Home, the arrows, Insert,
+    /// Delete), the Windows and menu keys, the numpad's divide, and the
+    /// right Ctrl and Alt.
+    const EXTENDED_KEYS: [u8; 16] = [
+        0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5C, 0x5D, 0x6F, 0xA3, 0xA5,
+    ];
+
+    /// `mapped` (the host's scan code for `vk`) with the 0xE0 prefix an
+    /// extended key needs. Measured on Windows 11: `MapVirtualKeyW(vk,
+    /// MAPVK_VK_TO_VSC_EX)` gives the navigation block the numpad's codes
+    /// (Up 0x48, as Num8), and only Win, Menu, numpad divide, right Ctrl
+    /// and Alt get the prefix; Wine gives none. A key's state carries its
+    /// scan code, so a title that tells keys by it reads Up as Num8. Used in
+    /// `native` mode only (the other modes keep the host's codes).
+    fn extended_scan(vk: u8, mapped: u32) -> u32 {
+        if mapped != 0 && mapped & 0xFF00 == 0 && EXTENDED_KEYS.contains(&vk) {
+            0xE000 | mapped
+        } else {
+            mapped
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn only_an_extended_key_without_the_prefix_gets_it() {
+        assert_eq!(extended_scan(0x26, 0x48), 0xE048);
+        assert_eq!(extended_scan(0x2E, 0x53), 0xE053);
+        assert_eq!(extended_scan(0xA3, 0xE01D), 0xE01D);
+        assert_eq!(extended_scan(0x68, 0x48), 0x48);
+        assert_eq!(extended_scan(0x26, 0), 0);
+        assert_eq!(extended_scan(b'W', 0x11), 0x11);
+    }
+
+    fn key_states(held: impl Iterator<Item = u8>, layout: HKL) -> Vec<KeyState> {
+        let native = super::native_controls();
         held.map(|vk| KeyState {
             // SAFETY: plain query.
-            scan_code: unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) },
+            scan_code: match unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC_EX, layout) } {
+                code if native => extended_scan(vk, code),
+                code => code,
+            },
             virtual_key: vk,
             // shortcut: no characters (code point 0);
             // the title reads scan codes and virtual keys only.
@@ -2094,13 +2412,16 @@ mod host {
         .collect()
     }
 
-    /// The foreground window is one of ours (the title's or our fallback).
-    fn focused() -> bool {
+    /// The keyboard layout of the foreground window when it is one of ours
+    /// (the title's or our fallback); `None` when another process has focus.
+    /// A layout is kept per thread, and this one may never have taken the
+    /// player's switch: the window's own thread has.
+    fn focused_layout() -> Option<HKL> {
         let mut process = 0;
         // SAFETY: plain queries; a null window gives process 0.
         unsafe {
-            GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
-            process == GetCurrentProcessId()
+            let thread = GetWindowThreadProcessId(GetForegroundWindow(), &mut process);
+            (process == GetCurrentProcessId()).then(|| GetKeyboardLayout(thread))
         }
     }
 

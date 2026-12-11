@@ -886,8 +886,7 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
 
 #[cfg(test)]
 mod oversized_generation_tests {
-    use super::{downscaled, fitting_size, oversized_generation_warning, frames_generated, OUTPUT_SIZE, PRESENT_WINDOW};
-    use std::sync::atomic::Ordering;
+    use super::{downscaled, fitting_size, generation_warning, oversized_generation_warning};
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-9
@@ -972,29 +971,35 @@ mod oversized_generation_tests {
             None
         );
 
-/// `frames_generated` is reached only after a frame is generated, so the
-    /// states where it must say nothing are the ones before that: no window,
-    /// no output size, and the once-per-run latch. The message itself is the
-    /// helper's, covered above and by the sizing tests.
-    #[test]
-    fn frames_generated_says_nothing_before_a_frame_is_generated() {
-        // Frame generation off, or asked for on a host with no generator: no
-        // frame is generated, so this is what a run in those states shows.
-        PRESENT_WINDOW.store(0, Ordering::Relaxed);
-        OUTPUT_SIZE.store(0, Ordering::Relaxed);
-        frames_generated();
-        frames_generated();
-
-        // A window with no output size yet (the swap chain not made).
-        PRESENT_WINDOW.store(1, Ordering::Relaxed);
-        OUTPUT_SIZE.store(0, Ordering::Relaxed);
-        frames_generated();
-
-        // The once-per-run latch: the counter moves, the warning is said at
-        // most once, and nothing here asserts on the log text.
-        OUTPUT_SIZE.store(((3840u64) << 32) | 2160, Ordering::Relaxed);
-        frames_generated();
     }
+
+    /// The gate `frames_generated` consults, with its inputs explicit
+    /// (`hwnd`/`size` as the statics hold them, `client` as read from the
+    /// window, `offered` as the setting offers): no window, no output size,
+    /// an unreadable client, or an output the window shows whole all say
+    /// nothing, and only an oversized output in a readable window warns.
+    /// The generator-off and generator-supported states never reach the
+    /// gate (no frame is generated there); this pins every distinction the
+    /// gate itself makes, without writing the process-wide statics.
+    #[test]
+    fn the_generation_warning_gate_takes_explicit_inputs() {
+        fn packed(w: u32, h: u32) -> u64 {
+            (u64::from(w) << 32) | u64::from(h)
+        }
+        // No window yet: nothing to warn into.
+        assert_eq!(generation_warning(0, packed(3840, 2160), Some((2560, 1440)), OFFERED), None);
+        // A window, but the swap chain has no size yet.
+        assert_eq!(generation_warning(1, 0, Some((2560, 1440)), OFFERED), None);
+        // Window and size, but the client area cannot be read.
+        assert_eq!(generation_warning(1, packed(3840, 2160), None, OFFERED), None);
+        // An output the window shows whole (scaled up, or exact fit): the
+        // supported case says nothing.
+        assert_eq!(generation_warning(1, packed(2560, 1440), Some((3840, 2160)), OFFERED), None);
+        assert_eq!(generation_warning(1, packed(2560, 1440), Some((2560, 1440)), OFFERED), None);
+        // Oversized output in a readable window: the warning, naming the
+        // largest offered size the window shows whole.
+        let said = generation_warning(1, packed(3840, 2160), Some((2560, 1440)), OFFERED).unwrap();
+        assert!(said.contains("LARP_RESOLUTION=2560x1440"), "{said}");
     }
 }
 
@@ -2708,6 +2713,14 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// Whether [`larp_shader::emit::ps_keep_waterfall_enabled`] defaults on:
+/// only on Windows AMD GPUs without native `SV_Barycentrics` (RDNA 1 / RX 5000),
+/// where `amdxc64.dll` hangs (`0x887A0006`) on pixel-shader
+/// `createHandleFromHeap(..., nonUniform=true)` feeding implicit-LOD samples (#417).
+fn ps_keep_waterfall_default_for(is_amd: bool, wine: bool, missing_barycentrics: bool) -> bool {
+    is_amd && !wine && missing_barycentrics
+}
+
 /// Whether the device supports `SV_Barycentrics`
 /// (`D3D12_OPTIONS3.BarycentricsSupported`), `None` if the query fails.
 pub(crate) fn barycentrics_supported(device: &ID3D12Device) -> Option<bool> {
@@ -2996,6 +3009,29 @@ fn required_shader_caps_covers_all_probe_combinations() {
             mesh_shaders_unknown: true,
         }
     );
+}
+
+#[cfg(test)]
+#[test]
+fn ps_keep_waterfall_default_is_windows_amd_without_barycentrics_only() {
+    let cases = [
+        // (is_amd, wine, missing_barycentrics, expected)
+        (false, false, false, false), // Windows NVIDIA/Intel with barycentrics
+        (false, false, true, false),  // Windows NVIDIA/Intel without barycentrics (e.g. Pascal)
+        (false, true, false, false),  // Linux/Wine NVIDIA/Intel with barycentrics
+        (false, true, true, false),   // Linux/Wine NVIDIA/Intel without barycentrics
+        (true, false, false, false),  // Windows AMD RDNA 2+ (native barycentrics)
+        (true, false, true, true),    // Windows AMD RDNA 1 (RX 5000) — only case enabled
+        (true, true, false, false),   // Linux/Wine AMD RDNA 2+ (RADV)
+        (true, true, true, false),    // Linux/Wine AMD RDNA 1 (RADV)
+    ];
+    for (is_amd, wine, missing_barycentrics, expected) in cases {
+        assert_eq!(
+            ps_keep_waterfall_default_for(is_amd, wine, missing_barycentrics),
+            expected,
+            "is_amd={is_amd} wine={wine} missing_barycentrics={missing_barycentrics}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -3447,11 +3483,22 @@ fn create() -> windows::core::Result<Host> {
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen;
         // `LARP_HOST_FLOAT` only acts there too.
-        let nvidia = adapter
+        let vendor = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x10de);
+            .map(|d| d.VendorId);
+        let nvidia = vendor == Some(0x10de);
+        let amd = vendor == Some(0x1002);
         larp_shader::emit::set_host_nvidia(nvidia);
+        let ps_keep_waterfall_default =
+            ps_keep_waterfall_default_for(amd, on_wine(), barycentrics_supported(&device) == Some(false));
+        larp_shader::emit::set_ps_keep_waterfall_default(ps_keep_waterfall_default);
+        if larp_shader::emit::ps_keep_waterfall_enabled() {
+            tracing::info!(
+                default = ps_keep_waterfall_default,
+                "shader translation: keeping console pixel-shader waterfall loops (LARP_PS_KEEP_WATERFALL)"
+            );
+        }
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = larp_shader::emit::host_float_bits(),
@@ -14949,15 +14996,22 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-/// Whether we run under Wine (ntdll exports `wine_get_version`).
+/// Whether we run under Wine. `HideWineExports` can hide the version exports
+/// from `ntdll`, so also check Wine's path-conversion exports in `kernel32`.
 pub(crate) fn on_wine() -> bool {
     static WINE: OnceLock<bool> = OnceLock::new();
     *WINE.get_or_init(|| {
         use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
-        // SAFETY: plain lookups in ntdll, always loaded.
+        // SAFETY: plain lookups in ntdll and kernel32, both always loaded.
         unsafe {
             let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
-            !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
+            let kernel32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+            let version_export =
+                !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some();
+            let path_export = !kernel32.is_null()
+                && (GetProcAddress(kernel32, c"wine_get_unix_file_name".as_ptr().cast()).is_some()
+                    || GetProcAddress(kernel32, c"wine_get_dos_file_name".as_ptr().cast()).is_some());
+            larp_core::wine::is_wine(version_export, path_export)
         }
     })
 }
@@ -15285,9 +15339,31 @@ fn client_size(hwnd: isize) -> Option<(u32, u32)> {
     })
 }
 
+/// The decision [`frames_generated`] acts on, with every input explicit so
+/// it can be tested without the statics or a window: `hwnd` is
+/// `PRESENT_WINDOW` (0 before the swap chain is made), `size` is
+/// `OUTPUT_SIZE` (`w << 32 | h`, 0 before the swap chain has a size),
+/// `client` is that window's client area as read by [`client_size`]
+/// (`None` when it cannot be read), and `offered` is the resolution
+/// setting's choices. No window, no size, or no client: nothing to say.
+/// Otherwise [`oversized_generation_warning`] decides, and it too says
+/// nothing when the window shows the output whole (the supported case).
+fn generation_warning(
+    hwnd: isize,
+    size: u64,
+    client: Option<(u32, u32)>,
+    offered: &[(u32, u32)],
+) -> Option<String> {
+    if hwnd == 0 || size == 0 {
+        return None;
+    }
+    let output = ((size >> 32) as u32, size as u32);
+    client.and_then(|client| oversized_generation_warning(output, client, offered))
+}
+
 /// Called when frame generation made a frame: once a run, warns if the
 /// swap chain is larger than the window it is shown in
-/// ([`oversized_generation_warning`]), the window read every 256th frame
+/// ([`generation_warning`]), the window read every 256th frame
 /// (it may be resized, or made the whole screen, while frames are made).
 pub(crate) fn frames_generated() {
     static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -15299,12 +15375,8 @@ pub(crate) fn frames_generated() {
         PRESENT_WINDOW.load(Ordering::Relaxed),
         OUTPUT_SIZE.load(Ordering::Relaxed),
     );
-    if hwnd == 0 || size == 0 {
-        return;
-    }
-    let output = ((size >> 32) as u32, size as u32);
-    if let Some(warning) =
-        client_size(hwnd).and_then(|client| oversized_generation_warning(output, client, crate::output_mode::output_sizes()))
+    let client = (hwnd != 0 && size != 0).then(|| client_size(hwnd)).flatten();
+    if let Some(warning) = generation_warning(hwnd, size, client, crate::output_mode::output_sizes())
         && !SAID.swap(true, Ordering::Relaxed)
     {
         tracing::warn!("{warning}");
@@ -15532,7 +15604,7 @@ impl Meter {
             };
             tracing::info!(
                 "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
-                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}",
+                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}; total interval {} us",
                 times.len(),
                 at(&times, 0.0),
                 at(&times, 0.5),
@@ -15542,6 +15614,7 @@ impl Meter {
                 at(&steps, 0.5),
                 at(&steps, 0.95),
                 at(&steps, 1.0),
+                times.iter().map(|&us| u64::from(us)).sum::<u64>(),
             );
         }
         times.clear();
@@ -19674,6 +19747,27 @@ impl Borderless {
     }
 }
 
+/// Borderless window style: strips the overlapped frame, and under Wine/Proton
+/// also sets `WS_POPUP` so Wayland/KWin/Hyprland compositors treat it as a true
+/// borderless fullscreen surface without altering native Windows DWM
+/// Direct/Composed Flip style bits.
+fn borderless_style(style: isize, wine: bool) -> isize {
+    let frame = WS_OVERLAPPEDWINDOW.0 as isize;
+    let stripped = style & !frame;
+    if wine {
+        stripped | (WS_POPUP.0 as isize)
+    } else {
+        stripped
+    }
+}
+
+/// Restored windowed style: takes the saved style but preserves the window's
+/// live `WS_VISIBLE` state so exiting borderless never hides a visible window.
+fn restored_style(saved: isize, current: isize) -> isize {
+    let visible = WS_VISIBLE.0 as isize;
+    (saved & !visible) | (current & visible)
+}
+
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
 fn switch_borderless(hwnd: HWND) {
@@ -19683,7 +19777,8 @@ fn switch_borderless(hwnd: HWND) {
     // SAFETY: our caller's window, on its own thread; plain calls on it.
     unsafe {
         if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
-            SetWindowLongPtrW(hwnd, GWL_STYLE, was.style);
+            let current = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, restored_style(was.style, current));
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
             let _ = SetWindowPlacement(hwnd, &was.placement);
             // The frame put back is drawn; also drop HWND_TOPMOST if composed borderless set it.
@@ -19706,9 +19801,8 @@ fn switch_borderless(hwnd: HWND) {
         }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let frame = WS_OVERLAPPEDWINDOW.0 as isize;
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
-        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, borderless_style(style, on_wine()));
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let m = monitor.rcMonitor;
         // Only trim 1px off borderless height when the swap chain exceeds the monitor's
@@ -21172,6 +21266,159 @@ mod mips_retire_batch_tests {
         let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
         assert!(empty.is_empty());
         assert_eq!(empty_bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod fullscreen_tests {
+    use super::*;
+
+    #[test]
+    fn borderless_style_drops_frame_sets_popup_only_on_wine_and_is_idempotent() {
+        let initial = (WS_OVERLAPPEDWINDOW | WS_VISIBLE).0 as isize;
+        let wine = borderless_style(initial, true);
+        assert_eq!(wine & (WS_OVERLAPPEDWINDOW.0 as isize), 0);
+        assert_ne!(wine & (WS_POPUP.0 as isize), 0);
+        assert_ne!(wine & (WS_VISIBLE.0 as isize), 0);
+        assert_eq!(borderless_style(wine, true), wine);
+
+        let native = borderless_style(initial, false);
+        assert_eq!(native & (WS_OVERLAPPEDWINDOW.0 as isize), 0);
+        assert_eq!(native & (WS_POPUP.0 as isize), 0);
+        assert_ne!(native & (WS_VISIBLE.0 as isize), 0);
+        assert_eq!(borderless_style(native, false), native);
+    }
+
+    #[test]
+    fn restored_style_preserves_live_visibility() {
+        let saved_hidden = WS_OVERLAPPEDWINDOW.0 as isize;
+        let current_visible = (WS_POPUP | WS_VISIBLE).0 as isize;
+        let restored = restored_style(saved_hidden, current_visible);
+        assert_ne!(restored & (WS_VISIBLE.0 as isize), 0);
+        assert_eq!(restored & (WS_OVERLAPPEDWINDOW.0 as isize), saved_hidden);
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Win32 desktop or Wine compositor"]
+    fn live_wine_borderless_hwnd_enters_fullscreen_and_restores_visible_window() {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowRect, IsWindowVisible, MSG,
+            PM_REMOVE, PeekMessageW, RegisterClassW, SW_SHOW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+            WNDCLASSW,
+        };
+        use windows::core::w;
+
+        unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            // SAFETY: delegates directly to DefWindowProcW.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        let class_name = w!("LarpBorderlessSmokeTestClass");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wnd_proc),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        // SAFETY: valid WNDCLASSW and HWND lifecycle on this thread.
+        unsafe {
+            let _ = RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class_name,
+                w!("larp borderless smoke"),
+                WS_OVERLAPPEDWINDOW,
+                100,
+                100,
+                1280,
+                720,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("CreateWindowExW");
+
+            let pump = || {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            };
+
+            // 1. Show window first, then switch to borderless (Alt+Enter on a visible window).
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            pump();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            pump();
+            switch_borderless(hwnd);
+            pump();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            pump();
+
+            let mut monitor = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+            assert!(GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool());
+            let mut rc = RECT::default();
+            GetWindowRect(hwnd, &mut rc).expect("GetWindowRect borderless");
+            let bl_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            println!(
+                "borderless: style={bl_style:#x} visible={} rect=({}, {}, {}, {}) monitor=({}, {}, {}, {}) wine={}",
+                IsWindowVisible(hwnd).as_bool(),
+                rc.left,
+                rc.top,
+                rc.right,
+                rc.bottom,
+                monitor.rcMonitor.left,
+                monitor.rcMonitor.top,
+                monitor.rcMonitor.right,
+                monitor.rcMonitor.bottom,
+                on_wine(),
+            );
+            assert!(IsWindowVisible(hwnd).as_bool(), "borderless window must be visible");
+            assert_eq!(bl_style & (WS_OVERLAPPEDWINDOW.0 as isize), 0, "overlapped frame must be stripped");
+            if on_wine() {
+                assert_ne!(bl_style & (WS_POPUP.0 as isize), 0, "Wine borderless must set WS_POPUP");
+            }
+            let filled = (rc.right - rc.left, rc.bottom - rc.top)
+                == (monitor.rcMonitor.right - monitor.rcMonitor.left, monitor.rcMonitor.bottom - monitor.rcMonitor.top);
+            println!("borderless fills monitor: {filled}");
+            assert!(filled, "borderless window must fill the monitor");
+
+            // 2. Restore windowed (Alt+Enter): must preserve live WS_VISIBLE.
+            //    Also verify the hidden-capture edge case: clear WS_VISIBLE in saved `WINDOWED`
+            //    (as occurs when borderless was requested before ShowWindow) and assert restore
+            //    still keeps the live window visible.
+            if let Some(w) = WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                w.style &= !(WS_VISIBLE.0 as isize);
+            }
+            switch_borderless(hwnd);
+            pump();
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            pump();
+
+            let mut restored_rc = RECT::default();
+            GetWindowRect(hwnd, &mut restored_rc).expect("GetWindowRect restored");
+            let rest_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            println!(
+                "restored:   style={rest_style:#x} visible={} rect=({}, {}, {}, {})",
+                IsWindowVisible(hwnd).as_bool(),
+                restored_rc.left,
+                restored_rc.top,
+                restored_rc.right,
+                restored_rc.bottom,
+            );
+            assert!(IsWindowVisible(hwnd).as_bool(), "restored window must stay visible (WS_VISIBLE preserved)");
+            assert_eq!(
+                rest_style & (WS_OVERLAPPEDWINDOW.0 as isize),
+                WS_OVERLAPPEDWINDOW.0 as isize,
+                "restored window must regain WS_OVERLAPPEDWINDOW"
+            );
+            assert_eq!(rest_style & (WS_POPUP.0 as isize), 0, "restored window must clear WS_POPUP");
+
+            let _ = DestroyWindow(hwnd);
+            pump();
+        }
     }
 }
 

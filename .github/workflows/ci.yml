@@ -416,8 +416,8 @@ jobs:
         env:
           WINEDLLOVERRIDES: mscoree,mshtml=;winemenubuilder.exe=d;d3d12,d3d12core=n
           WINE_D3D_CONFIG: renderer=no3d
-          # VK_DRIVER_FILES (set at install) names lavapipe alone.
-          # lavapipe lacks residencyNonResidentStrict, so vkd3d-proton caps
+          # VK_DRIVER_FILES (set at install) names lavapipe alone; the run
+          # below gives it to larp-shader's binaries only. lavapipe lacks residencyNonResidentStrict, so vkd3d-proton caps
           # it at feature level 11_1, and FP32 denormal controls, so at shader
           # model 6.0; larp-shader's device tests need 12_0 and 6.6. These make
           # vkd3d-proton report them anyway: a test that depends on FP32
@@ -436,12 +436,39 @@ jobs:
           ran=0
           table="| Test binary | Exit | Passed | Failed | Ignored | Skipped |"$'\n'"|---|---|---|---|---|---|"
           bad=()
+          # lavapipe is the D3D12 device for larp-shader's binaries alone: their
+          # GPU tests make their own SM 6.6 device and need one. Every other
+          # binary runs with no Vulkan driver, as on a machine without a
+          # supported GPU: larp's host device refuses lavapipe (it lacks
+          # VK_KHR_fragment_shader_barycentric, so vkd3d-proton reports no
+          # SV_Barycentrics and turns its mesh shaders off as well), and in a
+          # test binary that refusal panics.
+          # Skipped on lavapipe: larp-shader tests whose "hardware" checks
+          # expect a real GPU's results. Under this Wine's DXGI every device
+          # looks the same, so lavapipe passes for the hardware adapter:
+          shader_skips=(
+            # WaveSize(32): lavapipe's only subgroup size is 8.
+            emit::buffer_tests::gpu::a7_mbcnt_all_ones_fast_path_eliminates_countbits
+            # max/min of +0 and -0: lavapipe's zero sign differs from a GPU's.
+            emit::buffer_tests::gpu::host_float_tests::fmax_fmin_bit0_matches_baseline_across_edge_cases
+            emit::buffer_tests::gpu::host_float_tests::med3_bit2_matches_baseline_for_all_permutations_and_edge_cases
+            # Point samples at lod 0.5: lavapipe reads another level than a GPU.
+            emit::buffer_tests::gpu::point_samples_on_a_texel_edge_read_the_texel_after_it
+          )
           while IFS=$'\t' read -r manifest exe; do
             name="$(basename "$exe")"
             log="$RUNNER_TEMP/$name.log"
             echo "::group::$name"
+            if [[ "$manifest" == */crates/larp-shader/Cargo.toml ]]; then
+              device=()
+              args=(--exact)
+              for t in "${shader_skips[@]}"; do args+=(--skip "$t"); done
+            else
+              device=(VK_LOADER_DRIVERS_DISABLE='*')
+              args=()
+            fi
             (cd "$(dirname "$manifest")" &&
-              CARGO_MANIFEST_DIR="$PWD" wine "$exe") > "$log" 2>&1
+              env "${device[@]}" CARGO_MANIFEST_DIR="$PWD" wine "$exe" "${args[@]}") > "$log" 2>&1
             code=$?
             # A test binary's output is untrusted text: stop workflow-command
             # processing while it is replayed (the token is unguessable).

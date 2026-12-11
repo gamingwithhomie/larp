@@ -298,8 +298,16 @@ mod tests {
     /// never would.
     #[test]
     fn the_report_carries_the_host_submission_state() {
-        let (head, lines) = report("no frame begun for a while (test)");
+        // A queue detail is not another waiting thread. Keep it in the
+        // report body without inflating the thread count in the header.
+        let (head, lines) = report(
+            "no frame begun for a while (test)",
+            vec!["queue 0x1 kind 0 stands at nothing".into()],
+        );
         assert!(head.starts_with("stall: no frame begun for a while (test);"));
+        let thread_waits = lines.iter().filter(|line| line.starts_with("thread ")).count();
+        assert!(head.contains(&format!("{thread_waits} threads of ours noted a wait")));
+        assert!(lines.iter().any(|line| line.starts_with("queue ")));
         let host = lines.last().expect("the host state is the last line");
         assert!(host.starts_with("host state at the stall: "));
         assert!(host.contains("the submitting thread was "));
@@ -401,7 +409,7 @@ fn name_of(thread: u32) -> String {
 /// host's submission state ([`crate::host::removal_context`]). `say`
 /// writes them; this makes the report's shape a typed value a test can
 /// assert on.
-fn report(why: &str) -> (String, Vec<String>) {
+fn report(why: &str, queues: Vec<String>) -> (String, Vec<String>) {
     let now = now_ms();
     let taken = (TAKEN.load(Relaxed) as usize).min(SLOTS);
     let mut lines = Vec::new();
@@ -427,7 +435,6 @@ fn report(why: &str) -> (String, Vec<String>) {
     }
     // What waiting queues hold: a title thread may wait for a fence whose
     // signal a queue holds behind a wait (`crate::queue::held_report`).
-    let queues = crate::queue::held_report();
     // The host's own submission state — what the submitting thread held,
     // the retirement/fence accounting and the last things done to the
     // host's objects — is part of every report: under Wine a GPU fault
@@ -444,7 +451,7 @@ fn report(why: &str) -> (String, Vec<String>) {
     let head = format!(
         "stall: {why}; {}; {} threads of ours noted a wait ({idle} more idle); guards' lock {} ({}), journal's {} ({}); {}",
         crate::host::submitting_now(),
-        lines.len() + queues.len(),
+        lines.len(),
         if locks.0 { "held" } else { "free" },
         taker(0),
         if locks.1 { "held" } else { "free" },
@@ -459,7 +466,7 @@ fn report(why: &str) -> (String, Vec<String>) {
 /// Says what every thread with a slot is waiting for, and the locks'
 /// state, under `why`.
 pub(crate) fn say(why: &str) {
-    let (head, lines) = report(why);
+    let (head, lines) = report(why, crate::queue::held_report());
     // Into a file of its own first (`stalls.log` in `LARP_DATA_DIR`):
     // if what stopped the title is the log itself (a writer that no
     // longer reads the output), the lines below never come out.

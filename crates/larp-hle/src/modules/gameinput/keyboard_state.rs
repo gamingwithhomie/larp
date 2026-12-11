@@ -14,9 +14,9 @@ const WORD_COUNT: usize = 4;
 
 // Windows/system and multimedia keys may be intercepted by the shell
 // or delivered through WM_APPCOMMAND rather than ordinary key messages.
-// Ordinary keys rely on WM_KEYUP/WM_SYSKEYUP; if an overlay, IME or hook
-// swallows a key-up while the process stays focused, that key can remain
-// held until focus is lost. Focus resynchronization is the recovery path.
+// Ordinary key presses are tracked by window messages. Recheck only cached
+// held ordinary keys when polling, so a swallowed key-up cannot leave a
+// key stuck indefinitely. A swallowed key-down still relies on focus sync.
 const POLLED_SYSTEM_KEYS: [u8; 25] = [
     0x13, 0x2C, 0x5B, 0x5C, 0x5D, 0x5F, 0x7B, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE,
     0xAF, 0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7,
@@ -164,10 +164,35 @@ fn ensure_synced() {
     ACTIVE.store(true, Ordering::Release);
 }
 
+// Reconcile only the cached held ordinary keys. The system keys already
+// have their own physical-state polling path.
+fn reconcile_released(words: &mut [u64; WORD_COUNT], mut released: impl FnMut(u8) -> bool) {
+    for vk in held_vks(*words) {
+        if !POLLED_SYSTEM_KEYS.contains(&vk) && released(vk) {
+            set_word(words, vk, false);
+        }
+    }
+}
+
 pub(super) fn snapshot() -> [u64; WORD_COUNT] {
     ensure_synced();
 
     let mut words = load_words(&KEY_STATE);
+
+    reconcile_released(&mut words, |vk| {
+        if unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
+            return false;
+        }
+        // Only a possible stale release needs the writer lock. Recheck
+        // physical state under that lock so a concurrent keydown is not
+        // overwritten by an older observation.
+        let _guard = KEYBOARD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if unsafe { GetAsyncKeyState(i32::from(vk)) } < 0 {
+            return false;
+        }
+        apply(&KEY_STATE, vk, false, false);
+        true
+    });
 
     // Preserve current state for keys that Windows may consume itself.
     for vk in POLLED_SYSTEM_KEYS {
@@ -363,6 +388,65 @@ mod tests {
         assert!(!apply(&words, 0x41, true, false));
         assert!(!apply(&words, 0x41, false, true));
         assert_eq!(held_vks(load_words(&words)).count(), 0);
+    }
+
+    #[test]
+    fn all_virtual_key_transitions_preserve_other_keys() {
+        let words: [AtomicU64; WORD_COUNT] = std::array::from_fn(|_| AtomicU64::new(0));
+        let expected: Vec<u8> = (0x08..=0xFE)
+            .filter(|vk| !(0x10..=0x12).contains(vk))
+            .collect();
+        assert_eq!(expected.len(), 244);
+        for vk in 0..=u8::MAX {
+            assert_eq!(apply(&words, vk, true, true), expected.contains(&vk));
+        }
+        assert_eq!(held_vks(load_words(&words)).collect::<Vec<_>>(), expected);
+        for &vk in &expected {
+            assert!(!apply(&words, vk, false, true));
+        }
+        assert_eq!(held_vks(load_words(&words)).collect::<Vec<_>>(), expected);
+        for (index, &vk) in expected.iter().enumerate() {
+            assert!(apply(&words, vk, false, false));
+            assert_eq!(
+                held_vks(load_words(&words)).collect::<Vec<_>>(),
+                expected[index + 1..]
+            );
+        }
+    }
+
+    #[test]
+    fn mismatched_events_do_not_change_a_held_key_or_its_neighbors() {
+        let words: [AtomicU64; WORD_COUNT] = std::array::from_fn(|_| AtomicU64::new(0));
+        for vk in [0x3F, 0x40, 0x7F, 0x80, 0xBF, 0xC0, 0xFE] {
+            assert!(apply(&words, vk, true, true));
+        }
+        let before = load_words(&words);
+        for vk in [0x3F, 0x40, 0x7F, 0x80, 0xBF, 0xC0, 0xFE] {
+            assert!(!apply(&words, vk, false, true));
+            assert_eq!(load_words(&words), before);
+        }
+        for vk in [0x3E, 0x41, 0x7E, 0x81, 0xBE, 0xC1, 0xFD] {
+            assert!(!apply(&words, vk, true, false));
+            assert_eq!(load_words(&words), before);
+        }
+    }
+
+    #[test]
+    fn reconcile_only_queries_cached_ordinary_keys_and_removes_released_ones() {
+        let mut words = [0; WORD_COUNT];
+        for vk in [0x41, 0x42, 0x5B, 0x87] {
+            set_word(&mut words, vk, true);
+        }
+        let mut queried = Vec::new();
+        reconcile_released(&mut words, |vk| {
+            queried.push(vk);
+            vk == 0x42 || vk == 0x87
+        });
+        assert_eq!(queried, [0x41, 0x42, 0x87]);
+        assert_eq!(held_vks(words).collect::<Vec<_>>(), [0x41, 0x5B]);
+        reconcile_released(&mut [0; WORD_COUNT], |_| {
+            panic!("empty cache must not query")
+        });
     }
 
     #[test]

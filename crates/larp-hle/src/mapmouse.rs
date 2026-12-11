@@ -178,6 +178,13 @@ pub(crate) fn set_live_map_mouse(spec: &str) {
         MapMouse::Full => 3,
     };
     LIVE.store(tag, Ordering::Relaxed);
+    if tag == 1 {
+        // Choosing Off live: a mouse move stored from an earlier Full
+        // session must not show the map cursor on the next map open (the
+        // activation hooks also gate on `on()` now; this clears the stale
+        // stored move at the switch itself).
+        CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+    }
 }
 
 /// Whether mouse cursor/clicks/drag/wheel drive the world map now.
@@ -190,9 +197,11 @@ fn on() -> bool {
 // the F10 `map_mouse` row both change live, and `install` runs once before
 // any title thread exists, so an install-time snapshot of the mode would
 // stranded a later live enable with no hooks to enable. The handlers gate
-// themselves at runtime instead (`on()` in `on_message`/`pad`,
-// `CURSOR_ACTIVE` in `map_center_cursor_before`, `is_map_active()` for the
-// touchpad paths), so while the map mouse is off they only track the map.
+// themselves at runtime instead (`on()` in `on_message`/`pad`, `on()`
+// with the stored move in `map_center_cursor_before`/`map_cam_returned`,
+// `is_map_active()` for the touchpad paths), so while the map mouse is
+// off they only track the map; and `gameinput::mouse` keeps the mouse
+// captured then (`off()`), so no inert Windows cursor shows.
 /// Virtual pixel scale used only when `RAYCAST_OK` is false for touchpad pan fallback.
 const TOUCHPAD_MAP_PX: f32 = 1280.0;
 
@@ -200,6 +209,31 @@ const TOUCHPAD_MAP_PX: f32 = 1280.0;
 /// is not let go when the map opens.
 pub(crate) fn wheel_only() -> bool {
     on() && mode() == MapMouse::Wheel
+}
+
+/// Whether the map mouse is off now (explicit Off, or following Mouse &
+/// keyboard while it is off): the mouse stays captured on the open map —
+/// nothing is let go and nothing is routed to the map — as in play. This
+/// is the routing the pre-`install`-independent branch had for
+/// `LARP_MAP_MOUSE=0` (no hooks, so the map never counted as active and
+/// the capture was never let go); without it, letting go shows the
+/// Windows cursor on the map while the mouse does nothing there.
+pub(crate) fn off() -> bool {
+    crate::modules::gameinput::mouse::mnk_enabled() && mode() == MapMouse::Off
+}
+
+/// Whether the mouse moves nothing while the map is open (wheel-only, or
+/// off): its stick contribution is suppressed, as for `wheel_only`.
+pub(crate) fn inert_on_map() -> bool {
+    wheel_only() || off()
+}
+
+/// Whether a stored mouse move may activate the title's map cursor now.
+/// `stored_active` is set by a move while the map mouse was on; it must
+/// not survive into a later session (or live switch) where the map mouse
+/// is off — there the cursor stays hidden until the next move while on.
+fn cursor_activation_due(stored_active: bool, enabled_now: bool) -> bool {
+    stored_active && enabled_now
 }
 static WHEEL_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_WHEEL_INVERT", "1"));
 static DRAG_INVERT: LazyLock<bool> = LazyLock::new(|| var_is("LARP_MAP_DRAG_INVERT", "1"));
@@ -456,7 +490,12 @@ unsafe extern "C" fn map_unbind_or_dtor_entered(regs: *mut Regs) {
 
 /// Before the title centres the map's cursor: put it where the mouse is.
 unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
-    if crate::settings::is_open() || !CURSOR_ACTIVE.load(Ordering::Relaxed) {
+    // Gated on the stored move and the mode now: a move stored while the
+    // map mouse was on must not activate the cursor after a live switch
+    // to Off (or while Mouse & keyboard is off).
+    if crate::settings::is_open()
+        || !cursor_activation_due(CURSOR_ACTIVE.load(Ordering::Relaxed), on())
+    {
         return;
     }
     // SAFETY: `callhook`'s saved volatile registers at `call MAP_SET_CURSOR_NORM`.
@@ -658,7 +697,10 @@ unsafe extern "C" fn map_cam_returned(rax: u64, slot: *mut u64) {
         return;
     }
     let (drag_step, wheel_delta) = take_map_inputs();
-    let mouse_cursor = CURSOR_ACTIVE.load(Ordering::Relaxed);
+    // The stored move activates the title cursor only while the map
+    // mouse is on now (touchpad drags below are unaffected: they queue
+    // with the stored move cleared and apply as before).
+    let mouse_cursor = cursor_activation_due(CURSOR_ACTIVE.load(Ordering::Relaxed), on());
     if !mouse_cursor && drag_step.is_none() && wheel_delta == 0 {
         return;
     }
@@ -1238,6 +1280,33 @@ mod tests {
         set_live_map_mouse("0");
         assert_eq!(mode(), MapMouse::Off);
         LIVE.store(before, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_stored_move_shows_the_cursor_only_while_the_map_mouse_is_on() {
+        // The activation predicate both cursor hooks use: a move stored
+        // while on shows the cursor while still on, never after a switch
+        // to Off (repeated map opens included), and nothing shows before
+        // the first move while on.
+        assert!(cursor_activation_due(true, true));
+        assert!(!cursor_activation_due(true, false));
+        assert!(!cursor_activation_due(false, true));
+        assert!(!cursor_activation_due(false, false));
+    }
+
+    #[test]
+    fn choosing_off_live_clears_a_stored_move() {
+        // Switching to Off from F10 drops a move stored during the
+        // earlier Full session, so the next map open cannot show the
+        // cursor from it.
+        let before = LIVE.load(Ordering::Relaxed);
+        let before_cursor = CURSOR_ACTIVE.load(Ordering::Relaxed);
+        CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+        set_live_map_mouse("0");
+        assert_eq!(mode(), MapMouse::Off);
+        assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed));
+        LIVE.store(before, Ordering::Relaxed);
+        CURSOR_ACTIVE.store(before_cursor, Ordering::Relaxed);
     }
 
     #[test]

@@ -2609,10 +2609,19 @@ struct MapRoute {
 /// [`MapRoute`] of `message` while the map is open. With
 /// `LARP_MAP_MOUSE=wheel` (`wheel_only`) the mouse is never let go and the
 /// map gets the wheel alone: moves, raw input and the buttons stay on the
-/// captured path, as in play.
+/// captured path, as in play. With the map mouse off (`off`) the mouse is
+/// likewise never let go and nothing goes to the map — the captured play
+/// path handles it, as when the map hooks were never installed — so no
+/// Windows cursor shows on the map for a mouse that does nothing there.
 #[cfg(windows)]
-fn map_route(wheel_only: bool, message: u32) -> MapRoute {
+fn map_route(wheel_only: bool, off: bool, message: u32) -> MapRoute {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    if off {
+        return MapRoute {
+            let_go: false,
+            to_map: false,
+        };
+    }
     if wheel_only {
         return MapRoute {
             let_go: false,
@@ -2705,7 +2714,11 @@ pub fn handle_window_message(
         }
     }
     if on_map {
-        let route = map_route(crate::mapmouse::wheel_only(), message);
+        let route = map_route(
+            crate::mapmouse::wheel_only(),
+            crate::mapmouse::off(),
+            message,
+        );
         if route.let_go && owns_capture(target) {
             set_capture(hwnd, false);
             MAP_RELEASED.store(true, Ordering::Relaxed);
@@ -3522,8 +3535,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         (0.0, 0.0)
     } else if !rs_mouse_held && crate::mousehook::camera_live() {
         (0.0, 0.0)
-    } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
-        // On the map with `LARP_MAP_MOUSE=wheel` the mouse moves nothing.
+    } else if crate::mapmouse::inert_on_map() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
+        // On the map with `LARP_MAP_MOUSE=wheel`, or the map mouse off,
+        // the mouse moves nothing.
         (0.0, 0.0)
     } else {
         smooth_mouse_stick(dx, dy, sens, invert_y)
@@ -3896,7 +3910,7 @@ mod tests {
         ];
         // `LARP_MAP_MOUSE=wheel`: the wheel goes to the map and only there
         // (the play handling, which makes D-pad presses of it, never sees it).
-        assert_eq!(map_route(true, wm::WM_MOUSEWHEEL), MapRoute { let_go: false, to_map: true });
+        assert_eq!(map_route(true, false, wm::WM_MOUSEWHEEL), MapRoute { let_go: false, to_map: true });
         // Moves, raw input, the buttons and the focus stay on the captured
         // path, as in play. The mouse is never let go, so nothing is taken
         // back when the map closes.
@@ -3904,15 +3918,28 @@ mod tests {
             .into_iter()
             .chain(buttons)
         {
-            assert_eq!(map_route(true, m), MapRoute { let_go: false, to_map: false }, "message {m:#x}");
+            assert_eq!(map_route(true, false, m), MapRoute { let_go: false, to_map: false }, "message {m:#x}");
         }
         // The full map mouse, as before: let go, and the map takes the moves,
         // the buttons (not an X button's up) and the wheel.
         for m in [wm::WM_MOUSEMOVE, wm::WM_MOUSEWHEEL].into_iter().chain(buttons) {
             let to_map = m != wm::WM_XBUTTONUP;
-            assert_eq!(map_route(false, m), MapRoute { let_go: true, to_map }, "message {m:#x}");
+            assert_eq!(map_route(false, false, m), MapRoute { let_go: true, to_map }, "message {m:#x}");
         }
-        assert_eq!(map_route(false, wm::WM_INPUT), MapRoute { let_go: true, to_map: false });
+        assert_eq!(map_route(false, false, wm::WM_INPUT), MapRoute { let_go: true, to_map: false });
+        // The map mouse off (explicit, with Mouse & keyboard on): never let
+        // go and nothing to the map, on every message — so the Windows
+        // cursor stays captured/hidden instead of showing inert on the
+        // map. Checked twice over: the routing is stateless, so a repeated
+        // map open with Off chosen routes exactly as the first did.
+        for _ in 0..2 {
+            for m in [wm::WM_MOUSEMOVE, wm::WM_MOUSEWHEEL, wm::WM_INPUT]
+                .into_iter()
+                .chain(buttons)
+            {
+                assert_eq!(map_route(false, true, m), MapRoute { let_go: false, to_map: false }, "message {m:#x}");
+            }
+        }
     }
 
     #[test]

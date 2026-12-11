@@ -3522,20 +3522,19 @@ struct SteerState {
 static STEER: Mutex<SteerState> = Mutex::new(SteerState { raw: 0.0, last_us: 0 });
 
 /// Parses `smooth_steering` / `LARP_SMOOTH_STEERING`:
-/// `0`/`off`/`false`/`no` -> `None`; `1`/`on`/`true`/`yes` -> default `120 ms`;
-/// any other finite number `> 0.0` -> clamped `30..=500 ms`.
+/// switch words via `larp_core::switch::parse_bool` (`0`/`off`/`false`/`no`/empty -> `None`;
+/// `1`/`on`/`true`/`yes` -> default `120 ms`); any other finite number `> 0.0` -> clamped `30..=500 ms`.
 fn parse_smooth_steering_ms(raw: &str) -> Option<f32> {
-    let s = raw.trim();
-    if s.is_empty() || s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("no") {
-        return None;
+    match larp_core::switch::parse_bool(raw) {
+        Some(false) => None,
+        Some(true) => Some(DEFAULT_STEERING_RAMP_MS),
+        None => raw
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(MIN_STEERING_RAMP_MS, MAX_STEERING_RAMP_MS)),
     }
-    if s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("yes") {
-        return Some(DEFAULT_STEERING_RAMP_MS);
-    }
-    s.parse::<f32>()
-        .ok()
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .map(|v| v.clamp(MIN_STEERING_RAMP_MS, MAX_STEERING_RAMP_MS))
 }
 
 fn smooth_steering_ms() -> Option<f32> {
@@ -6697,13 +6696,20 @@ mod tests {
         let _ = load_profile(&mut String::new(), &mut entries);
         assert_eq!(infer_profile(&entries), Profile::Classic);
 
-        assert_eq!(parse_smooth_steering_ms("0"), None);
-        assert_eq!(parse_smooth_steering_ms("off"), None);
-        assert_eq!(parse_smooth_steering_ms("1"), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms(""), None);
+        assert_eq!(parse_smooth_steering_ms(" 0 "), None);
+        assert_eq!(parse_smooth_steering_ms("OFF"), None);
+        assert_eq!(parse_smooth_steering_ms("no"), None);
+        assert_eq!(parse_smooth_steering_ms(" 1 "), Some(DEFAULT_STEERING_RAMP_MS));
         assert_eq!(parse_smooth_steering_ms("on"), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("YES"), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("true"), Some(DEFAULT_STEERING_RAMP_MS));
         assert_eq!(parse_smooth_steering_ms("160"), Some(160.0));
         assert_eq!(parse_smooth_steering_ms("10"), Some(MIN_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("0.5"), Some(MIN_STEERING_RAMP_MS));
         assert_eq!(parse_smooth_steering_ms("900"), Some(MAX_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("-5"), None);
+        assert_eq!(parse_smooth_steering_ms("garbage"), None);
     }
 
     #[test]

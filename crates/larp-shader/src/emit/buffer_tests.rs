@@ -524,6 +524,31 @@ pub(super) mod gpu {
         }
     }
 
+    /// AMD under Wine (`tuned_loads`): the eight dwords of a table view read at a computed
+    /// offset share one shifted, bounded base, so they take fewer bounds (`binary.i32`)
+    /// than with a bound per group of four; elsewhere the form before.
+    #[test]
+    fn scalar_raw_reads_from_one_base_share_its_bound() {
+        let mut descriptor = s_load_dwordx4(12, 4);
+        descriptor[1] |= 32; // table slot 1, entry 1
+        let mut body = descriptor.to_vec();
+        // s_buffer_load_dwordx8 s[16:23], s[12:15], register s0.
+        body.extend([0xf42c_0406, 0]);
+        body.push(vop1(0x001, 0, sgpr(23)));
+        let bounds = |tuned: bool| {
+            let wave = lower::TEST_HOST_WAVE32.replace(Some(false));
+            let amd = lower::TEST_HOST_AMD_ON_WINE.replace(Some(tuned));
+            let (_, ops) = super::super::shader::recording(|| {
+                build_cs_with_table_entry(&body, false, Some((8, ResourceType::Srv)), |_| {})
+            });
+            lower::TEST_HOST_AMD_ON_WINE.set(amd);
+            lower::TEST_HOST_WAVE32.set(wave);
+            ops.iter().filter(|o| *o == "binary.i32").count()
+        };
+        let (before, tuned) = (bounds(false), bounds(true));
+        assert!(tuned < before, "bounds: {tuned} tuned, {before} before");
+    }
+
     #[test]
     fn scalar_uint_table_uav_emits_integer_load_and_full_mask_store() {
         use super::super::by_hash::{Lowering, enter_lowering};

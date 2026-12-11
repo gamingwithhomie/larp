@@ -138,14 +138,12 @@ impl Validator {
         versions.pop()
     }
 
-    /// Loads `path`'s validator (or `dxil.dll` from the DLL search path). Off Windows there is
-    /// none to load: an error, as for a missing DLL (and the tests link there).
+    /// Off Windows there is no `dxil.dll` to load. The Win32 loader is not
+    /// named here, so a test that asks for the validator on such a host
+    /// still links and goes on without it.
     #[cfg(not(windows))]
-    pub fn load(path: Option<&std::path::Path>) -> Result<Self, String> {
-        Err(format!(
-            "no DXIL validator off Windows ({})",
-            path.map_or("dxil.dll".into(), |p| p.display().to_string())
-        ))
+    pub fn load(_path: Option<&std::path::Path>) -> Result<Self, String> {
+        Err("dxil.dll loads on Windows only".to_owned())
     }
 
     /// Loads `path`'s validator (or `dxil.dll` from the DLL search path).
@@ -233,5 +231,17 @@ impl Drop for Validator {
     fn drop(&mut self) {
         // SAFETY: we own one reference.
         unsafe { release(self.object) };
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::Validator;
+
+    /// Off Windows the validator does not load, and asking for it names no
+    /// Win32 loader symbol: with one named, this test binary does not link.
+    #[test]
+    fn load_is_an_error_off_windows() {
+        assert!(Validator::load(None).is_err());
     }
 }

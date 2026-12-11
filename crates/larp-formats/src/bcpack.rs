@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Derived from LarpCeption (https://github.com/larpalpatin/LarpCeption),
+// copyright larpalpatin, licensed GPL-3.0-or-later. Adapted for LARP, 2026.
+
 //! BCPack: lossless packing of BC1-BC7 block streams, as the console's
 //! DirectStorage hardware unpacks them. Decode only; BC2 is left out (no
 //! title data uses it).
@@ -2037,33 +2041,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// The decoder as first written ([`reference`]) on the same input: its
-    /// bytes, or its error.
-    fn first_decoder(
-        bc: u8,
-        src: &[u8],
-        len: usize,
-        t: &reference::Tables,
-    ) -> Result<Vec<u8>, &'static str> {
-        let mut out = vec![0u8; len];
-        reference::decode(bc, src, &mut out, t)
-            .map(|()| out)
-            .map_err(|e| e.0)
-    }
-
-    fn this_decoder(
-        bc: u8,
-        src: &[u8],
-        len: usize,
-        t: &Tables,
-        vector: bool,
-    ) -> Result<Vec<u8>, &'static str> {
-        let mut out = vec![0u8; len];
-        decode_with(bc, src, &mut out, t, vector)
-            .map(|()| out)
-            .map_err(|e| e.0)
     }
 
     /// On noise, with the shipped tables and ours, and on valid streams of

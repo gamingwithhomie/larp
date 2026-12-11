@@ -1,0 +1,85 @@
+name: Release Publisher Guard
+
+on:
+  pull_request:
+    paths:
+      - '.github/scripts/release-guard.cjs'
+      - '.github/tests/release-guard.test.cjs'
+      - '.github/workflows/release-guard.yml'
+      - '.github/workflows/mirror.yml'
+  push:
+    branches: [main]
+    paths:
+      - '.github/scripts/release-guard.cjs'
+      - '.github/tests/release-guard.test.cjs'
+      - '.github/workflows/release-guard.yml'
+      - '.github/workflows/mirror.yml'
+  release:
+    types: [published, edited, prereleased, released]
+
+jobs:
+  test:
+    if: github.event_name != 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Test release publisher policy
+        run: node --test .github/tests/release-guard.test.cjs
+
+  guard:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate publisher and protected-branch ancestry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ACTOR: ${{ github.actor }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          COMPARISON_STATUS=unavailable
+
+          if git fetch origin main amd-test linux-test --tags; then
+            git fetch origin '+refs/heads/release/*:refs/remotes/origin/release/*' || true
+            git fetch origin '+refs/heads/arc/*:refs/remotes/origin/arc/*' || true
+
+            if TAG_COMMIT="$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}" 2>/dev/null)"; then
+              COMPARISON_STATUS=diverged
+              PROTECTED_REFS=(
+                refs/remotes/origin/main
+                refs/remotes/origin/amd-test
+                refs/remotes/origin/linux-test
+              )
+              while IFS= read -r ref; do
+                PROTECTED_REFS+=("$ref")
+              done < <(git for-each-ref --format='%(refname)' refs/remotes/origin/release refs/remotes/origin/arc)
+
+              for ref in "${PROTECTED_REFS[@]}"; do
+                if git show-ref --verify --quiet "$ref" && git merge-base --is-ancestor "$TAG_COMMIT" "$ref"; then
+                  COMPARISON_STATUS=ahead
+                  break
+                fi
+              done
+            else
+              COMPARISON_STATUS=missing
+            fi
+          fi
+
+          if node .github/scripts/release-guard.cjs "$RELEASE_ACTOR" "$RELEASE_TAG" "$COMPARISON_STATUS"; then
+            echo "Release publisher and target commit are authorized."
+          else
+            gh release edit "$RELEASE_TAG" --draft --repo "$GITHUB_REPOSITORY"
+            echo "::error::Unauthorized release was converted to a draft."
+            exit 1
+          fi

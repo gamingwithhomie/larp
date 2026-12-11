@@ -1426,11 +1426,16 @@ fn once_failed(what: &str, result: u32) {
 fn perf_quality(ratio: f32) -> i32 {
     match ratio {
         r if r >= 0.98 => 5,  // DLAA
+        r if r >= 0.72 => 4,  // UltraQuality (0.77)
         r if r >= 0.65 => 2,  // MaxQuality (0.667)
         r if r >= 0.57 => 1,  // Balanced (0.58)
         r if r >= 0.49 => 0,  // MaxPerf (0.5)
         _ => 3,               // UltraPerformance (0.333)
     }
+}
+
+fn perf_quality_for_sizes(render: [u32; 2], output: [u32; 2]) -> i32 {
+    perf_quality(render[0] as f32 / output[0].max(1) as f32)
 }
 
 /// Makes a feature on `list` for a render size up to `render` and an output
@@ -1452,7 +1457,7 @@ fn make_feature(
         return None;
     }
     let map = Map { params, layout: ngx.layout };
-    let quality = perf_quality(render[0] as f32 / output[0].max(1) as f32);
+    let quality = perf_quality_for_sizes(render, output);
     let mut flags = 0;
     if ctx.flags & FFX_HDR != 0 {
         flags |= DLSS_IS_HDR;
@@ -1817,6 +1822,24 @@ mod tests {
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
+
+    #[test]
+    fn ultra_quality_render_scale_uses_the_ngx_ultra_quality_value() {
+        // NGX PerfQualityValue: 2 = MaxQuality, 4 = UltraQuality, 5 = DLAA.
+        assert_eq!(super::perf_quality(0.667), 2);
+        assert_eq!(super::perf_quality(0.70), 2);
+        assert_eq!(super::perf_quality(0.72), 4);
+        assert_eq!(super::perf_quality(0.77), 4);
+        assert_eq!(super::perf_quality(0.98), 5);
+    }
+
+    #[test]
+    fn ultra_quality_dimensions_use_the_same_value_passed_to_ngx() {
+        // 1968x1104 -> 2560x1440 is the Ultra Quality scale used by the runtime.
+        assert_eq!(super::perf_quality_for_sizes([1968, 1104], [2560, 1440]), 4);
+        assert_eq!(super::perf_quality_for_sizes([1712, 960], [2560, 1440]), 2);
+        assert_eq!(super::perf_quality_for_sizes([2560, 1440], [2560, 1440]), 5);
+    }
 
     #[test]
     fn negate_jitter_flag_trims_environment_whitespace() {

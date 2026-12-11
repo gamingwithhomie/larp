@@ -61,9 +61,33 @@ unsafe extern "C" {
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
 }
 
-/// The size of a heap of the pools': textures of up to this are cut from
-/// such heaps (the allocator's own default size for its heaps).
+/// The size of a heap of the pools' on a card of 10 GiB or more: textures of
+/// up to this are cut from such heaps (the allocator's own default size for
+/// its heaps).
 pub(crate) const BLOCK: u64 = 64 << 20;
+/// The size of a heap on a smaller card. A heap goes back only when it is
+/// empty, and the title's streamed textures come and go in pieces of a few
+/// megabytes: on a 6 GB card in a drive, 20 heaps of 64 MB held 506 MB of
+/// textures and 773 MB of free space, with the card past its budget by
+/// 820 MB. Half the size leaves half as much stranded in a heap with one
+/// texture left, and lets a heap empty twice as soon.
+pub(crate) const SMALL_CARD_BLOCK: u64 = 32 << 20;
+/// Cards under this have heaps of [`SMALL_CARD_BLOCK`].
+const SMALL_CARD: u64 = 10 << 30;
+
+/// The heap size for a card of `dedicated` bytes of its own memory (0:
+/// unknown, the default).
+pub(crate) fn block_for(dedicated: u64) -> u64 {
+    if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_BLOCK } else { BLOCK }
+}
+
+/// The heap size chosen at the allocator's making ([`block_for`]).
+static CHOSEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(BLOCK);
+
+/// The heap size of the pools now.
+pub(crate) fn block() -> u64 {
+    CHOSEN.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// The allocator and its pools (the shim's `Heaps`), kept for the run.
 struct Allocator(*mut c_void);
@@ -169,8 +193,11 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
         (|| -> windows::core::Result<Allocator> {
             let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                 .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
+            let dedicated = adapter.GetDesc().map_or(0, |d| d.DedicatedVideoMemory as u64);
+            let block = block_for(dedicated);
+            CHOSEN.store(block, std::sync::atomic::Ordering::Relaxed);
             let mut allocator = std::ptr::null_mut();
-            larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), BLOCK, &mut allocator).ok()?;
+            larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
             Ok(Allocator(allocator))
         })()
     };
@@ -179,7 +206,7 @@ fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
             tracing::info!(
                 "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB in the \
                  layer's pools, a heap made while the card's budget allows",
-                BLOCK >> 20
+                block() >> 20
             );
             Some(allocator)
         }
@@ -203,7 +230,7 @@ pub(crate) fn texture(
     let allocator = allocator(host)?;
     let mut texture = std::ptr::null_mut();
     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
-    let grow = crate::cardmem::may_grow(BLOCK);
+    let grow = crate::cardmem::may_grow(block());
     // SAFETY: the allocator and the device are live; `desc` is a whole
     // description the caller holds; the out pointers are ours.
     let made = unsafe {
@@ -275,7 +302,7 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Allocator, AllocatorCell, retry_due};
+    use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
@@ -319,5 +346,76 @@ mod tests {
             .is_some());
         assert_eq!(tries.load(Ordering::Relaxed), 2);
         assert!(cell.get().is_some());
+    }
+
+    #[test]
+    fn small_cards_get_smaller_heaps() {
+        assert_eq!(block_for(6 << 30), SMALL_CARD_BLOCK);
+        assert_eq!(block_for(8 << 30), SMALL_CARD_BLOCK);
+        assert_eq!(block_for(12 << 30), BLOCK);
+        assert_eq!(block_for(0), BLOCK);
+        assert_eq!(SMALL_CARD_BLOCK & 0xFFFF, 0);
+    }
+
+    /// A failure at t=0 still rests: the stored stamp is `max(1)`, so it
+    /// cannot read as "never failed" and retry every placement.
+    #[test]
+    fn a_failure_at_zero_rests_before_the_next_try() {
+        let cell = AllocatorCell::new();
+        let tries = AtomicUsize::new(0);
+        assert!(cell
+            .get_or_make_at(0, || {
+                tries.fetch_add(1, Ordering::Relaxed);
+                None
+            })
+            .is_none());
+        assert_eq!(tries.load(Ordering::Relaxed), 1);
+        // Not rested yet (the stamp is 1, so t=1000 is only 999 ms later):
+        // no new try is made.
+        assert!(cell
+            .get_or_make_at(1000, || {
+                tries.fetch_add(1, Ordering::Relaxed);
+                Some(Allocator(std::ptr::null_mut()))
+            })
+            .is_none());
+        assert_eq!(tries.load(Ordering::Relaxed), 1);
+        // Rested: tried again, and this make succeeds.
+        assert!(cell
+            .get_or_make_at(1001, || {
+                tries.fetch_add(1, Ordering::Relaxed);
+                Some(Allocator(std::ptr::null_mut()))
+            })
+            .is_some());
+        assert_eq!(tries.load(Ordering::Relaxed), 2);
+    }
+
+    /// Placements arriving together make (and publish) one allocator:
+    /// the making mutex serializes them and the double-checked load
+    /// keeps every later arrival off the make closure.
+    #[test]
+    fn concurrent_arrivals_make_and_publish_once() {
+        use std::sync::{Arc, Barrier};
+        let cell = Arc::new(AllocatorCell::new());
+        let makes = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let cell = Arc::clone(&cell);
+                let makes = Arc::clone(&makes);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let _ = barrier.wait();
+                    cell.get_or_make_at(10, || {
+                        makes.fetch_add(1, Ordering::Relaxed);
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        Some(Allocator(std::ptr::null_mut()))
+                    })
+                    .map(|a| a as *const Allocator as usize)
+                })
+            })
+            .collect();
+        let ptrs: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(makes.load(Ordering::Relaxed), 1);
+        assert!(ptrs.iter().all(|p| *p == ptrs[0] && *p != Some(0)));
     }
 }

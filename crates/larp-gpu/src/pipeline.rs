@@ -414,11 +414,22 @@ fn depth_first(container: &[u8]) -> bool {
     })
 }
 
+fn quad_mask_source(first: &Shader, fallback: bool) -> Option<&Translated> {
+    if fallback {
+        first.translate_unreplaced(false)
+    } else {
+        first.translated()
+    }
+}
+
 /// The pixel stage of the quad mask variant of a pipeline that has none, for
 /// its first stage `first` (`larp_shader::emit::quad_mask_ps`): it reads
-/// nothing of the title's and stores nothing.
-pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
-    let host = match larp_shader::emit::quad_mask_ps(&first.translated()?.host.dxil) {
+/// nothing of the title's and stores nothing. On a replacement fallback,
+/// `fallback` makes its input signature from the same original translation
+/// that the first stage will use.
+pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shader>> {
+    let source = quad_mask_source(first, fallback)?;
+    let host = match larp_shader::emit::quad_mask_ps(&source.host.dxil) {
         Ok(host) => host,
         Err(e) => {
             tracing::warn!(first = %first.hash, error = %e, "quad mask variant: no pixel stage made");
@@ -438,7 +449,11 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
     Some(Arc::new(Shader {
         stage: "pixel",
         // (not a program's hash: nothing is found by it)
-        hash: format!("{}-quad-mask", first.hash),
+        hash: format!(
+            "{}-quad-mask{}",
+            first.hash,
+            if fallback { "-fallback" } else { "" }
+        ),
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),

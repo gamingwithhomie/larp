@@ -718,7 +718,7 @@ impl HostPipeline {
         }
         // The variant's pixel stage where the pipeline has none.
         let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {
-            (true, None, Some(first)) => Some(super::quad_mask_stage(first)?),
+            (true, None, Some(first)) => Some(super::quad_mask_stage(first, false)?),
             _ => None,
         };
         // Each stage, and whether it runs its program's quad mask variant.
@@ -741,14 +741,16 @@ impl HostPipeline {
         for &(s, _, quad) in &stages {
             translation(s, quad)?;
         }
-        let try_build = |fallbacks| {
+        // The synthetic pixel stage is last, after the first stage it matches.
+        let quad_stage_index = quad_stage.as_ref().map(|_| stages.len() - 1);
+        let try_build = |build_stages, fallbacks| {
             Self::build_once(
                 device,
                 is_amd,
                 depth_bounds_supported,
                 &log_messages,
                 shaders,
-                &stages,
+                build_stages,
                 compute.is_some(),
                 mesh.is_some(),
                 quad_stage.is_some(),
@@ -757,7 +759,7 @@ impl HostPipeline {
                 fallbacks,
             )
         };
-        match try_build(None) {
+        match try_build(&stages, None) {
             Ok(pso) => Some(pso),
             Err(BuildOutcome::PassedOver) => None,
             Err(BuildOutcome::Refused) => {
@@ -778,11 +780,22 @@ impl HostPipeline {
                 if !fallbacks.iter().any(|&fallback| fallback) {
                     return None;
                 }
+                // The synthetic pixel stage's input signature came from the
+                // first stage. Rebuild it when that stage uses its fallback.
+                let fallback_quad_stage = if quad_stage_index.is_some() && fallbacks[0] {
+                    Some(super::quad_mask_stage(stages[0].0, true)?)
+                } else {
+                    None
+                };
+                let mut fallback_stages = stages.clone();
+                if let (Some(index), Some(stage)) = (quad_stage_index, fallback_quad_stage.as_ref()) {
+                    fallback_stages[index].0 = stage;
+                }
                 tracing::warn!(
                     ?shaders,
                     "host pipeline: refused with shader replacement on healthy device, retrying with translated stages"
                 );
-                try_build(Some(fallbacks)).ok()
+                try_build(&fallback_stages, Some(fallbacks)).ok()
             }
         }
     }
@@ -1956,6 +1969,28 @@ mod replacement_fallback_tests {
             threads: None,
             replaced,
         }
+    }
+
+    #[test]
+    fn quad_mask_without_pixel_uses_fallback_vertex_translation() {
+        let replaced_dxil = vec![1, 2, 3];
+        let fallback_dxil = vec![4, 5, 6];
+        // With no title pixel shader, quad=true synthesizes one from the
+        // first (vertex/mesh) stage. Its source must follow that stage on retry.
+        let vertex = Shader::for_test(
+            "vertex",
+            "0000000000000001",
+            translated(HwStage::Vs, replaced_dxil.clone(), 0, true),
+            Some(translated(HwStage::Vs, fallback_dxil.clone(), 0, false)),
+        );
+        assert_eq!(
+            super::super::quad_mask_source(&vertex, false).unwrap().host.dxil,
+            replaced_dxil
+        );
+        assert_eq!(
+            super::super::quad_mask_source(&vertex, true).unwrap().host.dxil,
+            fallback_dxil
+        );
     }
 
     #[test]

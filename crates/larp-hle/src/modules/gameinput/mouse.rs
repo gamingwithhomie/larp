@@ -4011,18 +4011,20 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             .buttons
             .iter()
             .any(|&(vk, bit)| bit == UP && bound_vk_held(keys, mb, vk));
-        let phone_open = WHEEL_PHONE_BACK.load(Ordering::Relaxed)
-            && !cinematic
-            && WHEEL_PHONE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .step(
-                    Instant::now(),
-                    true,
-                    up_held,
-                    phone_input_held(&cfg, keys, mb),
-                    wheel_phone_back_held(&cfg, keys),
-                );
+        // Always step the state machine: disabling the option or entering a
+        // cinematic camera must clear the inferred-open state, not preserve it
+        // through a short-circuited condition.
+        let phone_enabled = WHEEL_PHONE_BACK.load(Ordering::Relaxed) && !cinematic;
+        let phone_open = WHEEL_PHONE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .step(
+                Instant::now(),
+                phone_enabled,
+                phone_enabled && up_held,
+                phone_enabled && phone_input_held(&cfg, keys, mb),
+                phone_enabled && wheel_phone_back_held(&cfg, keys),
+            );
         apply_wheel_phone_back(&cfg, keys, phone_open, &mut buttons, &mut left_y);
     } else if flying {
         apply_flight_overrides(

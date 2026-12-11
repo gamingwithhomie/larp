@@ -1198,6 +1198,7 @@ static FORCED: AtomicU64 = AtomicU64::new(0);
 /// resets asked, dispatches with nothing recorded (no host list or
 /// resource), dispatches without an exposure texture, queries by type
 /// (phase count, jitter, memory, other), and descriptions not known.
+static EVALUATED: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static RESETS: AtomicU64 = AtomicU64::new(0);
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
@@ -2013,6 +2014,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     map.set_pointer(c"ViewToClipMatrix", clip);
                     // SAFETY: an open host list, a live feature and its map.
                     let result = unsafe { (ngx.evaluate)(raw, f.handle as *const c_void, map.params, std::ptr::null()) };
+                    EVALUATED.fetch_add(1, Relaxed);
                     f.history.evaluated(dispatch, result);
                     result
                 };
@@ -2059,6 +2061,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     );
                     // SAFETY: an open host list, a live feature and its map.
                     let result = unsafe { (ngx.evaluate)(raw, f.handle as *const c_void, map.params, std::ptr::null()) };
+                    EVALUATED.fetch_add(1, Relaxed);
                     f.history.evaluated(dispatch, result);
                     if succeeded(result) {
                         final_reset = reset;

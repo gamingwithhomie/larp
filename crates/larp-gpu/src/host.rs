@@ -18757,19 +18757,6 @@ impl Host {
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
-    /// The process's WDDM local-segment budget, queried without requiring the
-    /// separate non-local-segment query used by frame telemetry to succeed.
-    pub(crate) fn local_video_budget(&self) -> Option<u64> {
-        let adapter = self.adapter.as_ref()?;
-        let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-        // SAFETY: a plain local-segment query fills our initialized structure.
-        unsafe {
-            adapter
-                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local)
-                .ok()?;
-        }
-        Some(local.Budget)
-    }
 
     /// The host adapter's dedicated video memory in bytes (its physical
     /// size), or 0 where it cannot be asked. Unlike [`Self::video_memory`]'s

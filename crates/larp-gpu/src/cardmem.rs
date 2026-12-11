@@ -115,24 +115,6 @@ pub(crate) struct Figures {
     pub(crate) used: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StreamingBudget {
-    /// Raw WDDM local-segment budget, before the launch's card-budget cap.
-    pub(crate) local: Option<u64>,
-    /// Local process budget after applying `--card-budget`, when known.
-    pub(crate) budget: Option<u64>,
-}
-
-fn streaming_budget_for(local: Option<u64>, asked: u64) -> StreamingBudget {
-    let budget = match (local, asked) {
-        (Some(local), 0) => Some(local),
-        (Some(local), asked) => Some(local.min(asked)),
-        (None, 0) => None,
-        (None, asked) => Some(asked),
-    };
-    StreamingBudget { local, budget }
-}
-
 impl Figures {
     /// What the layer aims to stay under: the budget less a thirty-second
     /// of it, at least [`MARGIN_LEAST`].
@@ -209,14 +191,6 @@ pub(crate) fn figures() -> Option<Figures> {
     look().0
 }
 
-/// The WDDM local-segment budget for stream-pool selection, queried
-/// independently of the non-local telemetry used by [`figures`].
-/// `None` and `Some(0)` are deliberately distinct: the former is a failed
-/// query, the latter is a valid exhausted process budget.
-pub(crate) fn streaming_budget() -> StreamingBudget {
-    let local = crate::host::host_if_initialized().and_then(|host| host.local_video_budget());
-    streaming_budget_for(local, ASKED.load(Relaxed))
-}
 
 /// Last available sample for logging. Calling look here could refresh the
 /// budget and reset the allocation counters just to produce a report.
@@ -635,51 +609,6 @@ mod tests {
     use std::ffi::OsStr;
 
     use super::*;
-
-    #[test]
-    fn streaming_budget_keeps_local_capacity_separate_from_card_cap() {
-        let gb = |n: u64| n << 30;
-        assert_eq!(
-            streaming_budget_for(Some(gb(12)), gb(6)),
-            StreamingBudget {
-                local: Some(gb(12)),
-                budget: Some(gb(6)),
-            }
-        );
-        assert_eq!(
-            streaming_budget_for(Some(gb(6)), 0),
-            StreamingBudget {
-                local: Some(gb(6)),
-                budget: Some(gb(6)),
-            }
-        );
-    }
-
-    #[test]
-    fn streaming_budget_distinguishes_unavailable_from_exhausted_local_query() {
-        let gb = |n: u64| n << 30;
-        assert_eq!(
-            streaming_budget_for(None, 0),
-            StreamingBudget {
-                local: None,
-                budget: None,
-            }
-        );
-        assert_eq!(
-            streaming_budget_for(None, gb(4)),
-            StreamingBudget {
-                local: None,
-                budget: Some(gb(4)),
-            }
-        );
-        assert_eq!(
-            streaming_budget_for(Some(0), gb(4)),
-            StreamingBudget {
-                local: Some(0),
-                budget: Some(0),
-            }
-        );
-    }
 
     #[test]
     fn copies_are_packed_only_on_an_amd_card_short_of_memory() {

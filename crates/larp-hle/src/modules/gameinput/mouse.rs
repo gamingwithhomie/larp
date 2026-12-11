@@ -3640,7 +3640,7 @@ fn set_smooth_steering_ms(ms: Option<f32>) {
 
 fn poll_smooth_steering_with_hook(
     left_x: f32,
-    now_us: u64,
+    now_us: impl FnOnce() -> u64,
     driving: bool,
     wheel_open: bool,
     map_open: bool,
@@ -3657,7 +3657,7 @@ fn poll_smooth_steering_with_hook(
         *s = SteerState::default();
         return left_x;
     };
-    apply_smooth_steering_gate(&mut s, left_x, now_us, ramp_ms, driving, wheel_open, map_open, left_drag_active)
+    apply_smooth_steering_gate(&mut s, left_x, now_us(), ramp_ms, driving, wheel_open, map_open, left_drag_active)
 }
 
 fn apply_smooth_steering_gate(
@@ -4091,7 +4091,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
     left_x = poll_smooth_steering_with_hook(
         left_x,
-        super::now(),
+        super::now,
         driving,
         wheel_open,
         map_open,
@@ -6865,10 +6865,26 @@ mod tests {
             assert_eq!(s.last_us, 0);
         }
 
-        // Disabled by default: smooth_steering_ms() returns None when bits are 0.
+        // Disabled by default: smooth_steering_ms() returns None when bits are 0
+        // and skips evaluating the clock callback.
         let _guard = test_lock();
         let prev = SMOOTH_STEERING_MS_BITS.swap(0, Ordering::Relaxed);
         assert_eq!(smooth_steering_ms(), None);
+        let mut clock_called = false;
+        let out = poll_smooth_steering_with_hook(
+            0.75,
+            || {
+                clock_called = true;
+                1_000_000
+            },
+            true,
+            false,
+            false,
+            false,
+            || {},
+        );
+        assert_eq!(out, 0.75);
+        assert!(!clock_called);
         SMOOTH_STEERING_MS_BITS.store(prev, Ordering::Relaxed);
     }
 
@@ -6912,7 +6928,7 @@ mod tests {
         let resume_worker = Arc::clone(&resume);
 
         let handle = std::thread::spawn(move || {
-            poll_smooth_steering_with_hook(1.0, 1_016_000, true, false, false, false, move || {
+            poll_smooth_steering_with_hook(1.0, || 1_016_000, true, false, false, false, move || {
                 paused_worker.wait();
                 resume_worker.wait();
             })

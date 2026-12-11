@@ -234,7 +234,7 @@ fn now_us() -> u64 {
     START.elapsed().as_micros() as u64
 }
 
-fn ptr_ok(at: u64) -> bool {
+pub(crate) fn ptr_ok(at: u64) -> bool {
     at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
 }
 
@@ -254,6 +254,8 @@ unsafe extern "C" fn map_set_cursor_x_before(regs: *mut Regs) {
     if ptr_ok(at) {
         MAP_CURSOR_AT.store(at, Ordering::Relaxed);
     }
+    // The virtual HUD counts the map as open while it sets its cursor.
+    larp_gpu::hud_layout::note_map_cursor();
 }
 
 /// The axis (x 0, y 1) if `source` is the cursor of a live map handler: the

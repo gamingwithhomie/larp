@@ -82,7 +82,19 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.display",
         &[
-            ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
+            (
+                "look.section.output",
+                &[
+                    "*console",
+                    "+display_mode",
+                    "resolution",
+                    "+virtual_hud",
+                    "hud_placement",
+                    "hud_scale",
+                    "frame_rate",
+                    "sync_interval",
+                ],
+            ),
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
             ("look.section.effects", &["vignette", "film_grain", "lens_flares"]),

@@ -1,18 +1,18 @@
 # Capturing Linux / Proton process memory and swap pressure
 
-`sample_memory_linux.py` records process memory composition and system-wide reclaim/swap pressure while LARP runs under Proton. It uses procfs and Python's standard library only. It does not start, stop, or control the game.
+`sample_memory_linux.py` records process memory composition and system-wide reclaim/swap pressure while LARP runs under Proton. It uses procfs and Python's standard library only. It does not start, stop, or control the target process.
 
-This complements the Windows sampler in PR #3061. The Linux capture is particularly useful when the game's private-memory total grows but the host starts swapping: it separates resident anonymous pages from file-backed/shared pages and records the actual swap-in/out and PSI signals.
+This complements the Windows sampler in PR #3061. The Linux capture is particularly useful when the target process's private-memory total grows but the host starts swapping: it separates resident anonymous pages from file-backed/shared pages and records the actual swap-in/out and PSI signals.
 
 ## Run
 
-Find the host Linux PID of the game process that contains the LARP runtime. For this title, use `game_scarlett_master.exe`, not `larp.sh`, the LARP launcher, or Steam:
+Find the host Linux PID of the process that contains the LARP runtime. Do not select `larp.sh`, the LARP launcher, or the Steam client. Substitute the target executable's process name:
 
 ```bash
-pgrep -af 'game_scarlett_master.exe'
+pgrep -af '<target-process-name>'
 ```
 
-Start the capture in another terminal while reproducing the hitch:
+Start the capture in another terminal while reproducing the issue:
 
 ```bash
 python3 tools/measure/sample_memory_linux.py \
@@ -23,7 +23,7 @@ python3 tools/measure/sample_memory_linux.py \
   --output /tmp/larp-memory.csv
 ```
 
-The exact `--output` path receives the CSV. A sibling `larp-memory.summary.json` is written automatically. The sampler flushes every row, so a stopped or exited game does not discard the samples already captured.
+The exact `--output` path receives the CSV. A sibling `larp-memory.summary.json` is written automatically. The sampler flushes every row, so a stopped or exited target process does not discard the samples already captured.
 
 Defaults: 300 seconds, one-second process/system samples, and a ten-second `smaps_rollup` sample. `smaps_rollup` is slower than `status`, so it is intentionally not read on every tick.
 
@@ -60,6 +60,6 @@ All memory quantities in the CSV are bytes. The JSON summary uses MiB for memory
 - Rising `process_rss_anon_bytes` with stable `process_rss_file_bytes` and `process_rss_shmem_bytes` points toward growth in anonymous process allocations; it does not identify the allocating subsystem by itself.
 - Rising file-backed or shared RSS with stable anonymous RSS suggests looking at mapped assets, shared memory, and driver/runtime mappings before calling it a Rust heap leak.
 - A high `VmSwap` value alone does not prove active thrashing. Correlate it with swap-in/out rates, PSI, `MemAvailable`, and frame-time spikes.
-- `/proc/meminfo`, `/proc/vmstat`, and PSI are system-wide, not attributed to the LARP PID. Pair this capture with the same route's `play.log` and PresentMon capture.
+- `/proc/meminfo`, `/proc/vmstat`, and PSI are system-wide, not attributed to the target PID. Pair this capture with the same route's `play.log` and PresentMon capture.
 
 The sampler is diagnostic. It does not reduce memory use and makes no performance improvement claim. For repeatable comparisons, use the same save, route, settings, driver, and capture duration for A and B.

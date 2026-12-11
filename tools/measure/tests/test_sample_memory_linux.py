@@ -158,6 +158,7 @@ class ProcfsParserTests(unittest.TestCase):
             self.assertEqual(row["process_rss_anon_bytes"], 3000 * 1024)
             self.assertEqual(row["process_rss_file_bytes"], 2000 * 1024)
             self.assertEqual(row["process_rss_shmem_bytes"], 1000 * 1024)
+            self.assertEqual(row["process_threads"], 22)
             self.assertEqual(row["system_mem_available_bytes"], 1000 * 1024 * 1024)
             self.assertEqual(row["system_swap_used_bytes"], 6000 * 1024 * 1024)
             self.assertEqual(row["system_commit_used_bytes"], 18000 * 1024 * 1024)

@@ -119,9 +119,12 @@ def parse_counter_fields(text: str, keys: set[str]) -> dict[str, int | None]:
     values: dict[str, int | None] = {key: None for key in keys}
     for line in text.splitlines():
         parts = line.split()
-        if len(parts) < 2 or parts[0] not in keys:
+        if len(parts) < 2:
             continue
-        values[parts[0]] = _parse_integer(parts[1])
+        name = parts[0].removesuffix(":")
+        if name not in keys:
+            continue
+        values[name] = _parse_integer(parts[1])
     return values
 
 
@@ -392,7 +395,7 @@ def run_capture(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Sample Linux process memory and swap pressure from procfs.")
-    parser.add_argument("--pid", required=True, type=int, help="host Linux PID of the target game process under Proton (not the larp.sh launcher)")
+    parser.add_argument("--pid", required=True, type=int, help="host Linux PID of the target process under Proton (not the larp.sh launcher)")
     parser.add_argument("--output", required=True, type=Path, help="CSV output path; a sibling summary JSON is also written")
     parser.add_argument("--duration-sec", type=float, default=300.0, help="capture duration (default: 300)")
     parser.add_argument("--interval-sec", type=float, default=1.0, help="process/system sample interval (default: 1)")

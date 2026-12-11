@@ -29,6 +29,7 @@ macro_rules! assert_layout {
 }
 
 pub mod exitgame;
+mod achievements;
 pub mod firstperson;
 pub mod fov;
 mod host;

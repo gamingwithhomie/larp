@@ -3,8 +3,8 @@
 //! lanes that hold other scalars elsewhere (`ir::unspill`, `ir::site_pairs`). Both stopped the
 //! translation of title programs before (b22a16a178976e1b and a26a38d61f256901, the sum;
 //! CS_TransmissionVolumetrics 6871d6e4b3ac9a10 and 926c46bab3b86bd6, the mask), and their
-//! dispatches were dropped. These tests run on any host: they translate, and do not run, the
-//! programs (`buffer_tests` runs programs on Windows).
+//! dispatches were dropped. These tests run on any host: they translate the programs. On
+//! Windows the sum also runs, on a GPU whose waves can have 64 lanes (`buffer_tests`' runner).
 
 use super::{HostShader, lower};
 use crate::native::{
@@ -318,4 +318,166 @@ fn a_mask_parked_in_lanes_that_hold_other_scalars_translates_on_a_64_lane_host()
     body.extend_from_slice(&region);
     body.push(s_or_exec64(20));
     translated(&body).expect("the parked mask");
+}
+
+#[cfg(windows)]
+/// VOP2 `op vdst, src0, v<vsrc1>` (`src0`: 0..105 an SGPR, 128.. an inline constant, 255 a
+/// literal in the next dword, 256.. a VGPR).
+const fn vop2(op: u32, vdst: u32, vsrc1: u32, src0: u32) -> u32 {
+    op << 25 | vdst << 17 | vsrc1 << 9 | src0
+}
+
+/// The title's wave sum behind a lane mask, run where the host's waves have 64 lanes. From the
+/// root constants: lane `l` runs where `l ^ s3 < s0`, and its term is a 16-bit float of
+/// magnitude 2 to 32 (sign, two exponent bits and the mantissa from a hash of `l`, `s1` and
+/// `s2`; its high half 0). The stored dword is [`console_sum`]'s sum.
+#[cfg(windows)]
+fn masked_half_sum() -> Vec<u32> {
+    let mut body = vec![
+        vop2(0x0B, 8, 0, 1),       // v_mul_u32_u24 v8, s1, v0
+        vop2(0x1D, 8, 8, 2),       // v_xor_b32 v8, s2, v8
+        vop2(0x16, 9, 8, 128 + 5), // v_lshrrev_b32 v9, 5, v8
+        vop2(0x1D, 8, 8, 256 + 9), // v_xor_b32 v8, v9, v8
+        vop2(0x1B, 7, 8, 255),     // v_and_b32 v7, 0x8fff, v8
+        0x8FFF,
+        vop2(0x1C, 7, 7, 255), // v_or_b32 v7, 0x4000, v7
+        0x4000,
+        vop2(0x1D, 10, 0, 3), // v_xor_b32 v10, s3, v0
+        vopc(0xD4, 0, 10),    // v_cmpx_gt_u32 s0, v10
+        s_cbranch_execz(TITLE_HALF_SUM.len() as u32 + 1),
+    ];
+    body.extend_from_slice(&TITLE_HALF_SUM);
+    body.push(vop1(0x01, 1, 7)); // v_mov_b32 v1, s7
+    body
+}
+
+/// The lanes of [`masked_half_sum`] that run with root constants `c`.
+#[cfg(windows)]
+fn lanes_here(c: [u32; 4]) -> u64 {
+    (0..64u32)
+        .filter(|&l| l ^ c[3] < c[0])
+        .fold(0, |m, l| m | 1 << l)
+}
+
+/// The console's sum for [`masked_half_sum`] (`v_add_f16`, round to nearest even, over the
+/// tree of lanes 2k and 2k+1, then pairs of those, ... then the two halves), +0 from the
+/// lanes that do not run. Each sum of two terms is exact in `f32` (multiples of 2^-9 below
+/// 2^12) and then rounded to 11 significant bits once, as the 16-bit addition rounds it.
+#[cfg(windows)]
+fn console_sum(c: [u32; 4]) -> u16 {
+    let term = |l: u32| {
+        let mut h = l.wrapping_mul(c[1] & 0xFF_FFFF) ^ c[2];
+        h ^= h >> 5;
+        let b = (h & 0x8FFF) | 0x4000;
+        let e = (b >> 10 & 0x1F) as i32 - 15;
+        let m = 1.0 + (b & 0x3FF) as f32 / 1024.0;
+        (if b & 0x8000 != 0 { -m } else { m }) * 2f32.powi(e)
+    };
+    let round = |x: f32| {
+        if x == 0.0 {
+            return x;
+        }
+        let e = (x.to_bits() >> 23 & 0xFF) as i32 - 127;
+        let ulp = 2f32.powi(e - 10);
+        (x / ulp).round_ties_even() * ulp
+    };
+    let here = lanes_here(c);
+    let mut level: Vec<f32> = (0..64u32)
+        .map(|l| if here >> l & 1 != 0 { term(l) } else { 0.0 })
+        .collect();
+    while level.len() > 1 {
+        level = level.chunks(2).map(|p| round(p[0] + p[1])).collect();
+    }
+    let b = level[0].to_bits();
+    let sign = (b >> 16 & 0x8000) as u16;
+    if level[0] == 0.0 {
+        return sign;
+    }
+    let e = (b >> 23 & 0xFF) as i32 - 127 + 15;
+    assert!((1..31).contains(&e), "a normal 16-bit float: {}", level[0]);
+    sign | (e as u16) << 10 | (b >> 13 & 0x3FF) as u16
+}
+
+/// [`masked_half_sum`] on each SM 6.6 device (hardware, WARP) whose waves can have 64 lanes,
+/// against [`console_sum`]: masks with lanes 32 to 63 in part and none of lanes 0 to 31 (the
+/// upper ballot word alone), single lanes, every lane, and random ones. Skipped where no such
+/// device is (a host of 32-lane waves runs the 32-lane translation instead).
+#[cfg(windows)]
+#[test]
+fn a_16_bit_wave_sum_where_not_every_lane_runs_is_the_console_tree_on_a_64_lane_gpu() {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
+    };
+
+    let shader = translated(&masked_half_sum()).expect("the masked sum");
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as u32
+    };
+    let mut cases: Vec<[u32; 4]> = vec![
+        [64, 0x9E37, 0x1234, 0],  // every lane
+        [40, 0x9E37, 0x1234, 0],  // 0..=39: lanes 32 to 39 of the upper word
+        [10, 0x9E37, 0x1234, 32], // 32..=41: the upper word only
+        [6, 0x51ED, 0xBEEF, 63],  // 58..=63
+        [1, 0x51ED, 0xBEEF, 47],  // lane 47 alone
+        [1, 0x51ED, 0xBEEF, 0],   // lane 0 alone
+        [33, 0x0F1D, 0x7777, 0x15],
+        [17, 0x0F1D, 0x7777, 0x2A],
+        [48, 0x0F1D, 0x7777, 0x3F],
+    ];
+    for _ in 0..64 {
+        cases.push([1 + next() % 64, next() & 0xFF_FFFF, next(), next() % 64]);
+    }
+    let _one = super::host::GPU_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut ran = 0;
+    for (label, warp) in [("hardware", false), ("warp", true)] {
+        let host = match super::buffer_tests::gpu::device(warp) {
+            Ok(host) => host,
+            Err(e) => {
+                eprintln!("no SM 6.6 {label} device ({e}); skipped");
+                continue;
+            }
+        };
+        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        // SAFETY: the structure is the feature's, and lives through the call.
+        let lanes = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut o1).cast(),
+                size_of_val(&o1) as u32,
+            )
+        }
+        .map(|()| (o1.WaveLaneCountMin, o1.WaveLaneCountMax));
+        if !matches!(lanes, Ok((min, max)) if min <= 64 && 64 <= max) {
+            eprintln!("{label}: no 64-lane waves ({lanes:?}); skipped");
+            continue;
+        }
+        let got = super::buffer_tests::gpu::run(&host, &shader, &cases, None)
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+        for (&c, got) in cases.iter().zip(got) {
+            // (the terms' high halves are 0, so the stored dword's is too)
+            let want = u32::from(console_sum(c));
+            assert_eq!(
+                got,
+                want,
+                "{label}: lanes {:#018x}, s1 {:#x}, s2 {:#x}: {got:#010x}, the console tree {want:#010x}",
+                lanes_here(c),
+                c[1],
+                c[2]
+            );
+        }
+        eprintln!(
+            "{label}: {} masked sums equal the console tree",
+            cases.len()
+        );
+        ran += 1;
+    }
+    if ran == 0 {
+        eprintln!("no SM 6.6 device with 64-lane waves; not run");
+    }
 }

@@ -81,6 +81,14 @@ fn build() -> &'static [u8; 32] {
         // their walks and miss every node: hashed only then, so the translations a host with
         // them cached stay its own.
         hash_inline_rt(&mut hash, larp_shader::emit::host_inline_rt());
+        // And whether pixel shaders keep the console's own waterfall loops (Windows RDNA 1),
+        // separating enabled vs. disabled translations within the same build (even when
+        // `LARP_PS_KEEP_WATERFALL` is unset and resolved from the host default). Adding
+        // `LARP_PS_KEEP_WATERFALL` to `SWITCHES` and modifying `larp-shader` sources already
+        // gives every host a fresh cache identity once.
+        if larp_shader::emit::ps_keep_waterfall_enabled() {
+            hash.update(b"ps_keep_waterfall");
+        }
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.

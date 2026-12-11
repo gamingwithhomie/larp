@@ -1,37 +1,95 @@
-# Reproduce the Radeon 8060S fast-math flicker experiment
+# Reproduce the RADV fast-math stage-isolation experiment
 
-On a CachyOS Z13 running the Linux launcher, Neo Test 4 AMD and GE-Proton11-17, forcing fast math across application shader stages produced flashing colored spots. The tester tried three policies on the experimental RADV build. Each row gives `RELAX_FP`, `NO_FRAGMENT`, and `NO_COMPUTE` respectively (all prefixed with `NEO_RADV_`, with the last two named `NEO_RADV_RELAX_FP_NO_*`).
+This is an opt-in Mesa patch for investigating stage-specific floating-point behavior. It is not a LARP runtime default and adds no launcher switch. The patch reads three environment variables only when an application shader is imported:
 
-| Force fast math | Exclude fragment | Exclude compute | Visual result |
-| --- | --- | --- | --- |
-| 1 | 0 | 0 | Colored flicker |
-| 1 | 1 | 0 | Flicker persisted |
-| 1 | 0 | 1 | No flicker observed in the tested scene |
+| `NEO_RADV_RELAX_FP` | `NEO_RADV_RELAX_FP_NO_FRAGMENT` | `NEO_RADV_RELAX_FP_NO_COMPUTE` | Effect |
+|---:|---:|---:|---|
+| 0 | any | any | Preserve incoming floating-point controls in every stage. This is the patch's default behavior. |
+| 1 | 0 | 0 | Set fast-math controls on ALU instructions in all non-internal stages. |
+| 1 | 1 | 0 | Preserve fragment controls; set fast math in other non-internal stages. |
+| 1 | 0 | 1 | Preserve compute controls; set fast math in other non-internal stages. |
 
-The third row preserves the incoming compute shader FP controls. The specific shader and the performance impact remain unknown.
+The exclusion variables take effect only when their value is exactly `1`. Internal shaders are not changed. This is an experimental diagnostic patch, not a general recommendation to enable fast math.
 
-## Build a private RADV installation
+## Mesa base and patch identity
 
-In a clean Mesa checkout at `d5dd8dc0`, with Mesa's Linux build dependencies installed, point `patchfile` to this directory's patch. The hardware observation used the additional OMM port discussed in larpcity/larp#5335. The fast-math diff applies independently to the base snapshot.
+- Mesa upstream base commit: `d5dd8dc0f2a15bb775ad7da4ac99b0422d91470c`
+- Patch SHA-256: `068a206d45d8413c1b7c31a8bd68bf21152d8504a0493147f6c23d0923aeca9c`
+- Patch changes only `src/amd/vulkan/radv_shader.c`.
 
-```sh
-patchfile=/absolute/path/to/radv-stage-fast-math.patch
-git apply --check "$patchfile" && git apply "$patchfile"
-prefix="$HOME/.local/opt/radv-stage-fast-math"
-meson setup build-fast-math --prefix="$prefix" --libdir=lib -Dbuildtype=release -Dvulkan-drivers=amd -Dgallium-drivers=[]
-meson compile -C build-fast-math && meson install -C build-fast-math
-```
+The full SHA above is the upstream commit used for both the earlier applicability check and the clean build below. Do not substitute the local Mesa snapshot commit `c61d1a1`; it identifies a local snapshot commit, not Mesa upstream.
 
-## Run the comparison
+## Clean, isolated build
 
-In the game's launch environment select the private ICD, set all three flags explicitly and use separate caches for each combination. The example selects the third row. Use `0 0 0` as an additional baseline. Restart the game between runs, keep upscaling and frame generation fixed, and reproduce the same camera position and scene after cache warm-up.
+The following commands build only this patch on the exact Mesa base. They do not include the opacity micromap (OMM) changes from #5335. Use Mesa's documented Linux build dependencies, including a C/C++ toolchain, Meson, Ninja, libdrm, glslang, and Python modules Mako, packaging, and PyYAML. The Python virtual environment below keeps those Python modules separate from the host installation.
 
 ```sh
-export VK_DRIVER_FILES="$HOME/.local/opt/radv-stage-fast-math/share/vulkan/icd.d/radeon_icd.x86_64.json"
-export NEO_RADV_RELAX_FP=1 NEO_RADV_RELAX_FP_NO_FRAGMENT=0 NEO_RADV_RELAX_FP_NO_COMPUTE=1
-fp_cache="$HOME/.cache/larp-fp-test/${NEO_RADV_RELAX_FP}-${NEO_RADV_RELAX_FP_NO_FRAGMENT}-${NEO_RADV_RELAX_FP_NO_COMPUTE}"
-export LARP_LINUX_CACHE="$fp_cache" MESA_SHADER_CACHE_DIR="$fp_cache/mesa" VKD3D_SHADER_CACHE_PATH="$fp_cache/vkd3d"
-mkdir -p "$MESA_SHADER_CACHE_DIR" "$VKD3D_SHADER_CACHE_PATH"
+set -eu
+base="$HOME/mesa-fast-math-repro"
+mesa="$base/mesa"
+patchfile="/absolute/path/to/radv-stage-fast-math.patch"
+sha=d5dd8dc0f2a15bb775ad7da4ac99b0422d91470c
+
+mkdir -p "$base"
+git clone --filter=blob:none --no-checkout https://gitlab.freedesktop.org/mesa/mesa.git "$mesa"
+git -C "$mesa" fetch --depth=1 origin "$sha"
+git -C "$mesa" checkout --detach FETCH_HEAD
+test "$(git -C "$mesa" rev-parse HEAD)" = "$sha"
+test -z "$(git -C "$mesa" status --porcelain)"
+
+sha256sum "$patchfile"
+git -C "$mesa" apply --check "$patchfile"
+git -C "$mesa" apply "$patchfile"
+test "$(git -C "$mesa" diff --name-only)" = src/amd/vulkan/radv_shader.c
+
+a="$base/python"
+python3 -m venv "$a"
+"$a/bin/pip" install Mako packaging PyYAML
+export PATH="$a/bin:$PATH"
+prefix="$base/install"
+meson setup "$mesa/build-fast-math" --prefix="$prefix" --libdir=lib \
+  -Dbuildtype=release -Dvulkan-drivers=amd -Dgallium-drivers=[]
+meson compile -C "$mesa/build-fast-math"
+meson install -C "$mesa/build-fast-math"
+sha256sum "$prefix/lib/libvulkan_radeon.so"
 ```
 
-For Steam containers, make the private driver directory visible inside the runtime. Check the game process's `/proc/<pid>/maps` for the selected `libvulkan_radeon.so` and `/proc/<pid>/environ` for the three policy flags. These flags are implemented by the accompanying patch.
+The #5545 clean rebuild on the Z13 completed all 819 Ninja targets, installed into a private prefix, and left the system Mesa/Gamescope driver untouched. Plain-text evidence is committed under `evidence/2026-12-11/`: the commit/environment manifest, Meson setup log, complete Ninja compile log, Meson install log, and SHA-256 list. A compressed copy of those logs is also retained locally as `mesa-fast-math-clean-build-2026-12-11.tar.gz` (SHA-256 `0b870f51dc7dfaa7c5c591f32d676f3ff1c70931179a92c33d62288f097067e9`). The built `libvulkan_radeon.so` SHA-256 was `22fce450837057836b8d15c602f7cd018b5d0010bd82fdf8ef48a2723f81d4eb`.
+
+## What the visual observation does and does not show
+
+The earlier Z13 observation used a different driver composition:
+
+```text
+Mesa d5dd8dc0f2a15bb775ad7da4ac99b0422d91470c
+  + OMM port from the separate #5335 experiment
+  + this fast-math stage-control patch
+  -> one Neo Test 4 AMD scene, using GE-Proton11-17
+```
+
+In that combined build, forced fast math with fragment excluded still flickered; excluding compute produced no visible flicker in the tested scene. The clean build in this README contains **only this fast-math patch**. A successful clean compile proves that the patch applies and builds independently; it does not establish that this patch alone reproduces or removes the visual flicker. The affected shader is unidentified, performance was not measured, and the observation does not generalize beyond that one scene. No regular-LARP in-game comparison has been completed.
+
+## Cache ownership and isolation
+
+`LARP_LINUX_CACHE` is consumed by the Z13 custom Linux launcher, not by this Mesa patch. In the launcher, `LarpNeo/linux/common.sh` resolves and exports it; `LarpNeo/linux/run.sh` derives the Wine-side `LARP_CACHE_DIR` and uses the directory for LARP's own data, pipeline/shader caches, and Linux shader cache. The Neo-specific `C++Neo/radv-27/select.sh` then appends the fast-math policy tuple to `LARP_LINUX_CACHE` and exports:
+
+- `MESA_SHADER_CACHE_DIR="$LARP_LINUX_CACHE/mesa"` — Mesa's shader cache.
+- `VKD3D_SHADER_CACHE_PATH="$LARP_LINUX_CACHE/vkd3d"` — vkd3d-proton's cache.
+- `LARP_CACHE_DIR` — LARP's Wine-visible cache path, derived from the Linux cache root.
+
+Thus the policy tuple separates LARP's cache root, while the explicit subdirectories separate Mesa and vkd3d-proton caches. The Linux launcher creates and reports its resolved cache path; `select.sh` logs the selected ICD and all three policy values. For an independent run, capture that launcher output and inspect the game's `/proc/<pid>/maps` and `/proc/<pid>/environ` to confirm the loaded private `libvulkan_radeon.so`, ICD path, three policy variables, and cache variables. A successful `git apply` or Vulkan enumeration alone does not prove the game inherited them.
+
+This consumption path is specific to the Z13 custom Linux/Neo launcher. Do not assume a regular LARP Windows launcher or another Linux LARP version reads `LARP_LINUX_CACHE`, or sets `MESA_SHADER_CACHE_DIR` and `VKD3D_SHADER_CACHE_PATH`. The regular-LARP comparison remains untested. When running it, set all three policy variables and distinct cache paths explicitly in the actual game launch environment, verify them in the process environment, and record it separately from Neo.
+
+## Suggested visual comparison
+
+Keep the same game build, Proton version, scene, camera, resolution, upscaling, frame generation, and display mode. Restart the game for each row, warm that row's isolated caches, and record the environment and loaded ICD before judging flicker:
+
+| Group | Fast math | Exclude fragment | Exclude compute |
+|---|---:|---:|---:|
+| Baseline | 0 | 0 | 0 |
+| All stages | 1 | 0 | 0 |
+| Exclude fragment | 1 | 1 | 0 |
+| Exclude compute | 1 | 0 | 1 |
+
+Record Neo and regular LARP as separate experiments. Do not infer performance impact without measuring frame time on the same workload.

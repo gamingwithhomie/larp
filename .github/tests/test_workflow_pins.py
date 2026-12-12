@@ -105,7 +105,10 @@ PERM_SCOPE = re.compile(
 )
 
 
-_BLOCK_SCALAR_HEADER = re.compile(r"^(\s*)(?:-\s*)?.+?:\s*[>|][+-]?\s*(?:#.*)?$")
+# YAML allows both chomping and indentation indicators, in either order.
+_BLOCK_SCALAR_HEADER = re.compile(
+    r"^(\s*)(?:-\s*)?.+?:\s*(?:(?:&\S+|!\S+)\s+)*[>|](?:[1-9][+-]?|[+-][1-9]?)?\s*(?:#.*)?$"
+)
 
 
 def _block_scalar_content(lines: list[str]) -> list[bool]:
@@ -669,6 +672,14 @@ class WorkflowPinTest(unittest.TestCase):
             find_unpinned("x.yml", r'      - "\u0075ses": actions/checkout@v4' + "\n")
         )
 
+
+    def test_block_scalar_indicators_are_skipped(self) -> None:
+        for header in ("|2-", "|-2", ">2+", ">+2", "&script |2-", "!!str >+2"):
+            with self.subTest(header=header):
+                action = f"steps:\n  - run: {header}\n      uses: actions/checkout@v4\n"
+                self.assertFalse(find_unpinned("x.yml", action))
+                permissions = f"run: {header}\n  permissions: write\n"
+                self.assertEqual(permission_writes(permissions), [])
 
     def test_alias_mapping_keys_fail_closed(self) -> None:
         pinned = "a" * 40

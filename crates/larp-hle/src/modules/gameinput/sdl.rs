@@ -20,8 +20,8 @@
 //!
 //! A pad with two touchpads (the Steam Controller) has them read as well,
 //! each tick, with their presses (SDL gives those as the joystick's buttons
-//! [`TRITON_LEFT_PRESS`] and [`TRITON_RIGHT_PRESS`]); `super::touchpad` says
-//! what they do.
+//! [`TRITON_LEFT_PRESS`] and [`TRITON_RIGHT_PRESS`]);
+//! `super::steam_touchpad` says what they do.
 //!
 //! SDL's video subsystem is not started, so SDL makes no window to show;
 //! its joystick code makes message-only windows, which no enumeration of

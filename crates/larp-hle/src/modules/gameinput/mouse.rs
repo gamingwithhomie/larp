@@ -3434,7 +3434,7 @@ pub fn handle_window_message(
 }
 
 /// Motion turned into a right stick, over time: the mouse's (`LOOK_FILTER`),
-/// and a touchpad's per pad (`super::touchpad`).
+/// and a touchpad's per pad (`super::steam_touchpad`).
 pub(super) struct LookFilter {
     vx: f32,
     vy: f32,

@@ -126,16 +126,16 @@ pub struct Tables {
     bucket: Box<[[u8; 256]; MODELS]>,
     /// Per model and bucket, what a decode in it needs ([`rans`]).
     slots: Box<[[Slot; BUCKETS]; MODELS]>,
-    rank1: [u8; 256],
-    rank3a: [u8; 64],
-    rank3c: [u8; 256],
-    rank4: [u8; 64],
-    rank5: [u8; 64],
+    rank1_quad: [u16; 256],
+    rank3a_pair: [u8; 64],
+    rank3c_quad: [u16; 256],
+    rank4_pair: [u8; 64],
+    rank5_pair: [u8; 64],
     ctrl7: [u16; 512],
-    bc1: Vec<Plain>,
-    bc3: Vec<Plain>,
-    bc4: Vec<Plain>,
-    bc5: Vec<Plain>,
+    bc1: Vec<Bc1Entry>,
+    bc3: Vec<Bc3Entry>,
+    bc4: Vec<Bc4Entry>,
+    bc5: Vec<Bc5Entry>,
     bc6: Vec<(Bc6Ep, Bc6Ix)>,
     bc7: Vec<(Bc7Ep, Bc7Ix)>,
 }
@@ -334,16 +334,30 @@ impl Tables {
             start,
             bucket,
             slots,
-            rank1,
-            rank3a,
-            rank3c,
-            rank4,
-            rank5,
+            rank1_quad: pack_quad_table(&rank1),
+            rank3a_pair: pack_pair_table(&rank3a),
+            rank3c_quad: pack_quad_table(&rank3c),
+            rank4_pair: pack_pair_table(&rank4),
+            rank5_pair: pack_pair_table(&rank5),
             ctrl7,
-            bc1,
-            bc3,
-            bc4,
-            bc5,
+            bc1: bc1.into_iter().map(|p| Bc1Entry {
+                ep: p.ep[..6].try_into().unwrap(),
+                ix: pack_ix2(&p.ix),
+            }).collect(),
+            bc3: bc3.into_iter().map(|p| Bc3Entry {
+                ep: p.ep,
+                ix_a: pack_ix3(&p.ix),
+                ix_c: pack_ix2(&p.ix[16..]),
+            }).collect(),
+            bc4: bc4.into_iter().map(|p| Bc4Entry {
+                ep: [p.ep[0], p.ep[1]],
+                ix: pack_ix3(&p.ix),
+            }).collect(),
+            bc5: bc5.into_iter().map(|p| Bc5Entry {
+                ep: p.ep[..4].try_into().unwrap(),
+                ix0: pack_ix3(&p.ix),
+                ix1: pack_ix3(&p.ix[16..]),
+            }).collect(),
             bc6,
             bc7,
         })
@@ -383,34 +397,10 @@ fn decode_with(
         return blocks(t, lanes, dst, block, packed_bc7(t));
     }
     match bc {
-        1 => blocks(
-            t,
-            lanes,
-            dst,
-            block,
-            plain(&t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
-        ),
-        3 => blocks(
-            t,
-            lanes,
-            dst,
-            block,
-            plain(&t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
-        ),
-        4 => blocks(
-            t,
-            lanes,
-            dst,
-            block,
-            plain(&t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
-        ),
-        5 => blocks(
-            t,
-            lanes,
-            dst,
-            block,
-            plain(&t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
-        ),
+        1 => blocks(t, lanes, dst, block, rebuild_bc1(t)),
+        3 => blocks(t, lanes, dst, block, rebuild_bc3(t)),
+        4 => blocks(t, lanes, dst, block, rebuild_bc4(t)),
+        5 => blocks(t, lanes, dst, block, rebuild_bc5(t)),
         6 => BC6_HISTORY.with_borrow_mut(|history| {
             blocks(t, lanes, dst, block, bc6(&t.bc6, history))
         }),
@@ -829,169 +819,221 @@ fn pick<'a, T>(i: usize, r: usize, history: &'a [T], dictionary: &'a [T], zero: 
     }
 }
 
-/// Zigzag residual (0, -1, 1, -2, ...) modulo 2^bits.
-fn zz(v: u8, bits: u32) -> u8 {
-    let mask = ((1u32 << bits) - 1) as u8;
-    ((v >> 1) ^ if v & 1 != 0 { mask } else { 0 }) & mask
+/// SWAR masks for 16 packed 3-bit lanes in bits `0..48` of a `u64`.
+const M3_LO2: u64 = 0o3333_3333_3333_3333;
+const M3_HI1: u64 = 0o4444_4444_4444_4444;
+const M3_LSB: u64 = 0o1111_1111_1111_1111;
+
+/// BC1 dictionary and history entry: endpoints, and 16 2-bit indices packed
+/// at bits `2 p`.
+#[derive(Clone, Copy, Default)]
+struct Bc1Entry {
+    ep: [u8; 6],
+    ix: u32,
 }
 
-/// Element widths of the plain formats' endpoints and indices.
-struct Widths {
+/// BC3: endpoints (colour, then alpha), 16 3-bit alpha indices at bits
+/// `3 p`, 16 2-bit colour indices at bits `2 p`.
+#[derive(Clone, Copy, Default)]
+struct Bc3Entry {
     ep: [u8; 8],
-    ix: [u8; 32],
-    paired: bool,
+    ix_a: u64,
+    ix_c: u32,
 }
 
-const fn widths(ep: [u8; 8], ix3: usize, ix2: usize, paired: bool) -> Widths {
-    let mut ix = [0; 32];
-    let mut k = 0;
-    while k < ix3 + ix2 {
-        ix[k] = if k < ix3 { 3 } else { 2 };
-        k += 1;
-    }
-    Widths { ep, ix, paired }
+/// BC4: endpoints and 16 3-bit indices at bits `3 p`.
+#[derive(Clone, Copy, Default)]
+struct Bc4Entry {
+    ep: [u8; 2],
+    ix: u64,
 }
 
-const BC1: Widths = widths([5, 6, 5, 5, 6, 5, 0, 0], 0, 16, false);
-const BC3: Widths = widths([5, 6, 5, 5, 6, 5, 8, 8], 16, 16, true);
-const BC4: Widths = widths([8, 8, 0, 0, 0, 0, 0, 0], 16, 0, false);
-const BC5: Widths = widths([8, 8, 8, 8, 0, 0, 0, 0], 32, 0, true);
+/// BC5: endpoints and two sets of 16 3-bit indices at bits `3 p`.
+#[derive(Clone, Copy, Default)]
+struct Bc5Entry {
+    ep: [u8; 4],
+    ix0: u64,
+    ix1: u64,
+}
 
-/// Makes the blocks of BC1, BC3, BC4 or BC5 (block `i` from its record).
-fn plain<'a>(
-    dictionary: &'a [Plain],
-    w: &'a Widths,
-    residual: impl Fn(&[u8]) -> Plain + 'a,
-    pack: fn(&Plain, &mut [u8]),
-) -> impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + 'a {
-    let mut history = vec![Plain::default(); HISTORY];
-    let zero = Plain::default();
-    let (ep_mask, ix_mask) = (
-        w.ep.map(|bits| ((1u16 << bits) - 1) as u8),
-        w.ix.map(|bits| (1u8 << bits) - 1),
-    );
-    move |i, s, block| {
-        let (ep_ref, ix_ref) = references(s, w.paired);
-        let ep_ref = pick(i, ep_ref, &history, dictionary, &zero).ep;
-        let ix_ref = pick(i, ix_ref, &history, dictionary, &zero).ix;
-        let mut v = residual(s);
-        for k in 0..8 {
-            v.ep[k] = v.ep[k].wrapping_add(ep_ref[k]) & ep_mask[k];
-        }
-        for k in 0..32 {
-            v.ix[k] = v.ix[k].wrapping_add(ix_ref[k]) & ix_mask[k];
-        }
-        history[i % HISTORY] = v;
-        pack(&v, block);
+/// A quad rank byte (pixels 0, 1 in the low nibble, 4, 5 in the high one)
+/// with the high nibble moved to bits 8-11, where pixels 4 and 5 go.
+fn pack_quad_table(rank: &[u8; 256]) -> [u16; 256] {
+    rank.map(|v| u16::from(v & 0x0f) | u16::from(v & 0xf0) << 4)
+}
+
+/// A pair rank byte (two 3-bit indices at bits 0 and 4) as 6 bits.
+fn pack_pair_table(rank: &[u8; 64]) -> [u8; 64] {
+    rank.map(|v| (v & 7) | (v >> 4 & 7) << 3)
+}
+
+fn pack_ix2(ix: &[u8]) -> u32 {
+    ix.iter()
+        .take(16)
+        .enumerate()
+        .fold(0, |acc, (p, &v)| acc | u32::from(v & 3) << (2 * p))
+}
+
+fn pack_ix3(ix: &[u8]) -> u64 {
+    ix.iter()
+        .take(16)
+        .enumerate()
+        .fold(0, |acc, (p, &v)| acc | u64::from(v & 7) << (3 * p))
+}
+
+/// Zigzag residual (0, -1, 1, -2, ...) as a two's complement byte.
+#[inline(always)]
+fn zz_u8(v: u8) -> u8 {
+    (v >> 1) ^ (v & 1).wrapping_neg()
+}
+
+/// 16 packed 2-bit lanes added modulo 4.
+#[inline(always)]
+fn swar_add2(a: u32, b: u32) -> u32 {
+    ((a & 0x5555_5555) + (b & 0x5555_5555)) ^ ((a ^ b) & 0xaaaa_aaaa)
+}
+
+/// 16 packed 2-bit indices along the endpoint line (0-3) as BC1 codes
+/// (0, 2, 3, 1).
+#[inline(always)]
+fn swar_bc1_code(ix: u32) -> u32 {
+    (ix >> 1) & 0x5555_5555 | (ix ^ ix << 1) & 0xaaaa_aaaa
+}
+
+/// 16 packed 3-bit lanes added modulo 8.
+#[inline(always)]
+fn swar_add3(a: u64, b: u64) -> u64 {
+    ((a & M3_LO2) + (b & M3_LO2)) ^ ((a ^ b) & M3_HI1)
+}
+
+/// 16 packed 3-bit indices along the endpoint line (0-7) as BC4 codes
+/// (0, 2, 3, 4, 5, 6, 7, 1).
+#[inline(always)]
+fn swar_bc4_code(ix: u64) -> u64 {
+    let nonzero = (ix | ix >> 1 | ix >> 2) & M3_LSB;
+    let seven = (ix & ix >> 1 & ix >> 2) & M3_LSB;
+    swar_add3(ix, nonzero + seven)
+}
+
+/// 2-bit index residuals, one symbol per 2x2 quad, packed at bits `2 p`.
+#[inline(always)]
+fn quads_packed(rank: &[u16; 256], s: &[u8]) -> u32 {
+    u32::from(rank[usize::from(s[0])])
+        | u32::from(rank[usize::from(s[1])]) << 4
+        | u32::from(rank[usize::from(s[2])]) << 16
+        | u32::from(rank[usize::from(s[3])]) << 20
+}
+
+/// 3-bit index residuals, one symbol per two pixels, packed at bits `3 p`.
+#[inline(always)]
+fn pairs_packed(rank: &[u8; 64], s: &[u8]) -> u64 {
+    s[..8].iter().enumerate().fold(0, |acc, (k, &sym)| {
+        acc | u64::from(rank[usize::from(sym & 63)]) << (6 * k)
+    })
+}
+
+#[inline(always)]
+fn write_bc1_color(ep: &[u8], ix: u32, out: &mut [u8]) {
+    let c0 = u16::from(ep[0]) << 11 | u16::from(ep[1]) << 5 | u16::from(ep[2]);
+    let c1 = u16::from(ep[3]) << 11 | u16::from(ep[4]) << 5 | u16::from(ep[5]);
+    let block = u64::from(c0) | u64::from(c1) << 16 | u64::from(swar_bc1_code(ix)) << 32;
+    out[..8].copy_from_slice(&block.to_le_bytes());
+}
+
+/// BC4 half: endpoints are kept 128 below their stored value.
+#[inline(always)]
+fn write_bc4_alpha(e0: u8, e1: u8, ix: u64, out: &mut [u8]) {
+    let block = u64::from(e0 ^ 0x80) | u64::from(e1 ^ 0x80) << 8 | swar_bc4_code(ix) << 16;
+    out[..8].copy_from_slice(&block.to_le_bytes());
+}
+
+fn rebuild_bc1(t: &Tables) -> impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + '_ {
+    let mut history = [Bc1Entry::default(); HISTORY];
+    let zero = Bc1Entry::default();
+    move |i, s, out| {
+        let (ep_ref, ix_ref) = references(s, false);
+        let er = &pick(i, ep_ref, &history, &t.bc1, &zero).ep;
+        let ir = pick(i, ix_ref, &history, &t.bc1, &zero).ix;
+        let ep = [
+            er[0].wrapping_add(zz_u8(s[2])) & 0x1f,
+            er[1].wrapping_add(zz_u8(s[3])) & 0x3f,
+            er[2].wrapping_add(zz_u8(s[4])) & 0x1f,
+            er[3].wrapping_add(zz_u8(s[5])) & 0x1f,
+            er[4].wrapping_add(zz_u8(s[6])) & 0x3f,
+            er[5].wrapping_add(zz_u8(s[7])) & 0x1f,
+        ];
+        let ix = swar_add2(ir, quads_packed(&t.rank1_quad, &s[8..12]));
+        history[i & (HISTORY - 1)] = Bc1Entry { ep, ix };
+        write_bc1_color(&ep, ix, out);
         Ok(())
     }
 }
 
-/// 2-bit index residuals: one symbol per 2x2 quad.
-fn quads(rank: &[u8; 256], s: &[u8], ix: &mut [u8]) {
-    for (q, &sym) in s.iter().enumerate() {
-        let v = rank[usize::from(sym)];
-        let base = (q >> 1) * 8 + (q & 1) * 2;
-        for (k, p) in [0, 1, 4, 5].into_iter().enumerate() {
-            ix[base + p] = v >> (2 * k) & 3;
-        }
+fn rebuild_bc3(t: &Tables) -> impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + '_ {
+    let mut history = [Bc3Entry::default(); HISTORY];
+    let zero = Bc3Entry::default();
+    move |i, s, out| {
+        let (ep_ref, ix_ref) = references(s, true);
+        let er = &pick(i, ep_ref, &history, &t.bc3, &zero).ep;
+        let ir = pick(i, ix_ref, &history, &t.bc3, &zero);
+        // Colour lanes carry each channel's two endpoints together.
+        let ep = [
+            er[0].wrapping_add(zz_u8(s[14])) & 0x1f,
+            er[1].wrapping_add(zz_u8(s[16])) & 0x3f,
+            er[2].wrapping_add(zz_u8(s[18])) & 0x1f,
+            er[3].wrapping_add(zz_u8(s[15])) & 0x1f,
+            er[4].wrapping_add(zz_u8(s[17])) & 0x3f,
+            er[5].wrapping_add(zz_u8(s[19])) & 0x1f,
+            er[6].wrapping_add(zz_u8(s[4])),
+            er[7].wrapping_add(zz_u8(s[5])),
+        ];
+        let ix_a = swar_add3(ir.ix_a, pairs_packed(&t.rank3a_pair, &s[6..14]));
+        let ix_c = swar_add2(ir.ix_c, quads_packed(&t.rank3c_quad, &s[20..24]));
+        history[i & (HISTORY - 1)] = Bc3Entry { ep, ix_a, ix_c };
+        write_bc4_alpha(ep[6], ep[7], ix_a, &mut out[..8]);
+        write_bc1_color(&ep[..6], ix_c, &mut out[8..]);
+        Ok(())
     }
 }
 
-/// 3-bit index residuals: one symbol per two pixels in raster order.
-fn pairs(rank: &[u8; 64], s: &[u8], ix: &mut [u8]) {
-    for (k, &sym) in s.iter().enumerate() {
-        let v = rank[usize::from(sym & 63)];
-        ix[2 * k] = v & 7;
-        ix[2 * k + 1] = v >> 4 & 7;
+fn rebuild_bc4(t: &Tables) -> impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + '_ {
+    let mut history = [Bc4Entry::default(); HISTORY];
+    let zero = Bc4Entry::default();
+    move |i, s, out| {
+        let (ep_ref, ix_ref) = references(s, false);
+        let er = &pick(i, ep_ref, &history, &t.bc4, &zero).ep;
+        let ir = pick(i, ix_ref, &history, &t.bc4, &zero).ix;
+        let ep = [
+            er[0].wrapping_add(zz_u8(s[2])),
+            er[1].wrapping_add(zz_u8(s[3])),
+        ];
+        let ix = swar_add3(ir, pairs_packed(&t.rank4_pair, &s[4..12]));
+        history[i & (HISTORY - 1)] = Bc4Entry { ep, ix };
+        write_bc4_alpha(ep[0], ep[1], ix, out);
+        Ok(())
     }
 }
 
-fn bc1_residual(t: &Tables, s: &[u8]) -> Plain {
-    let mut v = Plain::default();
-    for (k, bits) in [5, 6, 5, 5, 6, 5].into_iter().enumerate() {
-        v.ep[k] = zz(s[2 + k], bits);
+fn rebuild_bc5(t: &Tables) -> impl FnMut(usize, &[u8], &mut [u8]) -> Result<(), Error> + '_ {
+    let mut history = [Bc5Entry::default(); HISTORY];
+    let zero = Bc5Entry::default();
+    move |i, s, out| {
+        let (ep_ref, ix_ref) = references(s, true);
+        let er = &pick(i, ep_ref, &history, &t.bc5, &zero).ep;
+        let ir = pick(i, ix_ref, &history, &t.bc5, &zero);
+        let ep = [
+            er[0].wrapping_add(zz_u8(s[4])),
+            er[1].wrapping_add(zz_u8(s[5])),
+            er[2].wrapping_add(zz_u8(s[6])),
+            er[3].wrapping_add(zz_u8(s[7])),
+        ];
+        let ix0 = swar_add3(ir.ix0, pairs_packed(&t.rank5_pair, &s[8..16]));
+        let ix1 = swar_add3(ir.ix1, pairs_packed(&t.rank5_pair, &s[16..24]));
+        history[i & (HISTORY - 1)] = Bc5Entry { ep, ix0, ix1 };
+        write_bc4_alpha(ep[0], ep[1], ix0, &mut out[..8]);
+        write_bc4_alpha(ep[2], ep[3], ix1, &mut out[8..]);
+        Ok(())
     }
-    quads(&t.rank1, &s[8..12], &mut v.ix);
-    v
-}
-
-fn bc3_residual(t: &Tables, s: &[u8]) -> Plain {
-    // Colour lanes carry each channel's two endpoints together.
-    let mut v = Plain {
-        ep: [
-            zz(s[14], 5),
-            zz(s[16], 6),
-            zz(s[18], 5),
-            zz(s[15], 5),
-            zz(s[17], 6),
-            zz(s[19], 5),
-            zz(s[4], 8),
-            zz(s[5], 8),
-        ],
-        ..Default::default()
-    };
-    pairs(&t.rank3a, &s[6..14], &mut v.ix[..16]);
-    quads(&t.rank3c, &s[20..24], &mut v.ix[16..]);
-    v
-}
-
-fn bc4_residual(t: &Tables, s: &[u8]) -> Plain {
-    let mut v = Plain::default();
-    v.ep[..2].copy_from_slice(&[zz(s[2], 8), zz(s[3], 8)]);
-    pairs(&t.rank4, &s[4..12], &mut v.ix[..16]);
-    v
-}
-
-fn bc5_residual(t: &Tables, s: &[u8]) -> Plain {
-    let mut v = Plain::default();
-    for k in 0..4 {
-        v.ep[k] = zz(s[4 + k], 8);
-    }
-    pairs(&t.rank5, &s[8..24], &mut v.ix);
-    v
-}
-
-/// Indices along the endpoint line -> BC1 and BC4 codes.
-const BC1_CODE: [u32; 4] = [0, 2, 3, 1];
-const BC4_CODE: [u64; 8] = [0, 2, 3, 4, 5, 6, 7, 1];
-
-fn bc1_color(ep: &[u8], ix: &[u8], out: &mut [u8]) {
-    let c0 = u16::from(ep[0]) << 11 | u16::from(ep[1]) << 5 | u16::from(ep[2]);
-    let c1 = u16::from(ep[3]) << 11 | u16::from(ep[4]) << 5 | u16::from(ep[5]);
-    let bits = (0..16).fold(0, |acc, p| {
-        acc | BC1_CODE[usize::from(ix[p] & 3)] << (2 * p)
-    });
-    out[..2].copy_from_slice(&c0.to_le_bytes());
-    out[2..4].copy_from_slice(&c1.to_le_bytes());
-    out[4..8].copy_from_slice(&bits.to_le_bytes());
-}
-
-/// BC4 half: endpoints are kept 128 below their stored value.
-fn bc4_alpha(e0: u8, e1: u8, ix: &[u8], out: &mut [u8]) {
-    let bits = (0..16).fold(0u64, |acc, p| {
-        acc | BC4_CODE[usize::from(ix[p] & 7)] << (16 + 3 * p)
-    });
-    let v = u64::from(e0 ^ 0x80) | u64::from(e1 ^ 0x80) << 8 | bits;
-    out[..8].copy_from_slice(&v.to_le_bytes());
-}
-
-fn bc1_pack(v: &Plain, out: &mut [u8]) {
-    bc1_color(&v.ep, &v.ix, out);
-}
-
-fn bc3_pack(v: &Plain, out: &mut [u8]) {
-    bc4_alpha(v.ep[6], v.ep[7], &v.ix[..16], &mut out[..8]);
-    bc1_color(&v.ep, &v.ix[16..], &mut out[8..]);
-}
-
-fn bc4_pack(v: &Plain, out: &mut [u8]) {
-    bc4_alpha(v.ep[0], v.ep[1], &v.ix, out);
-}
-
-fn bc5_pack(v: &Plain, out: &mut [u8]) {
-    bc4_alpha(v.ep[0], v.ep[1], &v.ix[..16], &mut out[..8]);
-    bc4_alpha(v.ep[2], v.ep[3], &v.ix[16..], &mut out[8..]);
 }
 
 /// Per byte, its even and odd bits as two zigzag-coded 4-bit residuals.
@@ -1549,6 +1591,8 @@ fn bc6<'a>(
 
 #[cfg(test)]
 mod tests {
+    include!("bcpack/packed_tests.rs");
+
     #[test]
     fn the_shipped_tables_parse() {
         assert!(super::Tables::builtin().is_ok());
@@ -1691,7 +1735,7 @@ mod tests {
         let mut dst = [0u8; 16];
         decode(4, &src, &mut dst, &t).unwrap();
         let block = |e0: u8, e1: u8, ix: &dyn Fn(usize) -> usize| {
-            let bits = (0..16).fold(0u64, |a, p| a | BC4_CODE[ix(p)] << (16 + 3 * p));
+            let bits = (0..16).fold(0u64, |a, p| a | [0u64, 2, 3, 4, 5, 6, 7, 1][ix(p)] << (16 + 3 * p));
             (u64::from(e0) | u64::from(e1) << 8 | bits).to_le_bytes()
         };
         assert_eq!(dst[..8], block(138, 125, &|p| p & 7));

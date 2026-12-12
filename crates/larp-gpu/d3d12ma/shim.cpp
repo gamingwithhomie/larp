@@ -21,7 +21,11 @@
 //
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
 // the texture, whoever held it last.
-#include "D3D12MemAlloc.h"
+#include "D3D12MemAlloc.cpp"
+
+extern "C" BOOL larp_d3d12ma_small_candidate(const D3D12_RESOURCE_DESC* desc) {
+    return desc->Alignment == 0 && desc->SampleDesc.Count == 1 && D3D12MA::CanUseSmallAlignment(*desc);
+}
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
@@ -65,11 +69,6 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
     return S_OK;
 }
 
-// The most a texture takes at the default alignment for the small alignment to be asked for it.
-// The host allows 4 KiB for a texture whose most detailed level is 64 KiB at most, and such a
-// texture with all its levels takes under 128 KiB; the device says whether one asked is allowed.
-static const UINT64 SMALL_MOST = 128 << 10;
-
 // DirectX-Headers exposes the COM return buffer explicitly on Windows GNU.
 static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
 #if defined(_MSC_VER) || !defined(_WIN32)
@@ -87,9 +86,7 @@ static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(ID3D12Device* device, cons
 // that it can align the texture itself (vkd3d-proton, where the driver wants more), or with no
 // size: each leaves `desc` as it was.
 static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_ALLOCATION_INFO* whole) {
-    if (whole->SizeInBytes > SMALL_MOST || desc->Alignment != 0 || desc->SampleDesc.Count != 1 ||
-        desc->Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN || desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
-        (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
+    if (!larp_d3d12ma_small_candidate(desc))
         return false;
     desc->Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
     const D3D12_RESOURCE_ALLOCATION_INFO on = allocation_info(device, desc);

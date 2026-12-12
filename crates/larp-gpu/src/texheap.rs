@@ -203,6 +203,118 @@ pub(crate) fn texture(
     Some(unsafe { ID3D12Resource::from_raw(texture) })
 }
 
+#[cfg(test)]
+fn small_candidate(desc: &D3D12_RESOURCE_DESC) -> bool {
+    // SAFETY: matches the C shim signature and the Windows resource descriptor ABI.
+    unsafe extern "C" {
+        fn larp_d3d12ma_small_candidate(desc: &D3D12_RESOURCE_DESC) -> i32;
+    }
+    // SAFETY: desc points to an initialized descriptor for the duration of the call.
+    unsafe { larp_d3d12ma_small_candidate(desc) != 0 }
+}
+
+#[test]
+fn small_alignment_counts_one_slice_not_the_array() {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+    let mut desc = D3D12_RESOURCE_DESC {
+        Dimension: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Width: 128,
+        Height: 128,
+        DepthOrArraySize: 100,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ..Default::default()
+    };
+    assert!(small_candidate(&desc));
+    desc.Width += 1;
+    assert!(!small_candidate(&desc));
+    desc.Width = u64::MAX;
+    assert!(!small_candidate(&desc));
+}
+
+#[test]
+fn small_alignment_checks_volume_depth_tile_padding_and_format() {
+    use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+    let mut desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Width: 128,
+        Height: 128,
+        DepthOrArraySize: 100,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        ..Default::default()
+    };
+    assert!(!small_candidate(&desc));
+    (desc.Width, desc.Height, desc.DepthOrArraySize) = (16, 16, 4);
+    assert!(small_candidate(&desc));
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    (desc.Width, desc.Height) = (513, 1);
+    assert!(!small_candidate(&desc));
+    desc.Format = DXGI_FORMAT_BC1_UNORM;
+    assert!(small_candidate(&desc));
+    desc.Format = DXGI_FORMAT_NV12;
+    assert!(!small_candidate(&desc));
+    desc.Format = DXGI_FORMAT_R1_UNORM;
+    assert!(!small_candidate(&desc));
+}
+
+#[test]
+#[ignore = "requires a hardware D3D12 device supporting 4 KiB alignment for this array"]
+fn eligible_array_is_actually_placed_on_small_alignment() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let Some(host) = crate::host::host() else {
+        eprintln!("skipping array placement: no usable D3D12 device");
+        return;
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 32,
+        Height: 32,
+        DepthOrArraySize: 33,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        ..Default::default()
+    };
+    // SAFETY: live device and initialized resource description.
+    let default = unsafe { host.device.GetResourceAllocationInfo(0, &[desc]) };
+    // Query the device independently of the allocator. The default placement
+    // is a valid fallback if small alignment is unavailable or saves nothing.
+    let small = D3D12_RESOURCE_DESC { Alignment: 4096, ..desc };
+    // SAFETY: same live device and descriptor, with an explicit alignment request.
+    let requested = unsafe { host.device.GetResourceAllocationInfo(0, &[small]) };
+    if default.SizeInBytes == u64::MAX || requested.Alignment != small.Alignment
+        || requested.SizeInBytes >= default.SizeInBytes
+    {
+        eprintln!("skipping array placement: no smaller 4 KiB allocation (default {}, requested {}, alignment {})",
+            default.SizeInBytes, requested.SizeInBytes, requested.Alignment);
+        return;
+    }
+    let made = texture(host, &desc, D3D12_RESOURCE_STATE_COMMON).unwrap();
+    // SAFETY: made owns a live resource reference.
+    let actual = unsafe { made.GetDesc() };
+    assert_eq!(actual.DepthOrArraySize, 33);
+    assert_eq!(actual.Alignment, 4096);
+    // SAFETY: actual was returned by the live device resource.
+    let placed = unsafe { host.device.GetResourceAllocationInfo(0, &[actual]) };
+    assert_eq!(placed.SizeInBytes, requested.SizeInBytes);
+    assert!(placed.SizeInBytes < default.SizeInBytes);
+    eprintln!(
+        "actual array: {} -> {} bytes",
+        default.SizeInBytes, placed.SizeInBytes
+    );
+}
+
 /// Whether the title's texture objects that would be committed are placed
 /// in the pools' heaps instead ([`title_piece`]): `LARP_TITLE_TEXTURES_IN_HEAPS`
 /// (opt-in, [`larp_core::switch::on`]), and only under Wine, where

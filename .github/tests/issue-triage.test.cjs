@@ -87,8 +87,23 @@ test('only the exact generated Logs heading is ignored', async () => {
   assert.equal(overviewComments.length, 1);
 });
 
-test('generated heading matching handles CRLF bodies and attached archives', async () => {
-  const body = formBody('[logs](https://github.com/user-attachments/files/123/larp-logs.zip)').replace(/\n/g, '\r\n');
+test('generated heading matching handles CRLF bodies with and without logs', async () => {
+  for (const [logs, hasLog] of [
+    ['none', false],
+    ['[logs](https://github.com/user-attachments/files/123/larp-logs.zip)', true],
+  ]) {
+    const body = formBody(logs).replace(/\n/g, '\r\n');
+    const { labels, comments } = await triage('[Bug]: crash', body);
+    assert.equal(labels.includes('needs-logs'), !hasLog, logs);
+    assert.equal(comments.length, hasLog ? 0 : 1, logs);
+  }
+});
+
+test('a link on a user-authored Logs heading line still counts as evidence', async () => {
+  const body = formBody('none').replace(
+    generatedLogsHeading,
+    '### Logs [play.log](https://example.invalid/play.log)',
+  );
   const { labels, comments } = await triage('[Bug]: crash', body);
   assert.ok(!labels.includes('needs-logs'));
   assert.equal(comments.length, 0);

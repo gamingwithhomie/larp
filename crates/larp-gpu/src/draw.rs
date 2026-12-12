@@ -4003,11 +4003,56 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        self.shadow_written(list, p);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// After a dispatch of the title's sun-shadow pass: the mask it wrote is
+    /// noted for the vehicle pass of frame generation (`crate::fgcar::compose`)
+    /// and, with the capture on, copied (`crate::fgcar::shadowcheck`). Any
+    /// other program costs a comparison of its hash, with the pass on.
+    fn shadow_written(&self, list: &HostList, p: &HostPipeline) {
+        use crate::fgcar::compose;
+        let Some(stage) = p.stages.first() else { return };
+        let to_pass = compose::wants(&stage.shader.hash);
+        #[cfg(feature = "diagnostics")]
+        let to_check = crate::fgcar::shadowcheck::wants(&stage.shader.hash);
+        #[cfg(not(feature = "diagnostics"))]
+        let to_check = false;
+        if !to_pass && !to_check {
+            return;
+        }
+        let entry = compose::SHADOW_ENTRY;
+        let roots = self.roots_ref(true);
+        for plan in &stage.plan.tables {
+            let Some(&Root::Table(table)) = roots.get(usize::from(plan.slot)) else {
+                continue;
+            };
+            if !matches!(plan.named.get(entry as usize), Some(Some(ResourceType::Uav))) {
+                continue;
+            }
+            let Some(view) = crate::descriptor::view(table + u64::from(entry) * 32) else {
+                continue;
+            };
+            if !matches!(view, View::Unordered(..)) {
+                continue;
+            }
+            if let Some(copy) = crate::descriptor::host::TextureSide::of(&view, false).copy {
+                if to_pass {
+                    compose::shadow_written(&copy);
+                }
+                #[cfg(feature = "diagnostics")]
+                if to_check {
+                    crate::fgcar::shadowcheck::shadow_written(list, &copy);
+                }
+            }
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = list;
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -6731,6 +6776,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
+            self.shadow_written(list, p);
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);

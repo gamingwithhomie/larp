@@ -1222,6 +1222,10 @@ struct Presenting {
     /// ready long before its time, would otherwise follow it by that much
     /// less than a step (short and long steps in turn).
     anchor: Option<(u64, Instant)>,
+    /// The player's car's marks for FSR frame generation ([`crate::fgcar`]).
+    car: Option<crate::fgcar::mask::Mask>,
+    /// The vehicle pass over FSR's generated frame ([`crate::fgcar::compose`]).
+    vehicle: Option<crate::fgcar::compose::Compose>,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1259,6 +1263,8 @@ impl Presenting {
             step: Duration::from_micros(33_333),
             failures: 0,
             anchor: None,
+            car: None,
+            vehicle: None,
         })
     }
 
@@ -1269,7 +1275,7 @@ impl Presenting {
     fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
-        self.retiring.retain(|(value, _)| *value > finished);
+        release_finished(&mut self.retiring, finished);
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
             Some(i) => i,
             None => {
@@ -1462,6 +1468,102 @@ impl Presenting {
             self.retire(Box::new(old));
         }
         Some(made)
+    }
+}
+
+/// Lets go of what lists of ours named once our fence has passed them
+/// (`finished`: its completed value).
+pub(crate) fn release_finished(retiring: &mut Vec<(u64, Box<dyn std::any::Any + Send>)>, finished: u64) {
+    retiring.retain(|(value, _)| *value > finished);
+}
+
+/// Records the car's marks into `list` ([`crate::fgcar`]) and returns the
+/// distortion field. A mask of another render size moves to `old`, to be kept
+/// until the list has run.
+fn car_field<'a>(
+    car: &'a mut Option<crate::fgcar::mask::Mask>,
+    old: &mut Option<crate::fgcar::mask::Mask>,
+    table: &mut Option<crate::fgcar::mask::Table>,
+    list: &ID3D12GraphicsCommandList,
+    inputs: &Inputs,
+    reset: bool,
+    shadow: bool,
+) -> Option<&'a ID3D12Resource> {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let said = |why: &String| {
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!("FSR frame generation car fix: no car mask ({why})");
+        }
+    };
+    if car.as_ref().is_some_and(|c| c.size() != inputs.render) {
+        *old = car.take();
+    }
+    if car.is_none() {
+        *car = crate::fgcar::mask::Mask::new(inputs.render).inspect_err(said).ok();
+    }
+    let from = crate::fgcar::mask::Inputs {
+        depth: &inputs.copies.depth,
+        vectors: &inputs.copies.vectors,
+        render: inputs.render,
+        vectors_size: inputs.vectors_size,
+        vectors_scale: inputs.vectors_scale,
+        depth_inverted: inputs.depth_inverted,
+        reset,
+        shadow,
+        fov: inputs.fov,
+    };
+    let (field, held) = car.as_mut()?.record(list, &from).inspect_err(said).ok()?;
+    *table = Some(held);
+    Some(field)
+}
+
+/// Records the vehicle pass over the generated frame ([`crate::fgcar::compose`])
+/// and returns the block of tables the list names, kept until it has run. A
+/// pass that no longer fits the frames moves to `old`, kept alike.
+fn vehicle_pass(
+    pass: &mut Option<crate::fgcar::compose::Compose>,
+    old: &mut Vec<crate::fgcar::compose::Compose>,
+    list: &ID3D12GraphicsCommandList,
+    frame: &crate::fgcar::compose::Frame,
+) -> Option<crate::fgcar::mask::Table> {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let said = |why: &String| {
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!("FSR frame generation vehicle pass: not run ({why}) (said once)");
+        }
+    };
+    // Until its programs are built (on a thread of their own), AMD's frame
+    // goes out as it is.
+    if !crate::fgcar::compose::prepared() {
+        return None;
+    }
+    if pass.as_ref().is_some_and(|p| !p.fits(frame)) {
+        old.extend(pass.take());
+    }
+    if pass.is_none() {
+        // One that could not be made (the card out of memory, say) is not
+        // tried again at every present.
+        static FAILED_AT: Mutex<Option<Instant>> = Mutex::new(None);
+        let mut failed_at = held(&FAILED_AT);
+        if failed_at.is_some_and(|at| at.elapsed() < Duration::from_secs(5)) {
+            return None;
+        }
+        *pass = crate::fgcar::compose::Compose::new(frame).inspect_err(said).ok();
+        *failed_at = pass.is_none().then(Instant::now);
+    }
+    match pass.as_mut()?.record(list, frame) {
+        Ok(block) => {
+            static RUNNING: AtomicBool = AtomicBool::new(false);
+            if block.is_some() && !RUNNING.swap(true, Relaxed) {
+                tracing::info!("FSR frame generation vehicle pass: running (said once)");
+            }
+            block
+        }
+        Err(why) => {
+            said(&why);
+            old.extend(pass.take());
+            None
+        }
     }
 }
 
@@ -1980,6 +2082,10 @@ pub(crate) fn present(
     p.catch_up(host);
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
+    // For the vehicle pass, which keeps the previous frame: a gap in these
+    // numbers loses it. Never reset, as `TITLE_FRAMES` is by the report.
+    static NUMBERED: AtomicU64 = AtomicU64::new(0);
+    let number = NUMBERED.fetch_add(1, Relaxed);
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
@@ -2065,6 +2171,18 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
+    let mut car = p.car.take();
+    let mut car_old = None;
+    let mut car_table = None;
+    let mut vehicle = p.vehicle.take();
+    let mut vehicle_old = Vec::new();
+    let mut vehicle_block = None;
+    // The title's sun shadow written for this frame, if it was.
+    let shadow_mask = crate::fgcar::compose::take_shadow(inputs.render);
+    #[cfg(feature = "diagnostics")]
+    let mut field_given: Option<ID3D12Resource> = None;
+    #[cfg(feature = "diagnostics")]
+    let mut check = None;
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2143,6 +2261,20 @@ pub(crate) fn present(
                                 (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
                             }
                         });
+                        let distortion = if context.patched.disocclusion {
+                            // AMD's interpolation pass would misread the shadow's mark.
+                            // The vehicle pass, where it runs, handles the shadow itself.
+                            let shadow = context.patched.interpolation
+                                && crate::fgcar::shadow_on()
+                                && !(crate::fgcar::vehicle_on() && pictures.generated.len() == 1);
+                            car_field(&mut car, &mut car_old, &mut car_table, list, &inputs, reset, shadow)
+                        } else {
+                            None
+                        };
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            field_given = distortion.cloned();
+                        }
                         let [right, up, forward, position] = view.axes();
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
@@ -2164,8 +2296,32 @@ pub(crate) fn present(
                             right,
                             forward,
                             hudless: hudless.as_ref(),
+                            distortion,
                         };
                         failure = context.generate(list, &frame).err();
+                        // One generated frame, halfway: the vehicle pass over it.
+                        if failure.is_none() && pictures.generated.len() == 1 && crate::fgcar::vehicle_on() {
+                            let frame = crate::fgcar::compose::Frame {
+                                color: &pictures.kept,
+                                generated: &pictures.generated[0],
+                                depth: &inputs.copies.depth,
+                                vectors: &inputs.copies.vectors,
+                                hudless: hudless.as_ref(),
+                                shadow: shadow_mask
+                                    .as_deref()
+                                    .map_or(crate::fgcar::compose::Shadow::None, crate::fgcar::compose::Shadow::Title),
+                                size,
+                                render: inputs.render,
+                                vectors_size: inputs.vectors_size,
+                                vectors_scale: inputs.vectors_scale,
+                                depth_inverted: inputs.depth_inverted,
+                                planes: inputs.planes,
+                                fov: inputs.fov,
+                                reset,
+                                number,
+                            };
+                            vehicle_block = vehicle_pass(&mut vehicle, &mut vehicle_old, list, &frame);
+                        }
                         if let (None, Some(bare)) = (&failure, bare) {
                             let generated = &pictures.generated[..1];
                             if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
@@ -2208,10 +2364,48 @@ pub(crate) fn present(
                 }
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
+            // The vehicle pass's capture (`crate::fgcar::shadowcheck`).
+            #[cfg(feature = "diagnostics")]
+            if matches!(feature.as_deref().map(|f| &f.of), Some(Of::Fsr(_)))
+                && failure.is_none()
+                && crate::fgcar::shadowcheck::on()
+            {
+                let copies = &inputs.copies;
+                let mut textures = vec![
+                    ("color", &pictures.kept, PICTURE_REST, 0),
+                    ("generated", &pictures.generated[0], PICTURE_REST, 0),
+                    ("depth", &copies.depth, INPUT_REST, 0),
+                    ("stencil", &copies.depth, INPUT_REST, 1),
+                    ("vectors", &copies.vectors, INPUT_REST, 0),
+                ];
+                if let Some(field) = &field_given {
+                    textures.push(("field", field, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, 0));
+                }
+                let about = format!(
+                    "title_frame {}\nrender {:?}\nvectors_size {:?}\nvectors_scale {:?}\njitter {:?}\nplanes {:?}\n\
+                     fov {}\ndepth_inverted {}\nframe_ms {frame_ms}\nreset {reset}\naxes {:?}",
+                    TITLE_FRAMES.load(Relaxed),
+                    inputs.render,
+                    inputs.vectors_size,
+                    inputs.vectors_scale,
+                    inputs.jitter,
+                    inputs.planes,
+                    inputs.fov,
+                    inputs.depth_inverted,
+                    view.axes(),
+                );
+                let presented = crate::fgcar::shadowcheck::Presented { textures: &textures, about };
+                check = crate::fgcar::shadowcheck::presented(list, &presented);
+            }
         }
     });
+    p.car = car;
+    p.vehicle = vehicle;
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), car_old, car_table)));
+    p.retire(Box::new((vehicle_old, vehicle_block, shadow_mask)));
+    #[cfg(feature = "diagnostics")]
+    p.retire(Box::new(check));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {

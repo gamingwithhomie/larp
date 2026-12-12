@@ -45,8 +45,9 @@ struct InteropVtbl {
         family: *mut u32,
     ) -> HRESULT,
 }
-/// `Release`, `GetVulkanHandles` and `GetVulkanQueueInfo` are the third,
-/// eighth and ninth method pointers.
+/// Nine method pointers; `Release`, `GetVulkanHandles` and
+/// `GetVulkanQueueInfo` are the third, eighth and ninth.
+const _: () = assert!(size_of::<InteropVtbl>() == 9 * size_of::<*const c_void>());
 const _: () = assert!(std::mem::offset_of!(InteropVtbl, release) == 2 * size_of::<*const c_void>());
 const _: () = assert!(
     std::mem::offset_of!(InteropVtbl, get_vulkan_handles) == 7 * size_of::<*const c_void>()
@@ -122,32 +123,37 @@ pub(crate) struct GraphicsQueues {
 }
 
 /// The Vulkan queues vkd3d-proton has in the family it runs `queue` (one
-/// of `device`'s) on: the driver's count, or 1 under `single_queue` in
-/// `VKD3D_CONFIG`, read now (vkd3d-proton read it when it made the first
-/// device). An error says why it is not known: the device is not
-/// vkd3d-proton's (a native D3D12 driver), or a step of the reading failed.
+/// of `device`'s): 1 under `single_queue` in `VKD3D_CONFIG`, read now
+/// (vkd3d-proton read it when it made the first device), without asking the
+/// driver; otherwise the driver's count. An error says why it is not known:
+/// the device is not vkd3d-proton's (a native D3D12 driver), or a step of
+/// the reading failed.
 pub(crate) fn graphics_queues(
     device: &ID3D12Device,
     queue: &ID3D12CommandQueue,
 ) -> Result<GraphicsQueues, String> {
-    let driver = family_queue_count(device, queue)?;
     let config = std::env::var("VKD3D_CONFIG").unwrap_or_default();
-    Ok(queues_in_use(driver, &config))
+    queues_in_use(&config, || family_queue_count(device, queue))
 }
 
-/// The count in use from the driver's count and `VKD3D_CONFIG`'s text.
-fn queues_in_use(driver: u32, vkd3d_config: &str) -> GraphicsQueues {
+/// The count in use from `VKD3D_CONFIG`'s text and, only when `single_queue`
+/// is absent, the driver's count: a proxy that does not forward the interop
+/// interface (Streamline's) leaves the driver count unknown, which
+/// `single_queue` does not need.
+fn queues_in_use(
+    vkd3d_config: &str,
+    driver: impl FnOnce() -> Result<u32, String>,
+) -> Result<GraphicsQueues, String> {
     if has_option(vkd3d_config, "single_queue") {
-        GraphicsQueues {
+        return Ok(GraphicsQueues {
             count: 1,
             from: CountFrom::SingleQueue,
-        }
-    } else {
-        GraphicsQueues {
-            count: driver,
-            from: CountFrom::Driver,
-        }
+        });
     }
+    Ok(GraphicsQueues {
+        count: driver()?,
+        from: CountFrom::Driver,
+    })
 }
 
 /// Whether `option` is one of `config`'s options, as vkd3d-proton matches
@@ -268,6 +274,14 @@ mod tests {
         from: CountFrom::SingleQueue,
     };
 
+    fn driver_16() -> Result<u32, String> {
+        Ok(16)
+    }
+
+    fn driver_unavailable() -> Result<u32, String> {
+        Err("no ID3D12DXVKInteropDevice".to_owned())
+    }
+
     // vkd3d-proton's option list: names separated by `,` or `;`, each
     // matched whole (`vkd3d_debug_list_has_member`).
     #[test]
@@ -278,8 +292,25 @@ mod tests {
             "single_queue;breadcrumbs",
             "a,single_queue;b",
         ] {
-            assert_eq!(queues_in_use(16, config), SINGLE, "VKD3D_CONFIG={config:?}");
+            assert_eq!(
+                queues_in_use(config, driver_16),
+                Ok(SINGLE),
+                "VKD3D_CONFIG={config:?}"
+            );
         }
+    }
+
+    // Streamline's queue proxy may not forward the interop interface: the
+    // driver's count is unknown, and `single_queue` still says 1.
+    #[test]
+    fn single_queue_needs_no_driver_count() {
+        let asked = std::cell::Cell::new(false);
+        let counted = queues_in_use("fault,single_queue", || {
+            asked.set(true);
+            driver_unavailable()
+        });
+        assert_eq!(counted, Ok(SINGLE));
+        assert!(!asked.get(), "the driver was queried under single_queue");
     }
 
     #[test]
@@ -293,10 +324,18 @@ mod tests {
             "single_queue ",
         ] {
             assert_eq!(
-                queues_in_use(16, config),
-                DRIVER_16,
+                queues_in_use(config, driver_16),
+                Ok(DRIVER_16),
                 "VKD3D_CONFIG={config:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_unknown_driver_count_stays_unknown_without_single_queue() {
+        assert_eq!(
+            queues_in_use("fault", driver_unavailable),
+            Err("no ID3D12DXVKInteropDevice".to_owned())
+        );
     }
 }

@@ -258,6 +258,12 @@ fn spare_cores(cores: &[(u8, u64)], caches: &[(u64, u64)], title: u64) -> Option
     (seen == (first | second)).then_some(cpus)
 }
 
+// GroupCount occupies two formerly reserved bytes. The older layout
+// has one GroupMask at the same offset and reports zero in those bytes.
+fn single_group_cache(entry: &[u8]) -> bool {
+    word(entry, 16, 4) == 0 && word(entry, 38, 2) <= 1
+}
+
 /// Read the topology once for both the title and background compiles.
 /// Incomplete cache records still allow the title's class-based fallback.
 fn better(system: u64) -> Option<Placement> {
@@ -276,7 +282,7 @@ fn better(system: u64) -> Option<Placement> {
                 complete = false;
                 continue;
             }
-            complete &= word(&entry, 16, 4) == 0 && word(&entry, 38, 2) == 1;
+            complete &= single_group_cache(&entry);
             caches.push((word(&entry, 12, 4), word(&entry, 40, 8)));
         }
     }
@@ -692,6 +698,19 @@ mod tests {
             |_| panic!("a caller-suspended thread must stay suspended"),
             |_| panic!("a caller-suspended thread must stay open"),
         ));
+    }
+
+    #[test]
+    fn legacy_and_current_single_group_cache_records_are_usable() {
+        let mut entry = [0u8; 56];
+        entry[8] = 3;
+        entry[40..48].copy_from_slice(&FIRST.to_le_bytes());
+        for groups in [1u16, 2, 0] {
+            entry[38..40].copy_from_slice(&groups.to_le_bytes());
+            assert_eq!(super::single_group_cache(&entry), groups < 2, "{groups}");
+        }
+        entry[16] = 1;
+        assert!(!super::single_group_cache(&entry));
     }
 
     #[test]

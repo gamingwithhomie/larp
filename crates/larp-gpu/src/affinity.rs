@@ -77,15 +77,39 @@ pub(super) fn unrestricted_thread() -> bool {
 struct AffinityGuard<F: Fn(usize) -> usize> {
     set: F,
     previous: usize,
+    process_mask: fn() -> usize,
 }
 
 impl<F: Fn(usize) -> usize> Drop for AffinityGuard<F> {
     fn drop(&mut self) {
-        (self.set)(self.previous);
+        if (self.set)(self.previous) == 0 {
+            // A narrower process mask may have invalidated the previous mask.
+            // Keep any still-allowed part of the original thread restriction.
+            let allowed = (self.process_mask)();
+            if allowed != 0 {
+                let overlap = self.previous & allowed;
+                (self.set)(if overlap == 0 { allowed } else { overlap });
+            }
+        }
     }
 }
 
-fn enter(cpu: usize, warming: bool, asked: u64, set: impl Fn(usize) -> usize) -> Option<impl Drop> {
+fn process_mask() -> usize {
+    let (mut allowed, mut system) = (0, 0);
+    // SAFETY: current process pseudo handle and two writable masks.
+    if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut allowed, &mut system) } == 0 {
+        return 0;
+    }
+    allowed
+}
+
+fn enter(
+    cpu: usize,
+    warming: bool,
+    asked: u64,
+    process_mask: fn() -> usize,
+    set: impl Fn(usize) -> usize,
+) -> Option<impl Drop> {
     if !warming || asked != u64::MAX {
         return None;
     }
@@ -93,7 +117,7 @@ fn enter(cpu: usize, warming: bool, asked: u64, set: impl Fn(usize) -> usize) ->
     if previous == 0 {
         return None;
     }
-    Some(AffinityGuard { set, previous })
+    Some(AffinityGuard { set, previous, process_mask })
 }
 
 /// Pins just the current background compile. Capturing the raw pseudo handle
@@ -101,7 +125,7 @@ fn enter(cpu: usize, warming: bool, asked: u64, set: impl Fn(usize) -> usize) ->
 pub(super) fn pin(cpu: usize, warming: bool, asked: u64) -> Option<impl Drop> {
     // SAFETY: this pseudo handle is valid on the calling thread and needs no close.
     let thread = unsafe { GetCurrentThread() };
-    enter(cpu, warming, asked, move |mask| {
+    enter(cpu, warming, asked, process_mask, move |mask| {
         // SAFETY: thread is the calling worker and no pointers are passed for the mask.
         unsafe { SetThreadAffinityMask(thread, mask) }
     })
@@ -127,10 +151,20 @@ mod tests {
     }
 
     #[test]
+    fn restore_retries_with_the_current_process_mask_after_a_restriction() {
+        let current = Cell::new(0xff);
+        let set = |mask| {
+            if mask == 0xff { 0 } else { current.replace(mask) }
+        };
+        drop(enter(4, true, u64::MAX, || 0x0f, set).unwrap());
+        assert_eq!(current.get(), 0x0f);
+    }
+
+    #[test]
     fn restored_after_normal_exit_early_return_and_unwind() {
         let current = Cell::new(0x55);
         let work = |fail| -> Result<(), ()> {
-            let _guard = enter(4, true, u64::MAX, |m| current.replace(m)).unwrap();
+            let _guard = enter(4, true, u64::MAX, || unreachable!(), |m| current.replace(m)).unwrap();
             assert_eq!(current.get(), 4);
             if fail {
                 return Err(());
@@ -142,7 +176,7 @@ mod tests {
         assert_eq!(work(true), Err(()));
         assert_eq!(current.get(), 0x55);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = enter(4, true, u64::MAX, |m| current.replace(m)).unwrap();
+            let _guard = enter(4, true, u64::MAX, || unreachable!(), |m| current.replace(m)).unwrap();
             panic!("compile unwound");
         }));
         assert!(result.is_err());
@@ -157,10 +191,10 @@ mod tests {
             calls.set(calls.get() + 1);
             0
         };
-        assert!(enter(4, true, 0, fail).is_none());
-        assert!(enter(4, false, u64::MAX, fail).is_none());
+        assert!(enter(4, true, 0, || unreachable!(), fail).is_none());
+        assert!(enter(4, false, u64::MAX, || unreachable!(), fail).is_none());
         assert_eq!(calls.get(), 0);
-        assert!(enter(4, true, u64::MAX, fail).is_none());
+        assert!(enter(4, true, u64::MAX, || unreachable!(), fail).is_none());
         assert_eq!(calls.get(), 1);
     }
 }

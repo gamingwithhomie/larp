@@ -1675,11 +1675,8 @@ struct Lower<'a> {
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
-    /// Whether a console block lies on a cycle ([`Self::in_loop`]).
-    looped: HashMap<usize, bool>,
-    /// A view table's list byte in `t<SLOT_TABLES>`, made once in the entry
-    /// block, by root parameter ([`Self::list_base`]).
-    list_bases: HashMap<usize, V>,
+    /// Per console block, whether it lies on a cycle ([`Self::in_loop`]), found once.
+    looped: Option<Vec<bool>>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
     /// Per IR block: a `done` export is behind every lane entering it.
@@ -5654,6 +5651,24 @@ pub(super) fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_amd_on_wine`] as given.
+    pub(super) static TEST_HOST_AMD_ON_WINE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether the host GPU is AMD's ([`set_host_amd`]) and the process runs under Wine: RADV
+/// through vkd3d-proton and dxil-spirv, whose compiler the AMD-under-Wine forms are made
+/// for (Mesa folds the open-coded `fmulz` of [`Lower::legacy_mul`]; AMD's Windows compiler
+/// does not). Unknown (no device): false, the forms before.
+pub fn host_amd_on_wine() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_HOST_AMD_ON_WINE.get() {
+        return on;
+    }
+    host_is_amd() && super::on_wine()
+}
+
 /// `LARP_COHERENT_VIEWS` (#1119): `1` on, `0` off; unset, on for an AMD
 /// host only (a WGP's two CUs have separate vector caches; NVIDIA's SM does
 /// not, and pays for globally coherent UAVs for nothing). The variable is
@@ -5837,35 +5852,82 @@ pub(super) fn ps_keep_waterfall_for(default: bool, override_val: Option<&str>) -
     parse_ps_keep_waterfall_override(override_val).unwrap_or(default)
 }
 
-#[cfg(test)]
-thread_local! {
-    /// For tests on this thread: [`host_amd_on_wine`] as given.
-    pub(super) static TEST_HOST_AMD_ON_WINE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-/// Whether the host GPU is AMD's ([`set_host_amd`]) and the process runs under Wine: RADV
-/// through vkd3d-proton and dxil-spirv, where the address and bound forms of
-/// [`tuned_loads`] were measured. Unknown (no device): false, the forms before.
-pub fn host_amd_on_wine() -> bool {
-    #[cfg(test)]
-    if let Some(on) = TEST_HOST_AMD_ON_WINE.get() {
-        return on;
-    }
-    host_is_amd() && super::on_wine()
-}
-
 /// Whether loads take the forms measured on RADV ([`host_amd_on_wine`], waves of 64):
 /// [`Lower::helper_reads_own`] only in loops, a compute table's constants at a visible multiple of 16
-/// ([`Lower::table_constants`]), and constant dwords and list words from one base. Elsewhere
-/// the forms before.
+/// ([`Lower::table_constants`]), and constant dwords from one base. Elsewhere the forms
+/// before.
 fn tuned_loads() -> bool {
     !host_uses_wave32() && host_amd_on_wine()
 }
 
 /// The bound on a raw base that loads share ([`Lower::capped_base`]): below the bound on a
 /// raw access (`0x7fff_ffc0`, `Shader::op`) by 64 for a constant step and 64 for the dwords
-/// of one load.
-const CAPPED: u32 = 0x7fff_ffc0 - 128;
+/// of one load, and no view shows more bytes ([`super::shader::VIEW_BYTES_MOST`]): an offset
+/// that the shared bound moves lies past every view, as the place it moves to does.
+const CAPPED: u32 = super::shader::VIEW_BYTES_MOST;
+
+/// Per block of a graph given by each block's predecessors, whether it lies on a cycle:
+/// in a strongly connected component of more than one block, or its own predecessor.
+/// Kosaraju's two walks, O(blocks + edges).
+fn on_cycles<'p>(preds: impl ExactSizeIterator<Item = &'p [usize]>) -> Vec<bool> {
+    let preds: Vec<&[usize]> = preds.collect();
+    let n = preds.len();
+    let mut succs = vec![Vec::new(); n];
+    for (b, ps) in preds.iter().enumerate() {
+        for &p in *ps {
+            succs[p].push(b);
+        }
+    }
+    // Finish order along successors.
+    let mut order = Vec::with_capacity(n);
+    let mut seen = vec![false; n];
+    for root in 0..n {
+        if std::mem::replace(&mut seen[root], true) {
+            continue;
+        }
+        let mut stack = vec![(root, 0)];
+        while let Some((b, i)) = stack.pop() {
+            if let Some(&s) = succs[b].get(i) {
+                stack.push((b, i + 1));
+                if !std::mem::replace(&mut seen[s], true) {
+                    stack.push((s, 0));
+                }
+            } else {
+                order.push(b);
+            }
+        }
+    }
+    // Components along predecessors, latest finished first.
+    let mut comp = vec![usize::MAX; n];
+    let mut size = Vec::new();
+    for &root in order.iter().rev() {
+        if comp[root] != usize::MAX {
+            continue;
+        }
+        let id = size.len();
+        size.push(0usize);
+        comp[root] = id;
+        let mut work = vec![root];
+        while let Some(b) = work.pop() {
+            size[id] += 1;
+            for &p in preds[b] {
+                if comp[p] == usize::MAX {
+                    comp[p] = id;
+                    work.push(p);
+                }
+            }
+        }
+    }
+    (0..n).map(|b| size[comp[b]] > 1 || preds[b].contains(&b)).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn on_cycles_finds_loops_and_self_loops_only() {
+    // 0 -> 1 -> 2 -> 1 (loop), 2 -> 3, 3 -> 3 (self loop), 3 -> 4.
+    let preds: [&[usize]; 5] = [&[], &[0, 2], &[1], &[2, 3], &[3]];
+    assert_eq!(on_cycles(preds.into_iter()), [false, true, true, true, false]);
+}
 
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
 /// stages of a graphics pipeline (`super::shader::USER_ZERO`); compute programs and other
@@ -6695,8 +6757,7 @@ impl<'a> Lower<'a> {
             shifts: HashMap::new(),
             listed_shifts: HashMap::new(),
             constants: HashMap::new(),
-            looped: HashMap::new(),
-            list_bases: HashMap::new(),
+            looped: None,
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
@@ -11382,27 +11443,12 @@ impl<'a> Lower<'a> {
         Ok(q)
     }
 
-    /// Whether console block `b` lies on a cycle of the control flow: it
-    /// reaches itself through its predecessors (found once per block asked).
+    /// Whether console block `b` lies on a cycle of the control flow ([`on_cycles`], found
+    /// once per program).
     fn in_loop(&mut self, b: usize) -> bool {
-        if let Some(&found) = self.looped.get(&b) {
-            return found;
-        }
         let blocks = &self.x.p.blocks;
-        let mut seen = vec![false; blocks.len()];
-        let mut work: Vec<usize> = blocks[b].preds.clone();
-        let mut found = false;
-        while let Some(q) = work.pop() {
-            if q == b {
-                found = true;
-                break;
-            }
-            if !std::mem::replace(&mut seen[q], true) {
-                work.extend(&blocks[q].preds);
-            }
-        }
-        self.looped.insert(b, found);
-        found
+        self.looped
+            .get_or_insert_with(|| on_cycles(blocks.iter().map(|b| b.preds.as_slice())))[b]
     }
 
     /// [from larp/main 9d5ce7a8] `v_readfirstlane_b32`'s result `first` of `own` in a pixel
@@ -15315,27 +15361,6 @@ impl<'a> Lower<'a> {
             Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
         };
-        // With [`tuned_loads`], a table's descriptor at a fixed entry: its list word at the
-        // list's byte, made once ([`Self::list_base`]), plus 4 per entry.
-        if tuned_loads()
-            && root == RootType::Table
-            && !sampler
-            && a.dynamic.is_none()
-            && let Some(total) = a.offset.checked_add(4 * u32::from(first))
-            && total & 31 == 0
-            && total <= 1 << 24
-            && let Some(base) = self.list_base(a.param)
-        {
-            let c = self.cur;
-            let byte = match total >> 3 {
-                0 => base,
-                k => {
-                    let k = self.s.m.i32(k);
-                    self.s.m.bin(c, Bin::Add, base, k)
-                }
-            };
-            return Ok(self.list_word(byte));
-        }
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Smem {
             base,
@@ -15364,38 +15389,6 @@ impl<'a> Lower<'a> {
         Ok(self.heap_slot(root, addr, sampler))
     }
 
-    /// The byte in `t<SLOT_TABLES>` of the list of the view table that root
-    /// parameter `param` names, `(user >> 5) << 2`, made once in the entry
-    /// block. Entry `k`'s word is at `+ 4k`: the host's list offsets
-    /// (`draw.rs` `stage_lists`, user data = byte offset * 8) stay far
-    /// below 2^32 - 2^24, so `(user + 32k) >> 5` is `(user >> 5) + k` for a
-    /// fixed entry up to 2^24 bytes in.
-    fn list_base(&mut self, param: usize) -> Option<V> {
-        if let Some(&v) = self.list_bases.get(&param) {
-            return Some(v);
-        }
-        let Val::I32(u) = self.user(param, 0) else {
-            return None;
-        };
-        let entry = self.s.entry;
-        let five = self.s.m.i32(5);
-        let two = self.s.m.i32(2);
-        let slot = self.s.m.bin(entry, Bin::LShr, u, five);
-        let base = self.s.m.bin(entry, Bin::Shl, slot, two);
-        self.list_bases.insert(param, base);
-        Some(base)
-    }
-
-    /// The list word at `byte` of `t<SLOT_TABLES>`, in the current block: at most
-    /// `0x1fff_fffc` from [`Self::heap_slot`], `0x1fff_fffc + 2^21` from
-    /// [`Self::list_base`], in bounds either way.
-    fn list_word(&mut self, byte: V) -> V {
-        let c = self.cur;
-        let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
-        let r = self.s.raw_buffer_load_i32(c, h, byte, 1, 4, true);
-        self.s.m.extract(c, r, 0)
-    }
-
     /// The heap index of the descriptor at byte `addr` of what a root
     /// parameter of type `root` points at, in the current block: `addr`
     /// over the descriptor size. A view table's descriptor is the slot in
@@ -15415,8 +15408,10 @@ impl<'a> Lower<'a> {
             RootType::Table => {
                 let two = self.s.m.i32(2);
                 let byte = self.s.m.bin(c, Bin::Shl, index, two);
+                let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
                 // `index = addr >> 5 <= 0x07ff_ffff`, so `byte <= 0x1fff_fffc <= 0x7fff_ffc0`.
-                self.list_word(byte)
+                let r = self.s.raw_buffer_load_i32(c, h, byte, 1, 4, true);
+                self.s.m.extract(c, r, 0)
             }
             RootType::ResourceHeap => match super::shader::view_title_limit() {
                 0 => index,

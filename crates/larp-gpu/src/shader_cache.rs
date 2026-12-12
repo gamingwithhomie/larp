@@ -109,7 +109,7 @@ fn build() -> &'static [u8; 32] {
         if larp_shader::emit::ps_keep_waterfall_enabled() {
             hash.update(b"ps_keep_waterfall");
         }
-        // And whether the translator takes AMD-under-Wine load forms (`host_amd_on_wine`).
+        // And whether the translator takes AMD-under-Wine forms (`host_amd_on_wine`).
         if larp_shader::emit::host_amd_on_wine() {
             hash.update(b"amd_on_wine");
         }

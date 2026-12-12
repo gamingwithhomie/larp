@@ -620,6 +620,7 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
         u8::from(larp_shader::emit::join_edges()),
         u8::from(larp_shader::emit::defer_pixel_discards()),
         u8::from(larp_shader::emit::single_return()),
+        u8::from(larp_shader::emit::fmulz_legacy_enabled()),
     ]);
     let quads = larp_shader::emit::no_live_quads_key();
     feed_bytes(&mut hash, quads.as_deref().unwrap_or_default().as_bytes());

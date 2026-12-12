@@ -96,6 +96,8 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::defer_pixel_discards()),
             // Whether functions return from one block (under Wine).
             u8::from(larp_shader::emit::single_return()),
+            // Whether legacy products take the `fmulz` form (AMD under Wine).
+            u8::from(larp_shader::emit::fmulz_legacy_enabled()),
         ]);
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
         // And whether the host is NVIDIA's, whose graphics stages read user

@@ -5603,6 +5603,23 @@ pub(super) fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`fmulz_legacy_enabled`] as given.
+    pub(super) static TEST_FMULZ_LEGACY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether legacy products of two non-constant factors take the open-coded `fmulz`
+/// form ([`Lower::legacy_mul`]): on AMD under Wine, where Mesa's compiler folds it.
+/// AMD's Windows compiler does not (RGA, gfx1030: same count, 10 `v_cndmask` against 3).
+pub fn fmulz_legacy_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FMULZ_LEGACY.get() {
+        return on;
+    }
+    host_is_amd() && super::on_wine()
+}
+
 /// `LARP_COHERENT_VIEWS` (#1119): `1` on, `0` off; unset, on for an AMD
 /// host only (a WGP's two CUs have separate vector caches; NVIDIA's SM does
 /// not, and pays for globally coherent UAVs for nothing). The variable is
@@ -9573,10 +9590,12 @@ impl<'a> Lower<'a> {
         if nonzero_a && nonzero_b {
             return m;
         }
-        // NVIDIA host float fast-path (default ON on NVIDIA): with one never-zero
-        // factor, only the other one's compare is left. Finite factors are not enough
-        // to drop a compare: `-3 * 0` is -0 where the legacy product is +0.
-        if host_float_bits() & 2 != 0 {
+        // NVIDIA host float fast-path (default ON on NVIDIA), and AMD under Wine: with
+        // one never-zero factor, only the other one's compare is left. Finite factors
+        // are not enough to drop a compare: `-3 * 0` is -0 where the legacy product is
+        // +0.
+        let fmulz = fmulz_legacy_enabled();
+        if host_float_bits() & 2 != 0 || fmulz {
             let asked = if nonzero_a {
                 Some(b)
             } else if nonzero_b {
@@ -9593,6 +9612,16 @@ impl<'a> Lower<'a> {
         let zero = self.s.m.f32(0);
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
+        // AMD under Wine, two non-constant factors: `(b == 0 ? 0 : a) × (a == 0 ? 0 : b)`,
+        // the form Mesa's `nir_opt_algebraic` folds into one `fmulz` (`v_mul_dx9_zero_f32`,
+        // +0 for a zero factor); it folds the select of the product only in part. A
+        // constant factor keeps the one compare above: Mesa makes `fmulz` by a finite
+        // non-zero constant a plain product, -0 for a -0 factor (#5565).
+        if fmulz {
+            let a2 = self.s.m.select(c, bz, zero, a);
+            let b2 = self.s.m.select(c, az, zero, b);
+            return self.s.m.bin(c, Bin::Mul, a2, b2);
+        }
         let z = self.s.m.bin(c, Bin::Or, az, bz);
         self.s.m.select(c, z, zero, m)
     }

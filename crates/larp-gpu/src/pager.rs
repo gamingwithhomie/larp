@@ -223,7 +223,8 @@ fn auto_stream_budget_for_adapter(
             let Some(figures) = figures else {
                 return 0;
             };
-            // A valid zero process budget is an exhausted UMA budget.
+            // A valid zero process budget is exhausted and overrides the 10 GiB
+            // system-budget gate, even on a large UMA adapter.
             if figures.budget == 0 {
                 return AUTO_FLOOR;
             }
@@ -238,32 +239,6 @@ fn auto_stream_budget_for_adapter(
         }
         None => 0,
     }
-}
-
-/// Whether D3D12 reports the host adapter as unified-memory architecture.
-/// A failed query is unknown, not evidence that the adapter is discrete.
-fn adapter_is_uma(host: &crate::host::Host) -> Option<bool> {
-    let mut architecture =
-        windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_ARCHITECTURE::default();
-    // SAFETY: CheckFeatureSupport fills the correctly sized architecture
-    // structure for node zero on this live device.
-    let result = unsafe {
-        host.device.CheckFeatureSupport(
-            windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_ARCHITECTURE,
-            (&mut architecture as *mut windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_ARCHITECTURE)
-                .cast(),
-            std::mem::size_of::<windows::Win32::Graphics::Direct3D12::D3D12_FEATURE_DATA_ARCHITECTURE>()
-                as u32,
-        )
-    };
-    if let Err(error) = result {
-        tracing::warn!(
-            ?error,
-            "streamed memory: couldn't query adapter architecture; keeping the title's pool budget"
-        );
-        return None;
-    }
-    Some(architecture.UMA.0 != 0)
 }
 
 /// The least pool budget [`auto_stream_budget`] lowers the title's to
@@ -325,7 +300,7 @@ fn lower_budget() {
             tracing::warn!("streamed memory: host unavailable; keeping the title's pool budget");
             return;
         };
-        let Some(uma) = adapter_is_uma(host) else {
+        let Some(uma) = host.uma_classification() else {
             return;
         };
         let figures = crate::cardmem::figures();
@@ -1609,6 +1584,11 @@ mod tests {
         assert_eq!(
             auto_stream_budget_for_adapter(0, figures(12 * GIB, 6 * GIB), 128 << 20, Some(true)),
             0
+        );
+        // A valid zero process budget is exhaustion and overrides the 10 GiB gate.
+        assert_eq!(
+            auto_stream_budget_for_adapter(0, figures(12 * GIB, 0), 128 << 20, Some(true)),
+            AUTO_FLOOR
         );
         assert_eq!(
             auto_stream_budget_for_adapter(0, figures(9 * GIB, 9 * GIB), 128 << 20, Some(true)),

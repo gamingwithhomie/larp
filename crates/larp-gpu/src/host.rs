@@ -67,6 +67,40 @@ thread_local! {
     static TARGET_VIEWS: std::cell::OnceCell<TargetViews> = const { std::cell::OnceCell::new() };
 }
 
+fn resolve_uma(architecture: Option<bool>, asked: Option<bool>, wine_apu: bool) -> Option<bool> {
+    match asked {
+        Some(asked) => Some(asked),
+        None if architecture != Some(true) && wine_apu => Some(true),
+        None => architecture,
+    }
+}
+
+#[cfg(test)]
+mod uma_classification_tests {
+    use super::resolve_uma;
+
+    #[test]
+    fn explicit_override_wins_over_the_device_answer() {
+        assert_eq!(resolve_uma(Some(false), Some(true), false), Some(true));
+        assert_eq!(resolve_uma(Some(true), Some(false), false), Some(false));
+        assert_eq!(resolve_uma(Some(false), Some(false), true), Some(false));
+    }
+
+    #[test]
+    fn wine_apu_detection_fills_false_or_unknown_architecture() {
+        assert_eq!(resolve_uma(Some(false), None, true), Some(true));
+        assert_eq!(resolve_uma(None, None, true), Some(true));
+        assert_eq!(resolve_uma(Some(true), None, true), Some(true));
+    }
+
+    #[test]
+    fn failed_detection_stays_unknown_without_an_override_or_wine_apu() {
+        assert_eq!(resolve_uma(None, None, false), None);
+        assert_eq!(resolve_uma(Some(false), None, false), Some(false));
+        assert_eq!(resolve_uma(Some(true), None, false), Some(true));
+    }
+}
+
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
@@ -130,7 +164,8 @@ pub(crate) struct Host {
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
     /// Whether the adapter reports a Unified Memory Architecture (APU/iGPU).
-    uma: bool,
+    /// None means D3D12 could not classify it and no override resolved it.
+    uma: Option<bool>,
     /// Whether the UMA adapter supports cache-coherent CPU/GPU access.
     cache_coherent_uma: bool,
 }
@@ -3761,48 +3796,73 @@ fn create() -> windows::core::Result<Host> {
         }
         let (uma, cache_coherent_uma, uma_source) = {
             let mut arch1 = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
-            let (mut is_uma, coherent, mut source) = if device
-                .CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, (&raw mut arch1).cast(), size_of_val(&arch1) as u32)
+            let (architecture, coherent, architecture_source) = if device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_ARCHITECTURE1,
+                    (&raw mut arch1).cast(),
+                    size_of_val(&arch1) as u32,
+                )
                 .is_ok()
             {
-                (arch1.UMA.as_bool(), arch1.CacheCoherentUMA.as_bool(), "d3d12-arch1")
+                (
+                    Some(arch1.UMA.as_bool()),
+                    arch1.CacheCoherentUMA.as_bool(),
+                    "d3d12-arch1",
+                )
             } else {
                 let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE::default();
                 if device
-                    .CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE, (&raw mut arch).cast(), size_of_val(&arch) as u32)
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_ARCHITECTURE,
+                        (&raw mut arch).cast(),
+                        size_of_val(&arch) as u32,
+                    )
                     .is_ok()
                 {
-                    (arch.UMA.as_bool(), arch.CacheCoherentUMA.as_bool(), "d3d12-arch")
+                    (
+                        Some(arch.UMA.as_bool()),
+                        arch.CacheCoherentUMA.as_bool(),
+                        "d3d12-arch",
+                    )
                 } else {
-                    (false, false, "unknown")
+                    (None, false, "unknown")
                 }
             };
-            match larp_core::switch::asked("LARP_UMA") {
-                Some(asked) => {
-                    is_uma = asked;
-                    source = "env";
-                }
-                _ if !is_uma && on_wine() => {
-                    // vkd3d-proton exposes AMD/Intel APUs as discrete-like VRAM carveout + GTT;
-                    // identify integrated APUs via DXGI adapter memory sizes.
-                    if let Some(desc) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
+            let asked = larp_core::switch::asked("LARP_UMA");
+            // vkd3d-proton exposes AMD/Intel APUs as discrete-like VRAM carveout + GTT;
+            // identify integrated APUs via DXGI adapter memory sizes.
+            let wine_apu = if asked.is_none() && architecture != Some(true) && on_wine() {
+                adapter
+                    .as_ref()
+                    .and_then(|a| a.GetDesc1().ok())
+                    .is_some_and(|desc| {
                         let vram = desc.DedicatedVideoMemory as u64;
                         let shared = desc.SharedSystemMemory as u64;
-                        if matches!(desc.VendorId, 0x1002 | 0x8086)
+                        matches!(desc.VendorId, 0x1002 | 0x8086)
                             && vram <= (4u64 << 30)
                             && shared >= (4u64 << 30)
                             && shared >= vram.saturating_mul(2)
-                        {
-                            is_uma = true;
-                            source = "wine-dxgi-apu";
-                        }
-                    }
-                }
-                _ => {}
-            }
+                    })
+            } else {
+                false
+            };
+            let is_uma = resolve_uma(architecture, asked, wine_apu);
+            let source = if asked.is_some() {
+                "env"
+            } else if architecture != Some(true) && is_uma == Some(true) {
+                "wine-dxgi-apu"
+            } else {
+                architecture_source
+            };
             (is_uma, coherent, source)
         };
-        tracing::info!(uma, cache_coherent_uma, source = uma_source, "host device: memory architecture");
+        tracing::info!(
+            uma = uma.unwrap_or(false),
+            uma_known = uma.is_some(),
+            cache_coherent_uma,
+            source = uma_source,
+            "host device: memory architecture"
+        );
         say_card(adapter.as_ref());
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
@@ -19569,6 +19629,11 @@ impl Host {
 
     /// Whether the host device reports a Unified Memory Architecture (APU / integrated GPU).
     pub(crate) fn is_uma(&self) -> bool {
+        self.uma.unwrap_or(false)
+    }
+
+    /// The cached UMA classification, or None when the host could not determine it.
+    pub(crate) fn uma_classification(&self) -> Option<bool> {
         self.uma
     }
 

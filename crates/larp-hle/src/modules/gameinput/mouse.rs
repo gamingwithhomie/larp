@@ -129,11 +129,18 @@ static WHEEL_GAP: AtomicBool = AtomicBool::new(false);
 /// buttons that went down since the last poll, so a click whose up message
 /// came before the poll (the window's messages handled in a burst after a
 /// stall) still shows down to it once. One word, so a down message and a
-/// poll can't interleave ([`mouse_down`], [`polled_mouse_buttons`]).
+/// poll can't interleave ([`mouse_down`], [`polled_mouse_buttons`]). The
+/// held half also carries [`PRESS_COUNT`], which every down advances.
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 const PRESSED_SHIFT: u32 = 16;
 /// The held half of [`MOUSE_BUTTONS`].
 const HELD: u32 = (1 << PRESSED_SHIFT) - 1;
+/// The five buttons' bits ([`MB_LEFT`] to [`MB_X2`]) in either half.
+const BUTTONS: u32 = 0x1F;
+/// The downs counted, modulo 256, in the held half above the buttons: a
+/// release that read the word before a down can't store over it ([`let_go_unseen_ups`]).
+const PRESS_COUNT: u32 = 0xFF << 8;
+const PRESS_COUNT_ONE: u32 = 1 << 8;
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RAW_INPUT_HWND: Mutex<usize> = Mutex::new(0);
 static CAPTURE_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -3861,7 +3868,68 @@ fn stronger(key: f32, mouse: f32) -> f32 {
 /// A mouse button went down (its window message): held, and pressed since
 /// the last poll, in one step.
 fn mouse_down(bit: u32) {
-    MOUSE_BUTTONS.fetch_or(bit | bit << PRESSED_SHIFT, Ordering::Relaxed);
+    mouse_down_in(&MOUSE_BUTTONS, bit);
+}
+
+fn mouse_down_in(word: &AtomicU32, bit: u32) {
+    let _ = word.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |w| {
+        let count = w.wrapping_add(PRESS_COUNT_ONE) & PRESS_COUNT;
+        Some((w & !PRESS_COUNT) | count | bit | bit << PRESSED_SHIFT)
+    });
+}
+
+/// Lets go of the buttons `word` holds that `physically_down` reports up,
+/// and returns them. A button's up message goes to the window under the
+/// cursor: when it came while the cursor was outside the title's window
+/// (focus taken for a moment, the confinement lost), the title never saw it
+/// and the button stayed held until it was pressed again. Only the held
+/// bits are cleared, so a click whose up message has not come yet is still
+/// pressed since the last poll and still reaches the title once. A down
+/// that lands after `word` was read changes it, so nothing is let go then
+/// and the next poll looks again.
+#[cfg(any(windows, test))]
+fn let_go_unseen_ups(word: &AtomicU32, mut physically_down: impl FnMut(u32) -> bool) -> u32 {
+    let seen = word.load(Ordering::Relaxed);
+    let mut unseen = 0;
+    for bit in (0..5).map(|i| 1u32 << i) {
+        if seen & bit != 0 && !physically_down(bit) {
+            unseen |= bit;
+        }
+    }
+    if unseen != 0
+        && word.compare_exchange(seen, seen & !unseen, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    {
+        unseen
+    } else {
+        0
+    }
+}
+
+/// [`let_go_unseen_ups`] on the mouse itself.
+#[cfg(windows)]
+fn let_go_of_buttons_the_mouse_has_up() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    if MOUSE_BUTTONS.load(Ordering::Relaxed) & BUTTONS == 0 {
+        return;
+    }
+    // `GetAsyncKeyState` reads the physical buttons; the window messages
+    // are the logical ones, left and right swapped by that setting.
+    // SAFETY: a plain query without arguments to check.
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    let vk = |bit: u32| -> i32 {
+        match bit {
+            MB_LEFT if swapped => 0x02,
+            MB_LEFT => 0x01,
+            MB_RIGHT if swapped => 0x01,
+            MB_RIGHT => 0x02,
+            MB_MIDDLE => 0x04,
+            MB_X1 => 0x05,
+            _ => 0x06,
+        }
+    };
+    // SAFETY: a plain query of a virtual key's state.
+    let _ = let_go_unseen_ups(&MOUSE_BUTTONS, |bit| unsafe { GetAsyncKeyState(vk(bit)) } < 0);
 }
 
 /// The mouse buttons a poll sees: held now, or pressed since the last poll.
@@ -3870,7 +3938,7 @@ fn mouse_down(bit: u32) {
 fn polled_mouse_buttons(captured: bool) -> u32 {
     let state = MOUSE_BUTTONS.fetch_and(HELD, Ordering::Relaxed);
     if captured {
-        (state | state >> PRESSED_SHIFT) & HELD
+        (state | state >> PRESSED_SHIFT) & BUTTONS
     } else {
         0
     }
@@ -3986,6 +4054,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
+    #[cfg(windows)]
+    if captured {
+        let_go_of_buttons_the_mouse_has_up();
+    }
     let mb = polled_mouse_buttons(captured);
 
     // Where the player sits, read only when a seat feature is on.
@@ -4790,6 +4862,65 @@ mod tests {
         let presses = (0..60).filter(|_| wheel_press() != 0).count();
         assert_eq!(presses, 1 + WHEEL_BACKLOG as usize);
         discard_motion();
+    }
+
+    #[test]
+    fn a_button_whose_up_went_to_another_window_is_let_go_once_the_mouse_has_it_up() {
+        let word = AtomicU32::new(0);
+        mouse_down_in(&word, MB_LEFT);
+        mouse_down_in(&word, MB_RIGHT);
+        // The mouse itself still has the right button down (an aim held): kept.
+        assert_eq!(let_go_unseen_ups(&word, |bit| bit == MB_RIGHT), MB_LEFT);
+        assert_eq!(word.load(Ordering::Relaxed) & BUTTONS, MB_RIGHT);
+        // The mouse has both up, and no up message ever came.
+        assert_eq!(let_go_unseen_ups(&word, |_| false), MB_RIGHT);
+        assert_eq!(word.load(Ordering::Relaxed) & BUTTONS, 0);
+        // Nothing held: nothing to let go.
+        assert_eq!(let_go_unseen_ups(&word, |_| false), 0);
+    }
+
+    #[test]
+    fn a_click_let_go_before_its_poll_still_shows_to_that_poll_once() {
+        let word = AtomicU32::new(0);
+        mouse_down_in(&word, MB_LEFT);
+        assert_eq!(let_go_unseen_ups(&word, |_| false), MB_LEFT);
+        // The poll takes the press with it.
+        let state = word.fetch_and(HELD, Ordering::Relaxed);
+        assert_eq!((state | state >> PRESSED_SHIFT) & BUTTONS, MB_LEFT);
+        let state = word.fetch_and(HELD, Ordering::Relaxed);
+        assert_eq!((state | state >> PRESSED_SHIFT) & BUTTONS, 0);
+    }
+
+    #[test]
+    fn a_press_after_the_mouse_was_read_is_not_let_go() {
+        // A new down between the physical check and the store.
+        let word = AtomicU32::new(0);
+        mouse_down_in(&word, MB_LEFT);
+        assert_eq!(
+            let_go_unseen_ups(&word, |bit| {
+                mouse_down_in(&word, bit);
+                false
+            }),
+            0
+        );
+        assert_eq!(word.load(Ordering::Relaxed) & BUTTONS, MB_LEFT);
+
+        // The same, after the poll took the old press, the up came and a new
+        // press was polled: the buttons are what they were when the word was
+        // read, and only the down count shows another press happened.
+        let word = AtomicU32::new(0);
+        mouse_down_in(&word, MB_LEFT);
+        word.fetch_and(HELD, Ordering::Relaxed);
+        assert_eq!(
+            let_go_unseen_ups(&word, |bit| {
+                word.fetch_and(!bit, Ordering::Relaxed);
+                mouse_down_in(&word, bit);
+                word.fetch_and(HELD, Ordering::Relaxed);
+                false
+            }),
+            0
+        );
+        assert_eq!(word.load(Ordering::Relaxed) & BUTTONS, MB_LEFT);
     }
 
     /// A button's up message (the window thread) between two polls.

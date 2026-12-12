@@ -125,8 +125,8 @@ On `v1.1.12`, one RTX 5070 Ti user (driver 621.47) kept extra pipelines resident
 
 If F10 is unavailable, you can reset the saved settings from File Explorer.
 
-1. Close LarpCity and open the title's data folder. With the bundled Windows launchers, this is usually `Larp\\data\\7952987A\\`. With a custom launcher, check `LARP_DATA_DIR` or the `title` line in `play.log`; the title's data folder is the parent of the `storage` path shown there.
-2. Move `settings.ini` and `menu_style.ini` from that folder to a separate backup folder. Keep `saves\\` and `storage\\` in place.
-3. Launch the same profile again. LarpCity uses defaults for the missing settings files. If an old value returns, check `Larp\\options.ini` and any `LARP_*` variables set by your launcher. To undo the reset, close LarpCity and restore the original files, replacing any copies created since the reset.
+1. Close LarpCity and open the title's data folder. With the bundled Windows launchers, this is usually `Larp\data\7952987A\`. With a custom launcher, check `LARP_DATA_DIR` or the `title` line in `play.log`; the title's data folder is the parent of the `storage` path shown there.
+2. Move `settings.ini` and `menu_style.ini` from that folder to a separate backup folder. Keep `saves\` and `storage\` in place.
+3. Launch the same profile again. LarpCity uses defaults for the missing settings files. If an old value returns, check `Larp\options.ini` and any `LARP_*` variables set by your launcher. To undo the reset, close LarpCity and restore the original files, replacing any copies created since the reset.
 
 This does not reset key bindings, which are kept in `controls.ini`. The `loaded custom controls.ini` line in `play.log` shows which file is in use. To reset the keys too, move each loaded file to a distinct backup filename or a separate backup subfolder, and record its original path. Do not put multiple copies with the same name into one backup folder: one can overwrite the other and make it unclear which original path to restore. Restart and recheck the log; if a different fallback `controls.ini` is loaded, back up that copy separately as well. LarpCity uses default bindings only when no readable `controls.ini` candidate remains; see the `LARP_CONTROLS_INI` entry in [Environment Variables](environment-variables.md) for the search order.

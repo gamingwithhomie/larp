@@ -69,11 +69,11 @@ ALIAS_KEY = re.compile(
     r"|(?<=[{,])\s*(?:\?\s*)?\*[^\s,{}\[\]]+\s*:"
 )
 ALIAS_EXPLICIT_KEY = re.compile(r"^\s*(?:-\s*)?\?\s*\*[^\s,{}\[\]]+\s*$")
-USES_EXPLICIT_FLOW = re.compile(r"(?<=[{,])\s*\?\s*" + _NODE_PROPERTIES + r"uses\s*(?:[:#\s]|$)")
-PERM_EXPLICIT_FLOW = re.compile(r"(?<=[{,])\s*\?\s*" + _NODE_PROPERTIES + r"permissions\s*(?:[:#\s]|$)")
+USES_EXPLICIT_FLOW = re.compile(r"(?<=[{,])\s*\?\s*" + _NODE_PROPERTIES + r"[\"']?uses[\"']?\s*(?:[:#\s]|$)")
+PERM_EXPLICIT_FLOW = re.compile(r"(?<=[{,])\s*\?\s*" + _NODE_PROPERTIES + r"[\"']?permissions[\"']?\s*(?:[:#\s]|$)")
 EXPLICIT_KEY_START = re.compile(r"^\s*(?:-\s*)?\?\s*(?:#.*)?$")
 EXPLICIT_KEY_CONTINUATION = re.compile(
-    r"^\s*(?:(?:&\S+|!\S+)\s+)*(uses|permissions)\s*(?:[:#\s]|$)"
+    r"^\s*(?:(?:&\S+|!\S+)\s+)*[\"']?(uses|permissions)[\"']?\s*(?:[:#\s]|$)"
 )
 NODE_PROPERTY_ONLY = re.compile(
     r"^\s*(?:-\s*)?(?:[{},]\s*)?(?:(?:&\S+|!\S+)\s*)+(?:#.*)?$"
@@ -612,6 +612,31 @@ class WorkflowPinTest(unittest.TestCase):
         self.assertTrue(
             permission_writes("jobs: {build: {? !!str permissions : write-all}}\n")
         )
+
+    def test_quoted_explicit_keys_fail_closed(self) -> None:
+        for quote in ('"', "'"):
+            for properties in ("", "!!str "):
+                with self.subTest(quote=quote, properties=properties):
+                    self.assertTrue(
+                        find_unpinned(
+                            "x.yml",
+                            f"steps:\n  - ? {properties}{quote}uses{quote}\n    : actions/checkout@v4\n",
+                        )
+                    )
+                    self.assertTrue(
+                        find_unpinned(
+                            "x.yml",
+                            f"steps: [{{? {properties}{quote}uses{quote} : actions/checkout@v4}}]\n",
+                        )
+                    )
+                    self.assertTrue(
+                        permission_writes(f"? {properties}{quote}permissions{quote}\n: write-all\n")
+                    )
+                    self.assertTrue(
+                        permission_writes(
+                            f"jobs: {{build: {{? {properties}{quote}permissions{quote} : write-all}}}}\n"
+                        )
+                    )
 
 if __name__ == "__main__":
     unittest.main()

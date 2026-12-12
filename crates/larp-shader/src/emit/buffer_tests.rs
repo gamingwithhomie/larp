@@ -1436,6 +1436,53 @@ pub(super) mod gpu {
             }
         }
 
+        /// `lower.rs` `legacy_mul` in the `fmulz` form (AMD under Wine) gives the select
+        /// form's bits for every pair of edge values and for literal and inline constant
+        /// factors, the sign of a zero included: a ±0 factor gives +0.
+        #[test]
+        fn legacy_mul_fmulz_form_matches_the_select_form_bit_for_bit() {
+            let eval = |fmulz: bool, body: &[u32], cases: &[[u32; 4]]| {
+                let was = crate::emit::lower::TEST_HOST_AMD_ON_WINE.replace(Some(fmulz));
+                let r = eval_shader(0, body, cases);
+                crate::emit::lower::TEST_HOST_AMD_ON_WINE.set(was);
+                r
+            };
+            let is_zero = |x: u32| x & 0x7FFF_FFFF == 0;
+            let mut pairs = Vec::new();
+            for &a in &EDGE_F32 {
+                for &b in &EDGE_F32 {
+                    pairs.push([a, b, 0, 0]);
+                }
+            }
+            let singles: Vec<[u32; 4]> = EDGE_F32.iter().map(|&a| [a, 0, 0, 0]).collect();
+            // (name, body, cases, the constant factor's bits)
+            let mut bodies: Vec<(&str, Vec<u32>, &[[u32; 4]], Option<u32>)> =
+                vec![("dynamic", vec![vop2(0x07, 0, 2, vgpr(1))], &pairs, None)];
+            for (name, k) in [("2.0", 2.0f32), ("-0.5", -0.5), ("inf", f32::INFINITY)] {
+                bodies.push((name, vec![vop2(0x07, 0, 1, 0xFF), k.to_bits()], &singles, Some(k.to_bits())));
+            }
+            // Inline constants (src0 240: 0.5, 244: 2.0, 245: -2.0).
+            for (name, src0, k) in [("inline 0.5", 240, 0.5f32), ("inline 2.0", 244, 2.0), ("inline -2.0", 245, -2.0)] {
+                bodies.push((name, vec![vop2(0x07, 0, 1, src0)], &singles, Some(k.to_bits())));
+            }
+            for (name, body, cases, k) in bodies {
+                let old = eval(false, &body, cases);
+                let new = eval(true, &body, cases);
+                for ((label, o), (_, n)) in old.iter().zip(new.iter()) {
+                    for (&[a, b, ..], (&g0, &g1)) in cases.iter().zip(o.iter().zip(n.iter())) {
+                        let b = k.unwrap_or(b);
+                        assert!(
+                            bits_match_nan_aware(g1, g0),
+                            "{label} {name} legacy_mul ({a:#010x}, {b:#010x}): fmulz={g1:#010x}, select={g0:#010x}"
+                        );
+                        if is_zero(a) || is_zero(b) {
+                            assert_eq!(g1, 0, "{label} {name} legacy_mul ({a:#010x}, {b:#010x}): fmulz={g1:#010x}, want +0");
+                        }
+                    }
+                }
+            }
+        }
+
         #[test]
         fn legacy_mul_bit1_matches_baseline_across_edge_cases_and_constants() {
             let mut pair_cases = Vec::new();

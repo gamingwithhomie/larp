@@ -8496,10 +8496,7 @@ mod tests {
             eprintln!("skipped: no D3D12 device");
             return;
         };
-        let Ok(list) = host.new_list() else {
-            eprintln!("skipped: the host made no list");
-            return;
-        };
+        let list = host.new_list().expect("a host list");
         // Root parameters 0 to 4: a constant buffer view or a shader resource view each.
         let kinds = [
             D3D12_ROOT_PARAMETER_TYPE_CBV,
@@ -8528,8 +8525,8 @@ mod tests {
             pParameters: params.as_ptr(),
             ..Default::default()
         };
-        // SAFETY: the description points at the live parameters; the blob's bytes are used before it
-        // is dropped; the list is open and keeps the signature it is set.
+        // SAFETY: the description points at the live parameters; the blob's bytes are used
+        // before it is dropped; the list is open and keeps the signature it is set.
         unsafe {
             let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
             D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)

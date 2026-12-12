@@ -1165,6 +1165,7 @@ fn effective_formats(current: OptionsKey, requested: OptionsKey) -> (u32, u32) {
 /// to advertise: keeps the last seen formats across untagged frames (menus, loads)
 /// so options do not flap, while updating `recomp` whenever tagged frames gain or
 /// lose the separate UI buffer (e.g. multi-plane <-> single-plane transitions).
+#[cfg(test)]
 fn options_need_update(current: OptionsKey, requested: OptionsKey) -> (bool, u32, u32, bool) {
     options_need_update_with_rejection(current, requested, None)
 }

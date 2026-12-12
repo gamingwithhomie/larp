@@ -2481,6 +2481,11 @@ impl Shadow {
         self.owned && self.uploaded.is_none() && !self.fed
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_fed(bytes: &'static [u8]) -> Arc<Shadow> {
+        Arc::new(Self::fed_copy(bytes.as_ptr() as u64, bytes.len() as u64).unwrap())
+    }
+
     /// The title's graphics heap fed (`crate::heapfeed`): a buffer in the
     /// card's memory of the heap's title buffer's size on 64 KiB, made
     /// zeroed, that no CPU maps, placed over a host heap of its own
@@ -4580,6 +4585,16 @@ pub(crate) fn unregister(resource: usize, start: u64) {
         crate::descriptor::stage::changed,
         crate::host::retire,
     );
+}
+
+/// Whether `buffer` is the copy of a title buffer that holds `address`. Makes
+/// none.
+pub(crate) fn copies(address: u64, buffer: &ID3D12Resource) -> bool {
+    buffers()
+        .range(..=(address, usize::MAX))
+        .rev()
+        .take(64)
+        .any(|(_, e)| e.end > address && e.shadow.as_ref().is_some_and(|s| s.buffer == *buffer))
 }
 
 /// The title buffer holding `address`, as (start, length), without making

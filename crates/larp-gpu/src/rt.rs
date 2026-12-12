@@ -3666,11 +3666,12 @@ fn host_facts() -> HostFacts {
 /// `ALLOW_UPDATE`. Its compacted size is answered as its full size (written by the CPU, no
 /// post-build query, for its full build and its updates alike) and a compaction copy of it is
 /// a clone, so no compacted structure is ever updated in place. D3D12 allows such updates, but
-/// on NVIDIA under vkd3d-proton they fault (Xid 13 / 109 with reads of never-bound addresses,
-/// #2426) once the title updates its compacted skinned structures every frame; other vendors
-/// keep the memory compaction saves until the fault is shown there. To retire it: on a
-/// vkd3d-proton or driver release that names a fix, make this false and run #2426's repro on
-/// NVIDIA under vkd3d-proton; with no Xid through the cut, remove `kept_whole`, [`keeps_whole`],
+/// on NVIDIA under vkd3d-proton they fault (Xid 13 / 109 with reads of never-bound addresses)
+/// once the title updates its compacted skinned structures every frame; other vendors keep the
+/// memory compaction saves until the fault is shown there. To retire it: on a vkd3d-proton or
+/// driver release that names a fix, make this false and run a scene that faulted every time
+/// without it (a cutscene whose skinned structures the title updates every frame) several times
+/// on NVIDIA under vkd3d-proton; with no Xid through it, remove `kept_whole`, [`keeps_whole`],
 /// [`sized_here`], [`AsClone::Whole`], `C_COMPACT_WHOLE` and their uses.
 fn kept_whole(updatable: bool, wine: bool, nvidia: bool) -> bool {
     updatable && wine && nvidia

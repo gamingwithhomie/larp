@@ -69,9 +69,11 @@ ALIAS_KEY = re.compile(
     r"|(?<=[{,])\s*(?:\?\s*)?\*[^\s,{}\[\]]+\s*:"
 )
 ALIAS_EXPLICIT_KEY = re.compile(r"^\s*(?:-\s*)?\?\s*\*[^\s,{}\[\]]+\s*$")
+ALIAS_EXPLICIT_CONTINUATION = re.compile(r"^\s*\*[^\s,{}\[\]]+\s*(?:#.*)?$")
 USES_EXPLICIT_FLOW = re.compile(r"(?<=[{,])\s*\?\s*" + _NODE_PROPERTIES + r"[\"']?uses[\"']?\s*(?:[:#\s]|$)")
 PERM_EXPLICIT_FLOW = re.compile(r"(?<=[{,])\s*\?\s*" + _NODE_PROPERTIES + r"[\"']?permissions[\"']?\s*(?:[:#\s]|$)")
 EXPLICIT_KEY_START = re.compile(r"^\s*(?:-\s*)?\?\s*(?:#.*)?$")
+EXPLICIT_FLOW_KEY_START = re.compile(r"(?<=[{,])\s*\?\s*(?:#.*)?$")
 EXPLICIT_KEY_CONTINUATION = re.compile(
     r"^\s*(?:(?:&\S+|!\S+)\s+)*[\"']?(uses|permissions)[\"']?\s*(?:[:#\s]|$)"
 )
@@ -116,6 +118,28 @@ def _has_explicit_key_continuation(lines: list[str], index: int, key: str) -> bo
     return False
 
 
+def _has_explicit_alias_key_continuation(lines: list[str], index: int) -> bool:
+    line = lines[index]
+    block_start = EXPLICIT_KEY_START.match(line)
+    flow_start = EXPLICIT_FLOW_KEY_START.search(line)
+    if not block_start and not flow_start:
+        return False
+
+    base_indent = len(line) - len(line.lstrip())
+    for candidate in lines[index + 1 :]:
+        if not candidate.strip() or candidate.lstrip().startswith("#"):
+            continue
+        stripped = candidate.lstrip()
+        if stripped.startswith(":") or (flow_start and stripped.startswith(("}", ","))):
+            return False
+        indent = len(candidate) - len(stripped)
+        if block_start and indent <= base_indent:
+            return False
+        if ALIAS_EXPLICIT_CONTINUATION.match(candidate):
+            return True
+    return False
+
+
 def _uses_problem(name: str, number: int, raw: str) -> str | None:
     value = raw.strip()
     if value.startswith("#"):
@@ -154,7 +178,11 @@ def find_unpinned(name: str, text: str) -> list[str]:
     for number, line in enumerate(lines, 1):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
-        if ALIAS_KEY.search(line) or ALIAS_EXPLICIT_KEY.match(line):
+        if (
+            ALIAS_KEY.search(line)
+            or ALIAS_EXPLICIT_KEY.match(line)
+            or _has_explicit_alias_key_continuation(lines, number - 1)
+        ):
             problems.append(f"{name}:{number}: alias mapping key is unverifiable")
             continue
         if (
@@ -231,7 +259,11 @@ def permission_writes(text: str) -> list[str]:
             # Blank/comment lines; inside a block they are skipped below.
             index += 1
             continue
-        if ALIAS_KEY.search(line) or ALIAS_EXPLICIT_KEY.match(line):
+        if (
+            ALIAS_KEY.search(line)
+            or ALIAS_EXPLICIT_KEY.match(line)
+            or _has_explicit_alias_key_continuation(lines, index)
+        ):
             writes.append(
                 f"{len(line) - len(line.lstrip())}: alias mapping key is unverifiable"
             )
@@ -572,8 +604,36 @@ class WorkflowPinTest(unittest.TestCase):
             with self.subTest(permissions=permissions):
                 self.assertTrue(permission_writes(permissions))
 
+        self.assertTrue(
+            find_unpinned(
+                "x.yml",
+                "key: &a uses\nsteps:\n  - ?\n    *a\n    : actions/checkout@v4\n",
+            )
+        )
+        self.assertTrue(
+            find_unpinned(
+                "x.yml",
+                "key: &a uses\nsteps: [{?\n  *a\n  : actions/checkout@v4\n}]\n",
+            )
+        )
+        self.assertTrue(
+            find_unpinned(
+                "x.yml",
+                f"key: &a uses\nsteps:\n  - ?\n    *a\n    : actions/checkout@{pinned}\n",
+            )
+        )
         self.assertFalse(find_unpinned("x.yml", "steps:\n  - *action\n"))
         self.assertEqual(permission_writes("defaults: *p\n"), [])
+        self.assertTrue(
+            permission_writes(
+                "key: &p permissions\njobs:\n  build:\n    ?\n      *p\n      :\n        contents: write\n"
+            )
+        )
+        self.assertTrue(
+            permission_writes(
+                "key: &p permissions\njobs: {build: {?\n  *p\n  : {contents: write}}}\n"
+            )
+        )
         self.assertTrue(
             find_unpinned("x.yml", "steps:\n  - ? *a\n    : actions/checkout@v4\n")
         )

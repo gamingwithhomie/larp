@@ -1021,8 +1021,8 @@ fn emit_forms(
 /// refusal: it is no single 32-lane host wave. Where the host itself runs waves of 32
 /// (`host_wave32`, [`lower::host_max_wave_is_32`]) that is the whole rule. On a host of 64-lane
 /// waves, which retries a program that fails at 64 lanes with the forms for 32, a pairing that
-/// succeeds still gives the paired form, and a refusal falls back to the chosen form, as before
-/// lane pairs were tried here, rather than failing the retry.
+/// succeeds still gives the paired form, and a refusal falls back to the chosen form rather
+/// than failing the retry.
 fn paired_or_refused(
     chosen: Result<HostShader, ShaderError>,
     paired: Option<Result<(HostShader, Option<u32>), ShaderError>>,
@@ -1870,7 +1870,8 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let lowered = lower::with_idle_lds_reads(by_hash::idle_lds_reads_of(hash), || lower::lower(&parts));
+    let lowered =
+        lower::with_idle_lds_reads(by_hash::idle_lds_reads_of(hash), || lower::lower(&parts));
     // Taken before the `?`, so a lowering that fails does not leave it set for the next one.
     let loop_barriers = lower::take_loop_barriers();
     let l = lowered?;

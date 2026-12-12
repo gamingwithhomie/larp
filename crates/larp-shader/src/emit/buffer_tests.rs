@@ -314,7 +314,16 @@ pub(super) mod gpu {
     /// `ResourceHeap` parameter; the body sets `s7`), for descriptors the
     /// body picks from it.
     fn build_cs(body: &[u32], heap: bool) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, None, 0, (|_| {}, |_| {}))
+        build_cs_full(
+            body,
+            heap,
+            [1, 1, 1],
+            false,
+            false,
+            None,
+            0,
+            (|_| {}, |_| {}),
+        )
     }
 
     /// [`build_cs`] with assertion hooks on tracked [`resource::Resources`]
@@ -325,7 +334,16 @@ pub(super) mod gpu {
         check_res: impl FnOnce(&resource::Resources),
         check_lowered: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, None, 0, (check_res, check_lowered))
+        build_cs_full(
+            body,
+            heap,
+            [1, 1, 1],
+            false,
+            false,
+            None,
+            0,
+            (check_res, check_lowered),
+        )
     }
 
     /// Validates `dxil` where a validator loads; a validator named by `LARP_DXIL` that
@@ -348,8 +366,23 @@ pub(super) mod gpu {
     /// [`build_cs`] for `threads`, a wave64 program with `wave64`; `emitted`: through
     /// [`super::super::emit`] (its retries included, such as taking per-lane branches
     /// wave-wide), else lowered once.
-    fn build_cs_with(body: &[u32], heap: bool, threads: [u32; 3], wave64: bool, emitted: bool) -> HostShader {
-        build_cs_full(body, heap, threads, wave64, emitted, None, 0, (|_| {}, |_| {}))
+    fn build_cs_with(
+        body: &[u32],
+        heap: bool,
+        threads: [u32; 3],
+        wave64: bool,
+        emitted: bool,
+    ) -> HostShader {
+        build_cs_full(
+            body,
+            heap,
+            threads,
+            wave64,
+            emitted,
+            None,
+            0,
+            (|_| {}, |_| {}),
+        )
     }
 
     fn build_cs_with_table_entry(
@@ -358,7 +391,16 @@ pub(super) mod gpu {
         extra_view: Option<(u32, ResourceType)>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, extra_view, 0, (|_| {}, check))
+        build_cs_full(
+            body,
+            heap,
+            [1, 1, 1],
+            false,
+            false,
+            extra_view,
+            0,
+            (|_| {}, check),
+        )
     }
 
     /// The console program [`build_cs_full`] translates: user data in `s0..s4`, `body`, then
@@ -458,7 +500,10 @@ pub(super) mod gpu {
         emitted: bool,
         extra_view: Option<(u32, ResourceType)>,
         lds_bytes: u32,
-        checks: (impl FnOnce(&resource::Resources), impl FnOnce(&lower::Lowered)),
+        checks: (
+            impl FnOnce(&resource::Resources),
+            impl FnOnce(&lower::Lowered),
+        ),
     ) -> HostShader {
         let _limit = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
         let native = cs_native(body, heap, threads, wave64, extra_view, lds_bytes);
@@ -1265,7 +1310,16 @@ pub(super) mod gpu {
             body.push(s_mov_b32(23, 0x80));
             let op: u32 = if lz { 0x27 } else { 0x24 };
             body.extend([0x3C << 26 | op << 18 | 0x108, 1 | 3 << 16 | 5 << 21]);
-            let shader = build_cs_full(&body, true, [1, 1, 1], false, true, None, 0, (|_| {}, |_| {}));
+            let shader = build_cs_full(
+                &body,
+                true,
+                [1, 1, 1],
+                false,
+                true,
+                None,
+                0,
+                (|_| {}, |_| {}),
+            );
 
             let width = (80 >> mip) as u32;
             let w = width as f32;
@@ -1964,7 +2018,16 @@ pub(super) mod gpu {
     /// `emit` builds it and tries its forms. Without, it is lowered once.
     fn slot_ring(emitted: bool) -> HostShader {
         let body = slot_ring_loop();
-        build_cs_full(&body, false, [64, 1, 1], true, emitted, None, 68, (|_| {}, |_| {}))
+        build_cs_full(
+            &body,
+            false,
+            [64, 1, 1],
+            true,
+            emitted,
+            None,
+            68,
+            (|_| {}, |_| {}),
+        )
     }
 
     /// [`slot_ring_loop`] in a group of one console wave on a host of 32-lane waves. Lowered once
@@ -2002,7 +2065,16 @@ pub(super) mod gpu {
             0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
         ];
         let was = lower::TEST_HOST_WAVE32.replace(Some(true));
-        let shader = build_cs_full(&straight, false, [64, 1, 1], true, true, None, 256, (|_| {}, |_| {}));
+        let shader = build_cs_full(
+            &straight,
+            false,
+            [64, 1, 1],
+            true,
+            true,
+            None,
+            256,
+            (|_| {}, |_| {}),
+        );
         lower::TEST_HOST_WAVE32.set(was);
         assert!(
             shader.lds_meetings[0] > 0,
@@ -2043,16 +2115,28 @@ pub(super) mod gpu {
         let threads = [64, 1, 1];
         let was = lower::TEST_HOST_WAVE32.replace(Some(true));
         lower::take_loop_barriers();
-        build_cs_full(&body, false, threads, true, false, None, 0, (|_| {}, |l| {
-            assert_eq!(l.wave_size, Some(32))
-        }));
+        build_cs_full(
+            &body,
+            false,
+            threads,
+            true,
+            false,
+            None,
+            0,
+            (|_| {}, |l| assert_eq!(l.wave_size, Some(32))),
+        );
         let kept = lower::take_loop_barriers();
         let emitted = build_cs_full(&body, false, threads, true, true, None, 0, (|_| {}, |_| {}));
         lower::TEST_HOST_WAVE32.set(was);
         let native = cs_native(&body, false, threads, true, None, 0);
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-        let (paired, wave) =
-            super::super::lane_pairs(&no_container(), super::super::by_hash::hash(&no_container()), &native, &p).expect("lane pairs");
+        let (paired, wave) = super::super::lane_pairs(
+            &no_container(),
+            super::super::by_hash::hash(&no_container()),
+            &native,
+            &p,
+        )
+        .expect("lane pairs");
         assert!(kept);
         assert_eq!(wave, Some(32));
         assert_eq!(emitted.dxil, paired.dxil);
@@ -2073,7 +2157,8 @@ pub(super) mod gpu {
     #[test]
     fn a_loop_barrier_form_whose_lane_pairs_are_refused_is_refused() {
         const OTHER_MEMORY: &str = "lane pairs: a write to memory other than the thread group's";
-        const PER_LANE_DESCRIPTOR: &str = "a per-lane descriptor written where some lanes may keep the old one";
+        const PER_LANE_DESCRIPTOR: &str =
+            "a per-lane descriptor written where some lanes may keep the old one";
         let body = rank_loop();
         let threads = [64, 1, 1];
         let was = lower::TEST_HOST_WAVE32.replace(Some(true));
@@ -2093,7 +2178,12 @@ pub(super) mod gpu {
         assert!(kept, "the split form keeps a group barrier in the loop");
         let native = cs_native(&body, false, threads, true, None, 0);
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-        let paired = super::super::lane_pairs(&no_container(), super::super::by_hash::hash(&no_container()), &native, &p);
+        let paired = super::super::lane_pairs(
+            &no_container(),
+            super::super::by_hash::hash(&no_container()),
+            &native,
+            &p,
+        );
         let hash = 0x0123_4567_89ab_cdef;
         let refusal = ShaderError::Unsupported {
             offset: 0,
@@ -2105,7 +2195,8 @@ pub(super) mod gpu {
             what: PER_LANE_DESCRIPTOR,
         };
         for (refusal, reason) in [(refusal, OTHER_MEMORY), (descriptor, PER_LANE_DESCRIPTOR)] {
-            let got = super::super::paired_or_refused(Ok(split.clone()), Some(Err(refusal)), hash, true);
+            let got =
+                super::super::paired_or_refused(Ok(split.clone()), Some(Err(refusal)), hash, true);
             let Err(ShaderError::Unsupported { what, .. }) = &got else {
                 panic!(
                     "{reason}: expected a refusal, got {:?}",
@@ -2140,7 +2231,8 @@ pub(super) mod gpu {
         // A 64-lane host's retry with the forms for 32 lanes keeps a pairing that succeeded, and
         // falls back to the chosen form where the pairing is refused or asks for 64-lane waves;
         // the 32-lane host's refusals above are its own.
-        let retry = |paired| super::super::paired_or_refused(Ok(split.clone()), Some(paired), hash, false);
+        let retry =
+            |paired| super::super::paired_or_refused(Ok(split.clone()), Some(paired), hash, false);
         let refused = ShaderError::Unsupported {
             offset: 0,
             what: OTHER_MEMORY,
@@ -2152,7 +2244,11 @@ pub(super) mod gpu {
         );
         assert_eq!(retry(Err(refused)), Ok(split.clone()), "a refused pairing");
         let wide = (split.clone(), Some(64));
-        assert_eq!(retry(Ok(wide)), Ok(split.clone()), "a pairing of 64-lane waves");
+        assert_eq!(
+            retry(Ok(wide)),
+            Ok(split.clone()),
+            "a pairing of 64-lane waves"
+        );
     }
 
     /// [`rank_loop`] with the program's own `s_barrier` at the top of the loop's head, a block of
@@ -2185,8 +2281,13 @@ pub(super) mod gpu {
         lower::TEST_HOST_WAVE32.set(was);
         let native = cs_native(&body, false, threads, true, None, 0);
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-        let (paired, wave) =
-            super::super::lane_pairs(&no_container(), super::super::by_hash::hash(&no_container()), &native, &p).expect("lane pairs");
+        let (paired, wave) = super::super::lane_pairs(
+            &no_container(),
+            super::super::by_hash::hash(&no_container()),
+            &native,
+            &p,
+        )
+        .expect("lane pairs");
         assert_eq!(wave, Some(32));
         assert_eq!(emitted.dxil, paired.dxil);
     }
@@ -2250,8 +2351,13 @@ pub(super) mod gpu {
         let body = peer_exchange(peer);
         let native = cs_native(&body, false, [64, 1, 1], true, None, 256);
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-        let (paired, wave) =
-            super::super::lane_pairs(&no_container(), super::super::by_hash::hash(&no_container()), &native, &p).expect("lane pairs");
+        let (paired, wave) = super::super::lane_pairs(
+            &no_container(),
+            super::super::by_hash::hash(&no_container()),
+            &native,
+            &p,
+        )
+        .expect("lane pairs");
         assert_eq!(wave, Some(32));
         if let Ok(mut v) =
             validator::Validator::load(validator::Validator::default_path().as_deref())
@@ -5159,7 +5265,16 @@ pub(super) mod gpu {
             }
             let mut counts = (0, 0);
             let (shader, ops) = super::super::shader::recording(|| {
-                build_cs_full(&body, false, [1, 1, 1], wave64, false, None, 0, (|_| {}, |l| counts = l.blocks_and_phis))
+                build_cs_full(
+                    &body,
+                    false,
+                    [1, 1, 1],
+                    wave64,
+                    false,
+                    None,
+                    0,
+                    (|_| {}, |l| counts = l.blocks_and_phis),
+                )
             });
             let sites = ops.iter().filter(|op| *op == "atomicCompareExchange.i32").count();
             assert_eq!(sites, if separate { 5 } else { 1 });

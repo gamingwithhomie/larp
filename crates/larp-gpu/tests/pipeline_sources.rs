@@ -574,6 +574,7 @@ fn translator_setters_are_all_hashed_in_translation_settings() {
         ("set_host_amd", "bvh_fences_enabled"),
         ("set_single_return", "single_return"),
         ("set_ps_keep_waterfall_default", "ps_keep_waterfall_enabled"),
+        ("set_host_inline_rt", "host_inline_rt"),
     ]);
     let manifest_text = std::fs::read_to_string(src.join("pipeline/manifest.rs")).unwrap();
     let manifest_code = strip_comments_and_strings(&manifest_text);

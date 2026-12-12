@@ -147,8 +147,8 @@ use larp_core::wine::on_wine;
 pub use sampler::StaticSampler;
 pub use lower::{
     bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_float_bits,
-    host_nvidia, host_uses_wave32, ps_keep_waterfall_enabled, set_host_amd, set_host_max_wave,
-    set_host_nvidia, set_ps_keep_waterfall_default,
+    host_inline_rt, host_nvidia, host_uses_wave32, ps_keep_waterfall_enabled, set_host_amd,
+    set_host_inline_rt, set_host_max_wave, set_host_nvidia, set_ps_keep_waterfall_default,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -578,8 +578,10 @@ pub fn translate_native(
             (kills, reads)
         });
         // Host ray queries in place of listed structure walks ([`sites`]); as before if that
-        // form does not translate.
-        let shader = if let Some(q) = sites::substituted_hashed(hash, native, &p) {
+        // form does not translate, or on a host without inline ray queries ([`host_inline_rt`]).
+        let shader = if host_inline_rt()
+            && let Some(q) = sites::substituted_hashed(hash, native, &p)
+        {
             match translate_built_hashed(c, hash, native, &q) {
                 Ok(shader) => shader,
                 Err(e) => {

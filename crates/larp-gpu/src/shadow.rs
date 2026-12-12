@@ -4726,22 +4726,31 @@ fn zeros_of(
     Some((buffer, gpu))
 }
 
+/// The value of `cell`, which `make` makes on the first ask it succeeds: a failed make (a
+/// buffer the host could not allocate under pressure) is not kept, so the next ask makes
+/// again. Two asks racing may both make; one value is kept and the other dropped unused.
+fn kept_once<T>(cell: &std::sync::OnceLock<T>, make: impl FnOnce() -> Option<T>) -> Option<&T> {
+    if let Some(kept) = cell.get() {
+        return Some(kept);
+    }
+    let made = make()?;
+    Some(cell.get_or_init(|| made))
+}
+
 /// A buffer of zeros of 64 KiB, made once, that nothing writes: what a
 /// root view at a null address reads ([`NULL_PAGE`]), and the most a
 /// constant buffer view can reach. Its GPU address, or `None` if it could
 /// not be made.
 pub(crate) fn zeros() -> Option<u64> {
-    static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
-    ZEROS
-        .get_or_init(|| {
-            zeros_of(
-                NULL_PAGE,
-                crate::hostmem::Pool::Copies,
-                "zeros for views at a null address",
-            )
-        })
-        .as_ref()
-        .map(|z| z.1)
+    static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    kept_once(&ZEROS, || {
+        zeros_of(
+            NULL_PAGE,
+            crate::hostmem::Pool::Copies,
+            "zeros for views at a null address",
+        )
+    })
+    .map(|z| z.1)
 }
 
 /// The bytes of a table the shaders index by a view heap slot
@@ -4755,17 +4764,15 @@ const HEAP_TABLE_BYTES: u64 = larp_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
 /// (a root view has no size, so a shorter buffer is read past its end).
 /// Its GPU address, or `None` if it could not be made.
 pub(crate) fn heap_table_zeros() -> Option<u64> {
-    static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
-    ZEROS
-        .get_or_init(|| {
-            zeros_of(
-                HEAP_TABLE_BYTES,
-                crate::hostmem::Pool::Bind,
-                "zeros for the tables of a view heap that is not set",
-            )
-        })
-        .as_ref()
-        .map(|z| z.1)
+    static ZEROS: std::sync::OnceLock<(ID3D12Resource, u64)> = std::sync::OnceLock::new();
+    kept_once(&ZEROS, || {
+        zeros_of(
+            HEAP_TABLE_BYTES,
+            crate::hostmem::Pool::Bind,
+            "zeros for the tables of a view heap that is not set",
+        )
+    })
+    .map(|z| z.1)
 }
 
 /// Diagnostics: asks in the first 64 KiB outside any buffer, by where in
@@ -5623,6 +5630,27 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A make that fails is asked again by the next lookup; one that succeeded is kept, and
+    /// no later lookup makes again.
+    #[test]
+    fn a_failed_make_is_retried_and_a_made_value_is_kept() {
+        let cell = std::sync::OnceLock::new();
+        let mut makes = 0;
+        let mut ask = |value: Option<u32>| {
+            kept_once(&cell, || {
+                makes += 1;
+                value
+            })
+            .copied()
+        };
+        assert_eq!(ask(None), None);
+        assert_eq!(ask(Some(7)), Some(7));
+        // Kept: a later make, whatever it would give, is not called.
+        assert_eq!(ask(Some(9)), Some(7));
+        assert_eq!(ask(None), Some(7));
+        assert_eq!(makes, 2);
+    }
 
     /// A shader clamps the heap index it computes to `SLOT_STRIDES_COUNT - 1`
     /// and reads that dword of each table through a root view, which has no

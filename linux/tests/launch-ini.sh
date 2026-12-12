@@ -289,6 +289,35 @@ assert_eq "a switch set to the empty string still prints" "0" "$rc"
 assert_eq "the empty switch's line is there" "1" "$(printf '%s\n' "$empty_out" | grep -c '^LARP_UMA:')"
 assert_eq "an empty switch stays empty, not marked" "" "$(printed_value LARP_UMA "$empty_out")"
 
+# The fixed table above the loop prints six switches launch.ini may set. Those
+# lines carry the same marker: an unset one is `(unset)`, not a blank, so the
+# diagnostic tells an unset switch apart from one set to the empty string
+# (docs/linux.md promises the marker for every switch launch.ini may set).
+# Nothing in the throwaway package sets them, and the AMD branch sets no
+# upscaler without an FSR library, so all six are unset here.
+# An AMD run with no FSR library in the throwaway package: the branch sets no
+# upscaler, so all six stay unset and the table must mark them.
+print_env_amd_unset() {
+  (
+    cd "$PKG" || exit 1
+    env -u LARP_UPSCALER -u LARP_UPSCALER_SCALE -u LARP_FRAME_GENERATION \
+      -u LARP_FRAME_GENERATOR -u LARP_REFLEX -u LARP_DISPLAY_MODE \
+      LARP_LINUX_CONFIG="$PKG/linux.env" LARP_LINUX_DATA="$WORK/data" \
+      LARP_LINUX_CACHE="$WORK/cache" WINEPREFIX="$WORK/pfx" PROTONPATH="$PKG/proton" \
+      LARP_GAME_EXE="$PKG/game.exe" LARP_PRELOAD_THREADS=1 \
+      bash linux/run.sh --print-env --gpu amd 2>&1
+  )
+}
+
+rc=0
+table_out="$(print_env_amd_unset)" || rc=$?
+assert_eq "the unset table still prints" "0" "$rc"
+for key in LARP_UPSCALER LARP_UPSCALER_SCALE LARP_FRAME_GENERATION \
+  LARP_FRAME_GENERATOR LARP_REFLEX LARP_DISPLAY_MODE; do
+  assert_eq "the $key line exists" "1" "$(printf '%s\n' "$table_out" | grep -c "^$key:")"
+  assert_eq "$key unset is marked (unset)" "(unset)" "$(printed_value "$key" "$table_out")"
+done
+
 # The unset case the same way: the key must be reported as `(unset)`, and a run
 # that printed nothing would otherwise look identical.
 rc=0

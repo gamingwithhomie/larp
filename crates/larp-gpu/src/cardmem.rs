@@ -191,7 +191,6 @@ pub(crate) fn figures() -> Option<Figures> {
     look().0
 }
 
-
 /// Last available sample for logging. Calling look here could refresh the
 /// budget and reset the allocation counters just to produce a report.
 pub(crate) fn last_figures() -> Option<Figures> {

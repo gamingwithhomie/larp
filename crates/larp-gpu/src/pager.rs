@@ -165,13 +165,12 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
     ASKED.store(budget.unwrap_or(0), Relaxed);
 }
 
-/// The pool budget to lower the title's to: the launch's own where it asked
-/// for one, else — on a card whose dedicated memory is under 10 GiB — a
-/// third of the smaller of that and the process's current card budget,
-/// else none (the title's stands). The adapter-specific wrapper supplies
-/// dedicated capacity for discrete adapters and the uncapped WDDM system
-/// budget for UMA. The process budget, which moves with other processes and
-/// the card-budget cap, determines only the one-third share. The title's budgets are sized for a console's memory and
+/// The automatic streaming budget on a card whose dedicated memory is under
+/// 10 GiB: a third of the smaller of the process budget and the adapter
+/// limit. The adapter-specific wrapper supplies dedicated capacity for
+/// discrete adapters and the uncapped WDDM system budget for UMA. The
+/// process budget, which moves with other processes and the card-budget cap,
+/// determines only the one-third share. The title's budgets are sized for a console's memory and
 /// it asks the system nothing, so on an 8 GB card the unasked-for budget
 /// streams past what the card can hold beside the title's other memory
 /// and the layer's own heaps; a third leaves that memory its room while
@@ -190,10 +189,10 @@ fn auto_stream_budget(process_budget: u64, adapter_limit: u64) -> u64 {
     if adapter_limit == 0 || adapter_limit >= (10 << 30) {
         return 0;
     }
-    let third = (process_budget.min(adapter_limit) / 3) & !0xFFFF;
-    if third == 0 {
+    if process_budget == 0 {
         return 0;
     }
+    let third = (process_budget.min(adapter_limit) / 3) & !0xFFFF;
     third.max(AUTO_FLOOR)
 }
 
@@ -211,6 +210,11 @@ fn auto_stream_budget_for_adapter(
             let Some(figures) = figures else {
                 return 0;
             };
+            // No system budget names no capacity (WDDM or Wine reported
+            // zero); leave the title's pool alone rather than invent one.
+            if figures.system == 0 {
+                return 0;
+            }
             // A valid zero process budget is exhausted and overrides the 10 GiB
             // system-budget gate, even on a large UMA adapter.
             if figures.budget == 0 {
@@ -1549,6 +1553,11 @@ mod tests {
         assert_eq!(auto_stream_budget(5226 * MIB, 6 << 30), AUTO_FLOOR);
         assert_eq!(AUTO_FLOOR & 0xFFFF, 0);
 
+        // A positive budget too small to round to a whole quantum is still a
+        // concrete budget and gets the floor, not the "no lowering" answer.
+        assert_eq!(auto_stream_budget(1, 8 << 30), AUTO_FLOOR);
+        assert_eq!(auto_stream_budget(196_607, 8 << 30), AUTO_FLOOR);
+
         // Larger adapter limits are not automatically lowered.
         assert_eq!(auto_stream_budget(8 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(4 << 30, 16 << 30), 0);
@@ -1582,6 +1591,18 @@ mod tests {
         // A valid zero process budget is exhaustion and overrides the 10 GiB gate.
         assert_eq!(
             auto_stream_budget_for_adapter(figures(12 * GIB, 0), 128 << 20, Some(true)),
+            AUTO_FLOOR
+        );
+        // Zero system capacity means the system told us nothing; do not
+        // invent a pool budget for unknown memory.
+        assert_eq!(
+            auto_stream_budget_for_adapter(figures(0, 0), 128 << 20, Some(true)),
+            0
+        );
+        // A positive process budget under the gate reaches the floor even
+        // before it rounds to a whole 64 KiB quantum.
+        assert_eq!(
+            auto_stream_budget_for_adapter(figures(8 * GIB, 1), 128 << 20, Some(true)),
             AUTO_FLOOR
         );
         assert_eq!(

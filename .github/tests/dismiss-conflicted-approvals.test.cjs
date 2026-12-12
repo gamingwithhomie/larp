@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { run, DISMISS_BATCH_SIZE } = require('../scripts/dismiss-conflicted-approvals.cjs');
 
-function fakeFetch({ pages, pullRequests }) {
+function fakeFetch({ pages, pullRequests, mutationErrors = null }) {
   const calls = [];
   const dismissed = [];
   let activeNumber;
@@ -35,6 +35,13 @@ function fakeFetch({ pages, pullRequests }) {
         },
       };
     } else if (request.query.includes('mutation DismissConflictedApprovals')) {
+      if (mutationErrors) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({ data: mutationErrors.data ?? null, errors: mutationErrors.errors }),
+        };
+      }
       const reviewIds = Object.keys(request.variables)
         .filter((key) => /^reviewId\d+$/.test(key))
         .sort((a, b) => Number(a.slice(8)) - Number(b.slice(8)))
@@ -228,6 +235,61 @@ test('paginates latest reviews and dismisses an approval beyond the first page',
   assert.equal(reviewQueries[1].variables.cursor, 'reviews-page-2');
   assert.equal(reviewQueries[2].variables.cursor, null);
   assert.equal(reviewQueries[3].variables.cursor, 'reviews-page-2');
+});
+
+test('logs a no-op when GitHub disables review dismissal', async () => {
+  const logs = [];
+  const mock = fakeFetch({
+    pages: { first: page([{ number: 48, mergeable: 'CONFLICTING' }]) },
+    pullRequests: {
+      48: [pullRequest('CONFLICTING', [approved('review-approved')])],
+    },
+    mutationErrors: {
+      errors: [{
+        type: 'FORBIDDEN',
+        message: 'Review dismissal is disabled by repository settings.',
+      }],
+    },
+  });
+
+  const result = await run({
+    token: 'test-token',
+    owner: 'larpcity',
+    repo: 'larp',
+    fetchImpl: mock.fetchImpl,
+    log: (message) => logs.push(message),
+  });
+
+  assert.deepEqual(result, { conflicted: 1, dismissed: 0 });
+  assert.deepEqual(mock.dismissed, []);
+  assert.ok(logs.some((message) => /no-op/i.test(message)));
+  assert.ok(logs.some((message) => /Dismiss stale reviews/i.test(message)));
+});
+
+test('does not swallow unrelated GraphQL errors during dismissal', async () => {
+  const mock = fakeFetch({
+    pages: { first: page([{ number: 49, mergeable: 'CONFLICTING' }]) },
+    pullRequests: {
+      49: [pullRequest('CONFLICTING', [approved('review-approved')])],
+    },
+    mutationErrors: {
+      errors: [{
+        type: 'RATE_LIMITED',
+        message: 'API rate limit exceeded.',
+      }],
+    },
+  });
+
+  await assert.rejects(
+    run({
+      token: 'test-token',
+      owner: 'larpcity',
+      repo: 'larp',
+      fetchImpl: mock.fetchImpl,
+      log: () => {},
+    }),
+    /GitHub GraphQL returned errors: API rate limit exceeded/,
+  );
 });
 
 test('fails closed when the write token is missing', async () => {

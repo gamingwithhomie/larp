@@ -78,9 +78,29 @@ async function graphql(query, variables, token, fetchImpl) {
   }
   if (payload.errors?.length) {
     const messages = payload.errors.map((error) => error.message).join('; ');
-    throw new Error(`GitHub GraphQL returned errors: ${messages}`);
+    const error = new Error('GitHub GraphQL returned errors: ' + messages);
+    error.graphqlErrors = payload.errors;
+    error.graphqlData = payload.data;
+    throw error;
   }
   return payload.data;
+}
+
+function isDismissalUnavailable(error) {
+  return (error.graphqlErrors ?? []).some((graphqlError) => {
+    const message = String(graphqlError.message ?? '');
+    const type = graphqlError.type ?? graphqlError.extensions?.code;
+    const forbidden = type === 'FORBIDDEN'
+      || /disabled|not allowed|not permitted|permission/i.test(message);
+    return forbidden && /review.*dismiss|dismiss.*review/i.test(message);
+  });
+}
+
+function countConfirmedDismissals(data, approvals) {
+  return approvals.reduce((count, approval, index) => {
+    const review = data?.['review' + index]?.pullRequestReview;
+    return count + (review?.id === approval.id && review.state === 'DISMISSED' ? 1 : 0);
+  }, 0);
 }
 
 async function getPullRequest(owner, repo, number, token, fetchImpl) {
@@ -168,12 +188,28 @@ async function run({ token, owner, repo, fetchImpl = fetch, log = console.log })
         variables[`reviewId${index}`] = approval.id;
       });
 
-      const data = await graphql(
-        buildDismissMutation(approvals),
-        variables,
-        token,
-        fetchImpl,
-      );
+      let data;
+      try {
+        data = await graphql(
+          buildDismissMutation(approvals),
+          variables,
+          token,
+          fetchImpl,
+        );
+      } catch (error) {
+        if (!isDismissalUnavailable(error)) throw error;
+
+        const confirmed = countConfirmedDismissals(error.graphqlData, approvals);
+        dismissed += confirmed;
+        if (confirmed > 0) {
+          log('#' + number + ': GitHub confirmed ' + confirmed + ' dismissal(s) before refusing the remaining batch.');
+        }
+        log(
+          "#" + number + ": no-op; GitHub denied review dismissal. Verify the repository's \"Dismiss stale reviews\" setting is enabled and the workflow token retains pull-requests:write.",
+        );
+        log('Finished: ' + conflicted.length + ' conflicted PR(s) checked; ' + dismissed + ' approval(s) dismissed.');
+        return { conflicted: conflicted.length, dismissed };
+      }
 
       for (let index = 0; index < approvals.length; index += 1) {
         const review = data[`review${index}`]?.pullRequestReview;

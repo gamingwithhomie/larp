@@ -55,8 +55,8 @@
 //   shifts with them; table 0 +0x780 is one handle for the load (0x124) and the stores (0x10f4), as the
 //   console's one descriptor s[12:15].
 // - thread 0's clears and sums done by thread 0: here no 800-dword clear is needed because each wave writes
-//   its own `xch[k][host_wave]` entries, and 18 threads (one per reachable class) compute each class's
-//   prefix sum and hoisted `first_c + group_base` independently.
+//   its own `xch[k][host_wave]` entries. At width 32 a wave scans each class; at other widths one
+//   thread scans each class. Both add the class base to the exclusive prefix.
 // - the barriers' order of all memory (AllMemoryBarrierWithGroupSync): each orders group-shared memory alone.
 //   Every buffer read before a barrier has its value used before it, and every buffer write follows the last
 //   barrier.
@@ -83,8 +83,7 @@
 //      prefix sum directly over `xch[18][129]`, cutting GroupMemoryBarrierWithGroupSync from 4 to 3
 //      and eliminating `lds[929]` (TGSM = 9,292 B, safe down to Wave8).
 //   4. Counts only the 18 reachable classes with scalar ranks `below0` / `below1` (sentinel `255u`
-//      keeps wave ballot/prefix ops in uniform CFG) and guards per-class base loading with
-//      `class_total != 0u` while hoisting `first_c + group_base` once per non-empty class.
+//      keeps wave ballot/prefix ops in uniform CFG) and skips the two base reads for empty classes.
 //
 // Not established (load-bearing assumptions & intentional divergences):
 // - Thread numbering and wave arrival order: `t = (host_wave * wsize + lane) & 1023u` assigns each host
@@ -95,7 +94,7 @@
 // - Thread 0 / `live0 == false`: the console cleared and summed only when thread 0 was live (0x28c, 0xfc4);
 //   when thread 0 was not live while a later thread was (possible only if thread 0 failed the x edge test while
 //   a later row wrapped to x = 0), the console left dwords 0-824 uninitialized/raw. This replacement instead
-//   gates each class's prefix sum and base loads on `class_total != 0u`, so live threads in any class still
+//   scans and loads the bases only for non-empty classes, so live threads in any class still
 //   get well-defined prefix sums and base offsets (and empty classes skip global `bv`/`fv` loads).
 // - `width == 0` divergence from the fixed-wave replacement: the console's `v_rcp_iflag_f32` (0x58)
 //   + corrections (0x98-0xc4) produced exact quotient/remainder for `s10 != 0`; for `s10 == 0`, the previous
@@ -137,6 +136,25 @@ uint list_word(uint table, uint b)
 uint view_shift(uint e)
 {
     return view_shifts.Load(min(e, MAX_BIAS_IDX) << 2u);
+}
+
+// The console stores the first output index in two parts. Empty classes need neither.
+uint class_base(uint table1, uint group, uint ki)
+{
+    uint c = (ki < 7u) ? ki : ((ki < 14u) ? (ki + 2u) : (ki + 4u));
+
+    uint be = list_word(table1, 64u);
+    uint bs = view_shift(be);
+    RWByteAddressBuffer bv = ResourceDescriptorHeap[min(be, NULL_SLOT)];
+    uint off   = group * 100u + (c << 2u);
+    uint off_s = off + bs;
+    uint group_base = bv.Load(min(off_s < bs ? off : off_s, MAX_BYTE));
+
+    uint fe = list_word(table1, 32u);
+    uint fs = view_shift(fe);
+    RWByteAddressBuffer fv = ResourceDescriptorHeap[min(fe, NULL_SLOT)];
+    uint first_c = fv.Load((c << 3u) + fs);
+    return first_c + group_base;
 }
 
 [numthreads(1024, 1, 1)]
@@ -250,9 +268,22 @@ void main(uint3 group_id : SV_GroupID, uint gidx : SV_GroupIndex)
 
     GroupMemoryBarrierWithGroupSync(); // Barrier #2
 
-    // 18 parallel threads compute dynamic nwaves exclusive prefix sums and preload
-    // first_c + group_base once per non-empty class.
-    if (t < 18u)
+    // At width 32 the group has exactly 32 waves. Give each class a wave:
+    // lane i scans the count written by wave i, then overwrites only that slot.
+    // The last barrier makes all 18 rows visible to the scatter below.
+    if (wsize == 32u)
+    {
+        if (host_wave < 18u)
+        {
+            uint n = xch[host_wave][lane];
+            if (WaveActiveAnyTrue(n != 0u))
+            {
+                uint prefix = WavePrefixSum(n);
+                xch[host_wave][lane] = class_base(table1, group, host_wave) + prefix;
+            }
+        }
+    }
+    else if (t < 18u)
     {
         uint ki = t;
         uint class_total = 0u;
@@ -262,21 +293,7 @@ void main(uint3 group_id : SV_GroupID, uint gidx : SV_GroupIndex)
 
         if (class_total != 0u)
         {
-            uint c = (ki < 7u) ? ki : ((ki < 14u) ? (ki + 2u) : (ki + 4u));
-
-            uint be = list_word(table1, 64u);
-            uint bs = view_shift(be);
-            RWByteAddressBuffer bv = ResourceDescriptorHeap[min(be, NULL_SLOT)];
-            uint off   = group * 100u + (c << 2u);
-            uint off_s = off + bs;
-            uint group_base = bv.Load(min(off_s < bs ? off : off_s, MAX_BYTE));
-
-            uint fe = list_word(table1, 32u);
-            uint fs = view_shift(fe);
-            RWByteAddressBuffer fv = ResourceDescriptorHeap[min(fe, NULL_SLOT)];
-            uint first_c = fv.Load((c << 3u) + fs);
-
-            uint sum = first_c + group_base;
+            uint sum = class_base(table1, group, ki);
             [loop]
             for (uint hw = 0u; hw < nwaves; ++hw)
             {

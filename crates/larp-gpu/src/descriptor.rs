@@ -148,12 +148,6 @@ fn retry_due(last_fail_ms: u64, now_ms: u64) -> bool {
     last_fail_ms == 0 || now_ms.saturating_sub(last_fail_ms) >= RETRY_AFTER_MS
 }
 
-/// Milliseconds since this module's first retry-clock ask.
-fn retry_now_ms() -> u64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
-}
-
 /// One slow-path make attempt under the pending lock: returns the published
 /// value if a make already succeeded; while the last failure still rests
 /// makes nothing and returns `None` (the caller checked before the lock
@@ -253,7 +247,7 @@ impl Heap {
         // (and make nothing, so no repeated CreateDescriptorHeap warnings).
         if !retry_due(
             self.host.last_fail_ms.load(std::sync::atomic::Ordering::Relaxed),
-            retry_now_ms(),
+            crate::host::now_ms(),
         ) {
             return None;
         }
@@ -270,7 +264,7 @@ impl Heap {
         // for the whole call, and every make attempt for this cell takes
         // the same lock.
         unsafe {
-            make_or_retry(&self.host, &mut pending, retry_now_ms(), |pending| {
+            make_or_retry(&self.host, &mut pending, crate::host::now_ms(), |pending| {
                 let step = u64::from(increment(self.desc.kind)?);
                 let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
                 for i in pending.drain(..) {

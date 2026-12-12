@@ -121,6 +121,16 @@ const REFERENCES: [u32; 66] = [
     0x05bc2a2c, 0x05bc2a32, 0x05bfa640, 0x05bfa648, 0x05efbd20, 0x05efbd28,
 ];
 
+/// Branches taken out with the stage: `(rva, original, patched)`.
+const BRANCHES: [(u32, &[u8], &[u8]); 3] = [
+    // Both HUD placements keep a wide stage, which the title would narrow to 16:9.
+    (0x032b_e289, &[0x76, 0x2c], &[0xeb, 0x2c]),
+    // At native render size the title gives the HUD the scene's depth, smaller than the stage, and
+    // draws outside it were cut off. Without these `jne`s it makes its own at the stage's size.
+    (0x0031_a7dc, &[0x0f, 0x85, 0x8e, 0x08, 0xb5, 0x04], &[0x90; 6]),
+    (0x01ed_ba18, &[0x0f, 0x85, 0xd7, 0x13, 0x00, 0x00], &[0x90; 6]),
+];
+
 struct Change {
     address: usize,
     before: Vec<u8>,
@@ -164,18 +174,15 @@ pub fn install(base: usize, hash: &str, original: &[u8], output: (u32, u32)) -> 
         after[offset..offset + 4].copy_from_slice(&displacement.to_le_bytes());
         changes.push(Change { address, before, after });
     }
-    // Both HUD placements keep a wide stage, which the title would narrow
-    // to 16:9 without this branch.
-    {
-        let rva = 0x032b_e289_u32;
-        let file_offset = info.rva_to_file_offset(rva).context("HUD rectangle branch missing")? as usize;
-        let before = original.get(file_offset..file_offset + 2).context("short HUD rectangle branch")?;
-        ensure!(before == [0x76, 0x2c], "unexpected HUD rectangle branch");
+    for (rva, expected, after) in BRANCHES {
+        let file_offset = info.rva_to_file_offset(rva).context("HUD branch missing in executable")? as usize;
+        let before = original.get(file_offset..file_offset + expected.len()).context("short HUD branch")?;
+        ensure!(before == expected, "unexpected HUD branch {rva:#x}");
         let address = base + rva as usize;
         // SAFETY: this is inside the mapped retail image identified above.
-        let mapped = unsafe { std::slice::from_raw_parts(address as *const u8, 2) };
-        ensure!(mapped == before, "HUD rectangle branch differs from the original");
-        changes.push(Change { address, before: before.to_vec(), after: vec![0xeb, 0x2c] });
+        let mapped = unsafe { std::slice::from_raw_parts(address as *const u8, before.len()) };
+        ensure!(mapped == before, "HUD branch {rva:#x} differs from the original");
+        changes.push(Change { address, before: before.to_vec(), after: after.to_vec() });
     }
     let mut applied = 0;
     for change in &changes {

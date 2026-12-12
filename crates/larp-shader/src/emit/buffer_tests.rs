@@ -314,7 +314,7 @@ pub(super) mod gpu {
     /// `ResourceHeap` parameter; the body sets `s7`), for descriptors the
     /// body picks from it.
     fn build_cs(body: &[u32], heap: bool) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, None, (|_| {}, |_| {}))
+        build_cs_full(body, heap, [1, 1, 1], false, false, 0, None, (|_| {}, |_| {}))
     }
 
     /// [`build_cs`] with assertion hooks on tracked [`resource::Resources`]
@@ -325,7 +325,7 @@ pub(super) mod gpu {
         check_res: impl FnOnce(&resource::Resources),
         check_lowered: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, None, (check_res, check_lowered))
+        build_cs_full(body, heap, [1, 1, 1], false, false, 0, None, (check_res, check_lowered))
     }
 
     /// Validates `dxil` where a validator loads; a validator named by `LARP_DXIL` that
@@ -349,7 +349,7 @@ pub(super) mod gpu {
     /// [`super::super::emit`] (its retries included, such as taking per-lane branches
     /// wave-wide), else lowered once.
     fn build_cs_with(body: &[u32], heap: bool, threads: [u32; 3], wave64: bool, emitted: bool) -> HostShader {
-        build_cs_full(body, heap, threads, wave64, emitted, None, (|_| {}, |_| {}))
+        build_cs_full(body, heap, threads, wave64, emitted, 0, None, (|_| {}, |_| {}))
     }
 
     fn build_cs_with_table_entry(
@@ -358,7 +358,7 @@ pub(super) mod gpu {
         extra_view: Option<(u32, ResourceType)>,
         check: impl FnOnce(&lower::Lowered),
     ) -> HostShader {
-        build_cs_full(body, heap, [1, 1, 1], false, false, extra_view, (|_| {}, check))
+        build_cs_full(body, heap, [1, 1, 1], false, false, 0, extra_view, (|_| {}, check))
     }
 
     fn build_cs_full(
@@ -367,6 +367,7 @@ pub(super) mod gpu {
         threads: [u32; 3],
         wave64: bool,
         emitted: bool,
+        lds_units: u32,
         extra_view: Option<(u32, ResourceType)>,
         checks: (impl FnOnce(&resource::Resources), impl FnOnce(&lower::Lowered)),
     ) -> HostShader {
@@ -412,7 +413,7 @@ pub(super) mod gpu {
                 slot: 1,
             }],
             io: StageIo::Cs(ComputeIo {
-                rsrc2: 5 << 1, // 5 user SGPRs: s0..s4
+                rsrc2: (5 << 1) | (lds_units << 15), // 5 user SGPRs: s0..s4
                 threads,
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
@@ -1171,6 +1172,60 @@ pub(super) mod gpu {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    mod lds_meet_all_tests {
+        /// Restores the previous `LARP_LDS_MEET_ALL` test override on drop.
+        struct ResetMeetAll(Option<bool>);
+        impl Drop for ResetMeetAll {
+            fn drop(&mut self) {
+                crate::emit::lower::set_test_lds_meet_all(self.0);
+            }
+        }
+
+        #[test]
+        fn restores_split_wave_meetings_only() {
+            use super::*;
+            let _guard = ResetMeetAll(lower::set_test_lds_meet_all(None));
+            let emit = |wave64, enabled| {
+                lower::set_test_lds_meet_all(Some(enabled));
+                lower::with_forced_wave32(|| {
+                    // Two consecutive ds_read_b32 instructions, no intervening write.
+                    let body = [0xD8D8_0000, 0x0500_0001, 0xD8D8_0004, 0x0000_0001];
+                    build_cs_full(&body, false, [64, 1, 1], wave64, true, 1, None, (|_| {}, |_| {}))
+                })
+            };
+            let off = emit(true, false);
+            let on = emit(true, true);
+            let [kept, skipped] = off.lds_meetings;
+            assert!(skipped > 0);
+            assert_eq!(on.lds_meetings, [kept + skipped, 0]);
+            assert_ne!(off.dxil, on.dxil);
+            assert_eq!(emit(false, false).dxil, emit(false, true).dxil);
+        }
+
+        /// The test seam drives `lds_meet_all_enabled`, so translation tests can force the flag
+        /// on or off without touching the process environment (its `OnceLock` reads the env once).
+        #[test]
+        fn test_seam_overrides_enabled() {
+            let prev = crate::emit::lower::set_test_lds_meet_all(Some(true));
+            let _guard = ResetMeetAll(prev);
+            assert!(crate::emit::lower::lds_meet_all_enabled());
+            crate::emit::lower::set_test_lds_meet_all(Some(false));
+            assert!(!crate::emit::lower::lds_meet_all_enabled());
+        }
+
+        /// `LARP_LDS_MEET_ALL` changes translation output, so it must be in `SWITCHES`: that is
+        /// what folds it into the shader-cache key (`shader_cache::build`) and the pipeline
+        /// manifest (`translation_settings`). Without it, a warm cache serves DXIL translated
+        /// under the other setting and toggling the flag does nothing until caches are cleared.
+        #[test]
+        fn in_switches_so_cache_key_covers_it() {
+            assert!(
+                crate::SWITCHES.contains(&"LARP_LDS_MEET_ALL"),
+                "LARP_LDS_MEET_ALL must stay in SWITCHES or a warm cache serves stale DXIL when it is toggled",
+            );
+        }
+    }
+
     /// In a program `by_hash::ROUNDED_POINT_SAMPLES` names (the test stands in for one with
     /// an override), a point sample through an immediate sampler whose truncation bit is clear
     /// reads the texel a 1/256 grid of a texel rounds to (ties to even, then truncated): at
@@ -1224,7 +1279,7 @@ pub(super) mod gpu {
             body.push(s_mov_b32(23, 0x80));
             let op: u32 = if lz { 0x27 } else { 0x24 };
             body.extend([0x3C << 26 | op << 18 | 0x108, 1 | 3 << 16 | 5 << 21]);
-            let shader = build_cs_full(&body, true, [1, 1, 1], false, true, None, (|_| {}, |_| {}));
+            let shader = build_cs_full(&body, true, [1, 1, 1], false, true, 0, None, (|_| {}, |_| {}));
 
             let width = (80 >> mip) as u32;
             let w = width as f32;

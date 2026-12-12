@@ -4837,6 +4837,33 @@ pub fn host_float_bits() -> u32 {
 
 #[cfg(test)]
 thread_local! {
+    static TEST_LDS_MEET_ALL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// For tests on this thread: force [`lds_meet_all_enabled`] on (`Some(true)`) or off
+/// (`Some(false)`), or defer to the environment again (`None`); returns the previous override.
+#[cfg(test)]
+pub(crate) fn set_test_lds_meet_all(on: Option<bool>) -> Option<bool> {
+    TEST_LDS_MEET_ALL.replace(on)
+}
+
+/// Keep all split-wave meetings for diagnosis. Both cache identities hash this switch.
+pub(crate) fn lds_meet_all_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LDS_MEET_ALL.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("LARP_LDS_MEET_ALL").ok().is_some_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("on")
+        })
+    })
+}
+
+#[cfg(test)]
+thread_local! {
     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
     /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -5576,7 +5603,7 @@ impl<'a> Lower<'a> {
                         if lds_ok || own_barriers {
                             wave = 32;
                             split_lds = s.lds_dwords > 0 && group > 32 && !own_barriers;
-                            if split_lds {
+                            if split_lds && !lds_meet_all_enabled() {
                                 // (over the blocks the accesses' meetings were placed by: with
                                 // `lds_meet`, its own, which leave out the tests of loops each
                                 // lane leaves on its own)

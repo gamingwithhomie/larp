@@ -122,12 +122,6 @@ fn retry_due(last_fail_ms: u64, now_ms: u64) -> bool {
     last_fail_ms == 0 || now_ms.saturating_sub(last_fail_ms) >= RETRY_AFTER_MS
 }
 
-/// Milliseconds since the cell's first ask (the retry clock's epoch).
-fn now_ms() -> u64 {
-    static START: OnceLock<std::time::Instant> = OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
-}
-
 /// The allocator cell: a made allocator published for the run, or nothing
 /// while every make has failed. A failed make is not cached forever (the
 /// `OnceLock` it replaces cached `None` for the session, audit item 10 of
@@ -197,7 +191,7 @@ impl AllocatorCell {
 static ALLOCATOR: AllocatorCell = AllocatorCell::new();
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
-    ALLOCATOR.get_or_make_at(now_ms(), || make_allocator(host))
+    ALLOCATOR.get_or_make_at(crate::host::now_ms(), || make_allocator(host))
 }
 
 fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {

@@ -7,6 +7,14 @@ pub(super) struct Scopes {
 }
 
 impl Scopes {
+    /// Shifts execution cuts when uploads are inserted before the lists
+    /// that the cuts were planned for.
+    pub(super) fn prepend(&mut self, count: usize) {
+        for cut in &mut self.cuts {
+            *cut += count;
+        }
+    }
+
     pub(super) fn end(&mut self) {
         self.named.clear();
     }

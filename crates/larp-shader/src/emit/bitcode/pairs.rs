@@ -1164,8 +1164,49 @@ mod tests {
     #[test]
     fn group_memory_in_a_group_of_several_console_waves_is_refused() {
         let mut s = through_group_memory(128, BOTH);
-        assert!(s.pair_lanes(BOTH).is_err());
+        assert_eq!(
+            s.pair_lanes(BOTH),
+            Err(
+                "lane pairs: not a compute program of whole 64-lane waves, with group memory only in one wave"
+            )
+        );
         assert_eq!(s.threads, Some([128, 1, 1]), "the shader is left as it was");
+    }
+
+    /// A module of a group of several console waves, as [`Module::pair_lanes`] gets it with
+    /// the dword its host waves count themselves with (`counter`), and `body` in its entry
+    /// block, given that dword's array.
+    fn several_waves(body: impl FnOnce(&mut Module, usize, V)) -> Result<(), Why> {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let arr = m.array(1, i32t);
+        let counter = m.global("lds", arr, GROUP_SPACE);
+        let entry = m.new_block();
+        body(&mut m, entry, counter);
+        m.terminate(entry, Term::Ret);
+        m.pair_lanes(Some((counter, 0, BOTH)))
+    }
+
+    /// A group of several console waves keeps nothing in group memory but its counter and
+    /// waits at no barrier of its own: each refused on its own, with the bare module as the
+    /// positive control.
+    #[test]
+    fn a_group_of_several_console_waves_refuses_each_use_of_group_memory() {
+        several_waves(|_, _, _| {}).expect("the bare module pairs");
+        let barrier_only = several_waves(|m, b, _| barrier(m, b, BOTH));
+        assert_eq!(barrier_only, Err(MEMORY), "a barrier");
+        let store_only = several_waves(|m, b, counter| {
+            let zero = m.i32(0);
+            let p = m.element(b, counter, zero);
+            m.store(b, p, zero);
+        });
+        assert_eq!(store_only, Err(MEMORY), "a store to the counter's dword");
+        let other_only = several_waves(|m, _, _| {
+            let i32t = m.int(32);
+            let arr = m.array(4, i32t);
+            m.global("more", arr, GROUP_SPACE);
+        });
+        assert_eq!(other_only, Err(MEMORY), "other group memory");
     }
 
     #[test]

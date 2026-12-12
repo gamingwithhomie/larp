@@ -1,0 +1,10 @@
+base_sha=d5dd8dc0f2a15bb775ad7da4ac99b0422d91470c
+patch_sha256=068a206d45d8413c1b7c31a8bd68bf21152d8504a0493147f6c23d0923aeca9c
+patch_check=passed
+pre_patch_worktree=clean
+changed_files=src/amd/vulkan/radv_shader.c
+meson=1.12.1
+compiler=cc (GCC) 16.2.1 20261122
+host=Linux 7.3.8-zen1-Z13 x86_64 GNU/Linux
+install_prefix=/home/cachyos/.cache/larp-mesa-fast-math-repro-20261211/install
+system_driver_untouched=yes

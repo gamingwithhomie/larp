@@ -226,7 +226,7 @@ pub(super) mod gpu {
     use super::super::{HostShader, lower, validator};
     use super::run_on_capable_backends;
     use crate::native::{ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource};
-    use crate::{io, ir, resource, structure};
+    use crate::{ShaderError, io, ir, resource, structure};
 
     const S_ENDPGM: u32 = 0xBF81_0000;
 
@@ -2045,6 +2045,77 @@ pub(super) mod gpu {
         assert!(kept);
         assert_eq!(wave, Some(32));
         assert_eq!(emitted.dxil, paired.dxil);
+    }
+
+    /// [`rank_loop`] as above, with its lane pairs refused. The form `emit` chose runs the
+    /// console wave as two host waves that meet in the loop's test, which can hang the GPU, so
+    /// the program is refused, and the error names the program and both causes. The refusal is
+    /// the one `pair_lanes` gives a write to memory other than the group's (`OTHER_MEMORY` in
+    /// `bitcode/pairs.rs`), given here as the lowering returns it: the lowering writes no such
+    /// memory, so no console program gets it. The controls: the same form with the pairing
+    /// that succeeds gives the paired form, a paired form of 64-lane waves is refused too, and
+    /// without a pairing (no loop barriers kept, or a 64-lane host) the chosen form is kept.
+    /// No console program is known whose lane pairs are refused after such a form, so the test
+    /// gives the forms to [`super::super::paired_or_refused`] rather than going through `emit`.
+    #[test]
+    fn a_loop_barrier_form_whose_lane_pairs_are_refused_is_refused() {
+        const OTHER_MEMORY: &str = "lane pairs: a write to memory other than the thread group's";
+        let body = rank_loop();
+        let threads = [64, 1, 1];
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        lower::take_loop_barriers();
+        let split = build_cs_full(
+            &body,
+            false,
+            threads,
+            true,
+            false,
+            None,
+            0,
+            (|_| {}, |_| {}),
+        );
+        let kept = lower::take_loop_barriers();
+        lower::TEST_HOST_WAVE32.set(was);
+        assert!(kept, "the split form keeps a group barrier in the loop");
+        let native = cs_native(&body, false, threads, true, None, 0);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let paired = super::super::lane_pairs(&no_container(), &native, &p);
+        let hash = 0x0123_4567_89ab_cdef;
+        let refusal = ShaderError::Unsupported {
+            offset: 0,
+            what: OTHER_MEMORY,
+        };
+
+        let got = super::super::paired_or_refused(Ok(split.clone()), Some(Err(refusal)), hash);
+        let Err(ShaderError::Unsupported { what, .. }) = &got else {
+            panic!(
+                "expected a refusal, got {:?}",
+                got.map(|s| (s.dxil.len(), s.lds_meetings))
+            );
+        };
+        for cause in [
+            "0123456789abcdef",
+            "a loop each lane leaves on its own",
+            "32-lane",
+            OTHER_MEMORY,
+        ] {
+            assert!(what.contains(cause), "{cause:?} not in {what:?}");
+        }
+
+        let (pairs, wave) = paired.expect("lane pairs");
+        assert_eq!(wave, Some(32));
+        let paired = Some(Ok((pairs.clone(), wave)));
+        let got = super::super::paired_or_refused(Ok(split.clone()), paired, hash);
+        assert_eq!(got.map(|s| s.dxil), Ok(pairs.dxil.clone()));
+        let wide = Some(Ok((pairs, Some(64))));
+        let got = super::super::paired_or_refused(Ok(split.clone()), wide, hash);
+        assert!(
+            matches!(&got, Err(ShaderError::Unsupported { what, .. }) if what.contains("64-lane waves")),
+            "a paired form of 64-lane waves: {:?}",
+            got.map(|s| s.dxil.len())
+        );
+        let kept_form = super::super::paired_or_refused(Ok(split.clone()), None, hash);
+        assert_eq!(kept_form, Ok(split));
     }
 
     /// [`rank_loop`] with the program's own `s_barrier` at the top of the loop's head, a block of

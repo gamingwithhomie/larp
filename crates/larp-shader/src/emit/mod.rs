@@ -821,19 +821,60 @@ fn emit_forms(
     // A group of one console wave runs as the console runs it, with two console lanes to a host
     // thread ([`lane_pairs`]), when the form chosen kept group barriers in a loop each lane
     // leaves on its own ([`LOOP_BARRIER_FORMS`]). The group is then one host wave, and no
-    // barrier waits for another wave. A form that was tried and dropped does not count.
+    // barrier waits for another wave; a program whose lane pairs are refused is refused
+    // ([`paired_or_refused`]). A form that was tried and dropped does not count.
     // CS_Tiling_Generate_Opaque (2cc4c197ee29e291) has such a form, and the form it keeps has
     // no such loop.
     let kept = matches!(&chosen, Ok(shader)
         if LOOP_BARRIER_FORMS.with_borrow(|forms| forms[mark..].contains(&shader.dxil)));
     let paired = (kept && one_console_wave(native)).then(|| lane_pairs(c, native, p));
     LOOP_BARRIER_FORMS.with_borrow_mut(|forms| forms.truncate(mark));
-    if let Some(Ok((shader, wave))) = paired
-        && wave != Some(64)
-    {
-        return Ok(shader);
+    paired_or_refused(chosen, paired, by_hash::hash(c))
+}
+
+/// What [`emit_forms`] returns for the form it chose (`chosen`), given `paired`: the program as lane
+/// pairs ([`lane_pairs`]), tried only when the chosen form runs a group of one console wave as
+/// two host waves of 32 lanes with group barriers in a loop each lane leaves on its own. Without
+/// it, the chosen form. With it, the paired form, or, where the pairing is refused, an
+/// [`ShaderError::Unsupported`] naming the program (`hash`, [`by_hash::hash`]) and both
+/// causes: the chosen form's two host waves pass those barriers a different number of times,
+/// and can wait for each other for good. A paired form that asks for 64-lane waves counts as a
+/// refusal: it is no single 32-lane host wave.
+fn paired_or_refused(
+    chosen: Result<HostShader, ShaderError>,
+    paired: Option<Result<(HostShader, Option<u32>), ShaderError>>,
+    hash: u64,
+) -> Result<HostShader, ShaderError> {
+    let why = match paired {
+        None => return chosen,
+        Some(Ok((shader, wave))) if wave != Some(64) => return Ok(shader),
+        Some(Ok(_)) => "the paired form asks for 64-lane waves".to_owned(),
+        Some(Err(ShaderError::Unsupported { what, .. })) => what.to_owned(),
+        Some(Err(e)) => e.to_string(),
+    };
+    Err(ShaderError::Unsupported {
+        offset: 0,
+        what: kept_text(format!(
+            "program {hash:016x}: a group barrier in a loop each lane leaves on its own, in a group of one \
+             console wave run as two 32-lane host waves; lane pairs refused: {why}"
+        )),
+    })
+}
+
+/// `text` as the `&'static str` a [`ShaderError`] holds: each distinct text is allocated once
+/// and kept for the life of the process (one per program [`paired_or_refused`] refuses).
+fn kept_text(text: String) -> &'static str {
+    static KEPT: std::sync::Mutex<std::collections::BTreeSet<&'static str>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let mut kept = KEPT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&known) = kept.get(text.as_str()) {
+        return known;
     }
-    chosen
+    let new: &'static str = Box::leak(text.into_boxed_str());
+    kept.insert(new);
+    new
 }
 
 /// Whether `native` is a compute program whose thread group is one console wave of 64 lanes:

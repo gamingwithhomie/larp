@@ -5651,16 +5651,17 @@ pub(super) fn host_is_amd() -> bool {
 
 #[cfg(test)]
 thread_local! {
-    /// For tests on this thread: [`fmulz_legacy_enabled`] as given.
-    pub(super) static TEST_FMULZ_LEGACY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: [`host_amd_on_wine`] as given.
+    pub(super) static TEST_HOST_AMD_ON_WINE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether legacy products of two non-constant factors take the open-coded `fmulz`
-/// form ([`Lower::legacy_mul`]): on AMD under Wine, where Mesa's compiler folds it.
-/// AMD's Windows compiler does not (RGA, gfx1030: same count, 10 `v_cndmask` against 3).
-pub fn fmulz_legacy_enabled() -> bool {
+/// Whether the host GPU is AMD's ([`set_host_amd`]) and the process runs under Wine: RADV
+/// through vkd3d-proton and dxil-spirv, whose compiler the AMD-under-Wine forms are made
+/// for (Mesa folds the open-coded `fmulz` of [`Lower::legacy_mul`]; AMD's Windows compiler
+/// does not). Unknown (no device): false, the forms before.
+pub fn host_amd_on_wine() -> bool {
     #[cfg(test)]
-    if let Some(on) = TEST_FMULZ_LEGACY.get() {
+    if let Some(on) = TEST_HOST_AMD_ON_WINE.get() {
         return on;
     }
     host_is_amd() && super::on_wine()
@@ -9613,7 +9614,7 @@ impl<'a> Lower<'a> {
         // one never-zero factor, only the other one's compare is left. Finite factors
         // are not enough to drop a compare: `-3 * 0` is -0 where the legacy product is
         // +0.
-        let fmulz = fmulz_legacy_enabled();
+        let fmulz = host_amd_on_wine();
         if host_float_bits() & 2 != 0 || fmulz {
             let asked = if nonzero_a {
                 Some(b)
@@ -9635,7 +9636,7 @@ impl<'a> Lower<'a> {
         // the form Mesa's `nir_opt_algebraic` folds into one `fmulz` (`v_mul_dx9_zero_f32`,
         // +0 for a zero factor); it folds the select of the product only in part. A
         // constant factor keeps the one compare above: Mesa makes `fmulz` by a finite
-        // non-zero constant a plain product, -0 for a -0 factor (#5565).
+        // non-zero constant a plain product, -0 for a -0 factor.
         if fmulz {
             let a2 = self.s.m.select(c, bz, zero, a);
             let b2 = self.s.m.select(c, az, zero, b);

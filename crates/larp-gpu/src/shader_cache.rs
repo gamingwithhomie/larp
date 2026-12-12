@@ -96,8 +96,6 @@ fn build() -> &'static [u8; 32] {
             u8::from(larp_shader::emit::defer_pixel_discards()),
             // Whether functions return from one block (under Wine).
             u8::from(larp_shader::emit::single_return()),
-            // Whether legacy products take the `fmulz` form (AMD under Wine).
-            u8::from(larp_shader::emit::fmulz_legacy_enabled()),
         ]);
         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
         // And whether the host is NVIDIA's, whose graphics stages read user
@@ -110,6 +108,10 @@ fn build() -> &'static [u8; 32] {
         // gives every host a fresh cache identity once.
         if larp_shader::emit::ps_keep_waterfall_enabled() {
             hash.update(b"ps_keep_waterfall");
+        }
+        // And whether the translator takes AMD-under-Wine forms (`host_amd_on_wine`).
+        if larp_shader::emit::host_amd_on_wine() {
+            hash.update(b"amd_on_wine");
         }
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an

@@ -187,8 +187,6 @@ pub fn run(
         s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
     });
     larp_shader::emit::set_host_nvidia(nvidia);
-    // `LARP_HOST_AMD=1`: as the runtime does on an AMD card (AMD-only forms).
-    larp_shader::emit::set_host_amd(std::env::var("LARP_HOST_AMD").is_ok_and(|v| v.trim() == "1"));
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;

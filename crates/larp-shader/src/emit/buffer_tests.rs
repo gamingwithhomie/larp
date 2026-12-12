@@ -1438,13 +1438,13 @@ pub(super) mod gpu {
 
         /// `lower.rs` `legacy_mul` in the `fmulz` form (AMD under Wine) gives the select
         /// form's bits for every pair of edge values and for literal and inline constant
-        /// factors, the sign of a zero included: a ±0 factor gives +0 (#5565).
+        /// factors, the sign of a zero included: a ±0 factor gives +0.
         #[test]
         fn legacy_mul_fmulz_form_matches_the_select_form_bit_for_bit() {
             let eval = |fmulz: bool, body: &[u32], cases: &[[u32; 4]]| {
-                let was = crate::emit::lower::TEST_FMULZ_LEGACY.replace(Some(fmulz));
+                let was = crate::emit::lower::TEST_HOST_AMD_ON_WINE.replace(Some(fmulz));
                 let r = eval_shader(0, body, cases);
-                crate::emit::lower::TEST_FMULZ_LEGACY.set(was);
+                crate::emit::lower::TEST_HOST_AMD_ON_WINE.set(was);
                 r
             };
             let is_zero = |x: u32| x & 0x7FFF_FFFF == 0;

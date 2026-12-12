@@ -18,7 +18,8 @@ pub(crate) const HUD_QUICK_SELECT: u32 = crate::namehash::joaat("hud_quick_selec
 pub(crate) const HUD_PAUSE_MENU: u32 = crate::namehash::joaat("pause_menu");
 pub(crate) const HUD_SHOP_MENU: u32 = crate::namehash::joaat("shop_menu");
 
-/// A value of the title's memory, or `None` where it cannot be read now.
+/// A value of the title's memory, or `None` where it cannot be read now. The kernel checks each
+/// read ([`memcheck::read_by_kernel`]): the state probe reads every present.
 ///
 /// # Safety
 ///
@@ -26,7 +27,7 @@ pub(crate) const HUD_SHOP_MENU: u32 = crate::namehash::joaat("shop_menu");
 /// to (as [`memcheck::read`]).
 pub(crate) unsafe fn read<T: Plain>(at: usize) -> Option<T> {
     // SAFETY: the caller's guarantee, passed on.
-    unsafe { memcheck::read(at) }
+    unsafe { memcheck::read_by_kernel(at) }
 }
 
 /// The pointer the title keeps at `at`, if it looks like one.

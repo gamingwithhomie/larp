@@ -433,6 +433,22 @@ fn webs_that_do_not_all_get_a_pair_keep_none() {
 }
 
 #[test]
+fn effects_dedups_reads_with_regset_preserving_first_seen_order() {
+    let inst = Instruction {
+        offset: 0,
+        encoding: gfx10::Encoding::Vop2,
+        opcode: 3, // v_add_f32 v0, v0, v0
+        words: gfx10::Words::from([0x0600_0100]),
+    };
+    let inst = inst_of(inst, false, 8).unwrap().unwrap();
+    assert_eq!(
+        inst.reads,
+        vec![(Reg::V(0), NONE), (Reg::S(EXEC), NONE)]
+    );
+    assert_eq!(inst.writes, vec![(Reg::V(0), NONE)]);
+}
+
+#[test]
 fn translation_modes_restore_thread_local_state_after_unwind() {
     let gone = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         with_gone(true, || panic!("gone mode"));

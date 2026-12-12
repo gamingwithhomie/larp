@@ -411,7 +411,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         // they take their heap's priority, which is theirs (high) unless
         // turned off (`residency::alias_pool`, LARP_RESIDENCY_ALIAS_POOL=0).
         if crate::residency::alias_pool() {
-            crate::residency::set_heap(&host.device, &heap, crate::residency::Priority::Critical);
+            crate::residency::set_heap(&host.device, &heap, heap_priority(flags[n]));
         }
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
         held += desc.SizeInBytes;
@@ -471,6 +471,16 @@ pub(crate) fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC
     (info.SizeInBytes != u64::MAX && info.Alignment != 0).then_some((info.SizeInBytes, info.Alignment))
 }
 
+/// Selects the WDDM residency priority tier for an alias-pool heap based on its
+/// allowed resource class.
+fn heap_priority(flags: D3D12_HEAP_FLAGS) -> crate::residency::Priority {
+    if flags == D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES || flags == D3D12_HEAP_FLAG_NONE {
+        crate::residency::Priority::Critical
+    } else {
+        crate::residency::Priority::Elevated
+    }
+}
+
 /// The diagnostics report's line.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
@@ -495,4 +505,29 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heap_priority_tags_rt_ds_and_general_heaps_critical() {
+        assert_eq!(
+            heap_priority(D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES),
+            crate::residency::Priority::Critical
+        );
+        assert_eq!(
+            heap_priority(D3D12_HEAP_FLAG_NONE),
+            crate::residency::Priority::Critical
+        );
+        assert_eq!(
+            heap_priority(D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES),
+            crate::residency::Priority::Elevated
+        );
+        assert_eq!(
+            heap_priority(D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS),
+            crate::residency::Priority::Elevated
+        );
+    }
 }

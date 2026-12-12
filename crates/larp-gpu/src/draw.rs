@@ -2192,9 +2192,9 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
     shadow.refresh(list, address, len, Ask::sizeless(Who::RootSrv));
 }
 
-/// The address a root view reads: `resolved`, the one the title's view came
-/// to in a host copy, or with none (`zeros` is asked only then) a buffer of
-/// zeros, what a null view reads. A root view left unset is undefined.
+/// The address a root view reads: `resolved`, where the title's view came to in a host copy,
+/// or with none a buffer of zeros (`zeros` makes it, so it is asked only then), what a null
+/// view reads. A root view left unset is undefined.
 fn root_source(resolved: Option<u64>, zeros: impl FnOnce() -> Option<u64>) -> Option<u64> {
     resolved.or_else(zeros)
 }
@@ -2220,17 +2220,6 @@ fn root_at(
     true
 }
 
-/// [`root_at`] of a root SRV.
-fn root_srv_at(
-    sent: &mut Sent,
-    list: &HostList,
-    gpu: Option<u64>,
-    param: u32,
-    compute: bool,
-) -> bool {
-    root_at(sent, list, Arg::Srv, gpu, param, compute)
-}
-
 /// The bytes of a vertex or index buffer view of `size` bytes that the host
 /// copy ending `left` bytes past the view's address can back: the whole
 /// view unless the copy ends first (a streamed piece's copy answers its
@@ -2238,6 +2227,16 @@ fn root_srv_at(
 /// longer than its buffer is invalid on the host. 0: nothing to read.
 fn backed_view_size(size: u32, left: u64) -> u32 {
     u32::try_from(left).map_or(size, |left| size.min(left))
+}
+
+/// The size an index buffer view of `size` bytes is bound with ([`backed_view_size`]), or
+/// `None`: the copy has no bytes at its address, which no indexed draw can read. A view the
+/// title set to no bytes stays one.
+fn index_view_size(size: u32, left: u64) -> Option<u32> {
+    match backed_view_size(size, left) {
+        0 if size != 0 => None,
+        backed => Some(backed),
+    }
 }
 
 /// A kind of root argument a bind sends a host list ([`Sent`]).
@@ -3519,9 +3518,16 @@ impl State {
                 };
                 let size = backed_view_size(v.size, shadow.left(v.address));
                 if size == 0 {
-                    // Nothing of the copy lies at the address: left unbound, asked again by the next draw.
+                    // No bytes of the copy at the address: left unbound, asked again by the next
+                    // draw.
+                    once!(
+                        "vertex buffer view: left unbound, its host copy has no bytes at the view's address"
+                    );
                     whole = false;
                     continue;
+                }
+                if size < v.size {
+                    once!("vertex buffer view: cut to the bytes its host copy has");
                 }
                 shadow.refresh(
                     list,
@@ -3554,13 +3560,16 @@ impl State {
             let Some(shadow) = self.memo.find(v.address, u64::from(v.size), Asker::Index) else {
                 return false;
             };
-            let size = backed_view_size(v.size, shadow.left(v.address));
-            // (A view of no bytes the title set is drawn as before.)
-            if size == 0 && v.size != 0 {
+            // An indexed draw needs its index buffer, so a copy with no bytes there drops the draw
+            // (a vertex slot, below, is left unbound).
+            let Some(size) = index_view_size(v.size, shadow.left(v.address)) else {
                 once!(
-                    "draw: dropped, no bytes of its index buffer's host copy lie at the view's address"
+                    "index buffer view: dropped the draw, its host copy has no bytes at the view's address"
                 );
                 return false;
+            };
+            if size < v.size {
+                once!("index buffer view: cut to the bytes its host copy has");
             }
             shadow.refresh(
                 list,
@@ -3871,7 +3880,7 @@ impl State {
                             None => {
                                 once!("view heap: a shader picks buffers from one that is not set");
                                 // A root view left unset is undefined: zeros.
-                                if !self.zero_heap_table(list, param, compute) {
+                                if !self.bind_heap_table_zeros(list, param, compute) {
                                     return false;
                                 }
                             }
@@ -3889,7 +3898,8 @@ impl State {
                                 once!(
                                     "view heap: a shader reads buffers through one that is not set"
                                 );
-                                if !self.zero_heap_table(list, param, compute) {
+                                // A root view left unset is undefined: zeros.
+                                if !self.bind_heap_table_zeros(list, param, compute) {
                                     return false;
                                 }
                             }
@@ -3911,7 +3921,7 @@ impl State {
                         crate::nullviews::clear();
                         // The shader adds the bytes a raw view begins early by.
                         let gpu = self.root_srv(list, address, size, plan.biased(slot));
-                        if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
+                        if !root_at(&mut self.sent, list, Arg::Srv, gpu, param, compute) {
                             return false;
                         }
                         #[cfg(feature = "diagnostics")]
@@ -3924,8 +3934,14 @@ impl State {
                         .upload_view(list, address)
                         .map(|(_, _, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
-                    // No host copy of the address (or no scratch memory for its bytes) binds zeros too.
                     let gpu = block.or_else(|| root_view(list, &mut self.memo, address, size));
+                    if gpu.is_none() {
+                        // No host copy of the address, or no scratch memory for its bytes.
+                        once!(
+                            slot,
+                            "root view: a constant buffer view reads memory with no host copy"
+                        );
+                    }
                     if !root_at(&mut self.sent, list, Arg::Cbv, gpu, param, compute) {
                         return false;
                     }
@@ -4069,7 +4085,7 @@ impl State {
     }
 
     /// The host address a root SRV at `address` is bound at
-    /// ([`root_srv_at`]): of its bytes in a block the list handed out
+    /// ([`root_at`]): of its bytes in a block the list handed out
     /// (`UploadBlock`: the block's bytes in this host list's upload memory,
     /// no copy of title memory, nothing to bring up to date), or in the
     /// title buffer's host copy, brought up to date and held by the list
@@ -4179,7 +4195,7 @@ impl State {
     /// shader that reads buffers through a view heap when none is set: every
     /// stride and shift reads 0 (no buffer). False if there is nothing to
     /// bind.
-    fn zero_heap_table(&mut self, list: &HostList, param: u32, compute: bool) -> bool {
+    fn bind_heap_table_zeros(&mut self, list: &HostList, param: u32, compute: bool) -> bool {
         let Some(gpu) = crate::shadow::heap_table_zeros() else {
             return false;
         };
@@ -8459,9 +8475,52 @@ mod tests {
         }
     }
 
+    /// An index view the copy backs is bound cut to it; one at the copy's
+    /// end drops the draw; one the title set to no bytes is kept as it is.
+    #[test]
+    fn an_index_view_with_no_bytes_behind_it_drops_the_draw() {
+        assert_eq!(index_view_size(64, 4096), Some(64));
+        assert_eq!(index_view_size(64, 10), Some(10));
+        assert_eq!(index_view_size(64, 0), None);
+        assert_eq!(index_view_size(0, 0), Some(0));
+        assert_eq!(index_view_size(0, 4096), Some(0));
+    }
+
+    /// What the root-view binders send the host list: an unresolved view of
+    /// either kind the buffer of zeros (the decoy the heap tables bind
+    /// instead is another buffer), a resolved one its address.
+    #[test]
+    #[ignore = "requires D3D12; a real list, no title"]
+    fn unresolved_root_views_and_heap_tables_bind_their_buffers_of_zeros() {
+        let list = crate::host::host().unwrap().new_list().unwrap();
+        let zeros = crate::shadow::zeros().expect("a buffer of zeros");
+        let tables = crate::shadow::heap_table_zeros().expect("a buffer of table zeros");
+        assert_ne!(zeros, tables);
+        let mut state = Box::<State>::default();
+        let bound = |state: &State, param: usize| {
+            let had = &state.sent.had[0][param];
+            (had.kind, had.value)
+        };
+        assert!(root_at(&mut state.sent, &list, Arg::Cbv, None, 1, false));
+        assert_eq!(bound(&state, 1), (Arg::Cbv as u8, zeros));
+        assert!(root_at(&mut state.sent, &list, Arg::Srv, None, 2, false));
+        assert_eq!(bound(&state, 2), (Arg::Srv as u8, zeros));
+        assert!(root_at(
+            &mut state.sent,
+            &list,
+            Arg::Cbv,
+            Some(0x1000_0100),
+            3,
+            false
+        ));
+        assert_eq!(bound(&state, 3), (Arg::Cbv as u8, 0x1000_0100));
+        assert!(state.bind_heap_table_zeros(&list, 4, false));
+        assert_eq!(bound(&state, 4), (Arg::Srv as u8, tables));
+    }
+
     /// A root view the title's address does not resolve reads the buffer of
-    /// zeros, for a constant buffer view as for a shader resource view; one
-    /// it resolves keeps its address and never makes the buffer of zeros.
+    /// zeros; one it resolves keeps its address and never makes the buffer
+    /// of zeros.
     #[test]
     fn an_unresolved_root_view_reads_zeros_and_a_resolved_one_does_not() {
         const ZEROS: u64 = 0xDEAD_0000;
@@ -8470,7 +8529,7 @@ mod tests {
         assert_eq!(root_source(Some(RESOLVED), || Some(ZEROS)), Some(RESOLVED));
         // No buffer of zeros to be had: nothing to bind.
         assert_eq!(root_source(None, || None), None);
-        // A resolved view does not ask for the buffer of zeros (the first ask makes it).
+        // A resolved view does not ask for the buffer of zeros.
         assert_eq!(
             root_source(Some(RESOLVED), || unreachable!(
                 "a resolved view needs no zeros"

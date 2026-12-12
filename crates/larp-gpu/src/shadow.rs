@@ -4713,9 +4713,13 @@ pub(crate) fn in_null_page(address: u64) -> bool {
 /// A committed buffer of `bytes` zeros, named `what`: what nothing writes
 /// and a shader reads in place of a view the title did not give. Its GPU
 /// address and the buffer, or `None` if it could not be made.
-fn zeros_of(bytes: u64, what: &'static str) -> Option<(ID3D12Resource, u64)> {
+fn zeros_of(
+    bytes: u64,
+    pool: crate::hostmem::Pool,
+    what: &'static str,
+) -> Option<(ID3D12Resource, u64)> {
     // A committed resource starts zeroed.
-    let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, bytes)?;
+    let (buffer, _) = host()?.shared_buffer(pool, bytes)?;
     crate::host::name(&buffer, || what.into());
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -4729,7 +4733,13 @@ fn zeros_of(bytes: u64, what: &'static str) -> Option<(ID3D12Resource, u64)> {
 pub(crate) fn zeros() -> Option<u64> {
     static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
     ZEROS
-        .get_or_init(|| zeros_of(NULL_PAGE, "zeros for views at a null address"))
+        .get_or_init(|| {
+            zeros_of(
+                NULL_PAGE,
+                crate::hostmem::Pool::Copies,
+                "zeros for views at a null address",
+            )
+        })
         .as_ref()
         .map(|z| z.1)
 }
@@ -4750,6 +4760,7 @@ pub(crate) fn heap_table_zeros() -> Option<u64> {
         .get_or_init(|| {
             zeros_of(
                 HEAP_TABLE_BYTES,
+                crate::hostmem::Pool::Bind,
                 "zeros for the tables of a view heap that is not set",
             )
         })
@@ -5613,7 +5624,7 @@ pub(crate) fn near(va: u64) -> String {
 mod tests {
     use super::*;
 
-    /// A shader clamps the heap index it computes to `SLOT_STRIDES_COUNT`
+    /// A shader clamps the heap index it computes to `SLOT_STRIDES_COUNT - 1`
     /// and reads that dword of each table through a root view, which has no
     /// size: the buffer of zeros standing for a table holds the dword of
     /// every index it can name, which the 64 KiB buffer of zeros does not.

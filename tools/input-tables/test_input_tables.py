@@ -105,6 +105,13 @@ class ContextTables(unittest.TestCase):
         self.assertEqual([r[0] for r in rows], [f"{joaat('OnFoot'):08X}", "33333333", "5DA5A7EB"])
         self.assertEqual(rows[1][3], "GameMenu")
 
+    def test_no_line_ends_in_a_tab(self):
+        # 0x33333333 owns no action: its row ends after the group's name, with no tab.
+        _, text = self.run_tool("--key-table", self.d / "keys.tsv", "--names", self.d / "names.txt")
+        self.assertFalse([line for line in text.splitlines() if line.endswith("\t")])
+        row = [r for r in self.rows(text) if r[0] == "33333333"][0]
+        self.assertEqual(row, ["33333333", "", f"{joaat('GameMenu'):08X}", "GameMenu"])
+
     def test_brand_names_are_left_out(self):
         _, text = self.run_tool("--names", self.d / "names.txt")
         brand = [r for r in self.rows(text) if r[0] == "5DA5A7EB"][0]

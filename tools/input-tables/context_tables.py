@@ -178,7 +178,10 @@ def contexts_table(contexts: list[dict], names: dict[int, str], keep: set[int] |
             )
         )
     header = HEADER_ALL if keep is None else HEADER_FILTERED
-    return header + "".join(r + "\n" for r in rows)
+    # Empty trailing fields are not written (a context with no own action ends after its
+    # group): no line ends in a tab, so `git diff --check` stays clean, and the reader
+    # (inputrules) takes a missing field as empty.
+    return header + "".join(r.rstrip("\t") + "\n" for r in rows)
 
 
 def ui_menus_table(path: Path) -> str:

@@ -368,7 +368,7 @@ const PHOTO_WAIT: u64 = 30;
 
 /// Takes a photo: the picture shown two presents from now (what the
 /// screen shows, larp's own panel left out) is saved whole as
-/// `<folder>/photo_<date>_<time>.png`, whether or not a capture folder is
+/// `<folder>/photo_<date>_<time>_<milliseconds>.png`, whether or not a capture folder is
 /// set. For the title's own photos, which larp cannot hand to the
 /// console's photo store.
 ///

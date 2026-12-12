@@ -821,15 +821,16 @@ fn emit_forms(
     // A group of one console wave runs as the console runs it, with two console lanes to a host
     // thread ([`lane_pairs`]), when the form chosen kept group barriers in a loop each lane
     // leaves on its own ([`LOOP_BARRIER_FORMS`]). The group is then one host wave, and no
-    // barrier waits for another wave; a program whose lane pairs are refused is refused
-    // ([`paired_or_refused`]). A form that was tried and dropped does not count.
+    // barrier waits for another wave; on a host of 32-lane waves, a program whose lane pairs
+    // are refused is refused ([`paired_or_refused`]). A form that was tried and dropped does
+    // not count.
     // CS_Tiling_Generate_Opaque (2cc4c197ee29e291) has such a form, and the form it keeps has
     // no such loop.
     let kept = matches!(&chosen, Ok(shader)
         if LOOP_BARRIER_FORMS.with_borrow(|forms| forms[mark..].contains(&shader.dxil)));
     let paired = (kept && one_console_wave(native)).then(|| lane_pairs(c, native, p));
     LOOP_BARRIER_FORMS.with_borrow_mut(|forms| forms.truncate(mark));
-    paired_or_refused(chosen, paired, by_hash::hash(c))
+    paired_or_refused(chosen, paired, by_hash::hash(c), lower::host_max_wave_is_32())
 }
 
 /// What [`emit_forms`] returns for the form it chose (`chosen`), given `paired`: the program as lane
@@ -839,14 +840,20 @@ fn emit_forms(
 /// [`ShaderError::Unsupported`] naming the program (`hash`, [`by_hash::hash`]) and both
 /// causes: the chosen form's two host waves pass those barriers a different number of times,
 /// and can wait for each other for good. A paired form that asks for 64-lane waves counts as a
-/// refusal: it is no single 32-lane host wave.
+/// refusal: it is no single 32-lane host wave. Only where the host itself runs waves of 32
+/// (`host_wave32`, [`lower::host_max_wave_is_32`]): on a host of 64-lane waves, which retries a
+/// program that fails at 64 lanes with the forms for 32, the chosen form is kept whatever the
+/// pairing gave, as before lane pairs were tried here.
 fn paired_or_refused(
     chosen: Result<HostShader, ShaderError>,
     paired: Option<Result<(HostShader, Option<u32>), ShaderError>>,
     hash: u64,
+    host_wave32: bool,
 ) -> Result<HostShader, ShaderError> {
     let why = match paired {
         None => return chosen,
+        // (a 64-lane host's retry with the forms for 32 lanes: left as main has it)
+        Some(_) if !host_wave32 => return chosen,
         Some(Ok((shader, wave))) if wave != Some(64) => return Ok(shader),
         Some(Ok(_)) => "the paired form asks for 64-lane waves".to_owned(),
         Some(Err(ShaderError::Unsupported { what, .. })) => what.to_owned(),

@@ -1664,7 +1664,7 @@ mod tests {
     /// Every listed pixel program with a kill whose killed lanes go on with their quad, with
     /// every lane going on past the kill (`LARP_KILLS_GO_ON`): which translate so, that no
     /// kill of them asks its quad, how many differ from the form whose lanes leave at the
-    /// kill, and the size of both forms. `LARP_LIST_BENCH_WAVE64` set: for a host whose widest
+    /// kill, and the size of both forms. `LARP_LIST_BENCH_WAVE64` on: for a host whose widest
     /// waves are 64 lanes (run alone).
     #[test]
     #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
@@ -1673,7 +1673,7 @@ mod tests {
             live_quad_kills, live_quads_lowered, translate_going_on_past_kills, translate_leaving_at_kills,
         };
         let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
-        if std::env::var_os("LARP_LIST_BENCH_WAVE64").is_some() {
+        if larp_core::switch::on("LARP_LIST_BENCH_WAVE64") {
             larp_shader::emit::set_host_max_wave(64);
         }
         let bytes = std::fs::read(dir.join(SHADERS_FILE)).unwrap();
@@ -1756,15 +1756,15 @@ mod tests {
     /// One digest over the translation of every listed program as [`larp_shader::emit::translate`]
     /// makes it with the environment's switches (its DXIL, or why it does not translate), in
     /// the order of the programs' hashes: two builds with equal digests translate every listed
-    /// program to the same bytes. `LARP_LIST_BENCH_AMD` set: as on an AMD card;
-    /// `LARP_LIST_BENCH_WAVE64` set: for a host whose widest waves are 64 lanes. Run alone (it
+    /// program to the same bytes. `LARP_LIST_BENCH_AMD` on: as on an AMD card;
+    /// `LARP_LIST_BENCH_WAVE64` on: for a host whose widest waves are 64 lanes. Run alone (it
     /// sets the host for the process).
     #[test]
     #[ignore = "offline: LARP_LIST_BENCH_DIR is a private, populated pipeline cache"]
     fn listed_programs_translation_digest() {
         let Some(dir) = std::env::var_os("LARP_LIST_BENCH_DIR").map(std::path::PathBuf::from) else { return };
-        let amd = std::env::var_os("LARP_LIST_BENCH_AMD").is_some();
-        let wave64 = std::env::var_os("LARP_LIST_BENCH_WAVE64").is_some();
+        let amd = larp_core::switch::on("LARP_LIST_BENCH_AMD");
+        let wave64 = larp_core::switch::on("LARP_LIST_BENCH_WAVE64");
         larp_shader::emit::set_host_amd(amd);
         if wave64 {
             larp_shader::emit::set_host_max_wave(64);

@@ -60,7 +60,7 @@ pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    container: Arc<[u8]>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
@@ -113,7 +113,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
             Arc::new(Shader {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+                container: Arc::from(bytes),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
                 unreplaced: OnceLock::new(),
@@ -282,7 +282,7 @@ impl Shader {
         let cell = if quad { &self.unreplaced_quad } else { &self.unreplaced };
         timed(cell, || {
             let zone = larp_tracy::zone!("shader translation (PSO fallback)", "{} {}", self.stage, self.hash);
-            let done = translate(&self.container, quad);
+            let done = catch_translation(self.stage, &self.hash, quad, || translate(&self.container, quad));
             drop(zone);
             match done {
                 Ok(t) => {
@@ -314,7 +314,7 @@ impl Shader {
         Arc::new(Shader {
             stage,
             hash: hash.to_owned(),
-            container: Vec::new(),
+            container: Arc::from([]),
             translated: cell,
             quad: OnceLock::new(),
             unreplaced: fallback,
@@ -464,7 +464,7 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
             first.hash,
             if fallback { "-fallback" } else { "" }
         ),
-        container: Vec::new(),
+        container: Arc::from([]),
         translated,
         quad: OnceLock::new(),
         unreplaced: OnceLock::new(),
@@ -1064,6 +1064,9 @@ static FUNCTIONS: Table<24> = {
 
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
+pub(crate) use make::{SinceReport, since_report};
+#[cfg(test)]
+pub(crate) use make::testing as make_testing;
 mod catalog;
 mod created;
 pub(crate) mod host;

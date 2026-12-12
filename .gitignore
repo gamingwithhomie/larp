@@ -1,5 +1,6 @@
 /target
 **/*.rs.bk
+measure-out/
 
 # Python bytecode from the tool test suites (tools/*/test_*.py)
 __pycache__/

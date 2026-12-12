@@ -9278,17 +9278,15 @@ fn hand_back(back: &[Declared]) {
 }
 
 /// Whether pre-submission helper lists on `GRAPHICS` (`object_send`,
-/// `texture_drain`, `mips_send`, `readback_up`) coalesce into the submission's
-/// `ExecuteCommandLists` batch instead of submitting separate
-/// `ExecuteCommandLists` calls (`LARP_COALESCE_SENDS`: opt-in, default off).
+/// `texture_drain`, `mips_send`, `readback_up`) share an upload batch before
+/// title work (`LARP_COALESCE_SENDS`: opt-in, default off).
 fn coalesce_sends() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| larp_core::switch::on("LARP_COALESCE_SENDS"))
 }
 
-/// Closed helper command lists built during a `GRAPHICS` submission that will
-/// be prepended into its `ExecuteCommandLists` call to avoid separate
-/// `ExecuteCommandLists` (`vkQueueSubmit`) round-trips.
+/// Closed helper lists submitted together on `GRAPHICS`. When compute
+/// needs a send signal, these lists form their own fence group.
 #[derive(Default)]
 struct PreludeSends {
     lists: Vec<Option<ID3D12CommandList>>,
@@ -9332,24 +9330,38 @@ impl PreludeSends {
         }
     }
 
-    fn prepend_into(&mut self, target: &mut Vec<Option<ID3D12CommandList>>, ends: &mut [usize], scopes: &mut scopes::Scopes) {
-        prepend_batch(&mut self.lists, target, ends, scopes);
+    fn prepend_into(&mut self, target: &mut Vec<Option<ID3D12CommandList>>, ends: &mut Vec<usize>, scopes: &mut scopes::Scopes, signal_sends: bool) {
+        prepend_batch(&mut self.lists, target, ends, scopes, signal_sends);
     }
 }
 
 /// Prepends `prefix` to `target` (preserving relative order in both) and
 /// shifts both fence groups and execution scopes by `prefix.len()`.
-fn prepend_batch<T>(prefix: &mut Vec<T>, target: &mut Vec<T>, ends: &mut [usize], scopes: &mut scopes::Scopes) {
+fn prepend_batch<T>(prefix: &mut Vec<T>, target: &mut Vec<T>, ends: &mut Vec<usize>, scopes: &mut scopes::Scopes, signal_sends: bool) {
     let n = prefix.len();
     if n == 0 {
         return;
     }
     prefix.append(target);
     std::mem::swap(prefix, target);
-    for end in ends {
+    for end in ends.iter_mut() {
         *end += n;
     }
+    // A scope cut alone doesn't signal the fence compute waits on.
+    // If there are no title lists, the final signal already covers the prefix.
+    if signal_sends && n < target.len() {
+        ends.insert(0, n);
+    }
     scopes.prepend(n);
+}
+
+/// Keep groups_of relative to the title lists. With only helpers the final
+/// submission fence itself is the send mark.
+fn split_send_mark(marks: &[u64], fence: u64) -> (u64, &[u64]) {
+    match marks.split_first() {
+        Some((&send, title)) => (send, title),
+        None => (fence, &[]),
+    }
 }
 
 /// Maximum total bytes of buffer copies inlined onto the `GRAPHICS` queue
@@ -13265,9 +13277,8 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
-        // When helper lists are coalesced into this submission's `GRAPHICS`
-        // batch, their fence signal is the submission's own `send_groups`
-        // signal (recorded into `sends_at` below under the submission lock).
+        // Signal pending sends at the end of the helper group, before
+        // title work, under the same submission lock.
         let defer_sends_signal = if prelude_sends.as_ref().is_some_and(|p| !p.is_empty()) {
             self.sends_made.swap(false, Ordering::Relaxed)
         } else {
@@ -13329,7 +13340,7 @@ impl Host {
                 // Prepend coalesced `GRAPHICS` helper lists into this batch and
                 // shift group ends and execution scope cuts accordingly.
                 if let Some(ref mut prelude) = prelude_sends {
-                    prelude.prepend_into(&mut lists, &mut ends, &mut scopes);
+                    prelude.prepend_into(&mut lists, &mut ends, &mut scopes, defer_sends_signal);
                 }
                 // A group that would end with the submission's last list
                 // is the submission itself.
@@ -13349,10 +13360,13 @@ impl Host {
             if let Some(ref mut prelude) = prelude_sends {
                 prelude.finish_mips();
             }
-            if defer_sends_signal {
-                let mark = marks.first().copied().unwrap_or(fence);
-                self.sends_at.store(mark, Ordering::Release);
-            }
+            let marks = if defer_sends_signal {
+                let (send, title) = split_send_mark(&marks, fence);
+                self.sends_at.store(send, Ordering::Release);
+                title
+            } else {
+                &marks[..]
+            };
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs: Vec<(usize, usize)> = Vec::new();
             let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();
@@ -24456,7 +24470,7 @@ mod graphics_queue_lock_tests {
 
 #[cfg(test)]
 mod prelude_sends_tests {
-    use super::{PreludeSends, prepend_batch, scopes};
+    use super::{PreludeSends, prepend_batch, scopes, split_send_mark};
 
     #[test]
     fn missing_required_barrier_flushes_pending_helpers_and_rejects_batching() {
@@ -24481,7 +24495,7 @@ mod prelude_sends_tests {
         let mut target = vec!["title0", "title1", "title2", "copyback"];
         let mut ends = vec![2, 4];
 
-        prepend_batch(&mut prefix, &mut target, &mut ends, &mut scopes::Scopes::default());
+        prepend_batch(&mut prefix, &mut target, &mut ends, &mut scopes::Scopes::default(), false);
 
         assert!(prefix.is_empty());
         assert_eq!(target, ["obj", "mip", "title0", "title1", "title2", "copyback"]);
@@ -24494,7 +24508,7 @@ mod prelude_sends_tests {
         let mut target = vec!["title0", "title1"];
         let mut ends = vec![1];
 
-        prepend_batch(&mut prefix, &mut target, &mut ends, &mut scopes::Scopes::default());
+        prepend_batch(&mut prefix, &mut target, &mut ends, &mut scopes::Scopes::default(), false);
 
         assert!(prefix.is_empty());
         assert_eq!(target, ["title0", "title1"]);
@@ -24507,11 +24521,30 @@ mod prelude_sends_tests {
         let mut target: Vec<&str> = Vec::new();
         let mut ends: Vec<usize> = Vec::new();
 
-        prepend_batch(&mut prefix, &mut target, &mut ends, &mut scopes::Scopes::default());
+        prepend_batch(&mut prefix, &mut target, &mut ends, &mut scopes::Scopes::default(), true);
+        assert_eq!(split_send_mark(&[], 42), (42, &[][..]));
 
         assert!(prefix.is_empty());
         assert_eq!(target, ["obj"]);
         assert!(ends.is_empty());
+    }
+
+    #[test]
+    fn compute_send_mark_precedes_title_even_without_a_write() {
+        for (mut ends, expected_title) in [(vec![], 4), (vec![1], 3)] {
+            let mut lists = vec!["title", "tail"];
+            let mut scopes = scopes::Scopes::default();
+            prepend_batch(&mut vec!["upload", "mip"], &mut lists, &mut ends, &mut scopes, true);
+            let (marks, fence) = scopes::fence_groups(&lists, &ends, |group, base, _| {
+                // Model each signal by the number of lists executed so far.
+                Ok::<_, std::convert::Infallible>((base + group.len()) as u64)
+            })
+            .unwrap();
+            let (send, title_marks) = split_send_mark(&marks, fence);
+            assert_eq!(send, 2);
+            assert_eq!(title_marks.first().copied().unwrap_or(fence), expected_title);
+            assert_eq!(fence, 4);
+        }
     }
 
     #[test]
@@ -24521,9 +24554,9 @@ mod prelude_sends_tests {
         scopes.title(1, [(7, [true, false])]);
         let mut prefix = vec!["upload", "mip"];
         let mut lists = vec!["read", "from undefined", "next group"];
-        let mut ends = [2];
+        let mut ends = vec![2];
 
-        prepend_batch(&mut prefix, &mut lists, &mut ends, &mut scopes);
+        prepend_batch(&mut prefix, &mut lists, &mut ends, &mut scopes, false);
         let mut calls = Vec::new();
         let (marks, last) = scopes::fence_groups(&lists, &ends, |group, base, _| {
             scopes.execute(group, base, |call| calls.push(call.to_vec()));
@@ -24544,7 +24577,7 @@ mod prelude_sends_tests {
         let mut prefix = vec!["upload"];
         let mut lists = vec!["read"];
 
-        prepend_batch(&mut prefix, &mut lists, &mut [], &mut scopes);
+        prepend_batch(&mut prefix, &mut lists, &mut Vec::new(), &mut scopes, false);
         let mut calls = Vec::new();
         scopes.execute(&lists, 0, |call| calls.push(call.to_vec()));
 

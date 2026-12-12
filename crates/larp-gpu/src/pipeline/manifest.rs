@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 37] = [
+const RUNTIME_ONLY: [&str; 39] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -106,6 +106,7 @@ const RUNTIME_ONLY: [&str; 37] = [
     // every change of controller.
     "LARP_CONTROLS",
     "LARP_PROMPTS",
+    "LARP_PROMPT_ICONS", // The key prompt icons only redraw a UI movie.
     "LARP_MOUSE_CAMERA",
     "LARP_KEYBOARD_DRIVING",
     "LARP_VEHICLE_AUTO_CENTER",
@@ -1000,6 +1001,20 @@ mod tests {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
         }
         assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
+    }
+
+    /// The key prompt icons only redraw a UI movie, so switching them in F10
+    /// keeps the warm manifest.
+    #[test]
+    fn the_prompt_icon_set_keeps_the_warm_manifest() {
+        let with = |value: Option<&str>| {
+            let mut p = parts();
+            let vars = value.map(|v| (OsString::from("LARP_PROMPT_ICONS"), OsString::from(v)));
+            p.env = blob_env(vars.into_iter());
+            p.identity()
+        };
+        assert_eq!(with(Some("hud")), with(None));
+        assert_eq!(with(Some("classic")), with(None));
     }
 
     /// Switching the placed render targets (#3285) on or off keeps the warm

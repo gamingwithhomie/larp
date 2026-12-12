@@ -1145,7 +1145,7 @@ fn gym_action_buttons(hash: u32, hashes: &[u32], buttons: u32, active: bool) -> 
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
-enum Scene { #[default] Normal, Photo, Document, Phone, VehicleAudio, PhotoDialog, FrontendDialog, Radar, VehicleRegistration, LadderRepair, OnFootShop, GymMenu, GymWorkout, OrderMenu }
+enum Scene { #[default] Normal, Photo, Document, Phone, VehicleAudio, PhotoDialog, FrontendDialog, Radar, VehicleRegistration, LadderRepair, OnFootShop, GymMenu, GymWorkout, OrderMenu, Fishing }
 
 static CURRENT_SCENE: AtomicU8 = AtomicU8::new(Scene::Normal as u8);
 static POOL_AIMING: AtomicBool = AtomicBool::new(false);
@@ -1181,7 +1181,7 @@ fn set_puzzle_mode(mode: mouse::PuzzleMode, context: u32) {
 
 fn puzzle_from_contexts(contexts: &[u32]) -> mouse::PuzzleMode {
     // These contexts contain the corresponding stick-axis actions in the title's input map.
-    if contexts.iter().any(|h| [0xd8f9_e406, 0xe12b_dd1b, 0x6603_ad5f].contains(h)) { mouse::PuzzleMode::Both }
+    if contexts.iter().any(|h| [0xd8f9_e406, 0x6603_ad5f].contains(h)) { mouse::PuzzleMode::Both }
     else if contexts.iter().any(|h| [0xe6d4_4067, 0xa123_9f2b, 0xec65_8ed7].contains(h)) { mouse::PuzzleMode::Left }
     else if contexts.contains(&0xf4fd_c93b) { mouse::PuzzleMode::Right }
     else if contexts.iter().any(|h| [0x479a_57fa, 0x1a77_3cee, 0x243f_5354, 0x2374_45ed, 0x0879_24b0].contains(h)) { mouse::PuzzleMode::RightMotion }
@@ -1193,11 +1193,12 @@ fn puzzle_from_contexts(contexts: &[u32]) -> mouse::PuzzleMode {
 fn puzzle_contexts_select_the_correct_sticks_without_claiming_other_scenes() {
     use mouse::PuzzleMode::{Both, Left, None, Right, RightMotion};
     assert_eq!(puzzle_from_contexts(&[name_hash("OnFoot")]), None);
+    assert_eq!(puzzle_from_contexts(&[name_hash("OnFoot"), name_hash("MinigameFishing")]), None);
     for hash in [0xe6d4_4067, 0xa123_9f2b, 0xec65_8ed7] {
         assert_eq!(puzzle_from_contexts(&[name_hash("OnFoot"), hash]), Left);
     }
     assert_eq!(puzzle_from_contexts(&[0xf4fd_c93b]), Right);
-    for hash in [0xd8f9_e406, 0xe12b_dd1b, 0x6603_ad5f] {
+    for hash in [0xd8f9_e406, 0x6603_ad5f] {
         assert_eq!(puzzle_from_contexts(&[hash]), Both);
     }
     for hash in [0x479a_57fa, 0x1a77_3cee, 0x243f_5354, 0x2374_45ed, 0x0879_24b0] {
@@ -1221,6 +1222,8 @@ fn puzzle_action(mode: mouse::PuzzleMode, hash: u32) -> bool {
 
 pub(super) fn radar_active() -> bool { CURRENT_SCENE.load(Ordering::Acquire) == Scene::Radar as u8 }
 
+pub(super) fn fishing_active() -> bool { CURRENT_SCENE.load(Ordering::Acquire) == Scene::Fishing as u8 }
+
 pub(super) fn vehicle_audio_active() -> bool {
     CURRENT_SCENE.load(Ordering::Acquire) == Scene::VehicleAudio as u8
 }
@@ -1230,6 +1233,7 @@ fn scene_from_contexts(contexts: &[u32]) -> Scene {
     else if contexts.contains(&name_hash("PhotoMode")) { Scene::Photo }
     else if contexts.contains(&name_hash("DocumentMenus")) { Scene::Document }
     else if contexts.iter().any(|h| [0x908c_e3b8, 0xeac5_f72d, 0x8887_6a14, 0x3086_6295, 0x7f93_b6f9].contains(h)) { Scene::Phone }
+    else if contexts.contains(&name_hash("MinigameFishing")) && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673) { Scene::Fishing }
     else if contexts.contains(&name_hash("OnFoot")) && contexts.contains(&0xed4a_bc4c)
         && !contexts.contains(&0xa31a_91f2) && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673) { Scene::OnFootShop }
     else if contexts.contains(&name_hash("InVehicle")) && contexts.contains(&0x2fa3_a5a7) { Scene::VehicleAudio }
@@ -1285,6 +1289,7 @@ fn healing_prompt_context_excludes_menus_and_other_scenes() {
 fn scene_bindings(scene: Scene, base: &[Binding], hashes: &[u32], custom: &HashMap<String, String>) -> Vec<Binding> {
     let overrides: &[(usize, &str)] = match scene {
         Scene::Normal => &[],
+        Scene::Fishing => &[],
         Scene::OrderMenu => &[(397, "Backspace"), (426, "Backspace")],
         Scene::GymMenu => &[(426, "Backspace"), (460, "Backspace"), (650, "Backspace")],
         Scene::GymWorkout => &[(460, "Backspace"), (650, "Backspace")],
@@ -1306,7 +1311,7 @@ fn scene_bindings(scene: Scene, base: &[Binding], hashes: &[u32], custom: &HashM
     for &(index, value) in overrides {
         let Some(target) = hashes.get(index) else { continue };
         if let Some(binding) = result.iter_mut().find(|binding| resolved_hash(&binding.name, hashes) == Some(*target)) {
-            let prefix = match scene { Scene::Photo => "photo", Scene::PhotoDialog => "photo_dialog", Scene::FrontendDialog => "frontend_dialog", Scene::Document => "document", Scene::Phone => "phone", Scene::VehicleAudio => "vehicle_audio", Scene::Radar => "radar", Scene::VehicleRegistration => "vehicle_registration", Scene::LadderRepair => "ladder_repair", Scene::OnFootShop => "onfoot_shop", Scene::GymMenu => "gym_menu", Scene::GymWorkout => "gym_workout", Scene::OrderMenu => "order_menu", Scene::Normal => unreachable!() };
+            let prefix = match scene { Scene::Photo => "photo", Scene::PhotoDialog => "photo_dialog", Scene::FrontendDialog => "frontend_dialog", Scene::Document => "document", Scene::Phone => "phone", Scene::VehicleAudio => "vehicle_audio", Scene::Radar => "radar", Scene::VehicleRegistration => "vehicle_registration", Scene::LadderRepair => "ladder_repair", Scene::OnFootShop => "onfoot_shop", Scene::GymMenu => "gym_menu", Scene::GymWorkout => "gym_workout", Scene::OrderMenu => "order_menu", Scene::Fishing => "fishing", Scene::Normal => unreachable!() };
             let named = format!("{prefix}_{}", CATALOG[index].0);
             let numeric = format!("{prefix}_action_{index}");
             let value = custom.get(&named).or_else(|| custom.get(&numeric)).map_or(value, String::as_str);
@@ -1868,6 +1873,7 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
             larp_game::prompts::phone_button_actions((scene == Scene::Phone).then_some([hashes[433], hashes[434], hashes[443], hashes[444]]));
             larp_game::prompts::photo_button_actions((scene == Scene::Photo).then_some([hashes[65], hashes[66], hashes[6], hashes[7], hashes[435], hashes[436], hashes[423], hashes[424]]));
             larp_game::prompts::vehicle_audio_actions((scene == Scene::VehicleAudio).then_some([hashes[393], hashes[443], hashes[444], hashes[450], hashes[799], hashes[800]]));
+            larp_game::prompts::fishing_actions((scene == Scene::Fishing).then_some([hashes[658], hashes[659], hashes[660]]));
             true
         });
     }
@@ -1909,6 +1915,7 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
             let Some(hash) = resolved_hash(&binding.name, hashes) else { continue };
             if puzzle_action(puzzle, hash) || (pool_aim && [766, 767, 769, 770, 771].into_iter().any(|index| Some(hash) == hashes.get(index).copied())) { continue; }
             if placing && hashes.get(65..=70).is_some_and(|movement| movement.contains(&hash)) { continue; }
+            if scene == Scene::Fishing && hashes.get(658..=660).is_some_and(|axes| axes.contains(&hash)) { continue; }
             // Shooting is exclusively supplied by the existing right-trigger path.
             if Some(hash) == hashes.get(51).copied() { continue; }
             if binding.name == "action_hash_c294bf44" { continue; }
@@ -1927,7 +1934,8 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
             if world_mouse && scene != Scene::Radar && hashes.get(563..=581).is_some_and(|cursor| cursor.contains(&hash)) { continue; }
             let direct_look = crate::mousehook::active() && (Some(hash) == hashes.get(6).copied() || Some(hash) == hashes.get(7).copied());
             let action_buttons = gym_action_buttons(hash, hashes, buttons, gym_enabled);
-            let mut value = evaluate(binding, game_keys, action_buttons, if direct_look || puzzle != mouse::PuzzleMode::None { 0.0 } else { dx }, if direct_look || puzzle != mouse::PuzzleMode::None { 0.0 } else { dy }, wheel);
+            let action_wheel = if scene == Scene::Fishing { 0 } else { wheel };
+            let mut value = evaluate(binding, game_keys, action_buttons, if direct_look || puzzle != mouse::PuzzleMode::None { 0.0 } else { dx }, if direct_look || puzzle != mouse::PuzzleMode::None { 0.0 } else { dy }, action_wheel);
             if [309, 310].into_iter().any(|index| Some(hash) == hashes.get(index).copied())
                 && crate::vehicle::is_unarmed() == Some(true) && mouse::bound_vk_held(action_keys, buttons, 0x01) { value = 1.0; }
             if value != 0.0 { current.insert(hash, value); }

@@ -13,6 +13,7 @@ const UNBOUND_ICON: u32 = 8192;
 pub(super) const MOVE_CLUSTER: u32 = 0x2000;
 const LOOK_CLUSTER: u32 = 0x2001;
 const UP_DOWN_ICON: u32 = 0x2002;
+const SCROLL_ICON: u32 = 0x2003;
 pub(super) const MAX_ICONS: usize = 6;
 
 struct Bindings {
@@ -42,6 +43,7 @@ static AIRCRAFT_PROMPTS: AtomicBool = AtomicBool::new(false);
 static VEHICLE_REGISTRATION: AtomicBool = AtomicBool::new(false);
 static PHONE_BUTTONS: RwLock<Option<[u32; 4]>> = RwLock::new(None);
 static PHOTO_BUTTONS: RwLock<Option<[u32; 8]>> = RwLock::new(None);
+static FISHING_ACTIONS: RwLock<Option<[u32; 3]>> = RwLock::new(None);
 static VEHICLE_AUDIO_ACTIONS: RwLock<Option<[u32; 6]>> = RwLock::new(None);
 
 pub fn use_action_keys(bindings: Vec<(u32, Vec<u32>)>, active: fn() -> bool) -> bool {
@@ -56,6 +58,10 @@ pub fn update_action_keys(bindings: Vec<(u32, Vec<u32>)>) -> bool {
 
 pub fn phone_button_actions(actions: Option<[u32; 4]>) {
     *PHONE_BUTTONS.write().unwrap_or_else(|e| e.into_inner()) = actions;
+}
+
+pub fn fishing_actions(actions: Option<[u32; 3]>) {
+    *FISHING_ACTIONS.write().unwrap_or_else(|e| e.into_inner()) = actions;
 }
 
 pub fn photo_button_actions(actions: Option<[u32; 8]>) {
@@ -115,22 +121,24 @@ fn mouse_shapes(parameter: u32) -> Option<Vec<gfx::ShapeBody>> {
         let button = super::mouse_icons::MouseButton::from_virtual_key(vk)?;
         return super::mouse_icons::render_mouse_icon(button, &[0, 0, 0]);
     }
-    let up = match parameter { 0x1008 => true, 0x1009 => false, _ => return None };
+    let directions: &[bool] = match parameter { 0x1008 => &[true], 0x1009 => &[false], SCROLL_ICON => &[true, false], _ => return None };
     let mouse = super::mouse_icons::layers(super::mouse_icons::MouseButton::Middle);
     let scale = |contour: &gfx::Contour| contour.map(|point| gfx::Point {
         x: 640 + (point.x - 640) * 7 / 10,
         y: 640 + (point.y - 640) * 7 / 10,
     });
-    let (outer, inner) = if up {
-        (polygon(&[(640, 32), (430, 190), (850, 190)]), polygon(&[(640, 68), (512, 166), (768, 166)]))
-    } else {
-        (polygon(&[(430, 1090), (640, 1248), (850, 1090)]), polygon(&[(512, 1114), (640, 1212), (768, 1114)]))
-    };
     let mut casing: Vec<_> = mouse.casing.iter().map(scale).collect();
-    casing.push(outer);
     let panels: Vec<_> = mouse.inactive.iter().map(scale).collect();
     let mut active: Vec<_> = mouse.active.iter().map(scale).collect();
-    active.push(inner);
+    for &up in directions {
+        let (outer, inner) = if up {
+            (polygon(&[(640, 32), (430, 190), (850, 190)]), polygon(&[(640, 68), (512, 166), (768, 166)]))
+        } else {
+            (polygon(&[(430, 1090), (640, 1248), (850, 1090)]), polygon(&[(512, 1114), (640, 1212), (768, 1114)]))
+        };
+        casing.push(outer);
+        active.push(inner);
+    }
     Some(vec![
         gfx::shape(0, super::mouse_icons::CASING_BLACK, &casing)?,
         gfx::shape(0, super::mouse_icons::INACTIVE_WHITE, &panels)?,
@@ -194,6 +202,10 @@ fn draw(movie: &[u8], glyph: &dyn Fn(char) -> Option<Glyph>) -> Result<(Vec<u8>,
         ];
         symbols.push((format!("{prefix}{}", FIRST_ICON + parameter), shapes));
         drawn.insert(parameter);
+    }
+    if let Some(shapes) = mouse_shapes(SCROLL_ICON) {
+        symbols.push((format!("{prefix}{}", FIRST_ICON + SCROLL_ICON), shapes));
+        drawn.insert(SCROLL_ICON);
     }
     for (parameter, letters) in [(MOVE_CLUSTER, ['W', 'A', 'S', 'D']), (LOOK_CLUSTER, ['I', 'J', 'K', 'L'])] {
         if let Some(shapes) = key_cluster(letters, &glyphs) {
@@ -275,6 +287,8 @@ pub(super) fn input_icons(token: &[u8], mut group: impl FnMut(&[u8]) -> Option<V
     }
     let phone = *PHONE_BUTTONS.read().unwrap_or_else(|e| e.into_inner());
     if let Some(icons) = phone_literal(token, phone, &sources, DRAWN.get()?) { return Some(icons); }
+    let fishing = *FISHING_ACTIONS.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(icons) = fishing_group(token, fishing, DRAWN.get()?, &mut group) { return Some(icons); }
     let photo = *PHOTO_BUTTONS.read().unwrap_or_else(|e| e.into_inner());
     if let Some(icons) = photo_literal(token, photo, &sources, DRAWN.get()?) { return Some(icons); }
     if let Some(icons) = photo_group(token, photo, &sources, DRAWN.get()?, &mut group) { return Some(icons); }
@@ -505,6 +519,20 @@ fn photo_literal(token: &[u8], actions: Option<[u32; 8]>, bindings: &HashMap<u32
     }
     if icons.is_empty() { icons.push(UNBOUND_ICON); }
     Some(icons)
+}
+
+fn fishing_group(token: &[u8], actions: Option<[u32; 3]>, drawn: &HashSet<u32>, group: &mut impl FnMut(&[u8]) -> Option<Vec<u32>>) -> Option<Vec<u32>> {
+    let [x, y, down] = actions?;
+    if !drawn.contains(&SCROLL_ICON) { return None; }
+    let mut found = [false; 2];
+    for part in token.split(|&b| b == b',') {
+        let hashes = if part.starts_with(b"INPUTHC_") { vec![action_hash(part)?] }
+            else if part.starts_with(b"ACTION") || part.starts_with(b"INPUT") { group(part)? }
+            else { return None };
+        if hashes.is_empty() || hashes.iter().any(|hash| *hash != x && *hash != y && *hash != down) { return None; }
+        for hash in hashes { if hash == x { found[0] = true; } if hash == y || hash == down { found[1] = true; } }
+    }
+    found.into_iter().all(|v| v).then_some(vec![FIRST_ICON + SCROLL_ICON])
 }
 
 fn photo_group(token: &[u8], actions: Option<[u32; 8]>, bindings: &HashMap<u32, Vec<u32>>, drawn: &HashSet<u32>, group: &mut impl FnMut(&[u8]) -> Option<Vec<u32>>) -> Option<Vec<u32>> {

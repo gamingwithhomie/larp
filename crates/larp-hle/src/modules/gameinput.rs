@@ -1086,10 +1086,69 @@ struct Slot {
     history: VecDeque<Ref>,
 }
 
+struct FishingReel {
+    started: u64,
+    until: u64,
+    direction: f32,
+    center: f32,
+    last_wheel: Option<u64>,
+    streak: u8,
+    rapid_started: Option<u64>,
+    rapid_angle: f32,
+    rapid_direction: f32,
+}
+
+impl Default for FishingReel {
+    fn default() -> Self {
+        Self { started: 0, until: 0, direction: 1.0, center: -3.0 * std::f32::consts::FRAC_PI_4, last_wheel: None, streak: 0, rapid_started: None, rapid_angle: 0.0, rapid_direction: 1.0 }
+    }
+}
+
+impl FishingReel {
+    fn sway_angle(&self, now: u64) -> f32 {
+        let phase = (now.saturating_sub(self.started) % 470_000) as f32 / 470_000.0;
+        self.center + self.direction * 0.35 * (phase * std::f32::consts::TAU).sin()
+    }
+
+    fn update(&mut self, active: bool, wheel: i32, now: u64) -> Option<(f32, f32)> {
+        if !active { *self = Self::default(); return None; }
+        if self.rapid_started.is_some_and(|start| now.saturating_sub(start) >= 300_000) {
+            self.center = self.rapid_angle + self.rapid_direction * std::f32::consts::TAU;
+            self.started = now;
+            self.rapid_started = None;
+        }
+        if wheel != 0 {
+            if now >= self.until { *self = Self::default(); self.started = now; }
+            let direction = if wheel < 0 { 1.0 } else { -1.0 };
+            if self.direction != direction || self.last_wheel.is_none_or(|last| now.saturating_sub(last) > 600_000) { self.streak = 0; }
+            self.direction = direction;
+            self.last_wheel = Some(now);
+            self.until = now.saturating_add(2_000_000);
+            if self.rapid_started.is_none() {
+                let notches = ((wheel.unsigned_abs().saturating_add(119) / 120).max(1)).min(3) as u8;
+                self.streak = self.streak.saturating_add(notches);
+                if self.streak >= 3 {
+                    self.rapid_angle = self.sway_angle(now);
+                    self.rapid_direction = direction;
+                    self.rapid_started = Some(now);
+                    self.streak = 0;
+                }
+            }
+        }
+        if now >= self.until { return None; }
+        let angle = if let Some(start) = self.rapid_started {
+            self.rapid_angle + self.rapid_direction * std::f32::consts::TAU * (now.saturating_sub(start) as f32 / 300_000.0)
+        } else { self.sway_angle(now) };
+        let (y, x) = angle.sin_cos();
+        Some((x, y))
+    }
+}
+
 struct State {
     mapped: bool,
     taps: [taps::Taps; FALLBACK + 1],
     puzzle: mouse::PuzzleStick,
+    fishing_reel: FishingReel,
     slots: [Slot; DEVICES],
     callbacks: Vec<Registration>,
     /// Asynchronous enumerations, delivered by the next poll.
@@ -1147,6 +1206,7 @@ impl Hub {
                 mapped: true,
                 taps: Default::default(),
                 puzzle: Default::default(),
+                fishing_reel: Default::default(),
                 slots: Default::default(),
                 callbacks: Vec::new(),
                 pending: Vec::new(),
@@ -1306,8 +1366,13 @@ impl State {
             let puzzle = if enabled && mouse::mouse_captured() { actions::puzzle_mode() } else { mouse::PuzzleMode::None };
             let wheel_active = enabled && puzzle == mouse::PuzzleMode::None && !audio && (crate::mousehook::refresh_radial_wheel_cache() || actions::wheel_opening(&keys, buttons, enabled));
             let radar = enabled && actions::radar_active() && mouse::mouse_captured();
-            let motion = mouse::wheel_pad_motion(wheel_active || radar);
+            let fishing = enabled && actions::fishing_active() && mouse::mouse_captured() && !wheel_active && !radar;
+            let motion = mouse::wheel_pad_motion(wheel_active || radar || fishing);
             let mut pad = actions::direct_pad(&keys, buttons, seat, enabled, wheel_active, motion);
+            if let Some((x, y)) = self.fishing_reel.update(fishing, motion.2, now) {
+                pad.right_x = x;
+                pad.right_y = -y;
+            }
             let stick = mouse::puzzle_pad(&mut self.puzzle, puzzle);
             apply_puzzle_sticks(&mut pad, stick, puzzle);
             if !audio && !wheel_active && !radar && seat != crate::vehicle::Seat::AircraftPilot && mouse::mouse_captured() && !crate::mapmouse::is_map_active()
@@ -1315,10 +1380,11 @@ impl State {
             pad
         } else {
             mouse::puzzle_pad(&mut self.puzzle, mouse::PuzzleMode::None);
+            self.fishing_reel.update(false, 0, now);
             if mapped { fallback(&keys) } else { PadState::default() }
         };
         let capture = mapped && mouse::mouse_captured();
-        let puzzle_active = capture && direct && (actions::puzzle_mode() != mouse::PuzzleMode::None || actions::pool_placing());
+        let puzzle_active = capture && direct && (actions::puzzle_mode() != mouse::PuzzleMode::None || actions::pool_placing() || actions::fishing_active());
         let gym_active = capture && direct && actions::gym_active(now);
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {

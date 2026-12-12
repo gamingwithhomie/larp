@@ -489,11 +489,12 @@ pub(crate) fn share_pool() -> bool {
                 tracing::info!("alias pool: host memory sharing on (UMA host); LARP_ALIAS_SHARE=0 turns it off");
             }
             ShareSource::Budget { budget, threshold } => tracing::info!(
-                "alias pool: host memory sharing {} (card budget {} MB, threshold {} MB); \
+                "alias pool: host memory sharing {} (card budget {} MB, threshold {} MB, wine {}); \
                  LARP_ALIAS_SHARE=1 or 0 sets it",
                 if decision.share { "on" } else { "off" },
                 budget >> 20,
-                threshold >> 20
+                threshold >> 20,
+                crate::host::on_wine()
             ),
         }
         decision.share
@@ -586,7 +587,8 @@ fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
 const SHARE_UNDER: u64 = 10 << 30;
 
 /// The budget under which the alias pool's host copies share memory under
-/// Wine ([`share_pool`]). Native Windows keeps [`SHARE_UNDER`].
+/// Wine ([`share_pool`]). Native Windows keeps [`SHARE_UNDER`]. A budget is
+/// under its card's size, so a card of 16 GB is under this line and shares.
 const SHARE_UNDER_WINE: u64 = 16 << 30;
 
 /// The budget under which the alias pool's host copies share memory.
@@ -726,7 +728,9 @@ mod tests {
         assert_eq!(shares(None, false, Some(gib(10) + (300 << 20)), true), Some(true));
         assert_eq!(shares(None, false, Some(gib(12)), true), Some(true));
         assert_eq!(shares(None, false, Some(gib(16) - 1), true), Some(true));
-        // Wine: 16 GiB and larger do not.
+        // Wine: a 16 GB card's budget is under its size (about 15 GiB): shares.
+        assert_eq!(shares(None, false, Some(gib(15) + (512 << 20)), true), Some(true));
+        // Wine: a budget of 16 GiB and larger does not (a 24 GB card).
         assert_eq!(shares(None, false, Some(gib(16)), true), Some(false));
         assert_eq!(shares(None, false, Some(gib(24)), true), Some(false));
         // Native: 12 GiB does not; the 10 GiB line is as it was.

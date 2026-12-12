@@ -35,6 +35,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+pub(super) mod prefetch;
+
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
@@ -55,6 +57,7 @@ pub(crate) struct Pending {
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
+    first_use: prefetch::FirstUse,
     /// It was made with nothing asking for it and released
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
@@ -110,6 +113,7 @@ impl Pending {
             made: OnceLock::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
+            first_use: prefetch::FirstUse::default(),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -132,6 +136,7 @@ impl Pending {
             made: OnceLock::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
+            first_use: prefetch::FirstUse::default(),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -155,13 +160,19 @@ impl Pending {
     /// ([`start`]): an ask before the choice is seen by it, and one after
     /// finds the pipeline not queued.
     fn make(&self) {
-        self.catch_make(|| self.make_inner());
+        self.catch_make(false, Self::make_inner);
     }
 
     /// A translator panic must not kill a worker or leave WAITING permanently elevated.
     /// The caller still accounts for this pipeline after this returns.
-    fn catch_make(&self, make: impl FnOnce()) {
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).is_ok() {
+    fn catch_make(&self, speculative: bool, make: impl FnOnce(&Self, bool)) {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(self, speculative))).is_ok() {
+            return;
+        }
+        // A draw can claim an unrequested guess again. If it already asked,
+        // publish the failure below so its wait ends.
+        if speculative && self.made.get().is_none() && prefetch::release_failed(self) {
+            tracing::error!(pipeline = %self.key, "pipeline: prefetch panicked before first use");
             return;
         }
         let (lock, done) = &DONE;
@@ -175,7 +186,9 @@ impl Pending {
         tracing::error!(pipeline = %self.key, unavailable, "pipeline: making panicked");
     }
 
-    fn make_inner(&self) {
+    // A lookahead claim is outside the startup queue. It needs the live
+    // graphics object even on a disk hit, and must not cache a failed guess.
+    fn make_inner(&self, speculative: bool) {
         if self.made.get().is_some() {
             return;
         }
@@ -238,7 +251,7 @@ impl Pending {
         // commit guard as the drawn ones and the quad mask variants.
         let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
         let always_keep = compute || keep_graphics_pipelines();
-        let guarded = keep_drawn || keep_quad || world;
+        let guarded = speculative || keep_drawn || keep_quad || world;
         let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
         let warming = self.needs_blob_only(keep_resident);
         // Counted in play when a title thread waited for it ([`waiting_for`]).
@@ -254,6 +267,15 @@ impl Pending {
             expected.as_deref().is_some_and(super::blobs::on_disk),
         );
         let skip = decision == super::manifest::Warm::Skip;
+        let make_requested = || {
+            forget_described();
+            let made = super::blobs::in_play(waited, host);
+            if made.is_some() {
+                let name = super::blobs::take_last_name();
+                super::manifest::note(&self.key, name, super::samplers::take_run_own());
+            }
+            made
+        };
         let warmed = warm_or_make(
             skip,
             || {
@@ -274,15 +296,7 @@ impl Pending {
                 (made, passed)
             },
             || self.release_if_unasked(keep_resident),
-            || {
-                forget_described();
-                let made = super::blobs::in_play(waited, host);
-                if made.is_some() {
-                    let name = super::blobs::take_last_name();
-                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
-                }
-                made
-            },
+            make_requested,
         );
         // Passed over and released: only now is it not made.
         let (passed_over, skipped) = passed_over_counted(skip, warmed.is_none());
@@ -292,12 +306,20 @@ impl Pending {
         if skipped {
             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
         }
-        let Some(made) = warmed else {
+        let Some(mut made) = warmed else {
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
             return;
         };
+        if speculative && made.is_none() {
+            // A concurrent draw observed MAKING and will be waiting on DONE.
+            // Retry its real request before publishing any failure.
+            if prefetch::release_failed(self) {
+                return;
+            }
+            made = make_requested();
+        }
         // A worker or the progress thread can pause retention while the driver builds.
         // A draw that asked meanwhile still wins under the queue lock in release_if_unasked.
         let keep_finished = always_keep
@@ -309,7 +331,10 @@ impl Pending {
             }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            let _ = self.made.set(made);
+            let sample = made.is_some() && !compute && prefetch::enabled();
+            if self.made.set(made).is_ok() && sample {
+                prefetch::completed(self);
+            }
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
@@ -1048,6 +1073,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         if !p.computes() {
             // The next start keeps it resident once made ([`drawn_before`]).
             super::created::note_drawn(&p.key);
+            if prefetch::enabled() {
+                prefetch::first_ask(p);
+            }
         }
     }
     if p.made.get().is_none() {
@@ -4450,8 +4478,8 @@ mod tests {
             let next = next.clone();
             let next_made = next_made.clone();
             std::thread::spawn(move || {
-                p.catch_make(|| std::panic::resume_unwind(Box::new("simulated pipeline panic")));
-                next.catch_make(|| next_made.store(true, Ordering::Relaxed));
+                p.catch_make(false, |_, _| std::panic::resume_unwind(Box::new("simulated pipeline panic")));
+                next.catch_make(false, |_, _| next_made.store(true, Ordering::Relaxed));
             })
         };
         assert!(waiter.join().unwrap(), "panic result was not published to the waiter");

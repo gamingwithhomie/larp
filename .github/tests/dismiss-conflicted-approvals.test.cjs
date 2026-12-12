@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { run } = require('../scripts/dismiss-conflicted-approvals.cjs');
+const { run, buildDismissMutation } = require('../scripts/dismiss-conflicted-approvals.cjs');
 
 function fakeFetch({ pages, pullRequests, mutationErrors = null }) {
   const calls = [];
@@ -96,6 +96,13 @@ function pullRequest(mergeable, reviews = [], state = 'OPEN', nextReviews = null
 }
 
 const approved = (id) => ({ id, state: 'APPROVED' });
+
+test('builds dismissal mutations for exactly one review', () => {
+  assert.throws(
+    () => buildDismissMutation([approved('review-0'), approved('review-1')]),
+    /Exactly one review must be dismissed per mutation/,
+  );
+});
 
 test('dismisses only latest APPROVED reviews on a confirmed conflict', async () => {
   const mock = fakeFetch({

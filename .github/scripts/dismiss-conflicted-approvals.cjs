@@ -41,6 +41,10 @@ query PullRequestForReview($owner: String!, $name: String!, $number: Int!, $curs
 }`;
 
 function buildDismissMutation(approvals) {
+  if (!Array.isArray(approvals) || approvals.length !== 1) {
+    throw new Error('Exactly one review must be dismissed per mutation.');
+  }
+
   const reviewVariables = approvals.map((_, index) => `$reviewId${index}: ID!`);
   const reviewFields = approvals.map((_, index) => `
   review${index}: dismissPullRequestReview(input: {

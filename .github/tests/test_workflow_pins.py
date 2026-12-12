@@ -12,7 +12,7 @@ that needs the network, and an unreachable commit can later be collected.
 
 Detection is deliberately heuristic and fails closed for forms it cannot
 verify: quoted or space-before-colon keys, compact flow mappings
-(``- {uses: ...}`` / ``build: {permissions: {...}}``), anchored/tagged/alias keys,
+(``- {uses: ...}`` / ``build: {permissions: {...}}``), anchored/tagged/alias keys, YAML merge keys,
 explicit ``? uses`` / ``? permissions`` keys, and ``uses`` values that are
 anchors, tags, aliases, block scalars, GitHub expressions, or otherwise not
 a single verifiable token are all recognised. A leading BOM is stripped and
@@ -20,9 +20,7 @@ hex-escaped double-quoted keys (``\\uXXXX``, ``\\UXXXXXXXX``, ``\\xXX``) are
 normalised before matching.
 
 Residual limitations (a full YAML parser would be needed for these):
-duplicate keys are not modelled with last-wins semantics, merge-key
-(``<<: *anchor``) expansion into job/step mappings is not modelled, and
-uppercase ``.YML``/``.YAML`` extensions are not scanned.
+duplicate keys are not modelled with last-wins semantics, uppercase ``.YML``/``.YAML`` extensions are not scanned.
 """
 
 import re
@@ -69,11 +67,19 @@ ALIAS_KEY = re.compile(
     r"|(?<=[{,])\s*(?:\?\s*)?\*[^\s,{}\[\]]+\s*:"
 )
 ALIAS_EXPLICIT_KEY = re.compile(r"^\s*(?:-\s*)?\?\s*\*[^\s,{}\[\]]+\s*$")
+MERGE_KEY = re.compile(
+    r"^\s*(?:-\s*)?" + _NODE_PROPERTIES + r"<<\s*:"
+    r"|(?<=[{,])\s*" + _NODE_PROPERTIES + r"<<\s*:"
+)
+MERGE_EXPLICIT_KEY = re.compile(
+    r"^\s*(?:-\s*)?\?\s*" + _NODE_PROPERTIES + r"<<\s*(?:[:#\s]|$)"
+    r"|(?<=[{,])\s*\?\s*" + _NODE_PROPERTIES + r"<<\s*(?:[:#\s]|$)"
+)
 USES_EXPLICIT_FLOW = re.compile(r"(?<=[{,])\s*\?\s*" + _NODE_PROPERTIES + r"[\"']?uses[\"']?\s*(?:[:#\s]|$)")
 PERM_EXPLICIT_FLOW = re.compile(r"(?<=[{,])\s*\?\s*" + _NODE_PROPERTIES + r"[\"']?permissions[\"']?\s*(?:[:#\s]|$)")
 EXPLICIT_KEY_START = re.compile(r"^\s*(?:-\s*)?\?\s*(?:#.*)?$")
 EXPLICIT_KEY_CONTINUATION = re.compile(
-    r"^\s*(?:(?:&\S+|!\S+)\s+)*[\"']?(uses|permissions)[\"']?\s*(?:[:#\s]|$)"
+    r"^\s*(?:(?:&\S+|!\S+)\s+)*[\"']?(uses|permissions|<<)[\"']?\s*(?:[:#\s]|$)"
 )
 NODE_PROPERTY_ONLY = re.compile(
     r"^\s*(?:-\s*)?(?:[{},]\s*)?(?:(?:&\S+|!\S+)\s*)+(?:#.*)?$"
@@ -158,6 +164,13 @@ def find_unpinned(name: str, text: str) -> list[str]:
             problems.append(f"{name}:{number}: alias mapping key is unverifiable")
             continue
         if (
+            MERGE_KEY.search(line)
+            or MERGE_EXPLICIT_KEY.search(line)
+            or _has_explicit_key_continuation(lines, number - 1, "<<")
+        ):
+            problems.append(f"{name}:{number}: YAML merge key is unverifiable")
+            continue
+        if (
             USES_EXPLICIT.match(line)
             or USES_EXPLICIT_FLOW.search(line)
             or _has_explicit_key_continuation(lines, number - 1, "uses")
@@ -234,6 +247,16 @@ def permission_writes(text: str) -> list[str]:
         if ALIAS_KEY.search(line) or ALIAS_EXPLICIT_KEY.match(line):
             writes.append(
                 f"{len(line) - len(line.lstrip())}: alias mapping key is unverifiable"
+            )
+            index += 1
+            continue
+        if (
+            MERGE_KEY.search(line)
+            or MERGE_EXPLICIT_KEY.search(line)
+            or _has_explicit_key_continuation(lines, index, "<<")
+        ):
+            writes.append(
+                f"{len(line) - len(line.lstrip())}: YAML merge key is unverifiable"
             )
             index += 1
             continue
@@ -637,6 +660,33 @@ class WorkflowPinTest(unittest.TestCase):
                             f"jobs: {{build: {{? {properties}{quote}permissions{quote} : write-all}}}}\n"
                         )
                     )
+
+    def test_yaml_merge_keys_fail_closed(self) -> None:
+        action_examples = (
+            "steps:\n  - <<: *base\n",
+            "steps: [{<<: *base}]\n",
+            "steps:\n  - ? <<\n    : *base\n",
+            "steps:\n  - !!merge <<: *base\n",
+            "steps:\n  - ?\n    <<\n    : *base\n",
+        )
+        for workflow in action_examples:
+            with self.subTest(workflow=workflow):
+                self.assertTrue(find_unpinned("x.yml", workflow))
+
+        permission_examples = (
+            "jobs:\n  build:\n    <<: *base\n",
+            "jobs: {build: {<<: *base}}\n",
+            "jobs:\n  build:\n    ? <<\n    : *base\n",
+            "jobs:\n  build:\n    !!merge <<: *base\n",
+            "jobs:\n  build:\n    ?\n      <<\n    : *base\n",
+        )
+        for workflow in permission_examples:
+            with self.subTest(workflow=workflow):
+                self.assertTrue(permission_writes(workflow))
+
+        self.assertFalse(find_unpinned("x.yml", "# <<: *base\n"))
+        self.assertEqual(permission_writes("# <<: *base\n"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

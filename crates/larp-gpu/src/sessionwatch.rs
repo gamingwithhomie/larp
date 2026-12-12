@@ -629,6 +629,27 @@ mod tests {
 
     #[test]
     fn a_scene_break_reports_its_event_window_not_just_the_later_summary_time() {
+        // The simplest three-sample break spans from the last good sample to
+        // the final low-draw sample; its summary is delayed until the world settles.
+        let (mut w, mut reads) = (Watch::default(), 0);
+        run(&mut w, 1, s(30.0, 2.0, 6000.0), (6000, 3000), &mut reads);
+        for _ in 0..3 {
+            run(&mut w, 1, s(30.0, 0.0, 400.0), (6000, 3000), &mut reads);
+        }
+        run(&mut w, 19, s(30.0, 2.0, 6000.0), (6000, 3000), &mut reads);
+        let lines = run(&mut w, 1, s(30.0, 2.0, 6000.0), (6000, 3000), &mut reads);
+        let [Line::Info(l)] = &lines[..] else {
+            panic!("{lines:?}")
+        };
+        assert!(
+            l.contains("scene break 1 (3 s with under 500 draws a frame"),
+            "{l}"
+        );
+        assert!(
+            l.contains("window watch+1.0..+4.0 s; reported watch+24.0 s"),
+            "{l}"
+        );
+
         let (mut w, mut reads) = (Watch::default(), 0);
         run(&mut w, 1, s(30.0, 2.0, 6000.0), (6000, 3000), &mut reads);
         for draws in [400.0, 700.0, 400.0, 700.0, 400.0] {

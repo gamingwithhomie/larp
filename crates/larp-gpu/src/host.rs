@@ -3788,13 +3788,16 @@ fn create() -> windows::core::Result<Host> {
                     if let Some(desc) = adapter.as_ref().and_then(|a| a.GetDesc1().ok()) {
                         let vram = desc.DedicatedVideoMemory as u64;
                         let shared = desc.SharedSystemMemory as u64;
-                        if matches!(desc.VendorId, 0x1002 | 0x8086)
-                            && vram <= (4u64 << 30)
-                            && shared >= (4u64 << 30)
-                            && shared >= vram.saturating_mul(2)
-                        {
+                        if wine_apu_guess(desc.VendorId, vram, shared) {
                             is_uma = true;
                             source = "wine-dxgi-apu";
+                            static SAID: std::sync::Once = std::sync::Once::new();
+                            SAID.call_once(|| {
+                                tracing::warn!(
+                                    "host device: UMA guessed from Wine DXGI figures (source=wine-dxgi-apu); \
+                                     if this is a discrete card, set LARP_UMA=0 (said once)"
+                                );
+                            });
                         }
                     }
                 }
@@ -22459,5 +22462,53 @@ mod graphics_queue_lock_tests {
         }
         assert_eq!(overlap.load(Ordering::Relaxed), 0);
         assert_eq!(compute_done.load(Ordering::Relaxed), 2000);
+    }
+}
+
+
+/// Whether Wine DXGI figures look like an integrated APU rather than a
+/// discrete card: an AMD or Intel vendor, a carveout of at most 4 GiB,
+/// and at least 4 GiB (and twice the carveout) of shared system memory.
+/// Extracted from the host-init guess so the boundary is testable
+/// without a device; the predicate itself is unchanged (#5959).
+fn wine_apu_guess(vendor: u32, vram: u64, shared: u64) -> bool {
+    matches!(vendor, 0x1002 | 0x8086)
+        && vram <= (4u64 << 30)
+        && shared >= (4u64 << 30)
+        && shared >= vram.saturating_mul(2)
+}
+
+#[cfg(test)]
+mod wine_apu_guess_tests {
+    use super::wine_apu_guess;
+
+    const GIB: u64 = 1 << 30;
+    const AMD: u32 = 0x1002;
+    const INTEL: u32 = 0x8086;
+    const NVIDIA: u32 = 0x10de;
+
+    #[test]
+    fn an_apu_carveout_with_plenty_shared_is_guessed() {
+        // Steam Deck-like: small carveout, most of RAM shared.
+        assert!(wine_apu_guess(AMD, 512 << 20, 8 * GIB));
+        assert!(wine_apu_guess(INTEL, 2 * GIB, 8 * GIB));
+    }
+
+    #[test]
+    fn the_boundaries_are_inclusive_as_shipped() {
+        // vram == 4 GiB and shared == 2 * vram == 8 GiB still guesses.
+        assert!(wine_apu_guess(AMD, 4 * GIB, 8 * GIB));
+        // A discrete 4 GiB card on a 16 GiB machine matches too: this is
+        // the false positive #5959 reports, pinned until the predicate
+        // is tightened deliberately.
+        assert!(wine_apu_guess(AMD, 4 * GIB, 16 * GIB));
+    }
+
+    #[test]
+    fn outside_the_boundary_is_not_guessed() {
+        assert!(!wine_apu_guess(AMD, 4 * GIB + 1, 16 * GIB));
+        assert!(!wine_apu_guess(AMD, 2 * GIB, 4 * GIB - 1));
+        assert!(!wine_apu_guess(AMD, 3 * GIB, 4 * GIB)); // shared < 2 * vram
+        assert!(!wine_apu_guess(NVIDIA, 512 << 20, 8 * GIB));
     }
 }

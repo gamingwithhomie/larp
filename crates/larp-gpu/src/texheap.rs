@@ -150,16 +150,18 @@ impl AllocatorCell {
 
     fn get(&self) -> Option<&'static Allocator> {
         let ptr = self.ptr.load(std::sync::atomic::Ordering::Acquire);
-        // SAFETY: published by `get_or_make_at`'s Release store and never
+        // SAFETY: published by `get_or_make`'s Release store and never
         // freed or rewritten.
         (!ptr.is_null()).then(|| unsafe { &*ptr })
     }
 
-    /// The allocator, making it at `now_ms` where the last failure rests
-    /// at least [`RETRY_AFTER_MS`] (or never happened).
-    fn get_or_make_at(
+    /// The allocator, making it where the last failure rests at least
+    /// [`RETRY_AFTER_MS`] (or never happened). `now` is the clock, asked
+    /// again after a failed make: the rest runs from the failure, not
+    /// from before the (possibly slow) make started.
+    fn get_or_make(
         &self,
-        now_ms: u64,
+        now: impl Fn() -> u64,
         make: impl FnOnce() -> Option<Allocator>,
     ) -> Option<&'static Allocator> {
         if let Some(a) = self.get() {
@@ -169,7 +171,7 @@ impl AllocatorCell {
         if let Some(a) = self.get() {
             return Some(a);
         }
-        if !retry_due(self.last_fail_ms.load(std::sync::atomic::Ordering::Relaxed), now_ms) {
+        if !retry_due(self.last_fail_ms.load(std::sync::atomic::Ordering::Relaxed), now()) {
             return None;
         }
         match make() {
@@ -181,7 +183,7 @@ impl AllocatorCell {
             }
             None => {
                 // At least 1, so `retry_due`'s never-failed 0 stays distinct.
-                self.last_fail_ms.store(now_ms.max(1), std::sync::atomic::Ordering::Relaxed);
+                self.last_fail_ms.store(now().max(1), std::sync::atomic::Ordering::Relaxed);
                 None
             }
         }
@@ -191,7 +193,7 @@ impl AllocatorCell {
 static ALLOCATOR: AllocatorCell = AllocatorCell::new();
 
 fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
-    ALLOCATOR.get_or_make_at(crate::host::now_ms(), || make_allocator(host))
+    ALLOCATOR.get_or_make(crate::host::now_ms, || make_allocator(host))
 }
 
 fn make_allocator(host: &crate::host::Host) -> Option<Allocator> {
@@ -521,6 +523,7 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
@@ -534,36 +537,87 @@ mod tests {
     fn a_failed_make_is_retried_after_the_rest_and_a_made_one_is_kept() {
         let cell = AllocatorCell::new();
         let tries = AtomicUsize::new(0);
+        let now = Cell::new(10);
         let fail = || {
             tries.fetch_add(1, Ordering::Relaxed);
             None
         };
-        assert!(cell.get_or_make_at(10, fail).is_none());
+        assert!(cell.get_or_make(|| now.get(), fail).is_none());
         assert_eq!(tries.load(Ordering::Relaxed), 1);
         // Still resting: no new try is made.
+        now.set(500);
         assert!(cell
-            .get_or_make_at(500, || {
+            .get_or_make(|| now.get(), || {
                 tries.fetch_add(1, Ordering::Relaxed);
                 None
             })
             .is_none());
         assert_eq!(tries.load(Ordering::Relaxed), 1);
         // Rested: tried again, and this make succeeds and is kept.
+        now.set(1010);
         assert!(cell
-            .get_or_make_at(1010, || {
+            .get_or_make(|| now.get(), || {
                 tries.fetch_add(1, Ordering::Relaxed);
                 Some(Allocator(std::ptr::null_mut()))
             })
             .is_some());
         assert_eq!(tries.load(Ordering::Relaxed), 2);
+        now.set(2000);
         assert!(cell
-            .get_or_make_at(2000, || {
+            .get_or_make(|| now.get(), || {
                 tries.fetch_add(1, Ordering::Relaxed);
                 None
             })
             .is_some());
         assert_eq!(tries.load(Ordering::Relaxed), 2);
         assert!(cell.get().is_some());
+    }
+
+    /// A make that takes longer than the rest and then fails: the rest
+    /// runs from the failure, so the next try waits a full
+    /// [`RETRY_AFTER_MS`] past it, not past when the make started.
+    #[test]
+    fn a_slow_failed_make_rests_a_full_rest_from_its_failure() {
+        let cell = AllocatorCell::new();
+        let tries = AtomicUsize::new(0);
+        let now = Cell::new(10);
+        // The make starts at t=10 and fails at t=1510.
+        assert!(cell
+            .get_or_make(|| now.get(), || {
+                tries.fetch_add(1, Ordering::Relaxed);
+                now.set(now.get() + 1500);
+                None
+            })
+            .is_none());
+        assert_eq!(tries.load(Ordering::Relaxed), 1);
+        // 490 ms after the failure (well past a rest from the start):
+        // still resting, no new try is made.
+        now.set(2000);
+        assert!(cell
+            .get_or_make(|| now.get(), || {
+                tries.fetch_add(1, Ordering::Relaxed);
+                Some(Allocator(std::ptr::null_mut()))
+            })
+            .is_none());
+        assert_eq!(tries.load(Ordering::Relaxed), 1);
+        // 999 ms after the failure: still resting.
+        now.set(2509);
+        assert!(cell
+            .get_or_make(|| now.get(), || {
+                tries.fetch_add(1, Ordering::Relaxed);
+                Some(Allocator(std::ptr::null_mut()))
+            })
+            .is_none());
+        assert_eq!(tries.load(Ordering::Relaxed), 1);
+        // A full rest after the failure: tried again, and kept.
+        now.set(2510);
+        assert!(cell
+            .get_or_make(|| now.get(), || {
+                tries.fetch_add(1, Ordering::Relaxed);
+                Some(Allocator(std::ptr::null_mut()))
+            })
+            .is_some());
+        assert_eq!(tries.load(Ordering::Relaxed), 2);
     }
 
     #[test]
@@ -581,8 +635,9 @@ mod tests {
     fn a_failure_at_zero_rests_before_the_next_try() {
         let cell = AllocatorCell::new();
         let tries = AtomicUsize::new(0);
+        let now = Cell::new(0);
         assert!(cell
-            .get_or_make_at(0, || {
+            .get_or_make(|| now.get(), || {
                 tries.fetch_add(1, Ordering::Relaxed);
                 None
             })
@@ -590,16 +645,18 @@ mod tests {
         assert_eq!(tries.load(Ordering::Relaxed), 1);
         // Not rested yet (the stamp is 1, so t=1000 is only 999 ms later):
         // no new try is made.
+        now.set(1000);
         assert!(cell
-            .get_or_make_at(1000, || {
+            .get_or_make(|| now.get(), || {
                 tries.fetch_add(1, Ordering::Relaxed);
                 Some(Allocator(std::ptr::null_mut()))
             })
             .is_none());
         assert_eq!(tries.load(Ordering::Relaxed), 1);
         // Rested: tried again, and this make succeeds.
+        now.set(1001);
         assert!(cell
-            .get_or_make_at(1001, || {
+            .get_or_make(|| now.get(), || {
                 tries.fetch_add(1, Ordering::Relaxed);
                 Some(Allocator(std::ptr::null_mut()))
             })
@@ -623,7 +680,7 @@ mod tests {
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     let _ = barrier.wait();
-                    cell.get_or_make_at(10, || {
+                    cell.get_or_make(|| 10, || {
                         makes.fetch_add(1, Ordering::Relaxed);
                         std::thread::sleep(std::time::Duration::from_millis(20));
                         Some(Allocator(std::ptr::null_mut()))

@@ -2126,6 +2126,9 @@ fn create() -> windows::core::Result<Host> {
         let pix = native
             && (crate::pix::capturing() || GetModuleHandleW(w!("WinPixGpuCapturer.dll")).is_ok());
         let device = create_host_device()?;
+        // Before the device reaches another thread: the hook rewrites the
+        // driver's method table, which then has no other caller.
+        crate::fgcar::prepare(&device);
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);

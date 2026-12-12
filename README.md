@@ -127,10 +127,14 @@ Requirements: Windows 10/11 x64, Rust (`stable`), Visual Studio 2022 C++ Build T
 
 ```powershell
 $env:RUSTUP_TOOLCHAIN = 'stable'
+# Once per checkout: fetches the FidelityFX SDK files the build patches (needs network)
+powershell -ExecutionPolicy Bypass -File tools\fetch-ffx.ps1
 cargo test --workspace
 cargo build --release -p larp
 # Then copy target\release\larp.exe into your Larp\bin\ folder!
 ```
+
+To build without network, see [patches/README.md](patches/README.md) (`LARP_FFX_DIR`).
 
 See **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR rules, CI checks, and how to join our triage/reviewer team.
 

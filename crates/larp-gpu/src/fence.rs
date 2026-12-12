@@ -251,6 +251,13 @@ fn scrub_released_fence_pins(
     slots
 }
 
+#[derive(Default)]
+struct Waiters {
+    events: Vec<(u64, usize)>,
+    /// Calls waiting on the condition variable, not the address or an event handle.
+    blocked: usize,
+}
+
 #[repr(C)]
 struct Fence {
     object: Object,
@@ -267,14 +274,11 @@ struct Fence {
     /// fence rewinds cannot wake a waiter registered after a rewind.
     /// Strict leaf lock with respect to Win32 `SetEvent` (which runs unlocked
     /// unless TLS is already tearing down).
-    waiters: Mutex<Vec<(u64, usize)>>,
-    /// Signalled whenever [`set`] publishes a new fence value so null-event
-    /// blocking callers of `SetEventOnCompletion` wake without lost signals.
+    waiters: Mutex<Waiters>,
+    /// Signalled after publication when null-event callers are waiting.
     changed: Condvar,
-    /// Null-event callers inside the wait on `changed`, so tests can tell
-    /// when a waiter has blocked. Changed only while holding `waiters`.
     #[cfg(test)]
-    blocked: std::sync::atomic::AtomicUsize,
+    broadcasts: AtomicUsize,
 }
 
 fn fence<'a>(this: This) -> &'a Fence {
@@ -295,10 +299,10 @@ pub(crate) extern "system" fn create(
         value: AtomicU64::new(initial),
         flags,
         rewind_seq: AtomicU64::new(0),
-        waiters: Mutex::new(Vec::new()),
+        waiters: Mutex::new(Waiters::default()),
         changed: Condvar::new(),
         #[cfg(test)]
-        blocked: std::sync::atomic::AtomicUsize::new(0),
+        broadcasts: AtomicUsize::new(0),
     });
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
@@ -451,15 +455,15 @@ impl Fence {
             drop(waiters);
         }
         settle();
-        let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
-        #[cfg(test)]
-        self.blocked.fetch_add(1, Ordering::Relaxed);
-        let _waiters = self
+        let mut waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        // Register before the atomic unlock-and-wait. Remain counted across
+        // spurious wakes and while reacquiring the lock to check the value.
+        waiters.blocked += 1;
+        let mut waiters = self
             .changed
             .wait_while(waiters, |_| self.value.load(Ordering::Acquire) < value)
             .unwrap_or_else(|e| e.into_inner());
-        #[cfg(test)]
-        self.blocked.fetch_sub(1, Ordering::Relaxed);
+        waiters.blocked -= 1;
         S_OK
     }
 }
@@ -517,7 +521,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         }
         return S_OK;
     }
-    waiters.as_mut().unwrap().push((value, event as usize));
+    waiters.as_mut().unwrap().events.push((value, event as usize));
     #[cfg(feature = "diagnostics")]
     crate::copystat::fence_asked(event as usize);
     S_OK
@@ -539,6 +543,7 @@ pub(crate) fn set(this: This, value: u64) -> bool {
 
 fn set_with_rewind_timeout(this: This, value: u64, rewind_timeout: Duration) -> bool {
     let fence = fence(this);
+    let notify_blocked;
     let mut inline = [0usize; 8];
     let mut inline_len = 0usize;
     let mut overflow: Vec<usize> = Vec::new();
@@ -576,7 +581,11 @@ fn set_with_rewind_timeout(this: This, value: u64, rewind_timeout: Duration) -> 
         // waiter registered after the rewind.
         fence.value.store(value, Ordering::Release);
         {
-            let list = waiters.as_mut().unwrap();
+            let state = waiters.as_mut().unwrap();
+            // A later registrant must observe this publication under the same
+            // lock before it can sleep. Address waiters never register here.
+            notify_blocked = state.blocked != 0;
+            let list = &mut state.events;
             if !list.is_empty() {
                 list.retain(|&(wanted, event)| {
                     let reached = wanted <= value;
@@ -618,7 +627,11 @@ fn set_with_rewind_timeout(this: This, value: u64, rewind_timeout: Duration) -> 
     // have both been released so no lock is acquired while pinned and fail-closed
     // rewind timeouts never emit spurious wakes.
     wake_address((&raw const fence.value).cast());
-    fence.changed.notify_all();
+    if notify_blocked {
+        #[cfg(test)]
+        fence.broadcasts.fetch_add(1, Ordering::Relaxed);
+        fence.changed.notify_all();
+    }
     crate::framewaits::reached(this as usize, value);
     #[cfg(feature = "diagnostics")]
     for &event in inline[..inline_len].iter().chain(overflow.iter()) {
@@ -886,7 +899,7 @@ mod tests {
             let start = std::time::Instant::now();
             loop {
                 let waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
-                let blocked = fence.blocked.load(Ordering::Relaxed);
+                let blocked = waiters.blocked;
                 drop(waiters);
                 if blocked == count {
                     return;
@@ -1025,6 +1038,53 @@ mod tests {
     }
 
     #[test]
+    fn broadcasts_follow_null_waiters_across_rewind_and_reregistration() {
+        let f = Arc::new(TestFence::new(0));
+        let object = fence(f.ptr());
+        let broadcasts = || object.broadcasts.load(Ordering::Relaxed);
+        let addr = (&raw const object.value) as usize;
+        let (wakes, _watcher) = test_hooks::watch_wake_address(addr);
+        let per_set = usize::from(address_wait().wake.is_some());
+
+        // Address waiters still need a wake when no null-event caller is waiting.
+        assert!(set(f.ptr(), 1));
+        assert_eq!(broadcasts(), 0);
+        assert_eq!(wakes.load(Ordering::SeqCst), per_set);
+
+        let low = Waiter::spawn(&f, 2);
+        let high = Waiter::spawn(&f, 5);
+        // Acquiring the same mutex observes registration only once the
+        // wait has released it. Signal immediately at this handoff.
+        f.wait_until_blocked(2);
+        assert!(set(f.ptr(), 2));
+        low.assert_returns_ok();
+        f.wait_until_blocked(1);
+        assert_eq!(broadcasts(), 1);
+
+        let pin = pin_for_test(f.ptr());
+        assert!(!set_with_rewind_timeout(f.ptr(), 1, Duration::ZERO));
+        assert_eq!(value(f.ptr()), 2);
+        assert_eq!(broadcasts(), 1);
+        assert_eq!(wakes.load(Ordering::SeqCst), 2 * per_set);
+        drop(pin);
+        assert!(set(f.ptr(), 1));
+        assert_eq!(broadcasts(), 2);
+        assert!(set(f.ptr(), 5));
+        high.assert_returns_ok();
+        assert_eq!(broadcasts(), 3);
+
+        // A previously nonempty wait set can become empty and fill again.
+        assert!(set(f.ptr(), 6));
+        assert_eq!(broadcasts(), 3);
+        let later = Waiter::spawn(&f, 7);
+        f.wait_until_blocked(1);
+        assert!(set(f.ptr(), 7));
+        later.assert_returns_ok();
+        assert_eq!(broadcasts(), 4);
+        assert_eq!(wakes.load(Ordering::SeqCst), 6 * per_set);
+    }
+
+    #[test]
     fn null_event_does_not_lose_signal_between_initial_check_and_wait() {
         // Exercises the window between the initial unlocked check and entering
         // `Condvar::wait` (including confirming `settle` runs without holding
@@ -1039,6 +1099,10 @@ mod tests {
         });
         assert_eq!(hr, S_OK);
         assert_eq!(settle_calls.load(Ordering::Relaxed), 1);
+
+        // The publication during settle preceded registration. The locked
+        // predicate check must observe it even without a notification.
+        assert_eq!(fence(ptr).broadcasts.load(Ordering::Relaxed), 0);
 
         // Repeated concurrent check-to-wait stress rounds: signaller races
         // directly against the waiter entering `wait_null_event_with`.
@@ -1074,6 +1138,7 @@ mod tests {
         assert_eq!(unsafe { WaitForSingleObject(ev_later, 0) }, WAIT_TIMEOUT);
 
         assert!(set(f.ptr(), 4));
+        assert_eq!(fence(f.ptr()).broadcasts.load(Ordering::Relaxed), 0);
         assert_eq!(unsafe { WaitForSingleObject(ev_later, 1000) }, WAIT_OBJECT_0);
 
         unsafe {
@@ -1095,7 +1160,7 @@ mod tests {
         assert_eq!(set_event_on_completion(f.ptr(), 10, event), S_OK);
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
         assert_eq!(set_event_on_completion(f.ptr(), 5, std::ptr::null_mut()), S_OK);
-        assert!(fence(f.ptr()).waiters.lock().unwrap().is_empty());
+        assert!(fence(f.ptr()).waiters.lock().unwrap().events.is_empty());
         assert_eq!(fence(f.ptr()).rewind_seq.load(Ordering::Acquire), 0);
 
         unsafe { CloseHandle(event) };
@@ -1141,7 +1206,7 @@ mod tests {
         signaler.join().unwrap();
         // SAFETY: valid event handle.
         unsafe { CloseHandle(event) };
-        assert!(fence(f.ptr()).waiters.lock().unwrap().is_empty());
+        assert!(fence(f.ptr()).waiters.lock().unwrap().events.is_empty());
         assert_eq!(fence(f.ptr()).rewind_seq.load(Ordering::Acquire), 0);
     }
 
@@ -1204,11 +1269,11 @@ mod tests {
         // Waiter must have re-checked after the rewind, left `event` unsignaled,
         // and registered `(8, event)` under `waiters`.
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
-        assert_eq!(fence(f.ptr()).waiters.lock().unwrap().len(), 1);
+        assert_eq!(fence(f.ptr()).waiters.lock().unwrap().events.len(), 1);
 
         assert!(set(f.ptr(), 8));
         assert_eq!(unsafe { WaitForSingleObject(event, 1_000) }, WAIT_OBJECT_0);
-        assert!(fence(f.ptr()).waiters.lock().unwrap().is_empty());
+        assert!(fence(f.ptr()).waiters.lock().unwrap().events.is_empty());
         assert_eq!(fence(f.ptr()).rewind_seq.load(Ordering::Acquire) & 1, 0);
         unsafe { CloseHandle(event) };
     }
@@ -1277,7 +1342,7 @@ mod tests {
 
         fast_thread.join().unwrap();
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
-        assert!(fence(f.ptr()).waiters.lock().unwrap().is_empty());
+        assert!(fence(f.ptr()).waiters.lock().unwrap().events.is_empty());
         assert_eq!(fence(f.ptr()).rewind_seq.load(Ordering::Acquire) & 1, 0);
         unsafe { CloseHandle(event) };
     }

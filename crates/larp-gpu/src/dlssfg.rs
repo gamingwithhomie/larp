@@ -1720,31 +1720,40 @@ struct Presenting {
 static MIDFRAME_LISTS: AtomicUsize = AtomicUsize::new(0);
 static MIDFRAME_TARGET: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether single-queue GPU-work-midpoint pacing is enabled for 2x FG:
-/// `LARP_FG_MIDFRAME` on or off wins; unset, [`midframe_default`] of the
-/// driver's graphics queue count ([`Host::graphics_queues`]). Decided once,
-/// and said once.
+/// Whether single-queue GPU-work-midpoint pacing is enabled for 2x FG
+/// ([`midframe_decide`] of `LARP_FG_MIDFRAME` and the driver's graphics
+/// queue count, [`Host::graphics_queues`]). Decided once, and said once.
 fn midframe_on(host: &Host) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let queues = host.graphics_queues();
         let asked = larp_core::switch::asked("LARP_FG_MIDFRAME");
-        let on = asked.unwrap_or_else(|| midframe_default(queues.ok()));
+        let on = midframe_decide(asked, queues.ok());
         let state = if on { "on" } else { "off" };
-        let why = if asked.is_some() { "LARP_FG_MIDFRAME" } else { "by the driver's graphics queues" };
+        let why = if asked.is_some() { "set by LARP_FG_MIDFRAME" } else { "the default" };
         match queues {
             Ok(n) => tracing::info!(
                 graphics_queues = n,
-                "frame generation: midframe pacing {state} ({why}; the Vulkan driver behind vkd3d-proton has \
-                 {n} graphics queues; LARP_FG_MIDFRAME=1 or 0 sets it)"
+                "frame generation: midframe pacing {state} ({why}; Vulkan graphics queues: {n})"
+            ),
+            // Under Wine the device is vkd3d-proton's, so the count is expected.
+            Err(e) if crate::host::on_wine() => tracing::warn!(
+                error = e,
+                "frame generation: midframe pacing {state} ({why}; Vulkan graphics queues not known)"
             ),
             Err(e) => tracing::info!(
-                "frame generation: midframe pacing {state} ({why}; the graphics queue count is not known: {e}; \
-                 LARP_FG_MIDFRAME=1 or 0 sets it)"
+                error = e,
+                "frame generation: midframe pacing {state} ({why}; graphics queues not known)"
             ),
         }
         on
     })
+}
+
+/// Midframe pacing from `LARP_FG_MIDFRAME` (`asked`: on or off wins) and,
+/// when it is unset, [`midframe_default`] of the graphics queue count.
+fn midframe_decide(asked: Option<bool>, queue_count: Option<u32>) -> bool {
+    asked.unwrap_or_else(|| midframe_default(queue_count))
 }
 
 /// Midframe pacing's default from the driver's graphics queue count (its
@@ -4243,7 +4252,7 @@ mod card_time_tests {
 
 #[cfg(test)]
 mod midframe_tests {
-    use super::{Duration, Instant, Midframe, midframe_default};
+    use super::{Duration, Instant, Midframe, midframe_decide, midframe_default};
 
     #[test]
     fn midframe_converges_when_kept_too_late_or_too_early() {
@@ -4295,8 +4304,8 @@ mod midframe_tests {
         assert!(target > 0 && target <= 200, "2x with enough lists should arm within frame bounds: {target}");
     }
 
-    // Counts as drivers report them in their graphics family's
-    // `queueCount`: 1 on RADV, 16 on NVIDIA (also under Proton).
+    // A graphics queue family's `queueCount` is at least 1 (Vulkan's
+    // `VkQueueFamilyProperties`); a single queue is the case paced.
     #[test]
     fn midframe_default_is_on_with_one_graphics_queue() {
         assert!(
@@ -4320,6 +4329,28 @@ mod midframe_tests {
         assert!(
             !midframe_default(None),
             "unknown count (a native D3D12 driver): pacing stays off"
+        );
+    }
+
+    #[test]
+    fn midframe_switch_wins_over_the_queue_count_both_ways() {
+        for count in [Some(1), Some(16), None] {
+            assert!(
+                midframe_decide(Some(true), count),
+                "LARP_FG_MIDFRAME=1 with {count:?}: on"
+            );
+            assert!(
+                !midframe_decide(Some(false), count),
+                "LARP_FG_MIDFRAME=0 with {count:?}: off"
+            );
+        }
+        assert!(
+            midframe_decide(None, Some(1)),
+            "unset with one queue: the default, on"
+        );
+        assert!(
+            !midframe_decide(None, Some(16)),
+            "unset with 16 queues: the default, off"
         );
     }
 }

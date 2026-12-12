@@ -41,7 +41,12 @@ struct InteropVtbl {
         family: *mut u32,
     ) -> HRESULT,
 }
-/// `GetVulkanQueueInfo` is the ninth method pointer.
+/// `Release`, `GetVulkanHandles` and `GetVulkanQueueInfo` are the third,
+/// eighth and ninth method pointers.
+const _: () = assert!(std::mem::offset_of!(InteropVtbl, release) == 2 * size_of::<*const c_void>());
+const _: () = assert!(
+    std::mem::offset_of!(InteropVtbl, get_vulkan_handles) == 7 * size_of::<*const c_void>()
+);
 const _: () = assert!(
     std::mem::offset_of!(InteropVtbl, get_vulkan_queue_info) == 8 * size_of::<*const c_void>()
 );
@@ -144,7 +149,8 @@ pub(crate) fn family_queue_count(
         return Err("Vulkan gave no vkGetPhysicalDeviceQueueFamilyProperties".to_owned());
     }
     // SAFETY: the function the Vulkan loader gave for that name.
-    let properties: GetQueueFamilyProperties = unsafe { std::mem::transmute(properties) };
+    let properties =
+        unsafe { std::mem::transmute::<*const c_void, GetQueueFamilyProperties>(properties) };
     let mut count = 0;
     // SAFETY: the instance's physical device; with no array the call only
     // writes the family count.

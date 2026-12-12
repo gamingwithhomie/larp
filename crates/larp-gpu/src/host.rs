@@ -3733,16 +3733,12 @@ enum FatalSink {
     Stderr,
 }
 
-fn fatal_sink_for(error_enabled: bool) -> FatalSink {
-    if error_enabled {
+fn fatal_sink() -> FatalSink {
+    if tracing::enabled!(tracing::Level::ERROR) {
         FatalSink::Log
     } else {
         FatalSink::Stderr
     }
-}
-
-fn fatal_sink() -> FatalSink {
-    fatal_sink_for(tracing::enabled!(tracing::Level::ERROR))
 }
 
 /// Writes the refusal to the log, or directly to stderr when LARP_LOG
@@ -3752,13 +3748,6 @@ fn write_fatal(text: &str) {
         FatalSink::Log => tracing::error!("{text}"),
         FatalSink::Stderr => eprintln!("{text}"),
     }
-}
-
-#[cfg(test)]
-#[test]
-fn fatal_sink_falls_back_to_stderr_when_error_logging_is_filtered() {
-    assert_eq!(fatal_sink_for(true), FatalSink::Log);
-    assert_eq!(fatal_sink_for(false), FatalSink::Stderr);
 }
 
 /// In test builds, a refusal is logged and returns instead of exiting.
@@ -24313,5 +24302,40 @@ mod wine_apu_guess_tests {
         assert!(!wine_apu_guess(AMD, 2 * GIB, 4 * GIB - 1));
         assert!(!wine_apu_guess(AMD, 3 * GIB, 4 * GIB)); // shared < 2 * vram
         assert!(!wine_apu_guess(NVIDIA, 512 << 20, 8 * GIB));
+    }
+}
+
+#[cfg(test)]
+mod fatal_tests {
+    use super::{FatalSink, fatal_sink};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata};
+
+    /// A subscriber that takes everything, as an unfiltered log does.
+    struct Everything;
+    impl tracing::Subscriber for Everything {
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, _: &Event<'_>) {}
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    /// With no subscriber taking errors (a `LARP_LOG` that filters out the
+    /// GPU's), the stop line goes to stderr; with one that does, to the log.
+    #[test]
+    fn a_stop_line_goes_to_stderr_when_the_log_filters_it_out() {
+        tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), || {
+            assert_eq!(fatal_sink(), FatalSink::Stderr);
+        });
+        tracing::subscriber::with_default(Everything, || {
+            assert_eq!(fatal_sink(), FatalSink::Log);
+        });
     }
 }

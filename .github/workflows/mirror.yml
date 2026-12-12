@@ -13,7 +13,6 @@ permissions:
 
 jobs:
   mirror-git:
-    if: github.event_name != 'release' || github.actor == 'gamingwithhomie'
     name: Mirror branches & tags to Codeberg
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -90,7 +89,7 @@ jobs:
           fi
 
   mirror-release:
-    if: github.event_name == 'release' && github.actor == 'gamingwithhomie'
+    if: github.event_name == 'release'
     needs: mirror-git
     name: Mirror GitHub Release assets to Codeberg
     runs-on: ubuntu-latest

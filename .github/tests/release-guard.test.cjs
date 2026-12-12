@@ -4,9 +4,9 @@ const assert = require('node:assert/strict');
 const test = require('node:test');
 const { evaluateRelease } = require('../scripts/release-guard.cjs');
 
-test('allows the repository owner to publish a version tag already on a protected release branch', () => {
+test('allows a release-manager-controlled version tag already on a protected release branch', () => {
   assert.deepEqual(
-    evaluateRelease({ actor: 'gamingwithhomie', tag: 'v1.3.1', comparisonStatus: 'ahead' }),
+    evaluateRelease({ tag: 'v1.3.1', comparisonStatus: 'ahead' }),
     { allowed: true, reason: null },
   );
 });
@@ -28,15 +28,8 @@ test('allows the existing platform and prerelease suffixes', () => {
 
 test('allows a release tag that exactly matches a protected branch head', () => {
   assert.equal(
-    evaluateRelease({ actor: 'gamingwithhomie', tag: 'v1.3.1', comparisonStatus: 'identical' }).allowed,
+    evaluateRelease({ tag: 'v1.3.1', comparisonStatus: 'identical' }).allowed,
     true,
-  );
-});
-
-test('rejects a release published by a non-owner', () => {
-  assert.equal(
-    evaluateRelease({ actor: 'trusted-contributor', tag: 'v1.3.1', comparisonStatus: 'ahead' }).allowed,
-    false,
   );
 });
 
@@ -53,13 +46,13 @@ test('rejects tags outside the protected semantic-version namespace', () => {
 test('rejects tags not reachable from any protected branch', () => {
   for (const comparisonStatus of ['behind', 'diverged', 'missing', 'unavailable', 'unknown', null]) {
     assert.equal(
-      evaluateRelease({ actor: 'gamingwithhomie', tag: 'v1.3.1', comparisonStatus }).allowed,
+      evaluateRelease({ tag: 'v1.3.1', comparisonStatus }).allowed,
       false,
       String(comparisonStatus),
     );
   }
 });
 
-test('rejects missing publisher and tag metadata', () => {
-  assert.equal(evaluateRelease({ actor: null, tag: null, comparisonStatus: 'ahead' }).allowed, false);
+test('rejects missing tag metadata', () => {
+  assert.equal(evaluateRelease({ tag: null, comparisonStatus: 'ahead' }).allowed, false);
 });

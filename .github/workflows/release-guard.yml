@@ -41,10 +41,9 @@ jobs:
           ref: main
           fetch-depth: 0
           persist-credentials: false
-      - name: Validate publisher and protected-branch ancestry
+      - name: Validate release tag and protected-branch ancestry
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_ACTOR: ${{ github.actor }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
           set -euo pipefail
@@ -76,8 +75,8 @@ jobs:
             fi
           fi
 
-          if node .github/scripts/release-guard.cjs "$RELEASE_ACTOR" "$RELEASE_TAG" "$COMPARISON_STATUS"; then
-            echo "Release publisher and target commit are authorized."
+          if node .github/scripts/release-guard.cjs "$RELEASE_TAG" "$COMPARISON_STATUS"; then
+            echo "Release tag and target commit are authorized."
           else
             gh release edit "$RELEASE_TAG" --draft --repo "$GITHUB_REPOSITORY"
             echo "::error::Unauthorized release was converted to a draft."

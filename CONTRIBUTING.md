@@ -28,7 +28,7 @@ If a change touches GPU cache paths, also run `cargo test -p larp-gpu legacy_win
 ## Becoming a Triage or Subsystem Maintainer
 Active contributors with a track record of clean, well-tested PRs or accurate log triage may be invited to:
 1. **Triage role:** label issues, request missing `zip-logs`, close verified duplicates.
-2. **Subsystem Reviewer / Maintainer:** review PRs in your area of expertise (GPU/D3D12, Shaders, AMD, Linux/Proton, Audio, Input). All merges to `main` and `amd-test` require green CI and PR review; release tags (`v*`) remain repository-admin only.
+2. **Subsystem Reviewer / Maintainer:** review PRs in your area of expertise (GPU/D3D12, Shaders, AMD, Linux/Proton, Audio, Input). All merges to `main` and `amd-test` require green CI and PR review; release tags (`v*`) may be created by the `release-managers` team or organization admins; tag updates and deletions remain organization-admin only.
 
 ### Maintainer Triage Queues
 - **New issues to triage:** `is:issue is:open label:triage`

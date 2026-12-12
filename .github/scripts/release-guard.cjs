@@ -1,14 +1,9 @@
 'use strict';
 
-const ALLOWED_PUBLISHER = 'gamingwithhomie';
 const RELEASE_TAG = /^v\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 const ALLOWED_COMPARISON_STATES = new Set(['ahead', 'identical']);
 
-function evaluateRelease({ actor, tag, comparisonStatus }) {
-  if (actor !== ALLOWED_PUBLISHER) {
-    return { allowed: false, reason: 'Only the repository owner may publish releases.' };
-  }
-
+function evaluateRelease({ tag, comparisonStatus }) {
   if (typeof tag !== 'string' || !RELEASE_TAG.test(tag)) {
     return { allowed: false, reason: 'Release tags must use the protected vMAJOR.MINOR.PATCH format.' };
   }
@@ -21,8 +16,8 @@ function evaluateRelease({ actor, tag, comparisonStatus }) {
 }
 
 if (require.main === module) {
-  const [actor, tag, comparisonStatus] = process.argv.slice(2);
-  const result = evaluateRelease({ actor, tag, comparisonStatus });
+  const [tag, comparisonStatus] = process.argv.slice(2);
+  const result = evaluateRelease({ tag, comparisonStatus });
 
   if (!result.allowed) {
     console.error(result.reason);

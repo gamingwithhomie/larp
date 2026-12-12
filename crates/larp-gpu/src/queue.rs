@@ -219,7 +219,12 @@ fn watch_values() {
             waiting.iter().any(|&q| {
                 // SAFETY: a live queue: one is freed and taken off the list with the list locked ([`release`]).
                 let held = unsafe { &(*(q as *const Queue)).held };
-                held.try_lock().is_ok_and(|held| matches!(held.first(), Some(Held::Value(wait)) if wait.met()))
+                held.try_lock().is_ok_and(|held| match held.first() {
+                    Some(Held::Value(wait)) => wait.met(),
+                    // A signal can stand at the front only if its rewind needs a retry.
+                    Some(Held::Signal(..)) => true,
+                    _ => false,
+                })
             })
         });
         if met {
@@ -228,7 +233,7 @@ fn watch_values() {
             if seen <= 4 || seen.is_power_of_two() {
                 tracing::debug!(
                     times = seen,
-                    "queues: a memory value a queue stood at was stored with no call behind it; the queues are looked at"
+                    "queues: retrying a held signal or a satisfied memory wait"
                 );
             }
             release_held(Releaser::Watcher);
@@ -393,12 +398,18 @@ fn drain_held(presenting: Option<usize>) {
 fn drain_held_with(presenting: Option<usize>, mut on_pix: impl FnMut(&Queue, PixOp)) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
+    // Do not retry a failed rewind under RELEASING on each progress
+    // pass. The watcher also retries when no further title call arrives.
+    let mut deferred = Vec::new();
     let mut at_value;
     loop {
         at_value = false;
         let queues = lock(&WAITING).clone();
         let mut moved = false;
         for q in queues {
+            if deferred.contains(&q) {
+                continue;
+            }
             let force = presenting == Some(q);
             // SAFETY: a live queue: one is freed and taken off the list
             // only with `RELEASING` held, which this pass holds
@@ -420,6 +431,15 @@ fn drain_held_with(presenting: Option<usize>, mut on_pix: impl FnMut(&Queue, Pix
                         }
                         met => met,
                     },
+                    // Do not consume the reference or let later work overtake
+                    // a signal that neither the relay nor the fence accepted.
+                    Some(Held::Signal(fence, value))
+                        if !crate::host::late_signal(fence.as_this(), *value)
+                            && !crate::fence::set(fence.as_this(), *value) =>
+                    {
+                        deferred.push(q);
+                        break;
+                    }
                     Some(_) => None,
                 };
                 match held.remove(0) {
@@ -511,13 +531,7 @@ fn drain_held_with(presenting: Option<usize>, mut on_pix: impl FnMut(&Queue, Pix
                             }
                         }
                     }
-                    // Behind what was sent to the card and not waited
-                    // for, if anything was.
-                    Held::Signal(fence, value) => {
-                        if !crate::host::late_signal(fence.as_this(), value) {
-                            crate::fence::set(fence.as_this(), value);
-                        }
-                    }
+                    Held::Signal(..) => {} // Delivered above, still at the head.
                     Held::Pix(op) => {
                         // SAFETY: `q` is a live `Queue` kept alive while `drain_held` runs.
                         let q_ref = unsafe { &*(q as *const Queue) };
@@ -534,7 +548,7 @@ fn drain_held_with(presenting: Option<usize>, mut on_pix: impl FnMut(&Queue, Pix
             break;
         }
     }
-    stands_at_value(at_value);
+    stands_at_value(at_value || !deferred.is_empty());
 }
 
 /// Runs ready work in each waiting queue's submission order. Called
@@ -1762,6 +1776,43 @@ mod tests {
     }
 
     #[test]
+    fn held_rewind_timeout_keeps_signal_ahead_of_following_work() {
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        let mut q: This = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        struct OwnedQueue(This);
+        impl Drop for OwnedQueue {
+            fn drop(&mut self) {
+                release(self.0);
+            }
+        }
+        let _owner = OwnedQueue(q);
+        let rewind = crate::fence::test_fence(10);
+        let progress = crate::fence::test_fence(0);
+        // Hold the same lock as the production drainer, including across the
+        // assertions, so a parallel watcher cannot deliver the retry for us.
+        let _guard = releasing(Releaser::Fence);
+        let pin = crate::fence::pin_for_test(rewind.as_this());
+        lock(&queue(q).held).extend([
+            Held::Signal(crate::fence::FenceRef::retain(rewind.as_this()), 3),
+            Held::Signal(crate::fence::FenceRef::retain(progress.as_this()), 99),
+        ]);
+        lock(&WAITING).push(q as usize);
+        drain_held(None);
+        assert_eq!(crate::fence::value(rewind.as_this()), 10);
+        assert_eq!(crate::fence::value(progress.as_this()), 0, "later signal overtook rewind");
+        assert!(matches!(&lock(&queue(q).held)[..], [Held::Signal(f, 3), Held::Signal(g, 99)]
+            if f.addr() == rewind.addr() && g.addr() == progress.addr()));
+        assert!(lock(&WAITING).contains(&(q as usize)));
+        drop(pin);
+        drain_held(None);
+        assert_eq!(crate::fence::value(rewind.as_this()), 3);
+        assert_eq!(crate::fence::value(progress.as_this()), 99);
+        assert!(lock(&queue(q).held).is_empty());
+        assert!(!lock(&WAITING).contains(&(q as usize)));
+    }
+
+    #[test]
     fn held_pix_drains_in_strict_order_behind_fence_waits_and_signals() {
         let _test_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::pix::{DecodedMarker, EventKind, MarkerColor};
@@ -1838,7 +1889,7 @@ mod tests {
 
             // Satisfy gate1 -> drains BeginEvent("Frame") (progress==0), Signal(10),
             // SetMarker("AfterTen") (progress==10), then stops at gate2 == 2.
-            crate::fence::set(gate1, 1);
+            assert!(crate::fence::set(gate1, 1));
             drain_held_with(None, |_, op| {
                 drained.push((op, crate::fence::value(progress)));
             });
@@ -1853,7 +1904,7 @@ mod tests {
 
             // Satisfy gate2 -> drains EndEvent (progress==10), then Signal(20),
             // leaving the queue empty and off WAITING.
-            crate::fence::set(gate2, 2);
+            assert!(crate::fence::set(gate2, 2));
             drain_held_with(None, |_, op| {
                 drained.push((op, crate::fence::value(progress)));
             });
@@ -1931,7 +1982,7 @@ mod tests {
         assert_eq!(release_com(gate), 1);
         assert_eq!(crate::fence::value(gate), 0);
 
-        crate::fence::set(gate, 1);
+        assert!(crate::fence::set(gate, 1));
         {
             let _guard = releasing(Releaser::Fence);
             drain_held_with(None, |_, _| {});

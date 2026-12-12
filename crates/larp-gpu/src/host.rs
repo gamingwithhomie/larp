@@ -7428,7 +7428,12 @@ impl Line {
 }
 
 fn settle_late_signal(fence: crate::fence::FenceRef, value: u64) {
-    crate::fence::set(fence.as_this(), value);
+    // The relay owns this prefix with no line or submission lock held.
+    // Re-enqueueing at the tail would let later writes pass this signal;
+    // retain its reference and position across bounded, logged attempts.
+    while !crate::fence::set(fence.as_this(), value) {
+        std::thread::yield_now();
+    }
 }
 
 static LINE: Mutex<Line> = Mutex::new(Line::new());
@@ -8461,6 +8466,14 @@ pub(crate) fn late_signal(fence: crate::object::This, value: u64) -> bool {
 mod late_signal_tests {
     use super::{Late, Line, settle_late_signal};
     use crate::object::{self, S_OK, This};
+
+    #[test]
+    fn late_rewind_timeout_retries_before_returning() {
+        let fence = crate::fence::test_fence(10);
+        let _pin = crate::fence::pin_until_timeout_for_test(fence.as_this());
+        settle_late_signal(crate::fence::FenceRef::retain(fence.as_this()), 3);
+        assert_eq!(crate::fence::value(fence.as_this()), 3, "late rewind was lost");
+    }
 
     #[test]
     fn late_signal_retains_fence_until_settled_or_dropped() {

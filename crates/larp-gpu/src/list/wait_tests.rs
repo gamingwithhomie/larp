@@ -458,7 +458,7 @@ fn present_x_late_pass_runs_ready_producer_first() {
     queue_signal(&producer, &ready, 1);
     assert_eq!(completed(&ready), 0);
 
-    release_held_at_present_with(consumer.0, true, || crate::fence::set(gate.0, 1));
+    release_held_at_present_with(consumer.0, true, || assert!(crate::fence::set(gate.0, 1)));
 
     // Normally both signals complete inline. If a hardware test left
     // flights to settle, wait for their deferred signals before reading.

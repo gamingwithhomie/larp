@@ -1940,6 +1940,42 @@ pub(super) mod gpu {
         assert_eq!(emitted.dxil, paired.dxil);
     }
 
+    /// [`rank_loop`] with the program's own `s_barrier` at the top of the loop's head, a block of
+    /// the loop other than its test. Lowered as two host waves, the barrier waits there while
+    /// lanes 32..63 go around 32 rounds after lanes 0..31 have left; `emit` takes the program as
+    /// lane pairs instead.
+    #[test]
+    fn a_barrier_in_a_loop_each_lane_leaves_on_its_own_takes_lane_pairs() {
+        let mut body = vec![
+            0xBE8E_047E, // s_mov_b64 s[14:15], exec
+            0xBE8C_047E, // s_mov_b64 s[12:13], exec
+            0xBF82_0001, // s_branch past the head
+            0x87FE_0C00, // head: s_and_b64 exec, s[0:1], s[12:13]
+            0xBF8A_0000, // s_barrier
+            0xBF82_0000, // s_branch to the next instruction (the barrier keeps a block of its own)
+        ];
+        body.extend([0xD765_0008, 126 | 128 << 9]); // v_mbcnt_lo_u32_b32 v8, exec_lo, 0
+        body.extend([0xD766_0008, 127 | 264 << 9]); // v_mbcnt_hi_u32_b32 v8, exec_hi, v8
+        let first = 0x7C00_0000 | 0xC2 << 17 | 8 << 9 | 128;
+        body.extend([
+            first,                   // v_cmp_eq_u32 vcc, 0, v8
+            s_and_saveexec_vcc64(0), // s_and_saveexec_b64 s[0:1], vcc
+            0x8A8C_7E0C,             // s_andn2_b64 s[12:13], s[12:13], exec
+            0xBF85_FFF5,             // s_cbranch_scc1 head
+            0xBEFE_040E,             // s_mov_b64 exec, s[14:15]
+        ]);
+        let threads = [64, 1, 1];
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        let emitted = build_cs_full(&body, false, threads, true, true, None, 0, |_| {});
+        lower::TEST_HOST_WAVE32.set(was);
+        let native = cs_native(&body, false, threads, true, None, 0);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let (paired, wave) =
+            super::super::lane_pairs(&no_container(), &native, &p).expect("lane pairs");
+        assert_eq!(wave, Some(32));
+        assert_eq!(emitted.dxil, paired.dxil);
+    }
+
     /// Lane `n` of a console wave writes `n + v2` to its dword of group memory under a mask, and
     /// the next instruction, under the same mask, reads the dword of its peer: the lane that
     /// `peer` leaves in `v8`, from the lane's own number in `v5`. The mask holds the lanes below

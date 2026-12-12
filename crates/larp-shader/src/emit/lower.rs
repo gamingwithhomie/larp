@@ -3407,6 +3407,23 @@ pub(super) fn own_loop_tests(st: &Structured) -> Option<Vec<bool>> {
     Some(tests)
 }
 
+/// Per IR block: the test of a loop each lane leaves on its own ([`own_loop_tests`]), or a block
+/// of its region, which only the lanes still going around run (the loop's other blocks). The
+/// threads of a group pass through each of them a different number of times. None with an
+/// indirect exit.
+pub(super) fn own_loop_blocks(st: &Structured) -> Option<Vec<bool>> {
+    let tests = own_loop_tests(st)?;
+    let mut blocks = tests.clone();
+    for (d, region) in lane_regions(st)? {
+        if tests[d] {
+            for (b, &inside) in region.iter().enumerate() {
+                blocks[b] |= inside;
+            }
+        }
+    }
+    Some(blocks)
+}
+
 /// Per IR block: the lanes of a quad are in it together, all of them or none, so quad reads
 /// there see the whole quad. No per-lane branch whose lanes can differ within a quad
 /// separates the block from the entry: branches on uniform conditions, those the wave takes
@@ -3627,9 +3644,9 @@ thread_local! {
 }
 
 /// Whether the last lowering on this thread ran a console wave as two host waves and put a group
-/// barrier in the test of a loop each lane leaves on its own ([`own_loop_tests`]): one before an
-/// LDS access, one of an exchange between the halves (a lane mask, a lane read, a total over the
-/// wave), or a meeting. The call forgets it. The group's threads pass such a barrier a different
+/// barrier in a loop each lane leaves on its own, in its test or another of its blocks
+/// ([`own_loop_blocks`]): one before an LDS access, one of an exchange between the halves (a lane
+/// mask, a lane read, a total over the wave), or the program's own. The call forgets it. The group's threads pass such a barrier a different
 /// number of times, and then the group's barriers no longer line up. One host wave reads the
 /// other's exchange dwords before they are written, or it waits at a barrier the other never
 /// reaches.
@@ -6663,11 +6680,11 @@ impl<'a> Lower<'a> {
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
-        // (a console wave as two host waves that meet in the test of a loop each lane leaves on
-        // its own: [`take_loop_barriers`])
+        // (a console wave as two host waves that meet in a loop each lane leaves on its own:
+        // [`take_loop_barriers`])
         if self.halves.is_some()
-            && let Some(tests) = own_loop_tests(self.x.st)
-            && self.meets.iter().any(|&b| tests.get(b) == Some(&true))
+            && let Some(loops) = own_loop_blocks(self.x.st)
+            && self.meets.iter().any(|&b| loops.get(b) == Some(&true))
         {
             LOOP_BARRIERS.set(true);
         }

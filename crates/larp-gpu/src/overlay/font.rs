@@ -174,22 +174,23 @@ pub(crate) fn glyph(c: char) -> [[bool; 2 * WIDTH]; 2 * HEIGHT] {
     out
 }
 
-/// Rasterises a non-ASCII Unicode character into a `width_px` x `height_px`
-/// greyscale coverage mask (0..=255) using Windows GDI, cached per character
-/// and size. Returns `None` on non-Windows targets or if GDI setup fails.
+/// Rasterises `text`, a non-ASCII Unicode character and any marks that take
+/// no column after it, into a `width_px` x `height_px` greyscale coverage
+/// mask (0..=255) using Windows GDI, cached per text and size. Returns `None`
+/// on non-Windows targets or if GDI setup fails.
 pub(super) fn rasterize_unicode(
-    c: char,
+    text: &str,
     width_px: u32,
     height_px: u32,
     traditional_cjk: bool,
 ) -> Option<Vec<u8>> {
     #[cfg(windows)]
     {
-        windows_gdi::rasterize(c, width_px, height_px, traditional_cjk)
+        windows_gdi::rasterize(text, width_px, height_px, traditional_cjk)
     }
     #[cfg(not(windows))]
     {
-        let _ = (c, width_px, height_px, traditional_cjk);
+        let _ = (text, width_px, height_px, traditional_cjk);
         None
     }
 }
@@ -303,11 +304,12 @@ mod windows_gdi {
         wide(found.unwrap_or(families[0]))
     }
 
-    fn face_for(c: char, traditional_cjk: bool) -> &'static [u16] {
+    fn face_for(text: &str, traditional_cjk: bool) -> &'static [u16] {
         static LATIN: OnceLock<Vec<u16>> = OnceLock::new();
         static CJK_SC: OnceLock<Vec<u16>> = OnceLock::new();
         static CJK_TC: OnceLock<Vec<u16>> = OnceLock::new();
-        if larp_core::i18n::char_width(c) == 2 {
+        // Wide characters, and the CJK marks that take no column.
+        if text.chars().any(|c| larp_core::i18n::char_width(c) != 1) {
             if traditional_cjk {
                 CJK_TC.get_or_init(|| installed(&["Microsoft JhengHei UI", "Microsoft JhengHei", "Microsoft YaHei UI"]))
             } else {
@@ -318,10 +320,10 @@ mod windows_gdi {
         }
     }
 
-    type CacheKey = (char, u32, u32, bool);
+    type CacheKey = (String, u32, u32, bool);
 
     pub(super) fn rasterize(
-        c: char,
+        text: &str,
         width_px: u32,
         height_px: u32,
         traditional_cjk: bool,
@@ -331,14 +333,13 @@ mod windows_gdi {
         }
         static CACHE: OnceLock<Mutex<HashMap<CacheKey, Vec<u8>>>> = OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        let key = (c, width_px, height_px, traditional_cjk);
+        let key = (text.to_owned(), width_px, height_px, traditional_cjk);
         if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Some(hit.clone());
         }
 
-        let face = face_for(c, traditional_cjk);
-        let mut utf16 = [0u16; 2];
-        let units = c.encode_utf16(&mut utf16);
+        let face = face_for(text, traditional_cjk);
+        let units: Vec<u16> = text.encode_utf16().collect();
         let count = units.len() as i32;
 
         // Font height slightly below cell height so ascenders/descenders fit cleanly.

@@ -7402,7 +7402,8 @@ impl State {
             });
             let (marker_targets, viewport) = if crate::world_marker::enabled() {
                 let pipeline = crate::pipeline::host_pipeline(self.pipeline as This);
-                let world_layer = self.target_bounds == Some(crate::world_marker::canvas_size());
+                let world_layer = crate::world_marker::layered()
+                    && self.target_bounds == Some(crate::world_marker::canvas_size());
                 let depth_marker =
                     world_layer && pipeline.is_some_and(crate::world_marker::draws_marker);
                 let projected_viewport = if world_layer && (depth_marker || previous_prompt.is_some()) {

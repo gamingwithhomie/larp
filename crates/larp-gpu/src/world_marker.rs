@@ -89,6 +89,12 @@ pub(crate) fn enabled() -> bool {
     crate::hud_layout::active_virtual_size().is_some()
 }
 
+/// Whether world indicators go to their own layer: only the centered split
+/// moves the interface plane's groups away from where the title drew them.
+pub(crate) fn layered() -> bool {
+    enabled() && !crate::hud_layout::selected_edges()
+}
+
 /// The constant buffer slot and size in which a retail Scaleform pixel shader receives its 2D transform.
 pub(crate) fn transform_constant(pixel: &str) -> Option<(u64, u32)> {
     match pixel {

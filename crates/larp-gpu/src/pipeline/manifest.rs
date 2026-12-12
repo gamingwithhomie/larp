@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 38] = [
+const RUNTIME_ONLY: [&str; 39] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -114,6 +114,11 @@ const RUNTIME_ONLY: [&str; 38] = [
     // is read at record time and reaches no pipeline's description, so an
     // A/B of it keeps the manifest.
     "LARP_VIEW_AGE",
+    // Reactive VRAM pressure governor (`pressure`, `texheap`): demotes cold
+    // streamed-texture heaps and releases empty card heaps/scratch at run time;
+    // never changes shader translation or pipeline descriptions, so A/B runs
+    // keep the warm manifest.
+    "LARP_VRAM_GOVERNOR",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -907,6 +912,7 @@ mod tests {
             ("LARP_OPT_RECORD_PRIORITY", "1"),
             ("LARP_OPT_RECORD_PRIORITY", "ab"),
             ("LARP_OPT_RECORD_PRIORITY", "0"),
+            ("LARP_VRAM_GOVERNOR", "1"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));

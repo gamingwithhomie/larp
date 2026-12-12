@@ -1842,4 +1842,82 @@ mod tests {
             Some((2 * MIB, Some(GIVEN_UP_EVERY), false))
         );
     }
+
+    /// Refusals for the budget from many threads at once (the title's
+    /// streaming workers retrying a full pool): each takes the title's lock
+    /// before it reads the count and sets the starved flag, none hands out
+    /// or counts anything, and the flag ends set.
+    #[test]
+    fn concurrent_budget_refusals_each_take_the_titles_lock() {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+
+        static HELD: AtomicBool = AtomicBool::new(false);
+        static TAKEN: AtomicUsize = AtomicUsize::new(0);
+        static USED: AtomicU64 = AtomicU64::new(0);
+        static BUDGET: AtomicU64 = AtomicU64::new(0);
+        static STARVED: AtomicU8 = AtomicU8::new(0);
+        static PEAK: AtomicU64 = AtomicU64::new(0);
+        static CATEGORY_BUDGETS: [AtomicU64; CATEGORIES] = [const { AtomicU64::new(0) }; CATEGORIES];
+        extern "system" fn lock(_: usize) {
+            while HELD.compare_exchange_weak(false, true, Acquire, Relaxed).is_err() {
+                std::hint::spin_loop();
+            }
+            TAKEN.fetch_add(1, Relaxed);
+        }
+        extern "system" fn unlock(_: usize) {
+            assert!(HELD.swap(false, Release), "unlocked a lock not held");
+        }
+        fn none_in_flight(_: usize, _: usize) -> bool {
+            false
+        }
+
+        const MIB: u64 = 1 << 20;
+        let (budget, used) = (2400 * MIB, 2400 * MIB - (64 << 10));
+        BUDGET.store(budget, Relaxed);
+        USED.store(used, Relaxed);
+        install(
+            Title {
+                lock: 0,
+                lock_fn: lock as extern "system" fn(usize) as usize,
+                unlock_fn: unlock as extern "system" fn(usize) as usize,
+                used: USED.as_ptr() as usize,
+                budget: BUDGET.as_ptr() as usize,
+                starved: STARVED.as_ptr() as usize,
+                peak: PEAK.as_ptr() as usize,
+                categories: CATEGORY_BUDGETS.as_ptr() as usize,
+            },
+            none_in_flight,
+            None,
+        );
+        assert_eq!(title().used, USED.as_ptr() as usize, "another test installed a title first");
+
+        const THREADS: usize = 8;
+        const EACH: usize = 2_000;
+        let taken_before = TAKEN.load(Relaxed);
+        let refused_before = FRAME[REFUSED_BUDGET].load(Relaxed);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    for _ in 0..EACH {
+                        // No virtual chunk, one physical chunk of 4 MiB:
+                        // past the budget by 4 MiB less the 64 KiB left.
+                        let mut map = [0u64; 5];
+                        map[0] = 1 << 8;
+                        map[4] = 4 * MIB;
+                        // SAFETY: a map of one chunk, ours for the call.
+                        assert!(!unsafe { alloc_map(map.as_mut_ptr().cast()) });
+                        assert_eq!(map[1], 0, "a refused map's base is left alone");
+                        assert_eq!(map[3], 0, "a refused map's chunk gets no memory");
+                    }
+                });
+            }
+        });
+        let calls = THREADS * EACH;
+        assert_eq!(TAKEN.load(Relaxed) - taken_before, calls, "every refusal took the title's lock");
+        assert!(FRAME[REFUSED_BUDGET].load(Relaxed) - refused_before >= calls as u64);
+        assert_eq!(STARVED.load(Relaxed), 1);
+        assert_eq!(USED.load(Relaxed), used, "a refusal counts nothing");
+        assert_eq!(PEAK.load(Relaxed), 0);
+        assert!(!HELD.load(Relaxed));
+    }
 }

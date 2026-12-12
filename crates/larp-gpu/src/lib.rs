@@ -52,6 +52,7 @@ pub mod cardmem;
 mod hostmem;
 mod vkqueue;
 mod poolheap;
+mod pressure;
 mod ownedslab;
 mod copyheaps;
 pub mod heapfeed;

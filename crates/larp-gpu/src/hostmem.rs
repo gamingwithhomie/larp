@@ -468,7 +468,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, over: bool, passed: bool) {
     );
     let text = continued(&format!(
         "the layer's memory on the host device, MB{}: on the card {}: {}; free in the layer's heaps there {} (of it in the \
-         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}",
+         streamed textures' heaps {}); in the PC's memory {}: {}; free in the layer's heaps there {}; {}{}{}{}{}",
         if passed {
             ", as the card's use passes its budget"
         } else if over {
@@ -511,7 +511,8 @@ fn line(groups: Option<[[u64; 4]; 2]>, over: bool, passed: bool) {
             0 => String::new(),
             n => format!("; {n} objects not counted (they took no private data)"),
         },
-        crate::cardmem::line(&a, kept)
+        crate::cardmem::line(&a, kept),
+        crate::pressure::line()
     ));
     if over {
         tracing::info!("{text}");

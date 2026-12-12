@@ -245,9 +245,13 @@ pub(crate) fn discard(list: &HostList) {
 }
 
 /// Reports the first failure of each timestamp-instrumentation stage.
-fn stamps_failed(stage: &'static str, bit: u8, error: Option<windows::core::Error>) {
-    static REPORTED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-    if REPORTED.fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+fn first_timestamp_failure(reported: &AtomicU8, stage_bit: u8) -> bool {
+    reported.fetch_or(stage_bit, Ordering::Relaxed) & stage_bit == 0
+}
+
+fn stamps_failed(stage: &'static str, stage_bit: u8, error: Option<windows::core::Error>) {
+    static REPORTED: AtomicU8 = AtomicU8::new(0);
+    if !first_timestamp_failure(&REPORTED, stage_bit) {
         return;
     }
     if let Some(error) = error {
@@ -298,7 +302,7 @@ fn stamps(count: u32) -> Option<Stamps> {
             return None;
         }
         if heap.is_none() {
-            stamps_failed("CreateQueryHeap", 16, None);
+            stamps_failed("CreateQueryHeap", 1, None);
             return None;
         }
         if let Err(error) = device.CreateCommittedResource(
@@ -313,7 +317,7 @@ fn stamps(count: u32) -> Option<Stamps> {
             return None;
         }
         let Some(back_resource) = back.as_ref() else {
-            stamps_failed("CreateCommittedResource", 8, None);
+            stamps_failed("CreateCommittedResource", 2, None);
             return None;
         };
         if let Err(error) = back_resource.Map(0, None, Some(&mut at)) {
@@ -321,7 +325,7 @@ fn stamps(count: u32) -> Option<Stamps> {
             return None;
         }
         if at.is_null() {
-            stamps_failed("Map", 32, None);
+            stamps_failed("Map", 4, None);
             return None;
         }
     }
@@ -1535,5 +1539,20 @@ mod phase_tests {
         let expected_ticks = ITERS * (530 - 100);
         assert_eq!(total_mark_ticks, expected_ticks);
         assert_eq!(total_phase_ticks, expected_ticks);
+    }
+}
+
+#[cfg(test)]
+mod timestamp_failure_tests {
+    use super::first_timestamp_failure;
+    use std::sync::atomic::AtomicU8;
+
+    #[test]
+    fn each_timestamp_stage_is_reported_once() {
+        let reported = AtomicU8::new(0);
+        for stage_bit in [1, 2, 4] {
+            assert!(first_timestamp_failure(&reported, stage_bit));
+            assert!(!first_timestamp_failure(&reported, stage_bit));
+        }
     }
 }

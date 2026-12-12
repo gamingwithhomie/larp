@@ -312,14 +312,23 @@ fn lower_budget() {
     );
 }
 
-/// The arena `[base, base + len)` was reserved (in place of
-/// `xmem_pager_init`): hand-outs come from it from now on.
-pub fn open(base: usize, len: usize) {
+/// The arena `[base, base + len)` becomes the pager's hand-out range: the
+/// reservation is published and the state starts from it. This reads neither
+/// the adapter nor the title, so it is what the arena tests drive; [`open`]
+/// adds the budget lowering and the rt window on top.
+fn set_arena(base: usize, len: usize) {
     let pages = (len / PAGE) as u32;
     RESERVED.store(len, Relaxed);
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(pages as usize * PAGE, Relaxed);
     *state() = Some(State::new(base, pages));
+}
+
+/// The arena `[base, base + len)` was reserved (in place of
+/// `xmem_pager_init`): hand-outs come from it from now on.
+pub fn open(base: usize, len: usize) {
+    set_arena(base, len);
+    let pages = (len / PAGE) as u32;
     lower_budget();
     tracing::debug!(
         base = format_args!("{base:#x}"),
@@ -1851,8 +1860,8 @@ mod tests {
         assert!(state.buddy.free.iter().any(|free| free.contains(&16)));
     }
 
-    // Both arena tests replace the process-wide pager state ([`open`]), so
-    // they run one at a time under this lock: while one test's arena is
+    // Both arena tests replace the process-wide pager state ([`set_arena`]),
+    // so they run one at a time under this lock: while one test's arena is
     // open, the other's hand-outs and leases would otherwise move it.
     static ARENA_LOCK: Mutex<()> = Mutex::new(());
 
@@ -1888,7 +1897,9 @@ mod tests {
         let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE, PAGE_READWRITE) } as usize;
         assert_ne!(base, 0, "the host refused the test arena's reservation");
         let _arena = ArenaGuard { base };
-        open(base, LEN);
+        // The arena is opened with set_arena, not open: open's budget lowering
+        // reads the adapter, which would tie this test to the machine's GPU.
+        set_arena(base, LEN);
         // A 64 KiB hand-out: the arena's first page, at order 0.
         let address = {
             let mut st = state();
@@ -1940,7 +1951,7 @@ mod tests {
         let base = unsafe { VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE, PAGE_READWRITE) } as usize;
         assert_ne!(base, 0, "the host refused the test arena's reservation");
         let _arena = ArenaGuard { base };
-        open(base, LEN);
+        set_arena(base, LEN);
         // The test's stand-in for the title's counters and lock: `Locked`
         // borrows the title by reference, so this stands in for the title's
         // own image. Its lock functions do nothing here (there is no title

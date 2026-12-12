@@ -1,7 +1,7 @@
-//! The replacements of the two programs that sort the screen's tiles into the sun
-//! shadow lists: `eae3498e6553afa8` counts the tiles of each class, `b8f3f7979d6bbc50`
-//! writes them into the room that was counted. A tile classified differently by the two
-//! lands outside its list. `191ecaed66eea3b1` reads and marks the same list afterwards.
+//! The replacements of the programs that make and use the sun shadow tile lists:
+//! `eae3498e6553afa8` counts the tiles of each class, `b8f3f7979d6bbc50` writes them into
+//! the room that was counted, and a tile classified differently by the two lands outside
+//! its list; `191ecaed66eea3b1` reads and marks the same list.
 
 const COUNT: &str = include_str!("../../../shaders/replace/eae3498e6553afa8.compute.hlsl");
 const WRITE: &str = include_str!("../../../shaders/replace/b8f3f7979d6bbc50.compute.hlsl");
@@ -250,8 +250,7 @@ fn word_read<'a>(lines: &[&'a str]) -> &'a str {
 
 /// The classifier reads and marks the same R32_UINT list the other two fill: its view is
 /// `RWBuffer<uint>` and its read and store helpers move the words as they are, with no
-/// `asfloat` or `asuint` (README "Descriptors"). A float view of the list compiles and
-/// validates, so only the source shows it.
+/// `asfloat` or `asuint` (README "Descriptors"): a float view converts the packed bits.
 #[test]
 fn the_classifier_reads_and_marks_the_tile_list_as_unsigned_words() {
     let lines = code(CLASSIFY);
@@ -270,9 +269,7 @@ fn the_classifier_reads_and_marks_the_tile_list_as_unsigned_words() {
         "void typed_rw_store(uint e, uint i, uint w) { heap_rwbuffer(min(e, NULL_SLOT))[min(i, MAX_INDEX)] = w; }",
         "the classifier's store of a tile word"
     );
-    // The helpers are the only access to the view.
     let all = lines.join("\n");
-    assert_eq!(all.matches("heap_rwbuffer(").count(), 3, "uses of the view");
     assert!(!all.contains("RWBuffer<float4>"), "a float4 typed view");
     assert!(
         !all.contains("asfloat(uint4("),

@@ -10,7 +10,7 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 
 ## 1. Hard Invariants (Never Violate)
 - **PSO blob scoping (`crates/larp-gpu/src/pipeline/blobs.rs`):** Never weaken native Windows per-adapter / per-driver / per-PIX scoping. `legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory` must pass.
-- **Platform gating (`CONTRIBUTING.md` Rule 2):** AMD-only and Linux/Wine-only workarounds must be gated behind `is_amd()` / `on_wine()` or target `amd-test` / `linux-test` — never break Windows NVIDIA `main`. A change that is correct and no slower everywhere ships everywhere; a gate tests the property that causes the problem, not a stand-in for it (`docs/agents/coding.md`).
+- **Platform gating (`CONTRIBUTING.md` Rule 2):** never break Windows NVIDIA `main`. A change that is correct and no slower everywhere ships everywhere. A workaround is gated on the property that causes the problem (a driver behaviour, a device feature or limit, a vkd3d-proton behaviour), read where larp can read it; `on_wine()` and `is_amd()` only when Wine or the vendor itself is the cause (`docs/agents/coding.md`). AMD-only work may also target `amd-test`; Linux work targets `main`.
 - **No binaries or copyrighted assets:** Never commit `.exe`, `.dll`, `.pdb`, `.zip`, game dumps, proprietary SDKs, or trademarked game titles.
 - **Pure LF on `linux/*`:** Every `linux/*.sh` and `linux/*.env` file must be pure LF (`0` CR bytes) and pass `bash -n`.
 - **Valid `locales/*.json`:** Every locale file must parse as valid UTF-8 JSON (checked in Hygiene CI).

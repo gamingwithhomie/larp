@@ -117,6 +117,11 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
         .as_ref()
 }
 
+/// Whether byte-offset buffer shader resource views are enabled and supported by `device`.
+pub(crate) fn supported(device: &ID3D12Device) -> bool {
+    by_offset(device).is_some()
+}
+
 /// Where a buffer view by element of `count` elements from `first`, each of
 /// `element` bytes, ends, in bytes; the title's numbers, so saturated, never
 /// wrapped (a wrapped end would look like one inside the first 4 GiB).

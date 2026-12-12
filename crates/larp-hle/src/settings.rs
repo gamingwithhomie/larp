@@ -478,6 +478,18 @@ fn env_values(s: &Setting) -> String {
 
 /// Gives the layer the value of one of its own options that takes effect
 /// while the title runs (`None`: its default); nothing for the others.
+/// The single warning emitted for rejected environment overrides; none if there are no rejections.
+fn invalid_environment_warning(rejected: &[String]) -> Option<String> {
+    if rejected.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "settings: ignored {} invalid environment overrides: {}. See the startup settings summary for the values used.",
+        rejected.len(),
+        rejected.join("; ")
+    ))
+}
+
 fn ours(target: Target, value: Option<f64>) {
     use larp_gpu::reflex::{self, Mode};
     match target {
@@ -815,12 +827,8 @@ pub fn load(path: PathBuf) {
             env: env(def, &mut rejected),
         })
         .collect();
-    if !rejected.is_empty() {
-        tracing::warn!(
-            "settings: ignored {} invalid environment overrides: {}. See the startup settings summary for the values used.",
-            rejected.len(),
-            rejected.join("; ")
-        );
+    if let Some(warning) = invalid_environment_warning(&rejected) {
+        tracing::warn!("{}", warning);
     }
     for line in file.strays() {
         tracing::warn!(
@@ -2064,7 +2072,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_environment_overrides_are_collected_with_accepted_values() {
+    fn invalid_environment_overrides_are_reported_with_rejected_and_accepted_values() {
         let lookup = |name: &str| {
             Some(match name {
                 "LARP_NATIVE_OUTPUT" => "960x540",
@@ -2087,13 +2095,19 @@ mod tests {
             assert_eq!(result.as_ref().map(|(text, _)| text.as_str()), accepted, "{var}");
         }
         assert_eq!(rejected.len(), 4);
-        for (entry, (var, value)) in rejected.iter().zip([
-            ("LARP_NATIVE_OUTPUT", "1280x720"),
-            ("LARP_UPSCALER_SCALE", "ultra performance"),
-            ("LARP_FRAME_GENERATOR", "fsr"),
-            ("LARP_TEXTURE_DETAIL", "2 levels down"),
+        // Check the exact warning payload for both rejected and accepted values.
+        assert!(invalid_environment_warning(&[]).is_none());
+        let warning = invalid_environment_warning(&rejected).expect("rejections produce a warning");
+        for (entry, (var, rejected_value, accepted_value)) in rejected.iter().zip([
+            ("LARP_NATIVE_OUTPUT", "960x540", "1280x720"),
+            ("LARP_UPSCALER_SCALE", "ultra-performance", "ultra performance"),
+            ("LARP_FRAME_GENERATOR", "off", "fsr"),
+            ("LARP_TEXTURE_DETAIL", "3", "2 levels down"),
         ]) {
-            assert!(entry.starts_with(var) && entry.contains(value), "{entry}");
+            assert!(entry.starts_with(var), "{entry}");
+            assert!(entry.contains(rejected_value), "{entry}");
+            assert!(entry.contains(accepted_value), "{entry}");
+            assert!(warning.contains(entry), "{warning}");
         }
     }
 

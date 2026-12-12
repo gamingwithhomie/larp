@@ -872,7 +872,9 @@ impl TexReadCache {
         #[cfg(not(feature = "diagnostics"))]
         {
             // Preserve the original ordering on AMD after the reported RDNA 2 regression.
-            if copy.rest().is_some() || crate::host::host().is_some_and(|host| host.is_amd()) {
+            static IS_AMD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let amd = *IS_AMD.get_or_init(|| crate::host::host().is_some_and(|host| host.is_amd()));
+            if copy.rest().is_some() || amd {
                 self.flush(list);
                 list.uses(resource, copy, SHADER_READ);
                 return;

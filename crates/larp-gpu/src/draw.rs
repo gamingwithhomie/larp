@@ -2203,7 +2203,14 @@ fn root_source(resolved: Option<u64>, zeros: impl FnOnce() -> Option<u64>) -> Op
 /// `Arg::Cbv`) at `param`, or with none the buffer of zeros
 /// (`crate::shadow::zeros`, 64 KiB: the most a constant buffer view reads).
 /// False if there is nothing to bind.
-fn root_at(sent: &mut Sent, list: &HostList, kind: Arg, gpu: Option<u64>, param: u32, compute: bool) -> bool {
+fn root_at(
+    sent: &mut Sent,
+    list: &HostList,
+    kind: Arg,
+    gpu: Option<u64>,
+    param: u32,
+    compute: bool,
+) -> bool {
     let Some(gpu) = root_source(gpu, crate::shadow::zeros) else {
         return false;
     };
@@ -2214,7 +2221,13 @@ fn root_at(sent: &mut Sent, list: &HostList, kind: Arg, gpu: Option<u64>, param:
 }
 
 /// [`root_at`] of a root SRV.
-fn root_srv_at(sent: &mut Sent, list: &HostList, gpu: Option<u64>, param: u32, compute: bool) -> bool {
+fn root_srv_at(
+    sent: &mut Sent,
+    list: &HostList,
+    gpu: Option<u64>,
+    param: u32,
+    compute: bool,
+) -> bool {
     root_at(sent, list, Arg::Srv, gpu, param, compute)
 }
 
@@ -3510,13 +3523,19 @@ impl State {
                     whole = false;
                     continue;
                 }
-                shadow.refresh(list, v.address, u64::from(size), Ask::sized(Who::Vertex, u64::from(size)));
+                shadow.refresh(
+                    list,
+                    v.address,
+                    u64::from(size),
+                    Ask::sized(Who::Vertex, u64::from(size)),
+                );
                 *view = D3D12_VERTEX_BUFFER_VIEW {
                     BufferLocation: shadow.gpu(v.address),
                     SizeInBytes: size,
                     StrideInBytes: v.stride,
                 };
-                self.input_copies.push((false, shadow, v.address, u64::from(size)));
+                self.input_copies
+                    .push((false, shadow, v.address, u64::from(size)));
             }
             // SAFETY: an open list; the views name live host buffers.
             unsafe {
@@ -3538,10 +3557,17 @@ impl State {
             let size = backed_view_size(v.size, shadow.left(v.address));
             // (A view of no bytes the title set is drawn as before.)
             if size == 0 && v.size != 0 {
-                once!("draw: dropped, no bytes of its index buffer's host copy lie at the view's address");
+                once!(
+                    "draw: dropped, no bytes of its index buffer's host copy lie at the view's address"
+                );
                 return false;
             }
-            shadow.refresh(list, v.address, u64::from(size), Ask::sized(Who::Index, u64::from(size)));
+            shadow.refresh(
+                list,
+                v.address,
+                u64::from(size),
+                Ask::sized(Who::Index, u64::from(size)),
+            );
             let view = D3D12_INDEX_BUFFER_VIEW {
                 BufferLocation: shadow.gpu(v.address),
                 SizeInBytes: size,
@@ -3549,7 +3575,8 @@ impl State {
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
-            self.input_copies.push((true, shadow, v.address, u64::from(size)));
+            self.input_copies
+                .push((true, shadow, v.address, u64::from(size)));
             self.input_index = Some(index_key);
         }
         true
@@ -3859,7 +3886,9 @@ impl State {
                             // SAFETY: an open list; the list holds the table.
                             Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
                             None => {
-                                once!("view heap: a shader reads buffers through one that is not set");
+                                once!(
+                                    "view heap: a shader reads buffers through one that is not set"
+                                );
                                 if !self.zero_heap_table(list, param, compute) {
                                     return false;
                                 }
@@ -8422,7 +8451,11 @@ mod tests {
             (64, 1 << 40, 64),
             (64, u64::MAX, 64),
         ] {
-            assert_eq!(backed_view_size(size, left), expected, "size {size}, left {left}");
+            assert_eq!(
+                backed_view_size(size, left),
+                expected,
+                "size {size}, left {left}"
+            );
         }
     }
 
@@ -8439,7 +8472,9 @@ mod tests {
         assert_eq!(root_source(None, || None), None);
         // A resolved view does not ask for the buffer of zeros (the first ask makes it).
         assert_eq!(
-            root_source(Some(RESOLVED), || unreachable!("a resolved view needs no zeros")),
+            root_source(Some(RESOLVED), || unreachable!(
+                "a resolved view needs no zeros"
+            )),
             Some(RESOLVED)
         );
     }

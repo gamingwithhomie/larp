@@ -4747,7 +4747,12 @@ const HEAP_TABLE_BYTES: u64 = larp_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
 pub(crate) fn heap_table_zeros() -> Option<u64> {
     static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
     ZEROS
-        .get_or_init(|| zeros_of(HEAP_TABLE_BYTES, "zeros for the tables of a view heap that is not set"))
+        .get_or_init(|| {
+            zeros_of(
+                HEAP_TABLE_BYTES,
+                "zeros for the tables of a view heap that is not set",
+            )
+        })
         .as_ref()
         .map(|z| z.1)
 }

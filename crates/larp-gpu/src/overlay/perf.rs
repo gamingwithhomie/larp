@@ -601,6 +601,9 @@ mod sampler {
                     Tone::Value,
                 ));
             }
+            if let Some(nr) = crate::dlssnr::perf_line() {
+                rows.push(line("DLSS 5", nr, Tone::Value));
+            }
             // System physical RAM (used / installed), separate from the
             // process's committed private memory below.
             if let Some((available, total)) = physical_memory() {

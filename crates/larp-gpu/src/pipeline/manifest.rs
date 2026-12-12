@@ -50,8 +50,10 @@ const STALE: &str = "another build's, replaced at the next save";
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
-/// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 36] = [
+/// run), logging, stall and crash diagnostics, this switch itself and DLSS 5
+/// Neural Rendering (a pass after the title's frame, on pipelines of its own,
+/// live-toggled).
+const RUNTIME_ONLY: [&str; 38] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -100,6 +102,8 @@ const RUNTIME_ONLY: [&str; 36] = [
     "LARP_MOUSE_CAMERA",
     "LARP_KEYBOARD_DRIVING",
     "LARP_VEHICLE_AUTO_CENTER",
+    "LARP_DLSS_NR",
+    "LARP_DLSS_NR_PATH",
     // The view-age switch (`texevents`): whether a streamed texture's view
     // is made ahead and its slot held, or the young ones only counted. It
     // is read at record time and reaches no pipeline's description, so an
@@ -740,7 +744,8 @@ mod tests {
             "LARP_PIPELINE_WAIT_MS", "LARP_PIPELINE_HOLD_PRIORITY", "LARP_WORKER_STACK_MB", "LARP_LOG",
             "LARP_LOG_FILE", "LARP_CARD_TIMES", "LARP_INPUT_SCRIPT", "LARP_WARM_MANIFEST", "LARP_DSP_REVERB",
             "LARP_SUBRENDER_WORKERS", "larp_log", "PATH", "LARPX",
-            "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs",
+            "LARP_SHADER_REPLACE", "VKD3D_CONFIG", "LARP_PRELOADX", "Larp_Pipeline_Blobs", "LARP_DLSS_NR",
+            "LARP_DLSS_NR_PATH",
         ];
         let env = blob_env(vars.iter().rev().map(|k| (OsString::from(k), OsString::from("v"))));
         let names: Vec<&[u8]> = env.iter().map(|(k, _)| k.as_slice()).collect();

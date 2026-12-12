@@ -15,6 +15,7 @@ pub mod out;
 pub mod pad;
 pub mod policy;
 pub mod runinfo;
+pub mod sha256;
 pub mod switch;
 pub mod wine;
 

@@ -22465,7 +22465,6 @@ mod graphics_queue_lock_tests {
     }
 }
 
-
 /// Whether Wine DXGI figures look like an integrated APU rather than a
 /// discrete card: an AMD or Intel vendor, a carveout of at most 4 GiB,
 /// and at least 4 GiB (and twice the carveout) of shared system memory.

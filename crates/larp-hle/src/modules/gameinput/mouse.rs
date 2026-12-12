@@ -4852,6 +4852,19 @@ mod tests {
             !p.step(at(18_020), false, false, false, false),
             "leaving the wheel closes it"
         );
+        let mut q = WheelPhone::default();
+        assert!(
+            q.step(at(19_000), true, true, false, false),
+            "phone is open before leaving the wheel"
+        );
+        assert!(
+            !q.step(at(19_010), false, false, false, false),
+            "leaving the wheel closes an open phone immediately"
+        );
+        assert!(
+            !q.step(at(19_020), true, false, false, true),
+            "back alone does not reopen it after leaving the wheel"
+        );
         let b = build_bindings(&preset_entries(Profile::Classic));
         // The handbrake (Space, A) and radio (Q, D-pad Left) keys are not phone input.
         assert!(!phone_input_held(&b, &[ks(0x20)], 0));

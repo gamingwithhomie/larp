@@ -3618,7 +3618,9 @@ const ALLOW_UPDATE: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALL
 /// The barrier is for the driver: on NVIDIA under vkd3d-proton, builds recorded right after the
 /// copies' dispatches with no barrier between them can hang the card (Xid 109 CTX SWITCH
 /// TIMEOUT), and making the copies finish first avoids that hang. Native Windows records none,
-/// and other vendors none until such a hang is shown there.
+/// and other vendors none until such a hang is shown there. It is gated on Wine because
+/// vkd3d-proton is the D3D12 there, and no vkd3d-proton or driver release is known to fix the
+/// hang, so there is no version to test instead.
 ///
 /// To retire it: on a vkd3d-proton or driver release that names a fix, make this false and run
 /// a spot that hung every time without it (a scene with a burst of structure builds, such as
@@ -3668,7 +3670,9 @@ fn host_facts() -> HostFacts {
 /// a clone, so no compacted structure is ever updated in place. D3D12 allows such updates, but
 /// on NVIDIA under vkd3d-proton they fault (Xid 13 / 109 with reads of never-bound addresses)
 /// once the title updates its compacted skinned structures every frame; other vendors keep the
-/// memory compaction saves until the fault is shown there. To retire it: on a vkd3d-proton or
+/// memory compaction saves until the fault is shown there. It is gated on Wine because
+/// vkd3d-proton is the D3D12 there, and no vkd3d-proton or driver release is known to fix the
+/// fault, so there is no version to test instead. To retire it: on a vkd3d-proton or
 /// driver release that names a fix, make this false and run a scene that faulted every time
 /// without it (a cutscene whose skinned structures the title updates every frame) several times
 /// on NVIDIA under vkd3d-proton; with no Xid through it, remove `kept_whole`, [`keeps_whole`],

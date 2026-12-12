@@ -127,6 +127,8 @@ mod container;
 mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
+#[cfg(all(test, windows))]
+mod independent_loop_tests;
 mod lower;
 mod made;
 mod own_bits;
@@ -901,6 +903,18 @@ fn emit_forms(
             return local.map(|(shader, _)| shader);
         }
     }
+    // A wave-local loop trip count cannot be used to rendezvous the whole group.
+    // A false positive selects a different exact form only if the pair rewriter accepts it;
+    // otherwise translation continues with the original path.
+    if native.wave64 && host_uses_wave32() && by_hash::rule_of(hash).is_none()
+        && matches!(native.io, crate::native::StageIo::Cs(cs) if {
+            let threads = cs.threads.iter().product::<u32>();
+            threads > 64 && threads.is_multiple_of(64) && cs.lds_bytes() == 0
+        }) && independently_counted_loop(p)
+        && let Ok((paired, Some(32))) = lane_pairs(c, hash, native, p)
+    {
+        return Ok(paired);
+    }
     let original = emit_program(c, hash, native, p, st, io, res);
     // A console wave64 compute program on a host that runs the console's waves (64 lanes,
     // AMD) refused where not every lane runs: once more without its early-outs, then
@@ -1449,6 +1463,66 @@ fn lane_pairs(
     let r = lower::with_lane_pairs(|| emit_program(c, hash, native, p, &st, &io, &res));
     lower::take_needs();
     r
+}
+
+fn independently_counted_loop(program: &ir::Program) -> bool {
+    let mut conditions = Vec::new();
+    for (index, block) in program.blocks.iter().enumerate() {
+        let ir::Exit::Branch { taken, .. } = block.exit else {
+            continue;
+        };
+        if taken > index {
+            continue;
+        }
+        let Some(branch) = block.insts.last() else {
+            continue;
+        };
+        if !matches!(branch.name(), "s_cbranch_scc0" | "s_cbranch_scc1") {
+            continue;
+        }
+        if program.blocks[taken..=index].iter().any(|body| {
+            body.insts
+                .iter()
+                .any(|inst| inst.name() == "v_readfirstlane_b32")
+        }) && let Some(condition) = branch.read(ir::Reg::Scc)
+        {
+            conditions.push(condition);
+        }
+    }
+    if conditions.is_empty() {
+        return false;
+    }
+    let definitions: std::collections::HashMap<_, _> = program
+        .blocks
+        .iter()
+        .flat_map(|block| &block.insts)
+        .flat_map(|inst| inst.writes.iter().map(move |&(_, value)| (value, inst)))
+        .collect();
+    let mut visited = std::collections::HashSet::new();
+    while let Some(condition) = conditions.pop() {
+        if !visited.insert(condition) {
+            continue;
+        }
+        let Some(inst) = definitions.get(&condition) else {
+            continue;
+        };
+        if inst.name() == "v_readfirstlane_b32" {
+            return true;
+        }
+        if inst.name().starts_with("s_cmp_")
+            || matches!(
+                inst.name(),
+                "s_mov_b32" | "s_add_u32" | "s_add_i32" | "s_sub_u32" | "s_sub_i32"
+            )
+        {
+            conditions.extend(
+                inst.reads
+                    .iter()
+                    .filter_map(|&(reg, value)| matches!(reg, ir::Reg::S(_)).then_some(value)),
+            );
+        }
+    }
+    false
 }
 
 /// The translated program, and the wave size it requires of the host.

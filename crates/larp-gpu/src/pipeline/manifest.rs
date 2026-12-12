@@ -520,7 +520,8 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// (`view_title_limit`), whether the host runs waves of 32
 /// (`host_uses_wave32`), the host's float lowering mode
 /// (`host_float_bits`), whether the host is NVIDIA's (`host_nvidia`),
-/// every switch a translation reads
+/// whether it has inline ray queries (`host_inline_rt`, which `ray_tracing = off`
+/// in `settings.ini` turns off without a variable), every switch a translation reads
 /// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
 /// hashes the same settings, by the same accessors, the switches by name
 /// whatever their prefix, so none is left to [`blob_env`]; the sources, that
@@ -528,12 +529,12 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
 /// An input added to `build` is to be added here.
 fn translation_settings() -> [u8; 32] {
-    translation_settings_for(larp_shader::emit::host_float_bits())
+    translation_settings_for(larp_shader::emit::host_float_bits(), larp_shader::emit::host_inline_rt())
 }
 
-/// [`translation_settings`], with the host's float bits given so a test can
-/// prove they change the identity.
-fn translation_settings_for(float_bits: u32) -> [u8; 32] {
+/// [`translation_settings`], with the host's float bits and inline ray queries given so a
+/// test can prove they change the identity.
+fn translation_settings_for(float_bits: u32, inline_rt: bool) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
     // The view heap's limits follow from the host's regions, known once
@@ -546,6 +547,7 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     // under another mode must not be reused.
     hash.update(&float_bits.to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+    crate::shader_cache::hash_inline_rt(&mut hash, inline_rt);
     if larp_shader::emit::ps_keep_waterfall_enabled() {
         hash.update(b"ps_keep_waterfall");
     }
@@ -665,9 +667,19 @@ mod tests {
     fn a_host_float_mode_changes_the_translation_identity() {
         // `shader_cache::build` hashes the same bits; a warm entry made under
         // one mode must not be reused under another.
-        assert_ne!(translation_settings_for(0), translation_settings_for(1));
-        assert_ne!(translation_settings_for(1), translation_settings_for(0b111));
-        assert_eq!(translation_settings_for(0b101), translation_settings_for(0b101));
+        assert_ne!(translation_settings_for(0, true), translation_settings_for(1, true));
+        assert_ne!(translation_settings_for(1, true), translation_settings_for(0b111, true));
+        assert_eq!(translation_settings_for(0b101, true), translation_settings_for(0b101, true));
+    }
+
+    #[test]
+    fn a_host_without_inline_ray_queries_changes_the_translation_identity() {
+        // `shader_cache::build` hashes it too: with them off (`ray_tracing = off` in
+        // `settings.ini`, no variable set) the programs keep their walks and the
+        // replacements with ray queries give way to their `no-rt/` builds, so a warm entry
+        // made with them must not name the blob.
+        assert_ne!(translation_settings_for(0, true), translation_settings_for(0, false));
+        assert_eq!(translation_settings_for(0, false), translation_settings_for(0, false));
     }
 
     #[test]

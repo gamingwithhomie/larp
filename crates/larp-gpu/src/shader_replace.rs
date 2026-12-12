@@ -255,6 +255,8 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         "nvidia-od/heap-2097152",
         "rt-counts",
         "rt-counts/heap-2097152",
+        "no-rt",
+        "no-rt/heap-2097152",
     ] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
@@ -1974,6 +1976,34 @@ mod tests {
     /// `no-rt/` build, which binds no structure view and picks none from the heap; one without
     /// that build is not used (the translation stays); a host with them keeps the replacement.
     /// The two hosts' translations are cached under different build keys.
+    /// A changed `no-rt/` build changes what identifies the folder, so the pipelines' warm
+    /// manifest made with the old one is not read.
+    #[test]
+    fn a_changed_no_rt_build_changes_the_folder_identity() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-shader-replace-no-rt-id-{}-{unique}", std::process::id()));
+        for sub in ["no-rt", "no-rt/heap-2097152"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        std::fs::write(dir.join("07c93bfb77fecebb.compute.dxil"), b"plain").unwrap();
+        let mut ids = vec![super::folder_identity(&dir)];
+        for sub in ["no-rt", "no-rt/heap-2097152"] {
+            let file = dir.join(sub).join("07c93bfb77fecebb.compute.dxil");
+            std::fs::write(&file, b"first").unwrap();
+            ids.push(super::folder_identity(&dir));
+            std::fs::write(&file, b"second").unwrap();
+            ids.push(super::folder_identity(&dir));
+        }
+        let again = super::folder_identity(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(again, *ids.last().unwrap(), "the same files give the same identity");
+        for (i, a) in ids.iter().enumerate() {
+            for b in &ids[i + 1..] {
+                assert_ne!(a, b, "every change to a no-rt/ build changes the identity");
+            }
+        }
+    }
+
     #[test]
     fn without_inline_ray_queries_the_no_rt_build_is_selected_without_structure_views() {
         const TRACED: &str = "07c93bfb77fecebb";

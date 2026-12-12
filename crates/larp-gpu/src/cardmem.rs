@@ -457,28 +457,35 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
-/// title's resources share pages (`crate::poolheap`): on a UMA host (its
-/// card memory is the system's) and on a card whose budget is under
-/// [`share_under`]. Sharing saves memory and nothing else,
-/// so a card with room keeps a host copy of its own for each resource.
-/// `LARP_ALIAS_SHARE=1` or `0` (also `true`/`on`/`yes` or `false`/`off`/`no`)
-/// says it for the run, whatever the card.
+/// title's resources share pages (`crate::poolheap`), as far as is known
+/// now: on a UMA host (its card memory is the system's), on a card whose
+/// budget is under [`share_under`], and from the first placement of the pool
+/// whose members need it ([`share_pool_of`]). Sharing saves memory and
+/// nothing else, so a card with room keeps a host copy of its own for each
+/// resource. `LARP_ALIAS_SHARE=1` or `0` (also `true`/`on`/`yes` or
+/// `false`/`off`/`no`) says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
-    static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| parse_alias_share_override(std::env::var_os("LARP_ALIAS_SHARE").as_deref()));
+    share_pool_why().is_some()
+}
+
+/// As [`share_pool`], with the reason.
+pub(crate) fn share_pool_why() -> Option<&'static str> {
+    by_card().or_else(|| BY_NEED.get().copied())
+}
+
+/// Why the pool shares by the card alone ([`share_decision`]), if it does.
+fn by_card() -> Option<&'static str> {
     // By the first figures there are, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
-    static DECIDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if let Some(&share) = DECIDED.get() {
-        return share;
+    static DECIDED: std::sync::OnceLock<Option<&str>> = std::sync::OnceLock::new();
+    if let Some(&why) = DECIDED.get() {
+        return why;
     }
-    let asked = *ASKED;
+    let asked = share_asked();
     // The look at the system is taken only when nothing above it decides.
     let uma = asked.is_none() && crate::host::is_uma_if_ready();
     let budget = if asked.is_none() && !uma { figures().map(|f| f.budget) } else { None };
-    let Some(decision) = share_decision(asked, uma, budget, crate::host::on_wine()) else {
-        return false;
-    };
+    let decision = share_decision(asked, uma, budget, crate::host::on_wine())?;
     *DECIDED.get_or_init(|| {
         match decision.source {
             ShareSource::Override => tracing::info!(
@@ -497,8 +504,51 @@ pub(crate) fn share_pool() -> bool {
                 crate::host::on_wine()
             ),
         }
-        decision.share
+        decision.share.then(|| decision.source.why())
     })
+}
+
+/// What `LARP_ALIAS_SHARE` says, if anything.
+fn share_asked() -> Option<bool> {
+    static ASKED: std::sync::LazyLock<Option<bool>> =
+        std::sync::LazyLock::new(|| parse_alias_share_override(std::env::var_os("LARP_ALIAS_SHARE").as_deref()));
+    *ASKED
+}
+
+/// Whether [`share_pool`] may still become true by what a placement of the
+/// pool needs ([`share_pool_of`]): only there is a placement's need worked
+/// out before its members get memory of their own. A discrete NVIDIA card's
+/// on Windows' own driver: no other was measured sharing above
+/// [`share_under`]. Not before there are figures to go by.
+pub(crate) fn may_share_by_need() -> bool {
+    share_asked().is_none()
+        && figures().is_some()
+        && !crate::host::on_wine()
+        && crate::host::host().is_some_and(|h| h.is_discrete_nvidia())
+}
+
+/// Whether the members of a placement of the pool share memory, whose host
+/// copies come to `own` bytes with memory of their own each: the reason, if
+/// they do. Asked once for a placement, before any host copy of it is made.
+/// Once one shares, every later one does.
+pub(crate) fn share_pool_of(own: u64) -> Option<&'static str> {
+    share_pool_why().or_else(|| {
+        let why = shares_by_need(may_share_by_need(), figures()?.budget, own)?;
+        Some(*BY_NEED.get_or_init(|| why))
+    })
+}
+
+/// Set by the first placement of the pool that shares by its need
+/// ([`share_pool_of`]).
+static BY_NEED: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
+/// [`share_pool_of`]'s rule past the card's own ([`share_decision`]): why a
+/// pool shares whose members come to `own` bytes with memory of their own
+/// each, on a card with `budget`. `by_need`: the card is one whose pool
+/// shares by what it needs ([`may_share_by_need`]).
+fn shares_by_need(by_need: bool, budget: u64, own: u64) -> Option<&'static str> {
+    (by_need && own > budget / 100 * SHARE_OVER)
+        .then_some("memory of their own each would take too much of the card's budget")
 }
 
 /// What decided [`share_pool`], for the log line.
@@ -510,6 +560,19 @@ enum ShareSource {
     Uma,
     /// The card's budget against the threshold, both in bytes.
     Budget { budget: u64, threshold: u64 },
+}
+
+impl ShareSource {
+    /// The reason in words, for the line of the pool's layout
+    /// (`crate::poolheap`).
+    fn why(self) -> &'static str {
+        match self {
+            ShareSource::Override => "LARP_ALIAS_SHARE",
+            ShareSource::Uma => "the card's memory is the system's",
+            ShareSource::Budget { threshold: SHARE_UNDER_WINE, .. } => "the card's budget is under 16 GB",
+            ShareSource::Budget { .. } => "the card's budget is under 10 GB",
+        }
+    }
 }
 
 /// [`share_pool`]'s answer and what decided it.
@@ -599,6 +662,15 @@ const SHARE_UNDER: u64 = 10 << 30;
 /// Wine ([`share_pool`]). Native Windows keeps [`SHARE_UNDER`]. A budget is
 /// under its card's size, so a card of 16 GB is under this line and shares.
 const SHARE_UNDER_WINE: u64 = 16 << 30;
+
+/// The percentage of the budget past which the members of the alias pool
+/// share memory on a larger card ([`shares_by_need`]). What they come to
+/// follows the sizes the title renders at: as a Series X about half of a
+/// 12 GB card's budget at native 4K and three tenths of it at 1440p, where a
+/// session without sharing went over the budget; an estimated 1.8 GB as a
+/// Series S at 1080p. The line of the pool's layout (`crate::poolheap`)
+/// says the figure for a run.
+const SHARE_OVER: u64 = 25;
 
 /// The budget under which the alias pool's host copies share memory.
 fn share_under(wine: bool) -> u64 {
@@ -794,6 +866,38 @@ mod tests {
             source(None, false, Some(gib(12)), false),
             Some(ShareSource::Budget { budget: gib(12), threshold: gib(10) })
         );
+    }
+
+    #[test]
+    fn a_larger_card_shares_its_pool_only_where_the_pool_takes_much_of_it() {
+        let mb = |n: u64| n << 20;
+        // A 12 GB NVIDIA card on Windows: at native 4K and at 1440p as a
+        // Series X, whatever the budget at the first placement, and at
+        // 1080p as a Series S.
+        assert!(shares_by_need(true, mb(11323), mb(5500)).is_some());
+        assert!(shares_by_need(true, mb(11323), mb(3400)).is_some());
+        assert!(shares_by_need(true, mb(12200), mb(3400)).is_some());
+        assert!(shares_by_need(true, mb(11323), mb(1800)).is_none());
+        // One of 24 GB has room for the same pool.
+        assert!(shares_by_need(true, mb(23500), mb(5500)).is_none());
+        // Another vendor's card, or Wine: as before, by the budget alone.
+        assert!(shares_by_need(false, mb(11323), mb(5500)).is_none());
+        assert!(shares_by_need(false, mb(15500), mb(15000)).is_none());
+    }
+
+    #[test]
+    fn a_sharing_decision_gives_its_reason_in_words() {
+        let gib = |n: u64| n << 30;
+        let why = |asked, uma, budget, wine| {
+            share_decision(asked, uma, budget, wine).filter(|d| d.share).map(|d| d.source.why())
+        };
+        assert_eq!(why(Some(true), false, None, false), Some("LARP_ALIAS_SHARE"));
+        assert_eq!(why(None, true, None, false), Some("the card's memory is the system's"));
+        assert_eq!(why(None, false, Some(gib(8)), false), Some("the card's budget is under 10 GB"));
+        assert_eq!(why(None, false, Some(gib(12)), true), Some("the card's budget is under 16 GB"));
+        // No reason where it does not share: the need of a placement may give one.
+        assert_eq!(why(None, false, Some(gib(12)), false), None);
+        assert_eq!(why(Some(false), true, Some(gib(8)), true), None);
     }
 
     const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false };

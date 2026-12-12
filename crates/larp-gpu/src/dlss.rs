@@ -840,14 +840,55 @@ pub(crate) fn model_folder() -> Option<String> {
     })
 }
 
-/// The DLSS 5 neural-rendering DLL's folder (`LARP_DLSS_NR_PATH`). Added to
-/// NGX's `FeatureCommonInfo` search paths so the driver's NGX finds
+/// The DLSS 5 neural-rendering DLL's folder. Added to NGX's
+/// `FeatureCommonInfo` search paths so the driver's NGX finds
 /// `nvngx_dlssnr.dll` there and reports `DLSSNR.Available == 1`, which lets the
 /// official-NGX backend (`Runtime::OfficialNgx`) create Feature 18 on RTX 50.
 /// Without this, NGX searches only the DLSS model folder, never sees the NR
 /// snippet, and the official path reports the feature unavailable.
-pub(crate) fn nr_model_folder() -> Option<String> {
-    folder_of(std::env::var("LARP_DLSS_NR_PATH").ok())
+///
+/// NGX searches folders only. `LARP_DLSS_NR_PATH` may name the DLL itself, so
+/// a file gives its folder; unset, it is the folder of the DLL the direct
+/// loader finds (`dlssnr::runtime::discover_dll`, `data_dir` as given there).
+pub(crate) fn nr_model_folder(data_dir: Option<&std::path::Path>) -> Option<String> {
+    nr_folder(folder_of(std::env::var("LARP_DLSS_NR_PATH").ok()), || {
+        crate::dlssnr::runtime::discover_dll(None, data_dir)
+    })
+}
+
+/// The folder for NGX from `named` (the variable's value): its parent where
+/// it names a file, as it is otherwise; unset, the folder of the DLL
+/// `discovered` finds.
+fn nr_folder(
+    named: Option<String>,
+    discovered: impl FnOnce() -> Option<std::path::PathBuf>,
+) -> Option<String> {
+    let parent = |file: &std::path::Path| file.parent().map(|d| d.display().to_string());
+    match named {
+        Some(named) if std::path::Path::new(&named).is_file() => parent(std::path::Path::new(&named)),
+        Some(named) => Some(named),
+        None => discovered().as_deref().and_then(parent),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ngx_is_given_the_folder_of_the_nr_dll_whether_named_as_a_file_a_folder_or_found() {
+    let dir = std::env::temp_dir().join(format!("larp-nr-folder-{}", std::process::id()));
+    let runtime = dir.join("runtime");
+    std::fs::create_dir_all(&runtime).unwrap();
+    let dll = runtime.join("nvngx_dlssnr.dll");
+    std::fs::write(&dll, b"").unwrap();
+    let folder = runtime.display().to_string();
+    let none = || -> Option<std::path::PathBuf> { panic!("not searched where the variable is set") };
+    // The variable names the DLL: its folder.
+    assert_eq!(nr_folder(Some(dll.display().to_string()), none), Some(folder.clone()));
+    // The variable names a folder: as it is.
+    assert_eq!(nr_folder(Some(folder.clone()), none), Some(folder.clone()));
+    // Unset: the folder of the DLL discovery finds; none where none is found.
+    assert_eq!(nr_folder(None, || Some(dll.clone())), Some(folder));
+    assert_eq!(nr_folder(None, || None), None);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// The folder a variable of the value `value` names, without the spaces
@@ -953,7 +994,9 @@ fn preset_name(preset: u32) -> String {
 /// core, initialises it with a project identifier, asks whether DLSS is
 /// there and checks the parameter maps' layout. Ok: the line to print;
 /// Err: why DLSS is not used.
-pub fn prepare() -> Result<String, String> {
+/// `data_dir`: the title's data folder, where the DLSS 5 DLL is looked for
+/// (`nr_model_folder`).
+pub fn prepare(data_dir: Option<&std::path::Path>) -> Result<String, String> {
     let _zone = larp_tracy::zone!("upscaler: prepare");
     let host = crate::host::host().ok_or("no host D3D12 device")?;
     let (module, core) = load_core()?;
@@ -988,7 +1031,7 @@ pub fn prepare() -> Result<String, String> {
     let model = model_folder();
     // Also the DLSS 5 neural-rendering DLL's folder, so NGX can find the NR
     // snippet and the official-NGX backend can create Feature 18 on RTX 50.
-    let nr = nr_model_folder();
+    let nr = nr_model_folder(data_dir);
     // Kept for the run: NGX may look in the folders after init returns.
     let paths: &'static [*const u16] = Box::leak(
         [model.as_deref(), nr.as_deref()]

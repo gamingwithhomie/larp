@@ -581,11 +581,19 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         not_used(&format!("no import {missing}"));
         return Ok(());
     }
+    // The title's data folder, where DLSS 5's DLL is looked for: by NGX's
+    // search paths (`dlss::prepare`) and by DLSS 5 itself (`dlssnr::prepare`).
+    let data_dir = larp_hle::runtime::title()
+        .settings_file()
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .map(std::path::Path::to_path_buf);
     // Each upscaler readied by itself: one missing leaves the other.
     let mut ready = false;
     let (amd, ditto) = (larp_hle::ffx::Library::Amd, larp_hle::ffx::Library::Ditto);
     for (upscaler, name, prepared) in [
-        (dlss::DLSS, "DLSS", dlss::prepare()),
+        (dlss::DLSS, "DLSS", dlss::prepare(data_dir.as_deref())),
         (dlss::FSR, "FSR", larp_hle::fsr::prepare(amd)),
         (dlss::DITTO, "DittoSR", larp_hle::fsr::prepare(ditto)),
     ] {
@@ -625,12 +633,6 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         for line in larp_hle::dlssfg::prepare() {
             println!("dlss           {line}");
         }
-        let data_dir = larp_hle::runtime::title()
-            .settings_file()
-            .parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.parent())
-            .map(std::path::Path::to_path_buf);
         println!("dlss 5         {}", larp_hle::dlssnr::prepare(data_dir.as_deref()));
     }
     Ok(())

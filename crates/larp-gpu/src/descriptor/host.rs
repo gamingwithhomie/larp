@@ -1753,7 +1753,7 @@ impl HostHeap {
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
-        let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
+        let elements = (len.min(u64::from(larp_shader::emit::VIEW_BYTES_MOST)) / 4).max(1) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
@@ -1786,7 +1786,7 @@ impl HostHeap {
     /// reaching whatever the host placed after the buffer.
     pub(crate) fn raw_uav_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
-        let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
+        let elements = (len.min(u64::from(larp_shader::emit::VIEW_BYTES_MOST)) / 4).max(1) as u32;
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -2842,10 +2842,13 @@ fn with_slack(count: u32, element: u64) -> u32 {
 
 fn elements_inside(first: u64, count: u32, element: u64, width: u64) -> u32 {
     let room = (width / element.max(1)).saturating_sub(first);
-    match u32::try_from(room) {
+    let count = match u32::try_from(room) {
         Ok(0) | Err(_) => count,
         Ok(room) => count.min(room),
-    }
+    };
+    // No view shows more than `VIEW_BYTES_MOST` (the translator's shared raw bound).
+    let most = u64::from(larp_shader::emit::VIEW_BYTES_MOST) / element.max(1);
+    count.min(u32::try_from(most).unwrap_or(u32::MAX))
 }
 
 /// Diagnostics: a buffer view left null, and why (one of [`buffer_null`],
@@ -4788,6 +4791,11 @@ mod tests {
         // keeps the title's count (and is refused as past the end).
         assert_eq!(elements_inside(182452224 / 4, 16, 4, 182452224), 16);
         assert_eq!(elements_inside(182452224 / 4 - 1, 16, 4, 182452224), 1);
+        // No view past `VIEW_BYTES_MOST`, whatever the room.
+        let most = larp_shader::emit::VIEW_BYTES_MOST;
+        assert_eq!(elements_inside(0, u32::MAX, 4, u64::MAX), most / 4);
+        assert_eq!(elements_inside(0, u32::MAX, 16, 0), most / 16);
+        assert_eq!(elements_inside(0, most / 4, 4, u64::MAX), most / 4);
     }
 
     #[test]

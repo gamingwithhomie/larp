@@ -527,6 +527,26 @@ pub(super) mod gpu {
         }
     }
 
+    /// The eight dwords of a table view read at a computed offset share one shifted,
+    /// bounded base: they take as many bounds (`binary.i32`) as four dwords, not one more
+    /// per group of four.
+    #[test]
+    fn scalar_raw_reads_from_one_base_share_its_bound() {
+        let bounds = |load: u32| {
+            let mut body = s_load_dwordx4(12, 4).to_vec();
+            body[1] |= 32; // table slot 1, entry 1
+            // s_buffer_load_dwordx4/x8 s[16:..], s[12:15], register s0.
+            body.extend([load, 0]);
+            body.push(vop1(0x001, 0, sgpr(19)));
+            let (_, ops) = super::super::shader::recording(|| {
+                build_cs_with_table_entry(&body, false, Some((8, ResourceType::Srv)), |_| {})
+            });
+            ops.iter().filter(|o| *o == "binary.i32").count()
+        };
+        let (four, eight) = (bounds(0xf428_0406), bounds(0xf42c_0406));
+        assert_eq!(eight, four, "bounds: {eight} for eight dwords, {four} for four");
+    }
+
     #[test]
     fn scalar_uint_table_uav_emits_integer_load_and_full_mask_store() {
         use super::super::by_hash::{Lowering, enter_lowering};

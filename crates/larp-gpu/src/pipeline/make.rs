@@ -1727,8 +1727,9 @@ fn claim(p: &Pending) -> bool {
 /// title threads made the last ones of world entry, and the "all
 /// made" line after it never came).
 ///
-/// Its creation counts towards the in-play split as a worker's does:
-/// [`ready`] marked it waited for ([`super::blobs::in_play`]).
+/// Its creation counts towards the in-play split as a worker's does: the
+/// wait that called it marked it waited for first ([`waiting_for`],
+/// [`super::blobs::in_play`]).
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     waits().making(true);

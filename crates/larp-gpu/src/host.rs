@@ -15994,6 +15994,9 @@ impl Headline {
     }
 }
 
+/// The switch for [`Meter::log_frame_times`]: on only at `1`.
+const LOG_FRAME_TIMES: &str = "LARP_LOG_FRAME_TIMES";
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -16030,7 +16033,7 @@ impl Meter {
             logged: now,
             presented: None,
             intervals: Vec::new(),
-            log_frame_times: std::env::var("LARP_LOG_FRAME_TIMES").is_ok_and(|v| v.trim() == "1"),
+            log_frame_times: larp_core::switch::exact_on(LOG_FRAME_TIMES, "1"),
             caption: None,
             plots: Plots::new(),
         }
@@ -16874,6 +16877,33 @@ mod meter_tests {
             .filter(|line| line.starts_with("title present intervals:"))
             .collect();
         assert_eq!(raw, ["title present intervals: frame_us=[27, 11, 19]"]);
+    }
+
+    #[test]
+    fn raw_frame_intervals_are_read_from_the_switch_and_a_mistyped_value_warns() {
+        alone("raw_frame_intervals_are_read_from_the_switch_and_a_mistyped_value_warns", || {
+            let read = |value: Option<&str>| {
+                // SAFETY: `alone` runs this test by itself in its own process.
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(LOG_FRAME_TIMES, value),
+                        None => std::env::remove_var(LOG_FRAME_TIMES),
+                    }
+                }
+                let lines = Arc::new(Mutex::new(Vec::new()));
+                let on = tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::WARN), || {
+                    Meter::new().log_frame_times
+                });
+                let warned = texts_at(&lines.lock().unwrap(), tracing::Level::WARN)
+                    .iter()
+                    .any(|line| line.contains(LOG_FRAME_TIMES));
+                (on, warned)
+            };
+            assert_eq!(read(None), (false, false));
+            assert_eq!(read(Some("0")), (false, false));
+            assert_eq!(read(Some("1 ")), (true, false));
+            assert_eq!(read(Some("yse")), (false, true));
+        });
     }
 
     #[test]

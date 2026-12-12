@@ -23,7 +23,7 @@ use larp_formats::gfx;
 use larp_loader::{LoadedImage, SlotError};
 
 use super::{
-    Exported, HookOffsets, ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, TRIGGER_LOOK_PROBE, Refusal, Style,
+    Exported, HookOffsets, ICON_CLASS, LIVE_PLATFORM, LOOK_MARKERS, LOOK_PROBE, TRIGGER_LOOK_PROBE, GYM_SPACE_LOOK_PROBE, Refusal, Style,
     font::Fonts, icon_class, icon_number, with_alternates,
 };
 
@@ -407,6 +407,10 @@ extern "system" fn resolve_input(this: *mut c_void, token: *const c_char, length
             if let Some(ids) = super::actions::radar_location_original_icons(original_ids) {
                 ids
             } else if let Some(ids) = super::actions::minigame_trigger_original_icons(original_ids) {
+                ids
+            } else if let Some(ids) = super::actions::pool_placement_original_icons(original_ids) {
+                ids
+            } else if let Some(ids) = super::actions::gym_space_original_icons(original_ids) {
                 ids
             } else if let Some(ids) = super::actions::phone_original_icons(original_ids) {
                 if !PHONE_ICON_SERVED.swap(true, Ordering::Relaxed) {
@@ -868,6 +872,9 @@ fn trigger_look_index(style: Option<Style>, minigame: bool) -> usize {
 }
 
 fn redirected(name: &[u8]) -> Option<&'static [u8]> {
+    if name == GYM_SPACE_LOOK_PROBE {
+        return Some(LOOK_MARKERS[trigger_look_index(pick(), super::actions::gym_space_active())]);
+    }
     if name == TRIGGER_LOOK_PROBE {
         return Some(LOOK_MARKERS[trigger_look_index(pick(), super::actions::minigame_trigger_active())]);
     }

@@ -31,7 +31,7 @@ mod nintendo;
 mod playstation;
 mod actions;
 
-pub use actions::{aircraft_prompts, wheel_heal_prompt, vehicle_registration_prompt, radar_location_prompt, minigame_trigger_prompt, phone_button_actions, photo_button_actions, update_action_keys, use_action_keys, vehicle_audio_actions};
+pub use actions::{aircraft_prompts, wheel_heal_prompt, vehicle_registration_prompt, radar_location_prompt, minigame_trigger_prompt, gym_space_prompt, pool_placement_prompt, phone_button_actions, photo_button_actions, update_action_keys, use_action_keys, vehicle_audio_actions};
 
 /// What the icon movie's button pictures become.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1164,6 +1164,7 @@ pub(crate) const LIVE_PLATFORM: &[u8] = b"platform_live";
 /// with the marker of the look picked now ([`LOOK_MARKERS`]).
 pub(crate) const LOOK_PROBE: &[u8] = b"larp_look.Current";
 pub(crate) const TRIGGER_LOOK_PROBE: &[u8] = b"larp_look.MinigameTrigger";
+pub(crate) const GYM_SPACE_LOOK_PROBE: &[u8] = b"larp_look.GymSpace";
 
 /// One empty class per look of [`LOOKS`], for the probe to answer with.
 pub(crate) const LOOK_MARKERS: [&[u8]; LOOKS.len()] = [
@@ -1176,6 +1177,7 @@ pub(crate) const LOOK_MARKERS: [&[u8]; LOOKS.len()] = [
 /// The base of the live icon classes.
 const LIVE_BASE: &[u8] = b"larp_live.LiveIcon";
 const TRIGGER_LIVE_BASE: &[u8] = b"larp_live.LiveTrigger";
+const GYM_SPACE_LIVE_BASE: &[u8] = b"larp_live.LiveGymSpace";
 
 /// The class name of icon `number` under `platform`.
 pub(crate) fn icon_class(platform: &[u8], number: u32) -> Vec<u8> {
@@ -1229,8 +1231,8 @@ fn live_classes(
     let get_definition = abc.qname(b"", b"getDefinition");
     let visible = abc.qname(b"", b"visible");
 
-    let mut bases = [0; 2];
-    for (index, (base_name, probe_name)) in [(LIVE_BASE, LOOK_PROBE), (TRIGGER_LIVE_BASE, TRIGGER_LOOK_PROBE)].into_iter().enumerate() {
+    let mut bases = [0; 3];
+    for (index, (base_name, probe_name)) in [(LIVE_BASE, LOOK_PROBE), (TRIGGER_LIVE_BASE, TRIGGER_LOOK_PROBE), (GYM_SPACE_LIVE_BASE, GYM_SPACE_LOOK_PROBE)].into_iter().enumerate() {
         let base = abc.class_name(base_name)?;
         let probe = abc.string(probe_name);
         // constructor(xbox, keys, playstation): an instance of each, added as
@@ -1307,9 +1309,11 @@ fn live_classes(
     }
 
     let mouse = icon_class(b"platform_xbsx", actions::FIRST_ICON + actions::MOUSE_LEFT);
+    let space = icon_class(b"platform_xbsx", actions::FIRST_ICON + 0x20);
     for (number, classes) in numbers {
         let mut live_ancestry = sprite.clone();
-        live_ancestry.push(bases[usize::from(*number == 37 && classes[1] == mouse)]);
+        let base = if *number == 37 && classes[1] == mouse { 1 } else if *number == 30 && classes[1] == space { 2 } else { 0 };
+        live_ancestry.push(bases[base]);
         let live_name = icon_class(LIVE_PLATFORM, *number);
         for full in std::iter::once(live_name.as_slice()).chain(
             aliases
@@ -1392,6 +1396,9 @@ pub(crate) fn with_alternates(
     let mouse = icon_class(b"platform_xbsx", actions::FIRST_ICON + actions::MOUSE_LEFT);
     let mouse_available = movie.classes().ok_or(Refusal::Unreadable)?.iter().any(|(_, name)| *name == mouse)
         && exported.iter().any(|look| look.style == Some(Style::KeyCaps) && look.numbers & (1 << 37) != 0);
+    let space = icon_class(b"platform_xbsx", actions::FIRST_ICON + 0x20);
+    let space_available = movie.classes().ok_or(Refusal::Unreadable)?.iter().any(|(_, name)| *name == space)
+        && exported.iter().any(|look| look.style == Some(Style::KeyCaps) && look.numbers & (1 << 30) != 0);
     let mut live: Vec<(u32, [Vec<u8>; LOOKS.len()])> = (0..u64::BITS)
         .filter(|number| any & (1 << number) != 0)
         .map(|number| {
@@ -1407,6 +1414,7 @@ pub(crate) fn with_alternates(
             };
             let mut classes = LOOKS.map(class);
             if number == 37 && mouse_available { classes[1] = mouse.clone(); }
+            if number == 30 && space_available { classes[1] = space.clone(); }
             (number, classes)
         })
         .collect();
@@ -1426,7 +1434,7 @@ pub(crate) fn with_alternates(
     } else {
         Vec::new()
     };
-    for (number, native, key) in [(10000, 31, 0x08), (10001, 34, u32::from(b'Q')), (10002, 36, u32::from(b'E'))] {
+    for (number, native, key) in [(10000, 31, 0x08), (10001, 34, u32::from(b'Q')), (10002, 36, u32::from(b'E')), (10003, 30, 0x20), (10004, 16, actions::MOVE_CLUSTER), (10005, 17, actions::MOVE_CLUSTER), (10006, 20, actions::MOVE_CLUSTER), (10007, 58, actions::MOVE_CLUSTER)] {
         let key_class = icon_class(b"platform_xbsx", actions::FIRST_ICON + key);
         let has_key = movie.classes().ok_or(Refusal::Unreadable)?.iter().any(|(_, name)| *name == key_class);
         if !has_key || any & (1 << native) == 0 { continue; }

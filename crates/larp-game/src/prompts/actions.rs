@@ -8,8 +8,9 @@ use super::{BLACK, Glyph, Refusal, WHITE, cap, icon_number, label, parameter_lab
 
 pub(super) const FIRST_ICON: u32 = 1024;
 pub(super) const MOUSE_LEFT: u32 = 0x1000;
+const GYM_SPACE_ICON: u32 = 10003;
 const UNBOUND_ICON: u32 = 8192;
-const MOVE_CLUSTER: u32 = 0x2000;
+pub(super) const MOVE_CLUSTER: u32 = 0x2000;
 const LOOK_CLUSTER: u32 = 0x2001;
 const UP_DOWN_ICON: u32 = 0x2002;
 pub(super) const MAX_ICONS: usize = 6;
@@ -33,6 +34,8 @@ static BINDINGS: OnceLock<Bindings> = OnceLock::new();
 static DRAWN: OnceLock<HashSet<u32>> = OnceLock::new();
 static READY: AtomicBool = AtomicBool::new(false);
 static MINIGAME_TRIGGER: AtomicBool = AtomicBool::new(false);
+static GYM_SPACE: AtomicBool = AtomicBool::new(false);
+static POOL_PLACEMENT: AtomicBool = AtomicBool::new(false);
 static RADAR_LOCATION: AtomicBool = AtomicBool::new(false);
 static WHEEL_HEAL_PROMPT: AtomicBool = AtomicBool::new(false);
 static AIRCRAFT_PROMPTS: AtomicBool = AtomicBool::new(false);
@@ -73,6 +76,15 @@ pub fn radar_location_prompt(active: bool) { RADAR_LOCATION.store(active, Orderi
 
 pub fn minigame_trigger_prompt(active: bool) {
     MINIGAME_TRIGGER.store(active, Ordering::Release);
+}
+
+pub fn gym_space_prompt(active: bool) { GYM_SPACE.store(active, Ordering::Release); }
+pub fn pool_placement_prompt(active: bool) { POOL_PLACEMENT.store(active, Ordering::Release); }
+
+pub(super) fn gym_space_active() -> bool {
+    GYM_SPACE.load(Ordering::Acquire)
+        && READY.load(Ordering::Acquire)
+        && BINDINGS.get().is_some_and(|bindings| (bindings.active)())
 }
 
 pub(super) fn minigame_trigger_active() -> bool {
@@ -249,10 +261,17 @@ pub(super) fn input_icons(token: &[u8], mut group: impl FnMut(&[u8]) -> Option<V
     let bindings = BINDINGS.get()?;
     if !READY.load(Ordering::Acquire) || !(bindings.active)() { return None; }
     let sources = bindings.snapshot();
+    if POOL_PLACEMENT.load(Ordering::Acquire) && DRAWN.get()?.contains(&MOVE_CLUSTER) {
+        let number = match token { b"INPUT_16" => Some(10004), b"INPUT_17" => Some(10005), b"INPUT_20" => Some(10006), b"INPUT_58" => Some(10007), _ => None };
+        if let Some(number) = number { return Some(vec![number]); }
+    }
     if let Some(icons) = aircraft_selection(token, AIRCRAFT_PROMPTS.load(Ordering::Acquire), &sources, DRAWN.get()?) { return Some(icons); }
     if let Some(icons) = wheel_heal_selection(token, WHEEL_HEAL_PROMPT.load(Ordering::Acquire), &sources, DRAWN.get()?) { return Some(icons); }
     if token == b"INPUT_37" && minigame_trigger_active() && DRAWN.get()?.contains(&MOUSE_LEFT) {
         return Some(vec![FIRST_ICON + MOUSE_LEFT]);
+    }
+    if token == b"INPUT_30" && gym_space_active() && DRAWN.get()?.contains(&0x20) {
+        return Some(vec![GYM_SPACE_ICON]);
     }
     let phone = *PHONE_BUTTONS.read().unwrap_or_else(|e| e.into_inner());
     if let Some(icons) = phone_literal(token, phone, &sources, DRAWN.get()?) { return Some(icons); }
@@ -353,6 +372,29 @@ fn radar_location_selection(original: &[u32], drawn: &HashSet<u32>) -> Option<Ve
 
 pub(super) fn minigame_trigger_original_icons(original: &[u32]) -> Option<Vec<u32>> {
     minigame_trigger_original_selection(original, minigame_trigger_active(), DRAWN.get()?)
+}
+
+pub(super) fn pool_placement_original_icons(original: &[u32]) -> Option<Vec<u32>> {
+    let bindings = BINDINGS.get()?;
+    if !READY.load(Ordering::Acquire) || !(bindings.active)() || !POOL_PLACEMENT.load(Ordering::Acquire) || !DRAWN.get()?.contains(&MOVE_CLUSTER) { return None; }
+    let mut changed = false;
+    let result = original.iter().map(|&icon| match icon {
+        16 => { changed = true; 10004 },
+        17 => { changed = true; 10005 },
+        20 => { changed = true; 10006 },
+        58 => { changed = true; 10007 },
+        _ => icon,
+    }).collect();
+    changed.then_some(result)
+}
+
+pub(super) fn gym_space_original_icons(original: &[u32]) -> Option<Vec<u32>> {
+    gym_space_original_selection(original, gym_space_active(), DRAWN.get()?)
+}
+
+fn gym_space_original_selection(original: &[u32], active: bool, drawn: &HashSet<u32>) -> Option<Vec<u32>> {
+    if !active || !drawn.contains(&0x20) || !original.contains(&30) { return None; }
+    Some(original.iter().map(|&icon| if icon == 30 { GYM_SPACE_ICON } else { icon }).collect())
 }
 
 fn minigame_trigger_original_selection(original: &[u32], active: bool, drawn: &HashSet<u32>) -> Option<Vec<u32>> {

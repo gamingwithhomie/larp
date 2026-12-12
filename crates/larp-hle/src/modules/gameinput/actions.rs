@@ -1,7 +1,7 @@
 //! Direct title-action bindings, separate from the controller mapping.
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use super::{A, B, KeyState, PadState, RIGHT_SHOULDER, X, Y, mouse};
 
@@ -1091,12 +1091,68 @@ const SET_ACTION: usize = 0x04be_3840;
 const CONTEXT_TOP: usize = 0x041c_b7a0;
 const CONTEXT_SLOTS: usize = 0x0ab7_8814;
 const CONTEXT_USER: usize = 0x0ab7_a315;
+static GYM_CONTEXT_AT: AtomicU64 = AtomicU64::new(0);
+static ORDER_CONTEXT_AT: AtomicU64 = AtomicU64::new(0);
+static GYM_LEFT: AtomicU64 = AtomicU64::new(0);
+static GYM_RIGHT: AtomicU64 = AtomicU64::new(0);
+
+unsafe extern "C" fn scene_context(regs: *mut larp_loader::callhook::Regs) {
+    // SAFETY: the call hook passes its saved register frame.
+    let target = match unsafe { (*regs).r8 as u32 } {
+        0x27d8_df74 => &GYM_CONTEXT_AT,
+        0xcd12_9902 => &ORDER_CONTEXT_AT,
+        _ => return,
+    };
+    target.store(super::now().saturating_add(1), Ordering::Release);
+}
+
+pub(super) fn gym_active(now: u64) -> bool {
+    let at = GYM_CONTEXT_AT.load(Ordering::Acquire);
+    at != 0 && now.saturating_sub(at - 1) <= 250_000
+}
+
+fn order_active(now: u64) -> bool {
+    let at = ORDER_CONTEXT_AT.load(Ordering::Acquire);
+    at != 0 && now.saturating_sub(at - 1) <= 250_000
+}
+
+fn gym_release(state: &AtomicU64, active: bool, held: bool, now: u64) -> f32 {
+    if !active { state.store(0, Ordering::Relaxed); return 0.0; }
+    if held { state.store(u64::MAX, Ordering::Relaxed); return 1.0; }
+    loop {
+        let current = state.load(Ordering::Relaxed);
+        if current == 0 { return 0.0; }
+        if current == u64::MAX {
+            if state.compare_exchange(current, now.saturating_add(1), Ordering::Relaxed, Ordering::Relaxed).is_err() { continue; }
+            return 1.0;
+        }
+        return (1.0 - now.saturating_sub(current - 1) as f32 / 350_000.0).clamp(0.0, 1.0);
+    }
+}
+
+fn gym_values(bindings: &[Binding], hashes: &[u32], keys: &[KeyState], buttons: u32, active: bool, now: u64) -> [f32; 2] {
+    [(151, 0x02, &GYM_LEFT), (152, 0x01, &GYM_RIGHT)].map(|(index, vk, state)| {
+        let bound = target_binding(bindings, hashes, index).is_some_and(|binding| binding.sources.contains(&(1.0, Source::Key(vk))));
+        gym_release(state, active && bound, mouse::bound_vk_held(keys, buttons, vk), now)
+    })
+}
+
+fn gym_action_buttons(hash: u32, hashes: &[u32], buttons: u32, active: bool) -> u32 {
+    if active && Some(hash) == hashes.get(151).copied() { buttons & !mouse::MB_RIGHT }
+    else if active && Some(hash) == hashes.get(152).copied() { buttons & !mouse::MB_LEFT }
+    else { buttons }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
-enum Scene { #[default] Normal, Photo, Document, Phone, VehicleAudio, PhotoDialog, FrontendDialog, Radar, VehicleRegistration, LadderRepair, OnFootShop }
+enum Scene { #[default] Normal, Photo, Document, Phone, VehicleAudio, PhotoDialog, FrontendDialog, Radar, VehicleRegistration, LadderRepair, OnFootShop, GymMenu, GymWorkout, OrderMenu }
 
 static CURRENT_SCENE: AtomicU8 = AtomicU8::new(Scene::Normal as u8);
+static POOL_AIMING: AtomicBool = AtomicBool::new(false);
+static POOL_PLACING: AtomicBool = AtomicBool::new(false);
+pub(super) fn pool_placing() -> bool { POOL_PLACING.load(Ordering::Acquire) }
+pub(super) fn pool_aiming() -> bool { POOL_AIMING.load(Ordering::Acquire) }
+
 static PUZZLE_MODE: AtomicU8 = AtomicU8::new(0);
 static PUZZLE_CONTEXT: AtomicU32 = AtomicU32::new(0);
 static PUZZLE_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -1184,6 +1240,21 @@ fn scene_from_contexts(contexts: &[u32]) -> Scene {
     else { Scene::Normal }
 }
 
+fn gym_scene(scene: Scene, contexts: &[u32], gym: bool) -> Scene {
+    if scene == Scene::Normal && gym && contexts.contains(&name_hash("OnFoot"))
+        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673)
+    {
+        if contexts.contains(&0x495b_b41a) { Scene::GymMenu } else { Scene::GymWorkout }
+    } else { scene }
+}
+
+fn order_menu_scene(scene: Scene, contexts: &[u32], order: bool) -> Scene {
+    if scene == Scene::Normal && (order || contexts.contains(&0xcd12_9902))
+        && contexts.contains(&name_hash("OnFoot")) && contexts.contains(&0x495b_b41a)
+        && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673)
+    { Scene::OrderMenu } else { scene }
+}
+
 fn heal_prompt_context(scene: Scene, contexts: &[u32], wheel_active: bool, on_map: bool) -> bool {
     !on_map && scene == Scene::Normal && !contexts.contains(&0x4418_df2d) && !contexts.contains(&0xd60d_9673)
         && (wheel_active || contexts.contains(&name_hash("OnFoot")))
@@ -1214,6 +1285,9 @@ fn healing_prompt_context_excludes_menus_and_other_scenes() {
 fn scene_bindings(scene: Scene, base: &[Binding], hashes: &[u32], custom: &HashMap<String, String>) -> Vec<Binding> {
     let overrides: &[(usize, &str)] = match scene {
         Scene::Normal => &[],
+        Scene::OrderMenu => &[(397, "Backspace"), (426, "Backspace")],
+        Scene::GymMenu => &[(426, "Backspace"), (460, "Backspace"), (650, "Backspace")],
+        Scene::GymWorkout => &[(460, "Backspace"), (650, "Backspace")],
         Scene::LadderRepair => &[(396, "Space"), (425, "Space")],
         Scene::OnFootShop => &[(426, "Backspace")],
         Scene::VehicleRegistration => &[(426, "Backspace"), (433, "Q"), (434, "E")],
@@ -1232,7 +1306,7 @@ fn scene_bindings(scene: Scene, base: &[Binding], hashes: &[u32], custom: &HashM
     for &(index, value) in overrides {
         let Some(target) = hashes.get(index) else { continue };
         if let Some(binding) = result.iter_mut().find(|binding| resolved_hash(&binding.name, hashes) == Some(*target)) {
-            let prefix = match scene { Scene::Photo => "photo", Scene::PhotoDialog => "photo_dialog", Scene::FrontendDialog => "frontend_dialog", Scene::Document => "document", Scene::Phone => "phone", Scene::VehicleAudio => "vehicle_audio", Scene::Radar => "radar", Scene::VehicleRegistration => "vehicle_registration", Scene::LadderRepair => "ladder_repair", Scene::OnFootShop => "onfoot_shop", Scene::Normal => unreachable!() };
+            let prefix = match scene { Scene::Photo => "photo", Scene::PhotoDialog => "photo_dialog", Scene::FrontendDialog => "frontend_dialog", Scene::Document => "document", Scene::Phone => "phone", Scene::VehicleAudio => "vehicle_audio", Scene::Radar => "radar", Scene::VehicleRegistration => "vehicle_registration", Scene::LadderRepair => "ladder_repair", Scene::OnFootShop => "onfoot_shop", Scene::GymMenu => "gym_menu", Scene::GymWorkout => "gym_workout", Scene::OrderMenu => "order_menu", Scene::Normal => unreachable!() };
             let named = format!("{prefix}_{}", CATALOG[index].0);
             let numeric = format!("{prefix}_action_{index}");
             let value = custom.get(&named).or_else(|| custom.get(&numeric)).map_or(value, String::as_str);
@@ -1340,7 +1414,10 @@ fn scene_at_input_tick(contexts: &[u32], escape_held: bool, escape_pressed: bool
     }
     let now = Instant::now();
     let scene = PHOTO_ORIGIN.with(|origin| origin.borrow_mut().classify(contexts, escape_held, escape_pressed, now));
-    FRONTEND_ORIGIN.with(|origin| origin.borrow_mut().classify(contexts, scene, now))
+    let scene = FRONTEND_ORIGIN.with(|origin| origin.borrow_mut().classify(contexts, scene, now));
+    let now = super::now();
+    let scene = gym_scene(scene, contexts, gym_active(now));
+    order_menu_scene(scene, contexts, order_active(now))
 }
 
 #[derive(Default)]
@@ -1589,6 +1666,10 @@ pub(super) fn direct_pad(keys: &[KeyState], buttons: u32, seat: crate::vehicle::
     } else if seat == crate::vehicle::Seat::AircraftPilot && !wheel_active {
         flight_pad(&bindings, hashes, keys, buttons)
     } else { PadState::default() };
+    let now = super::now();
+    let gym = gym_values(&bindings, hashes, keys, buttons, gym_active(now) && mouse::mouse_captured() && !audio && !wheel_active, now);
+    pad.left_trigger = pad.left_trigger.max(gym[0]);
+    pad.right_trigger = pad.right_trigger.max(gym[1]);
     if radar {
         pad.right_x = motion.0;
         pad.right_y = motion.1;
@@ -1624,6 +1705,8 @@ pub(crate) unsafe fn install(hash: &str, base: usize) -> Result<(), String> {
     validate(&mouse::action_bindings())?;
     // SAFETY: the helper checks the original call target before patching it.
     unsafe { larp_loader::callhook::redirect_call(base + UPDATE_CALL, base + UPDATE_TARGET, frame).map_err(|e| e.to_string())?; }
+    // SAFETY: the verified title build and call target identify this context activation site.
+    unsafe { larp_loader::callhook::redirect_call(base + 0x019c_fab2, base + 0x041c_a020, scene_context).map_err(|e| e.to_string())?; }
     BASE.store(base, Ordering::Release);
     Ok(())
 }
@@ -1655,6 +1738,7 @@ struct FrameScratch {
     keys: Vec<KeyState>,
     presses: Vec<(KeyState, Instant)>,
     filtered: Vec<KeyState>,
+    pool_filtered: Vec<KeyState>,
     current: ActionValues,
     previous: ActionValues,
     writes: Vec<(u32, f32)>,
@@ -1667,10 +1751,33 @@ impl Default for FrameScratch {
             keys: Vec::with_capacity(256),
             presses: Vec::new(),
             filtered: Vec::with_capacity(256),
+            pool_filtered: Vec::with_capacity(256),
             current: ActionValues(Vec::with_capacity(actions)),
             previous: ActionValues(Vec::with_capacity(actions)),
             writes: Vec::with_capacity(actions * 2),
         }
+    }
+}
+
+#[derive(Default)]
+struct PoolPlacement { active: bool, key_was: bool }
+
+impl PoolPlacement {
+    fn update(&mut self, table: bool, aiming: bool, key: bool) -> bool {
+        let pressed = key && !self.key_was;
+        self.key_was = key;
+        if !table || aiming { self.active = false; }
+        else if pressed { self.active = !self.active; }
+        self.active
+    }
+}
+
+fn pool_placement_pair(x: f32, y: f32) -> (f32, f32) {
+    const EPSILON: f32 = 0.005;
+    match (x == 0.0, y == 0.0) {
+        (true, false) => (EPSILON, y),
+        (false, true) => (x, EPSILON),
+        _ => (x, y),
     }
 }
 
@@ -1704,10 +1811,15 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
     {
         set_puzzle_mode(mouse::PuzzleMode::None, 0);
     }
-    let FrameScratch { keys, presses: key_presses, filtered, current, previous, writes } = scratch;
+    let FrameScratch { keys, presses: key_presses, filtered, pool_filtered, current, previous, writes } = scratch;
     let Some(allowed) = sample(&HOST, keys, key_presses) else { return };
     let (buttons, dx, dy, wheel) = mouse::action_motion();
     let enabled = allowed && mouse::mnk_enabled();
+    let pool_aim = enabled && mouse::mouse_captured() && contexts.contains(&0x58d7_da3c) && buttons & mouse::MB_RIGHT != 0;
+    if POOL_AIMING.swap(pool_aim, Ordering::AcqRel) != pool_aim {
+        mouse::pool_motion();
+        crate::mousehook::clear_motion();
+    }
     let seat = if enabled { crate::vehicle::seat() } else { crate::vehicle::Seat::None };
     let base_bindings = mouse::action_bindings();
     let menu = base_bindings.iter().find(|binding| binding.name == "input_veh_open_vehicle_menu");
@@ -1726,10 +1838,24 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
     let puzzle = if enabled && mouse::mouse_captured() { candidate } else { mouse::PuzzleMode::None };
     set_puzzle_mode(puzzle, if puzzle == mouse::PuzzleMode::None { 0 } else { candidate_context });
     CURRENT_SCENE.store(scene as u8, Ordering::Release);
+    larp_game::prompts::gym_space_prompt(scene == Scene::GymWorkout && enabled);
     larp_game::prompts::radar_location_prompt(scene == Scene::Radar && enabled);
     larp_game::prompts::vehicle_registration_prompt(scene == Scene::VehicleRegistration && enabled);
     larp_game::prompts::aircraft_prompts(enabled && seat == crate::vehicle::Seat::AircraftPilot && scene == Scene::Normal && !contexts.contains(&0x4418_df2d));
     let (bindings, _) = effective_bindings(scene, Arc::clone(&base_bindings), hashes);
+    thread_local! {
+        static POOL_PLACEMENT: std::cell::RefCell<PoolPlacement> = std::cell::RefCell::new(PoolPlacement::default());
+    }
+    let placing = POOL_PLACEMENT.with(|state| state.borrow_mut().update(
+        enabled && mouse::mouse_captured() && contexts.iter().any(|hash| [0x58d7_da3c, 0xb452_c1da].contains(hash)),
+        pool_aim,
+        binding_value(&bindings, hashes, 769, keys, buttons) > 0.0,
+    ));
+    POOL_PLACING.store(placing, Ordering::Release);
+    larp_game::prompts::pool_placement_prompt(placing);
+    let now = super::now();
+    let gym_enabled = enabled && mouse::mouse_captured() && gym_active(now);
+    gym_values(&bindings, hashes, action_keys, buttons, gym_enabled, now);
     larp_game::prompts::minigame_trigger_prompt(minigame_mouse_trigger(&bindings, hashes, puzzle));
     let publication = match PROMPT_PUBLICATION.try_lock() {
         Ok(publication) => Some(publication),
@@ -1764,11 +1890,25 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
     let phone_key_held = binding_value(&bindings, hashes, 56, keys, buttons) > 0.0
         || (phone && [375, 387, 397, 426].into_iter().any(|index| binding_value(&bindings, hashes, index, keys, buttons) > 0.0));
     let phone_wait_release = PHONE_TOGGLE.with(|gate| gate.borrow_mut().update(phone, phone_key_held));
+    thread_local! {
+        static POOL: std::cell::RefCell<super::pool::Pool> = std::cell::RefCell::new(super::pool::Pool::new());
+    }
+    let pool_output = POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if !pool_aim { pool.reset(); return None; }
+        let (dx, dy) = mouse::pool_motion();
+        let tip = mouse::bound_vk_held(action_keys, buttons, b'F') || mouse::bound_vk_held(action_keys, buttons, 0x20);
+        Some(pool.step(super::pool::Frame { dx, dy, tip }, Instant::now()))
+    });
+    pool_filtered.clear();
+    if pool_aim { pool_filtered.extend(action_keys.iter().copied().filter(|key| ![b'F', 0x20].contains(&key.virtual_key))); }
+    let game_keys = if pool_aim { pool_filtered.as_slice() } else { action_keys };
     current.0.clear();
     if enabled {
         for binding in bindings.iter() {
             let Some(hash) = resolved_hash(&binding.name, hashes) else { continue };
-            if puzzle_action(puzzle, hash) { continue; }
+            if puzzle_action(puzzle, hash) || (pool_aim && [766, 767, 769, 770, 771].into_iter().any(|index| Some(hash) == hashes.get(index).copied())) { continue; }
+            if placing && hashes.get(65..=70).is_some_and(|movement| movement.contains(&hash)) { continue; }
             // Shooting is exclusively supplied by the existing right-trigger path.
             if Some(hash) == hashes.get(51).copied() { continue; }
             if binding.name == "action_hash_c294bf44" { continue; }
@@ -1786,7 +1926,8 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
             if map_events && (Some(hash) == hashes.get(517).copied() || Some(hash) == hashes.get(519).copied()) { continue; }
             if world_mouse && scene != Scene::Radar && hashes.get(563..=581).is_some_and(|cursor| cursor.contains(&hash)) { continue; }
             let direct_look = crate::mousehook::active() && (Some(hash) == hashes.get(6).copied() || Some(hash) == hashes.get(7).copied());
-            let mut value = evaluate(binding, action_keys, buttons, if direct_look || puzzle != mouse::PuzzleMode::None { 0.0 } else { dx }, if direct_look || puzzle != mouse::PuzzleMode::None { 0.0 } else { dy }, wheel);
+            let action_buttons = gym_action_buttons(hash, hashes, buttons, gym_enabled);
+            let mut value = evaluate(binding, game_keys, action_buttons, if direct_look || puzzle != mouse::PuzzleMode::None { 0.0 } else { dx }, if direct_look || puzzle != mouse::PuzzleMode::None { 0.0 } else { dy }, wheel);
             if [309, 310].into_iter().any(|index| Some(hash) == hashes.get(index).copied())
                 && crate::vehicle::is_unarmed() == Some(true) && mouse::bound_vk_held(action_keys, buttons, 0x01) { value = 1.0; }
             if value != 0.0 { current.insert(hash, value); }
@@ -1800,6 +1941,23 @@ fn update_with_scratch(scratch: &mut FrameScratch) {
     let epoch = GESTURE_EPOCH.load(Ordering::Acquire);
     if SPRINT_EPOCH.with(|cached| cached.replace(epoch) != epoch) {
         SPRINT.with(|sprint| *sprint.borrow_mut() = SprintGesture::default());
+    }
+    if let Some(out) = pool_output {
+        if out.aim_x != 0.0 { current.insert(hashes[770], out.aim_x); }
+        if let Some([x, y]) = out.left {
+            if x != 0.0 { current.insert(hashes[767], x); }
+            if y != 0.0 { current.insert(hashes[766], y); }
+        }
+        if out.tip_hold || mouse::bound_vk_held(action_keys, buttons, b'F') || mouse::bound_vk_held(action_keys, buttons, 0x20) {
+            current.insert(hashes[771], 1.0);
+        }
+    }
+    if placing {
+        let x = current.get(&hashes[767]).copied().unwrap_or(0.0);
+        let y = current.get(&hashes[766]).copied().unwrap_or(0.0);
+        let (x, y) = pool_placement_pair(x, y);
+        if x != 0.0 { current.insert(hashes[767], x); }
+        if y != 0.0 { current.insert(hashes[766], y); }
     }
     let value = |index: usize| hashes.get(index).and_then(|hash| current.get(hash)).copied().unwrap_or(0.0);
     let moving = value(65) != 0.0 || value(66) != 0.0 || value(70) - value(69) != 0.0 || value(68) - value(67) != 0.0;

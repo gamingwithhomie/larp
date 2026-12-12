@@ -97,6 +97,8 @@ fn deliberate_motion(dx: i32, dy: i32) -> bool {
     dx.saturating_abs().saturating_add(dy.saturating_abs()) >= DELIBERATE_MOTION_COUNTS
 }
 
+static POOL_DX: AtomicI32 = AtomicI32::new(0);
+static POOL_DY: AtomicI32 = AtomicI32::new(0);
 static PUZZLE_DX: AtomicI32 = AtomicI32::new(0);
 static PUZZLE_DY: AtomicI32 = AtomicI32::new(0);
 /// Raw mouse motion pending one poll: dx in the low half, dy in the high
@@ -304,9 +306,13 @@ static MAP_OPEN_HINT: AtomicBool = AtomicBool::new(false);
 static LAST_MAP_POLL_US: AtomicU64 = AtomicU64::new(0);
 const MAP_HINT_MAX_AGE_US: u64 = 50_000;
 
+pub(super) fn pool_motion() -> (i32, i32) {
+    (POOL_DX.swap(0, Ordering::Relaxed), POOL_DY.swap(0, Ordering::Relaxed))
+}
+
 pub fn right_stick_mouse_active() -> bool {
     RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed)
-        || (mouse_captured() && (super::actions::puzzle_mode() != PuzzleMode::None || (direct_actions_active() && super::actions::radar_active())))
+        || (mouse_captured() && (super::actions::pool_aiming() || super::actions::puzzle_mode() != PuzzleMode::None || (direct_actions_active() && super::actions::radar_active())))
 }
 
 pub(crate) const MIN_SENS: f32 = 0.05;
@@ -700,8 +706,8 @@ impl FlightBinds {
     }
 }
 
-const MB_LEFT: u32 = 1 << 0;
-const MB_RIGHT: u32 = 1 << 1;
+pub(super) const MB_LEFT: u32 = 1 << 0;
+pub(super) const MB_RIGHT: u32 = 1 << 1;
 const MB_MIDDLE: u32 = 1 << 2;
 const MB_X1: u32 = 1 << 3;
 const MB_X2: u32 = 1 << 4;
@@ -1681,7 +1687,10 @@ pub(super) fn validate_actions() -> Result<(), String> {
             || name.starts_with("radar_input_") || name.starts_with("radar_action_")
             || name.starts_with("vehicle_registration_input_") || name.starts_with("vehicle_registration_action_")
             || name.starts_with("ladder_repair_input_") || name.starts_with("ladder_repair_action_")
-            || name.starts_with("onfoot_shop_input_") || name.starts_with("onfoot_shop_action_") {
+            || name.starts_with("onfoot_shop_input_") || name.starts_with("onfoot_shop_action_")
+            || name.starts_with("gym_menu_input_") || name.starts_with("gym_menu_action_")
+            || name.starts_with("gym_workout_input_") || name.starts_with("gym_workout_action_")
+            || name.starts_with("order_menu_input_") || name.starts_with("order_menu_action_") {
             super::actions::parse_sources(value).map_err(|e| format!("{name}: {e}"))?;
         }
     }
@@ -2867,6 +2876,10 @@ fn os_clip_center(hwnd: windows_sys::Win32::Foundation::HWND) {
 fn accumulate_mouse_motion(dx: i32, dy: i32) {
     add_raw_motion(dx, dy);
     if direct_actions_active() {
+        if super::actions::pool_aiming() {
+            POOL_DX.fetch_add(dx, Ordering::Relaxed);
+            POOL_DY.fetch_add(dy, Ordering::Relaxed);
+        }
         if super::actions::puzzle_mode() != PuzzleMode::None {
             PUZZLE_DX.fetch_add(dx, Ordering::Relaxed);
             PUZZLE_DY.fetch_add(dy, Ordering::Relaxed);

@@ -29,6 +29,7 @@ pub(crate) mod actions;
 mod connection;
 mod haptics;
 mod taps;
+mod pool;
 mod playstation;
 mod ps5_trigger;
 mod script;
@@ -1317,7 +1318,8 @@ impl State {
             if mapped { fallback(&keys) } else { PadState::default() }
         };
         let capture = mapped && mouse::mouse_captured();
-        let puzzle_active = capture && direct && actions::puzzle_mode() != mouse::PuzzleMode::None;
+        let puzzle_active = capture && direct && (actions::puzzle_mode() != mouse::PuzzleMode::None || actions::pool_placing());
+        let gym_active = capture && direct && actions::gym_active(now);
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
@@ -1325,8 +1327,16 @@ impl State {
             // interface, a virtual copy of a pad), and with one listed the
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
-            let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
-            let pad = pad.map(|p| with_puzzle_keys(p, &keys, puzzle_active));
+            let mut keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
+            if gym_active && pad.is_some() { self.taps[slot].preserve_analog_triggers(typed, &mut keys); }
+            let pad = pad.map(|p| {
+                let mut result = with_puzzle_keys(p, &keys, puzzle_active);
+                if gym_active {
+                    result.left_trigger = result.left_trigger.max(p.left_trigger);
+                    result.right_trigger = result.right_trigger.max(p.right_trigger);
+                }
+                result
+            });
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         self.update(devices, KEYBOARD, Some(Value::Keys(if direct { Vec::new() } else { keys })), now, &mut events);

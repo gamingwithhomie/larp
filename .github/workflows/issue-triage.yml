@@ -46,7 +46,7 @@ jobs:
 
             const isBug = (issue.labels || []).some(l => l.name === 'bug') || /^\[Bug\]/i.test(issue.title || '');
             // This exact label mirrors bug_report.yml; user-authored Logs headings may contain real links.
-            const formLogsHeading = '### Logs (`bin\\\\larp.exe zip-logs` or `play.log`)';
+            const formLogsHeading = '### Logs (`bin\\larp.exe zip-logs` or `play.log`)';
             const bodyWithoutFormHeading = (issue.body || '')
               .split(/\r?\n/)
               .filter(line => line.trim() !== formLogsHeading)

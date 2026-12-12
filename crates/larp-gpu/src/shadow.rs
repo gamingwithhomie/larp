@@ -4710,45 +4710,44 @@ pub(crate) fn in_null_page(address: u64) -> bool {
     address < NULL_PAGE
 }
 
+/// A committed buffer of `bytes` zeros, named `what`: what nothing writes
+/// and a shader reads in place of a view the title did not give. Its GPU
+/// address and the buffer, or `None` if it could not be made.
+fn zeros_of(bytes: u64, what: &'static str) -> Option<(ID3D12Resource, u64)> {
+    // A committed resource starts zeroed.
+    let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, bytes)?;
+    crate::host::name(&buffer, || what.into());
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    Some((buffer, gpu))
+}
+
 /// A buffer of zeros of 64 KiB, made once, that nothing writes: what a
-/// root view at a null address reads ([`NULL_PAGE`]). Its GPU address,
-/// or `None` if it could not be made.
+/// root view at a null address reads ([`NULL_PAGE`]), and the most a
+/// constant buffer view can reach. Its GPU address, or `None` if it could
+/// not be made.
 pub(crate) fn zeros() -> Option<u64> {
     static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
     ZEROS
-        .get_or_init(|| {
-            // A committed resource starts zeroed.
-            let (buffer, _) = host()?.shared_buffer(crate::hostmem::Pool::Copies, NULL_PAGE)?;
-            crate::host::name(&buffer, || "zeros for views at a null address".into());
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            Some((buffer, gpu))
-        })
+        .get_or_init(|| zeros_of(NULL_PAGE, "zeros for views at a null address"))
         .as_ref()
         .map(|z| z.1)
 }
 
-/// Bytes needed for the shader's stride and shift tables: each has
-/// `SLOT_STRIDES_COUNT` dwords, and root SRVs have no size bound.
-const HEAP_TABLE_ZERO_BYTES: u64 = larp_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
+/// The bytes of a table the shaders index by a view heap slot
+/// (`larp_shader::emit::SLOT_STRIDES`, `SLOT_SHIFTS`): a dword for each of
+/// the [`larp_shader::emit::SLOT_STRIDES_COUNT`] slots a shader can name.
+const HEAP_TABLE_BYTES: u64 = larp_shader::emit::SLOT_STRIDES_COUNT as u64 * 4;
 
-/// A zero-filled backing buffer for missing `SLOT_STRIDES` / `SLOT_SHIFTS`
-/// root SRVs. Unlike [`zeros`], this must cover the full 8 MiB shader index
-/// range; a 64 KiB null-page buffer would leave most table reads out of bounds.
-pub(crate) fn heap_tables_zeros() -> Option<u64> {
+/// A buffer of [`HEAP_TABLE_BYTES`] zeros, made once, that nothing writes:
+/// what a shader that picks buffers by view heap slot reads when no view
+/// heap is bound, for the stride and the shift of every slot it can name
+/// (a root view has no size, so a shorter buffer is read past its end).
+/// Its GPU address, or `None` if it could not be made.
+pub(crate) fn heap_table_zeros() -> Option<u64> {
     static ZEROS: std::sync::OnceLock<Option<(ID3D12Resource, u64)>> = std::sync::OnceLock::new();
     ZEROS
-        .get_or_init(|| {
-            // A committed resource starts zeroed.
-            let (buffer, _) = host()?.shared_buffer(
-                crate::hostmem::Pool::Copies,
-                HEAP_TABLE_ZERO_BYTES,
-            )?;
-            crate::host::name(&buffer, || "zeros for missing view heap tables".into());
-            // SAFETY: a live buffer.
-            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-            Some((buffer, gpu))
-        })
+        .get_or_init(|| zeros_of(HEAP_TABLE_BYTES, "zeros for the tables of a view heap that is not set"))
         .as_ref()
         .map(|z| z.1)
 }
@@ -5609,13 +5608,15 @@ pub(crate) fn near(va: u64) -> String {
 mod tests {
     use super::*;
 
+    /// A shader clamps the heap index it computes to `SLOT_STRIDES_COUNT`
+    /// and reads that dword of each table through a root view, which has no
+    /// size: the buffer of zeros standing for a table holds the dword of
+    /// every index it can name, which the 64 KiB buffer of zeros does not.
     #[test]
-    fn heap_table_zero_buffer_covers_every_shader_slot() {
-        assert_eq!(HEAP_TABLE_ZERO_BYTES, 8 * 1024 * 1024);
-        assert_eq!(
-            HEAP_TABLE_ZERO_BYTES,
-            u64::from(larp_shader::emit::SLOT_STRIDES_COUNT) * 4
-        );
+    fn the_zeros_of_a_heap_table_hold_every_index_a_shader_can_name() {
+        let last = u64::from(larp_shader::emit::SLOT_STRIDES_COUNT - 1);
+        assert!((last + 1) * 4 <= HEAP_TABLE_BYTES);
+        assert!(HEAP_TABLE_BYTES > NULL_PAGE);
     }
 
     /// A placed copy with no first upload is never the answer: the zeroed

@@ -9,6 +9,10 @@
 //!   untouched HUD delta `(shown - bare)` in single-plane mode (matching
 //!   `mvfg.hlsl` `PASS 7`), and renders an optional live split-screen A/B
 //!   divider (`compare_split > 0`).
+//!
+//! Written for both compilers `D3DCompile` may be: Microsoft's and, under
+//! Wine/Proton, vkd3d-shader's, which lacks `RWByteAddressBuffer` methods
+//! (see `crate::indirect`). The delta meter is a structured word buffer.
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::OnceLock;
@@ -38,7 +42,7 @@ Texture2D<float4> srcPad  : register(t3);
 RWTexture2D<float4> dst0 : register(u0);
 RWTexture2D<float4> dst1 : register(u1);
 RWTexture2D<float4> dst2 : register(u2);
-RWByteAddressBuffer deltaBuf : register(u3);
+RWStructuredBuffer<uint> deltaBuf : register(u3);
 
 cbuffer Params : register(b0) {
     uint width;
@@ -59,8 +63,13 @@ cbuffer Params : register(b0) {
     float pad5;
 };
 
+// NaN and infinity have every exponent bit set; they become 0.
+float finite_or_zero(float v) {
+    return ((asuint(v) & 0x7f800000u) != 0x7f800000u) ? v : 0.0;
+}
+
 float3 sanitize_sdr(float3 c) {
-    return saturate(isfinite(c) ? c : float3(0.0, 0.0, 0.0));
+    return saturate(float3(finite_or_zero(c.r), finite_or_zero(c.g), finite_or_zero(c.b)));
 }
 
 float luma709(float3 c) {
@@ -71,7 +80,8 @@ float luma709(float3 c) {
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x == 0u && id.y == 0u && (flags & 4u) != 0u) {
-        deltaBuf.Store2(0u, uint2(0u, 0u));
+        deltaBuf[0] = 0u;
+        deltaBuf[1] = 0u;
     }
     if (id.x >= width || id.y >= height) return;
     int2 p = int2(id.xy);
@@ -95,9 +105,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     if ((flags & 4u) != 0u && ((id.x | id.y) & 15u) == 0u) {
         float3 ad = abs(nr_rgb - orig_rgb);
         uint q = uint(round(((ad.r + ad.g + ad.b) * (1.0 / 3.0)) * 4096.0));
-        uint ignored = 0u;
-        deltaBuf.InterlockedAdd(0u, q, ignored);
-        deltaBuf.InterlockedAdd(4u, 1u, ignored);
+        InterlockedAdd(deltaBuf[0], q);
+        InterlockedAdd(deltaBuf[1], 1u);
     }
 
     float3 composed = nr_rgb;
@@ -321,7 +330,7 @@ impl Shared {
         unsafe { device.CreateUnorderedAccessView(res, None, Some(&uav), handle) };
     }
 
-    fn write_raw_uav(
+    fn write_words_uav(
         &self,
         device: &ID3D12Device,
         base_cpu: usize,
@@ -330,22 +339,22 @@ impl Shared {
         dwords: u32,
     ) {
         let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS,
+            Format: DXGI_FORMAT_UNKNOWN,
             ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
             Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                 Buffer: D3D12_BUFFER_UAV {
                     FirstElement: 0,
                     NumElements: dwords,
-                    StructureByteStride: 0,
+                    StructureByteStride: 4,
                     CounterOffsetInBytes: 0,
-                    Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    Flags: D3D12_BUFFER_UAV_FLAG_NONE,
                 },
             },
         };
         let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
             ptr: base_cpu + ((SRVS + slot) * self.step) as usize,
         };
-        // SAFETY: live raw buffer and valid descriptor slot.
+        // SAFETY: live word buffer and valid descriptor slot.
         unsafe { device.CreateUnorderedAccessView(buf, None, Some(&uav), handle) };
     }
 
@@ -376,7 +385,7 @@ impl Shared {
             _ => (0, [1.0; 3]),
         };
         if let Some(buf) = delta_buf {
-            self.write_raw_uav(device, cpu, 3, buf, 2);
+            self.write_words_uav(device, cpu, 3, buf, 2);
             flags |= FLAG_MEASURE_DELTA;
         }
         let constants = Constants {
@@ -425,7 +434,7 @@ impl Shared {
             0
         };
         if let Some(buf) = delta_buf {
-            self.write_raw_uav(device, cpu, 3, buf, 2);
+            self.write_words_uav(device, cpu, 3, buf, 2);
             flags |= FLAG_MEASURE_DELTA;
         }
         let split_x = if compare_split > 0.005 {
@@ -489,17 +498,12 @@ mod tests {
 
     #[test]
     fn dlssnr_prep_and_resolve_shaders_compile_to_cs_5_1() {
-        for (pass, name) in [(PASS_PREP, "prep"), (PASS_RESOLVE, "resolve")] {
-            match compile_pass(pass) {
-                Ok(code) => assert!(!code.is_empty(), "PASS {pass} ({name}) compiled to nothing"),
-                // Wine's D3DCompile (vkd3d-shader) answers E_NOTIMPL for this
-                // cs_5_1 source; the Windows job compiles it with d3dcompiler_47.
-                // Any other error, or any error on Windows, still fails.
-                Err(e) if crate::host::on_wine() && e.contains("0x80004001") => {
-                    eprintln!("PASS {pass} ({name}) not compiled under Wine: {e}");
-                }
-                Err(e) => panic!("PASS {pass} ({name}) must compile: {e:?}"),
-            }
-        }
+        // vkd3d-shader (Wine/Proton) has no RWByteAddressBuffer methods or isfinite.
+        assert!(!SOURCE.contains("RWByteAddressBuffer"));
+        assert!(!SOURCE.contains("isfinite"));
+        let prep = compile_pass(PASS_PREP).expect("PASS 0 (prep) must compile");
+        let resolve = compile_pass(PASS_RESOLVE).expect("PASS 1 (resolve) must compile");
+        assert!(!prep.is_empty());
+        assert!(!resolve.is_empty());
     }
 }

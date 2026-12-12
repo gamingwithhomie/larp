@@ -7592,13 +7592,27 @@ mod tests {
         let ter_i32_ty = k.m.func_ty(i32t, vec![i32t, i32t, i32t, i32t]);
         k.m.ptr(ter_i32_ty);
         let ter_i32 = k.m.function("dx.op.tertiary.i32", ter_i32_ty, Some(Attr::ReadNone), false);
-        let op51 = k.m.i32(51);
-        let ubfe6 = k.m.call(k.b, ter_i32, vec![op51, k6, k4, x]);
-        let ubfe0 = k.m.call(k.b, ter_i32, vec![op51, k0, k4, x]);
+        let (op51, op52) = (k.m.i32(51), k.m.i32(52));
+        let ubfe6 = k.m.call(k.b, ter_i32, vec![op52, k6, k4, x]);
+        let ubfe0 = k.m.call(k.b, ter_i32, vec![op52, k0, k4, x]);
         let shl24 = k.m.bin(k.b, Bin::Shl, x, k24);
         let shl_lshr = k.m.bin(k.b, Bin::LShr, shl24, k24);
         assert_eq!(k.m.known_u32_max(ubfe6, 12), 63);
         assert_eq!(k.m.known_u32_max(ubfe0, 12), 0);
+        let ibfe6 = k.m.call(k.b, ter_i32, vec![op51, k6, k0, x]);
+        let ibfe0 = k.m.call(k.b, ter_i32, vec![op51, k0, k4, x]);
+        assert_eq!(k.m.known_u32_max(ibfe6, 12), u32::MAX);
+        assert_eq!(k.m.known_u32_max(ibfe0, 12), 0);
+
+        // Ibfe(6, 0, 63) sign-extends to u32::MAX. Only the unsigned clamp is redundant.
+        let binary = k.m.func_ty(i32t, vec![i32t, i32t, i32t]);
+        k.m.ptr(binary);
+        let min = k.m.function("dx.op.binary.i32", binary, Some(Attr::ReadNone), false);
+        let (op40, cap) = (k.m.i32(40), k.m.i32(63));
+        for (field, expected) in [(ibfe6, None), (ubfe6, Some(ubfe6))] {
+            let V::Inst(id) = k.m.call(k.b, min, vec![op40, field, cap]) else { unreachable!() };
+            assert_eq!(k.m.simplify(id, &mut false), expected);
+        }
         assert_eq!(k.m.known_u32_max(shl_lshr, 12), 255);
 
         // Acyclic vs cyclic integer PHI in known_u32_max.

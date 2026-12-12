@@ -24391,5 +24391,6 @@ mod wine_apu_guess_tests {
         assert!(!wine_apu_guess(AMD, 4 * GIB + 1, 16 * GIB));
         assert!(!wine_apu_guess(AMD, 2 * GIB, 4 * GIB - 1));
         assert!(!wine_apu_guess(AMD, 3 * GIB, 4 * GIB)); // shared < 2 * vram
-        assert!(!wine_apu_guess(NVIDIA, 512 << 20, 8 * GIB));    }
+        assert!(!wine_apu_guess(NVIDIA, 512 << 20, 8 * GIB));
+    }
 }

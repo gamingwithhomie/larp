@@ -747,6 +747,95 @@ fn nothing_usable(usable: usize, names: &[String]) -> Option<String> {
 
 #[cfg(test)]
 #[test]
+fn formula_operation_synchronizes_each_same_round_operation() {
+    let source =
+        include_str!("../../../shaders/replace/0aa7934094794dbf.compute.hlsl").replace("\r\n", "\n");
+    assert!(source.contains("InterlockedMax(sharedMaxOperations, operations)"));
+    let loop_body = operation_loop_body(&source).expect("uniform operation loop");
+    let loop_source = &source[loop_body.clone()];
+    let operand_read = loop_source
+        .find("xWord = readWork(workspace, workBase, first);")
+        .expect("operand read is staged");
+    let barrier = loop_source
+        .find("AllMemoryBarrierWithGroupSync();")
+        .expect("read-before-write barrier");
+    let shared_write = loop_source
+        .find("workspace[workBase + index] = value;")
+        .expect("shared write is staged after the read barrier");
+    let write_barrier = loop_source[shared_write..]
+        .find("AllMemoryBarrierWithGroupSync();")
+        .map(|offset| shared_write + offset)
+        .expect("writes are published before the next operation slot");
+    assert!(
+        operand_read < barrier && barrier < shared_write && shared_write < write_barrier,
+        "all lanes must stage reads before writes and publish writes before the next operation slot"
+    );
+
+    // Keep the negative control valid HLSL: moving the fence after this loop
+    // must not satisfy the per-operation-slot ordering assertion.
+    let write_barrier_start = loop_body.start + write_barrier;
+    let mut fence_after_loop = source.clone();
+    fence_after_loop.replace_range(
+        write_barrier_start..write_barrier_start + "AllMemoryBarrierWithGroupSync();".len(),
+        "",
+    );
+    let loop_close = operation_loop_body(&fence_after_loop)
+        .expect("operation loop remains after removing the fence")
+        .end;
+    fence_after_loop.insert_str(
+        loop_close + 1,
+        "\n            AllMemoryBarrierWithGroupSync();",
+    );
+    assert!(!operation_fences_are_ordered(&fence_after_loop));
+}
+
+#[cfg(test)]
+fn operation_loop_body(source: &str) -> Option<std::ops::Range<usize>> {
+    let header = "for (uint i = 0; i < sharedMaxOperations; ++i)";
+    let start = source.find(header)? + header.len();
+    let open = start + source.get(start..)?.find('{')?;
+    let mut depth = 0usize;
+    for (offset, byte) in source.as_bytes().get(open..)?.iter().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(open + 1..open + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+fn operation_fences_are_ordered(source: &str) -> bool {
+    let Some(body) = operation_loop_body(source) else {
+        return false;
+    };
+    let body = &source[body];
+    let Some(operand_read) = body.find("xWord = readWork(workspace, workBase, first);") else {
+        return false;
+    };
+    let Some(read_barrier) = body.find("AllMemoryBarrierWithGroupSync();") else {
+        return false;
+    };
+    let Some(shared_write) = body.find("workspace[workBase + index] = value;") else {
+        return false;
+    };
+    let Some(write_barrier) = body[shared_write..]
+        .find("AllMemoryBarrierWithGroupSync();")
+        .map(|offset| shared_write + offset)
+    else {
+        return false;
+    };
+    operand_read < read_barrier && read_barrier < shared_write && shared_write < write_barrier
+}
+
+#[cfg(test)]
+#[test]
 fn a_folder_of_sources_or_of_nothing_is_warned_about_and_a_usable_one_is_not() {
     let names = |list: &[&str]| list.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
     let sources = names(&["002e93a6cc2aa355.compute.hlsl", "002e93a6cc2aa355.compute.views"]);

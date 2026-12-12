@@ -53,7 +53,8 @@ fn source_commit() {
     };
     // A commit or a checkout moves HEAD's log (a linked worktree has its own).
     for file in ["HEAD", "logs/HEAD"] {
-        if let Some(path) = git(&["rev-parse", "--git-path", file]) {
+        // (Only a path that exists: a missing one makes cargo run this script at every build.)
+        if let Some(path) = git(&["rev-parse", "--git-path", file]).filter(|p| Path::new(p).exists()) {
             println!("cargo:rerun-if-changed={path}");
         }
     }
@@ -88,9 +89,43 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
+    build_name();
     let built = replacements();
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     std::fs::write(out.join("shader-replacements.txt"), built.join("\n")).expect("write replacement filenames");
+}
+
+fn build_name() {
+    // The build the performance panel names: the commit's date and its short hash.
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .unwrap_or_default()
+    };
+    // What a new commit changes: HEAD, its log (a commit to a packed branch changes neither HEAD nor
+    // the packed refs), the branch it names and the packed refs. (Where git keeps
+    // them is asked of git: in a worktree `.git` is a file, and with no git there is no such path;
+    // a path watched that is missing makes cargo run this script at every build.)
+    let watch = |name: &str| {
+        let path = git(&["rev-parse", "--git-path", name]);
+        if !path.is_empty() && std::path::Path::new(&path).exists() {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    };
+    watch("HEAD");
+    watch("logs/HEAD");
+    watch("packed-refs");
+    if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]).strip_prefix("refs/") {
+        watch(&format!("refs/{branch}"));
+    }
+    let date = git(&["log", "-1", "--format=%cd", "--date=format:%Y.%m.%d"]);
+    let hash = git(&["rev-parse", "--short", "HEAD"]);
+    let build = if hash.is_empty() { env!("CARGO_PKG_VERSION").to_owned() } else { format!("{date} {hash}") };
+    println!("cargo:rustc-env=LARP_BUILD={build}");
 }
 
 /// A replacement's stage names and dxc's target profiles.

@@ -2350,6 +2350,19 @@ struct PresentsAhead {
 
 static PRESENTS_AHEAD: Mutex<Option<PresentsAhead>> = Mutex::new(None);
 
+/// Microseconds in the swap chain's `Present` calls since the frame-rate line last took them (the
+/// performance panel's).
+static PRESENT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A `Present` of the swap chain made elsewhere (frame generation's own) took `call`: it is counted
+/// in the panel's present time, as those of the host's own are.
+pub(crate) fn present_took(call: std::time::Duration) {
+    if !crate::overlay::perf::on() {
+        return;
+    }
+    PRESENT_US.fetch_add(call.as_micros() as u64, Ordering::Relaxed);
+}
+
 fn presents_ahead() -> std::sync::MutexGuard<'static, Option<PresentsAhead>> {
     PRESENTS_AHEAD.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -2360,6 +2373,9 @@ fn present_ahead(flown: u64, air: u64, call: std::time::Duration) {
     let mut p = presents_ahead();
     let p = p.get_or_insert_with(PresentsAhead::default);
     let us = call.as_micros() as u64;
+    if crate::overlay::perf::on() {
+        PRESENT_US.fetch_add(us, Ordering::Relaxed);
+    }
     p.presents += 1;
     p.air = (p.air.0 + air, p.air.1.max(air));
     p.call = (p.call.0 + us, p.call.1.max(us));
@@ -16357,6 +16373,15 @@ impl Meter {
             busy,
         );
         crate::overlay::perf::second(busy, copy_mb);
+        crate::overlay::perf::dropped(dropped);
+        crate::overlay::perf::times(
+            cpu,
+            gpu,
+            copy_ms,
+            back_ms,
+            crate::reflex::take_slept_us() as f64 / 1000.0 / frames,
+            PRESENT_US.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames,
+        );
         crate::hostmem::second();
         crate::sessionwatch::second(elapsed.as_secs_f64(), fps, gpu, draws);
         crate::heapfeed::line(frames);
@@ -19575,6 +19600,14 @@ impl Host {
     #[allow(dead_code)]
     pub(crate) fn is_cache_coherent_uma(&self) -> bool {
         self.cache_coherent_uma
+    }
+
+    /// The host GPU adapter's name and its own memory in bytes (the large
+    /// performance panel).
+    pub(crate) fn adapter_name(&self) -> Option<(String, u64)> {
+        let d = self.adapter.as_ref().and_then(|a| unsafe { a.GetDesc1() }.ok())?;
+        let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+        Some((String::from_utf16_lossy(&d.Description[..end]), d.DedicatedVideoMemory as u64))
     }
 
     /// Whether the host GPU adapter is a discrete NVIDIA GPU (`VendorId == 0x10de`).

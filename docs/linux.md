@@ -94,7 +94,7 @@ The [environment-variable reference](environment-variables.md) lists accepted va
 
 ## Tuning Switches (`linux/launch.ini`)
 
-[linux/launch.ini](../linux/launch.ini) holds the `LARP_*` tuning switches, one `key = value` line each, every one explained in a comment above it: upscaler and frame generation, texture detail, the stutter workarounds (`LARP_QUAD_VARIANT_WAIT`, `LARP_PIPELINE_WAIT_MS`, `LARP_KEEP_WORLD_LOAD`), the Proton memory workarounds, and the diagnostic switches. Every line is commented out, so an untouched file changes nothing. Delete the leading `;` from the switches you want:
+[linux/launch.ini](../linux/launch.ini) holds the `LARP_*` tuning switches, one `key = value` line each, every one explained in a comment above it: upscaler and frame generation, texture detail, the stutter workarounds (`LARP_QUAD_VARIANT_WAIT`, `LARP_PIPELINE_WAIT_MS`, `LARP_KEEP_WORLD_LOAD`), the Proton memory workarounds, and the diagnostic switches. Every line is commented out, so an untouched file changes nothing. A `;` anywhere on a line starts a comment, so a value cannot hold one; a value with spaces in it may be quoted, and the quotes are taken off before the value is passed on. Delete the leading `;` from the switches you want:
 
 ```ini
 ; Render a quarter fewer pixels at a 4K output (2224x1248 -> 1920x1080):

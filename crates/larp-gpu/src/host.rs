@@ -11885,7 +11885,7 @@ impl Host {
                     "frame generation's list was sent but its fence could not be signalled ({e})"
                 ));
             }
-            Ok(())
+            Ok::<(), windows::core::Error>(())
         })?;
         self.card_sent(crate::queues::GRAPHICS);
         Ok(())

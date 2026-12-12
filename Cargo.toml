@@ -74,6 +74,14 @@ debug = "line-tables-only"
 # `larp-gpu`, and without this nothing is inlined over that line.
 lto = "thin"
 
+# Opt-in profile matching VODKA's fat-LTO / single-codegen-unit settings.
+# Runtime effects vary by CPU; keep the default release profile unchanged
+# and benchmark this profile on the target machine before selecting it.
+[profile.fast]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+
 # The development build: release code generation plus the `diagnostics`
 # feature (`cargo build --profile diag -p larp --features diagnostics`),
 # kept in its own folder so it does not evict the plain release build.

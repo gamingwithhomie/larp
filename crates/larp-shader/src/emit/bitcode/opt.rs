@@ -117,6 +117,35 @@ struct FloatNonNeg {
     unit_interval: bool,
 }
 
+/// A bounded proof over one SSA root. Reserve the conservative answer
+/// before descending so a back edge cannot prove its own premise. Entries
+/// live only for this walk: simplification can change an instruction in place.
+struct ProofMemo<T, const N: usize> {
+    entries: [(u32, T); N],
+    len: usize,
+}
+
+impl<T: Copy + Default, const N: usize> ProofMemo<T, N> {
+    fn new() -> Self {
+        Self { entries: [(0, T::default()); N], len: 0 }
+    }
+
+    fn prove(&mut self, id: u32, visit: impl FnOnce(&mut Self) -> T) -> T {
+        if let Some((_, answer)) = self.entries[..self.len].iter().find(|(i, _)| *i == id) {
+            return *answer;
+        }
+        let slot = self.len;
+        if slot == N {
+            return T::default();
+        }
+        self.entries[slot].0 = id;
+        self.len += 1;
+        let answer = visit(self);
+        self.entries[slot].1 = answer;
+        answer
+    }
+}
+
 /// [`Module::heap_index_kinds`]: the index of a heap handle that is not marked non-uniform.
 const UNIFORM_INDEX: u8 = 1;
 /// [`Module::heap_index_kinds`]: the index of a heap handle marked non-uniform.
@@ -941,11 +970,10 @@ impl Module {
     // Even identical SSA operands can choose opposite zero signs through
     // undef. Only follow producers whose results are stable across uses.
     fn is_legacy_square(&self, a: V, b: V) -> bool {
-        let mut budget = 32;
-        a == b && self.stable_square_input(a, &mut budget)
+        a == b && self.stable_square_input(a, &mut ProofMemo::new())
     }
 
-    fn stable_square_input(&self, v: V, budget: &mut u32) -> bool {
+    fn stable_square_input(&self, v: V, memo: &mut ProofMemo<bool, 32>) -> bool {
         if let V::Const(c) = v {
             return match &self.consts[c as usize].1 {
                 Const::Int(_) | Const::Float(_) => true,
@@ -956,21 +984,39 @@ impl Module {
             };
         }
         let V::Inst(i) = v else { return false };
-        // Count instructions rather than constant operands of handles and loads.
-        if *budget == 0 {
-            return false;
-        }
-        *budget -= 1;
-        let mut stable = |x| self.stable_square_input(x, budget);
-        match &self.insts[i as usize].op {
-            Op::Cast(Cast::Bitcast, x) => stable(*x),
-            Op::Bin(Bin::Add | Bin::And, x, y) => stable(*x) && stable(*y),
-            Op::Bin(Bin::Shl | Bin::LShr, x, y) => {
+        memo.prove(i, |memo| self.stable_square_inst(i, memo))
+    }
+
+    fn stable_square_inst(&self, i: u32, memo: &mut ProofMemo<bool, 32>) -> bool {
+        let mut stable = |x| self.stable_square_input(x, memo);
+        let inst = &self.insts[i as usize];
+        match &inst.op {
+            Op::Cast(Cast::Bitcast | Cast::UiToFp | Cast::SiToFp, x) => stable(*x),
+            Op::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor, x, y)
+            | Op::Cmp(_, x, y) => stable(*x) && stable(*y),
+            // Opcode 4 also names integer division, which can produce poison.
+            Op::Bin(Bin::SDiv, x, y) if self.types[inst.ty.0 as usize] == TypeDef::Float => {
+                self.float_k(*y).is_some_and(f32::is_normal) && stable(*x)
+            }
+            Op::Bin(Bin::Shl | Bin::LShr | Bin::AShr, x, y) => {
                 matches!(self.int_k(*y), Some((32, 0..=31))) && stable(*x)
+            }
+            Op::Select(c, x, y) => stable(*c) && stable(*x) && stable(*y),
+            Op::Phi(incoming) => {
+                (1..=8).contains(&incoming.len()) && incoming.iter().all(|&(x, _)| stable(x))
             }
             Op::Call(f, args) => match self.funcs[*f as usize].name.as_str() {
                 "dx.op.unary.f32" => {
-                    matches!(args.as_slice(), [op, x] if self.int_value(*op) == Some(7) && stable(*x))
+                    matches!(args.as_slice(), [op, x]
+                        if matches!(self.int_value(*op), Some(6 | 7 | 12 | 13 | 24)) && stable(*x))
+                }
+                "dx.op.binary.f32" => {
+                    matches!(args.as_slice(), [op, x, y]
+                        if matches!(self.int_value(*op), Some(35 | 36)) && stable(*x) && stable(*y))
+                }
+                "dx.op.tertiary.f32" => {
+                    matches!(args.as_slice(), [op, x, y, z]
+                        if self.int_value(*op) == Some(46) && stable(*x) && stable(*y) && stable(*z))
                 }
                 "dx.op.binary.i32" => {
                     self.umin_args(*f, args).is_some_and(|(x, y)| stable(x) && stable(y))
@@ -987,9 +1033,9 @@ impl Module {
                     "dx.op.cbufferLoadLegacy.i32" => args.iter().copied().all(stable),
                     // Raw buffers take an unused undef element offset. Only
                     // lanes requested by the mask have a defined result.
-                    "dx.op.rawBufferLoad.i32" => {
+                    "dx.op.rawBufferLoad.i32" | "dx.op.rawBufferLoad.f32" => {
                         self.raw_load_mask(args).is_some_and(|mask| mask & (1 << lane) != 0)
-                            && self.is_undef(args[3])
+                            && (self.is_undef(args[3]) || stable(args[3]))
                             && stable(args[1])
                             && stable(args[2])
                             && stable(args[5])
@@ -1019,18 +1065,11 @@ impl Module {
     /// Computes conservative, sound [`FloatNonNeg`] properties of an `f32` SSA
     /// value, valid under both FTZ=0 and FTZ=1.
     fn float_nonneg_info(&self, v: V) -> FloatNonNeg {
-        // Depth alone doesn't bound the cost of revisiting shared phi inputs.
         const MAX_DEPTH: u32 = 8;
-        const MAX_VISITS: u32 = 64;
-        let mut remaining = MAX_VISITS;
-        self.float_nonneg_rec(v, MAX_DEPTH, &mut remaining)
+        self.float_nonneg_rec(v, MAX_DEPTH, &mut ProofMemo::new())
     }
 
-    fn float_nonneg_rec(&self, v: V, depth: u32, remaining: &mut u32) -> FloatNonNeg {
-        if *remaining == 0 {
-            return FloatNonNeg::default();
-        }
-        *remaining -= 1;
+    fn float_nonneg_rec(&self, v: V, depth: u32, memo: &mut ProofMemo<FloatNonNeg, 64>) -> FloatNonNeg {
         if let Some(f) = self.float_k(v) {
             return FloatNonNeg {
                 bound: f.is_finite().then(|| Self::magnitude_ceiling(f)),
@@ -1047,7 +1086,11 @@ impl Module {
         let Some(depth) = depth.checked_sub(1) else {
             return FloatNonNeg::default();
         };
-        let mut info = |x: V| self.float_nonneg_rec(x, depth, remaining);
+        memo.prove(i, |memo| self.float_nonneg_inst(i, depth, memo))
+    }
+
+    fn float_nonneg_inst(&self, i: u32, depth: u32, memo: &mut ProofMemo<FloatNonNeg, 64>) -> FloatNonNeg {
+        let mut info = |x: V| self.float_nonneg_rec(x, depth, memo);
         // Derived arithmetic caps below 2^126 to rule out overflow into `±Inf`.
         let held = |e: f32| (e < 126.0).then_some(e);
         match &self.insts[i as usize].op {
@@ -1999,7 +2042,9 @@ impl Module {
                         if nz_a && nz_b {
                             return Some(f);
                         }
-                        if self.legacy_product_is_exact(ma, mb, None) {
+                        // A proven nonzero factor already removes its comparison.
+                        let single = if nz_a { Some(mb) } else if nz_b { Some(ma) } else { None };
+                        if self.legacy_product_is_exact(ma, mb, single) {
                             return Some(f);
                         }
                         let (c_ma, c_mb) = if z1 == ma { (c1, c2) } else { (c2, c1) };
@@ -11388,7 +11433,37 @@ mod legacy_mul_fold_tests {
     }
 
     #[test]
-    fn shared_inputs_stop_at_the_sign_proof_budget() {
+    fn float_loads_and_arithmetic_require_defined_inputs_to_prove_a_square() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let h = s.root_srv_handle(0);
+        let zero = s.m.i32(0);
+        let undef = s.m.undef(s.t.i32);
+        let mask = s.m.i8(1);
+        let align = s.m.i32(4);
+        let load = s.op(
+            b,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            s.t.res_ret,
+            139,
+            &[h, zero, undef, mask, align],
+        );
+        let denominator = s.m.f32(2f32.to_bits());
+        let signed = s.m.cast(b, Cast::SiToFp, zero, s.t.f32);
+        for lane in [0, 1] {
+            let value = s.m.extract(b, load, lane);
+            let diff = s.m.bin(b, Bin::Sub, signed, value);
+            let product = s.m.bin(b, Bin::Mul, diff, value);
+            let div = s.m.bin(b, Bin::SDiv, product, denominator);
+            assert_eq!(s.m.is_legacy_square(div, div), lane == 0);
+        }
+        let int_div = s.m.bin(b, Bin::SDiv, align, zero);
+        assert!(!s.m.is_legacy_square(int_div, int_div));
+    }
+
+    #[test]
+    fn shared_inputs_consume_one_proof_slot_per_instruction() {
         let mut s = Shader::new(false);
         let b = s.entry;
         let (xi, _) = load_two_u32s(&mut s, b);
@@ -11398,7 +11473,120 @@ mod legacy_mul_fold_tests {
         }
         assert!(s.m.float_nonneg_info(x).nonneg_zero);
         let wider = s.m.bin(s.entry, Bin::Add, x, x);
-        assert!(!s.m.float_nonneg_info(wider).nonneg_zero);
+        assert!(s.m.float_nonneg_info(wider).nonneg_zero);
+        assert!(s.m.is_legacy_square(wider, wider));
+        let mut memo = ProofMemo::new();
+        assert!(s.m.float_nonneg_rec(wider, 8, &mut memo).nonneg_zero);
+        assert_eq!(memo.len, 7, "one conversion and six additions");
+        let mut deep = wider;
+        for _ in 0..32 {
+            deep = s.m.bin(b, Bin::Add, deep, deep);
+        }
+        assert!(!s.m.float_nonneg_info(deep).nonneg_zero);
+        assert!(!s.m.is_legacy_square(deep, deep));
+    }
+
+    #[test]
+    fn phi_and_select_require_every_arm_and_cycles_do_not_prove_a_square() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let ty = s.t.f32;
+        let one = s.m.f32(1f32.to_bits());
+        let minus_zero = s.m.f32((-0f32).to_bits());
+        let (x, y) = load_two_u32s(&mut s, b);
+        let cond = s.m.cmp(b, pred::EQ, x, y);
+        let positive = s.m.cast(b, Cast::UiToFp, x, ty);
+        let select = s.m.select(b, cond, one, positive);
+        assert!(s.m.float_nonneg_info(select).nonneg_zero);
+        assert!(s.m.is_legacy_square(select, select));
+        let signed = s.m.select(b, cond, one, minus_zero);
+        assert!(!s.m.float_nonneg_info(signed).nonneg_zero);
+        let phi = s.m.phi(b, ty);
+        s.m.set_phi(phi, vec![(one, 0), (positive, 1)]);
+        assert!(s.m.float_nonneg_info(phi).nonneg_zero);
+        assert!(s.m.is_legacy_square(phi, phi));
+        let undef = s.m.undef(ty);
+        let tainted = s.m.phi(b, ty);
+        s.m.set_phi(tainted, vec![(one, 0), (undef, 1)]);
+        assert!(!s.m.is_legacy_square(tainted, tainted));
+        let cycle = s.m.phi(b, ty);
+        s.m.set_phi(cycle, vec![(one, 0), (cycle, 1)]);
+        assert!(!s.m.float_nonneg_info(cycle).nonneg_zero);
+        assert!(!s.m.is_legacy_square(cycle, cycle));
+        for n in [8, 9] {
+            let many = s.m.phi(b, ty);
+            s.m.set_phi(many, (0..n).map(|i| (one, i)).collect());
+            assert_eq!(s.m.float_nonneg_info(many).nonneg_zero, n == 8);
+            assert_eq!(s.m.is_legacy_square(many, many), n == 8);
+        }
+    }
+
+    #[test]
+    fn clamp_needs_a_strictly_positive_lower_limit_to_exclude_negative_zero() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let ty = s.t.f32;
+        let (bits, _) = load_two_u32s(&mut s, b);
+        let x = s.m.cast(b, Cast::Bitcast, bits, ty);
+        let one = s.m.f32(1f32.to_bits());
+        for lo in [0.0f32, 0.25] {
+            let lower = s.m.f32(lo.to_bits());
+            let high = s.op(b, "binary.f32", Attr::ReadNone, ty, 36, &[x, one]);
+            let low = s.op(b, "binary.f32", Attr::ReadNone, ty, 35, &[x, lower]);
+            for clamp in [
+                s.op(b, "binary.f32", Attr::ReadNone, ty, 35, &[lower, high]),
+                s.op(b, "binary.f32", Attr::ReadNone, ty, 36, &[low, one]),
+            ] {
+                let proof = s.m.float_nonneg_info(clamp);
+                assert_eq!(proof.bound, Some(0.0));
+                assert_eq!(proof.nonneg_zero, lo > 0.0);
+                assert_eq!(proof.unit_interval, lo > 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn trig_mad_and_bitcasts_keep_sign_and_range_proofs_separate() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let ty = s.t.f32;
+        let (bits, _) = load_two_u32s(&mut s, b);
+        let f = s.m.cast(b, Cast::UiToFp, bits, ty);
+        let word = s.m.cast(b, Cast::Bitcast, f, s.t.i32);
+        let round_trip = s.m.cast(b, Cast::Bitcast, word, ty);
+        assert!(s.m.float_nonneg_info(round_trip).nonneg_zero);
+        let unknown = s.m.cast(b, Cast::Bitcast, bits, ty);
+        assert!(!s.m.float_nonneg_info(unknown).nonneg_zero);
+        let neg = s.m.f32((-1f32).to_bits());
+        for op in [12, 13] {
+            let trig = s.op(b, "unary.f32", Attr::ReadNone, ty, op, &[f]);
+            let proof = s.m.float_nonneg_info(trig);
+            assert_eq!(proof.bound, Some(0.0));
+            assert!(!proof.nonneg_zero);
+            let unbounded = s.op(b, "unary.f32", Attr::ReadNone, ty, op, &[unknown]);
+            assert!(s.m.float_nonneg_info(unbounded).bound.is_none());
+            for addend in [f, neg] {
+                let mad = s.op(b, "tertiary.f32", Attr::ReadNone, ty, 46, &[trig, trig, addend]);
+                let result = s.m.float_nonneg_info(mad);
+                assert!(result.bound.is_some());
+                assert_eq!(result.nonneg_zero, addend == f);
+            }
+        }
+    }
+
+    #[test]
+    fn shifts_need_an_in_range_constant_count_for_a_stable_square() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let (bits, _) = load_two_u32s(&mut s, b);
+        for n in [0, 31, 32, 33] {
+            let count = s.m.i32(n);
+            for op in [Bin::Shl, Bin::LShr] {
+                let shifted = s.m.bin(b, op, bits, count);
+                let value = s.m.cast(b, Cast::Bitcast, shifted, s.t.f32);
+                assert_eq!(s.m.is_legacy_square(value, value), n < 32);
+            }
+        }
     }
 
     #[test]

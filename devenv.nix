@@ -37,6 +37,7 @@
         "$DEVENV_ROOT/linux/tests/reexec-in-nix.sh"
         "$DEVENV_ROOT/linux/tests/proton-selection.sh"
         "$DEVENV_ROOT/linux/tests/rt-helper-compiler.sh"
+        "$DEVENV_ROOT/linux/tests/upscaler-env.sh"
         "$DEVENV_ROOT/linux/setup.sh" --check
       '';
     };

@@ -100,7 +100,8 @@ struct FloatNonNeg {
     /// `-0.0`, never negative, and never a negative subnormal that flushes to
     /// `-0.0` under FTZ).
     nonneg_zero: bool,
-    /// Proves the value is strictly finite in `[+0.0, 1.0]` with sign bit `0`.
+    /// Proves the value is finite in `[0, 1]`, allowing either sign of zero.
+    /// This suffices for `1 - v`, but not for dropping a zero guard on `v`.
     unit_interval: bool,
 }
 
@@ -1074,10 +1075,11 @@ impl Module {
                     return FloatNonNeg::default();
                 };
                 match (self.funcs[*f as usize].name.as_str(), code, &args[1..]) {
-                    // Saturate: D3D12/DXIL clamps to [+0.0, 1.0], NaN -> +0.0, -0.0 -> +0.0.
-                    ("dx.op.unary.f32", 7, [_]) => FloatNonNeg {
+                    // Saturate clamps infinities and maps NaN to zero, but can
+                    // preserve -0 on a tie. Only inherit a proven clear sign.
+                    ("dx.op.unary.f32", 7, [x]) => FloatNonNeg {
                         bound: Some(0.0),
-                        nonneg_zero: true,
+                        nonneg_zero: info(*x).nonneg_zero,
                         unit_interval: true,
                     },
                     // FAbs: clears bit 31 unconditionally.
@@ -10418,6 +10420,65 @@ mod legacy_mul_fold_tests {
     }
 
     #[test]
+    fn saturate_keeps_signed_zero_guards() {
+        // DXC's min(x, 1) then max(result, 0) may keep the first operand
+        // on a tie. The guard compares equal but the product has bit 31 set.
+        let x = f32::from_bits(0x8000_0000);
+        let product = x * 0.5;
+        assert_eq!(product.to_bits(), 0x8000_0000);
+        assert_eq!((if x == 0.0 { 0.0 } else { product }).to_bits(), 0);
+
+        for case in ["half", "both", "inverse", "exp", "abs", "square"] {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let ty = s.t.f32;
+            let (xi, yi) = load_two_u32s(&mut s, b);
+            let x = s.m.cast(b, Cast::Bitcast, xi, ty);
+            let y = s.m.cast(b, Cast::Bitcast, yi, ty);
+            let sx = s.op(b, "unary.f32", Attr::ReadNone, ty, 7, &[x]);
+            let sy = s.op(b, "unary.f32", Attr::ReadNone, ty, 7, &[y]);
+            let half = s.m.f32(0.5f32.to_bits());
+            let one = s.m.f32(1.0f32.to_bits());
+            let (a, other, guards) = match case {
+                "half" => (sx, half, 1),
+                "both" => (sx, sy, 1),
+                "inverse" => (s.m.bin(b, Bin::Sub, one, sx), sy, 1),
+                "exp" => (s.op(b, "unary.f32", Attr::ReadNone, ty, 21, &[sx]), sy, 1),
+                "abs" => (s.op(b, "unary.f32", Attr::ReadNone, ty, 6, &[sx]), half, 0),
+                _ => (sx, sx, 0),
+            };
+            let out = emit_legacy_mul(&mut s, b, a, other);
+            sink_f32(&mut s, b, out);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(FOLD | DEAD);
+            assert_eq!(count_selects(&s.m), guards, "{case}");
+        }
+    }
+
+    #[test]
+    fn saturate_proves_range_separately_from_zero_sign() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let ty = s.t.f32;
+        for (bits, clear_sign) in [
+            (0x8000_0000, false), // -0
+            (0x8000_0001, false), // can flush to -0
+            (0x0000_0000, true),
+            (0x3f00_0000, true),
+            (0x7f80_0000, true), // +Inf clamps to 1
+            (0xff80_0000, false), // no sign proof required
+            (0x7fc0_0000, false), // no sign proof required
+        ] {
+            let x = s.m.f32(bits);
+            let sat = s.op(b, "unary.f32", Attr::ReadNone, ty, 7, &[x]);
+            let p = s.m.float_nonneg_info(sat, 8);
+            assert_eq!(p.bound, Some(0.0), "{bits:#x}");
+            assert!(p.unit_interval, "{bits:#x}");
+            assert_eq!(p.nonneg_zero, clear_sign, "{bits:#x}");
+        }
+    }
+
+    #[test]
     fn folds_all_bit_exact_positive_cases() {
         let run_case = |kind: u8| -> usize {
             let mut s = Shader::new(false);
@@ -10427,16 +10488,20 @@ mod legacy_mul_fold_tests {
             let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
             let yf = s.m.cast(b, Cast::Bitcast, yi, f32t);
             let sat_x = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[xf]);
-            let sat_y = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[yf]);
+            let abs_y = s.op(b, "unary.f32", Attr::ReadNone, f32t, 6, &[yf]);
+            let sat_y = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[abs_y]);
             let abs_x = s.op(b, "unary.f32", Attr::ReadNone, f32t, 6, &[xf]);
             let half = s.m.f32(0.5f32.to_bits());
             let one = s.m.f32(1.0f32.to_bits());
             let two = s.m.f32(2.0f32.to_bits());
 
             let out = match kind {
-                // 0: saturate(x) * saturate(y)
-                0 => emit_legacy_mul(&mut s, b, sat_x, sat_y),
-                // 1: (1.0 - saturate(x)) * saturate(y)
+                // 0: Both saturates have an independent sign proof.
+                0 => {
+                    let sx = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[abs_x]);
+                    emit_legacy_mul(&mut s, b, sx, sat_y)
+                }
+                // 1: (1.0 - saturate(x)) * saturate(abs(y))
                 1 => {
                     let inv = s.m.bin(b, Bin::Sub, one, sat_x);
                     emit_legacy_mul(&mut s, b, inv, sat_y)
@@ -10453,7 +10518,7 @@ mod legacy_mul_fold_tests {
                     let sq = s.op(b, "unary.f32", Attr::ReadNone, f32t, 24, &[abs_x]);
                     emit_legacy_mul(&mut s, b, sq, half)
                 }
-                // 5: Exp(saturate(x)) * saturate(y)
+                // 5: Exp(saturate(x)) * saturate(abs(y))
                 5 => {
                     let ex = s.op(b, "unary.f32", Attr::ReadNone, f32t, 21, &[sat_x]);
                     emit_legacy_mul(&mut s, b, ex, sat_y)
@@ -10505,8 +10570,11 @@ mod legacy_mul_fold_tests {
             let (xi, yi) = load_two_u32s(&mut s, b);
             let xf = s.m.cast(b, Cast::Bitcast, xi, f32t);
             let yf = s.m.cast(b, Cast::Bitcast, yi, f32t);
-            let sat_x = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[xf]);
             let abs_x = s.op(b, "unary.f32", Attr::ReadNone, f32t, 6, &[xf]);
+            // Do not let a missing sign proof mask the trap under test.
+            let sat_x = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[abs_x]);
+            let abs_y = s.op(b, "unary.f32", Attr::ReadNone, f32t, 6, &[yf]);
+            let sat_y = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[abs_y]);
             let half = s.m.f32(0.5f32.to_bits());
             let neg_half = s.m.f32((-0.5f32).to_bits());
             let zero = s.m.f32(0);
@@ -10520,14 +10588,13 @@ mod legacy_mul_fold_tests {
                 // 1: SiToFp can be negative -> (-1.0) * (+0.0) = -0.0
                 1 => {
                     let si = s.m.cast(b, Cast::SiToFp, xi, f32t);
-                    emit_legacy_mul(&mut s, b, si, sat_x)
+                    emit_legacy_mul(&mut s, b, si, sat_y)
                 }
                 // 2: negative constant factor (-0.5) * (+0.0) = -0.0
                 2 => emit_legacy_mul(&mut s, b, sat_x, neg_half),
                 // 3: dynamic value capped by a positive subnormal can be +0.0/subnormal -> (+0.0) * (+Inf) = NaN
                 3 => {
                     let sub = s.m.f32(0x0000_0001);
-                    let sat_y = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[yf]);
                     let small = s.op(b, "binary.f32", Attr::ReadNone, f32t, 36, &[sat_y, sub]);
                     emit_legacy_mul(&mut s, b, abs_x, small)
                 }
@@ -10544,23 +10611,23 @@ mod legacy_mul_fold_tests {
                 // 6: Exp(unknown) can be +Inf -> (+Inf) * (+0.0) = NaN
                 6 => {
                     let ex = s.op(b, "unary.f32", Attr::ReadNone, f32t, 21, &[xf]);
-                    emit_legacy_mul(&mut s, b, ex, sat_x)
+                    emit_legacy_mul(&mut s, b, ex, sat_y)
                 }
                 // 7: FDiv by tiny normal constant (1e-35) can overflow UiToFp to +Inf
                 7 => {
                     let ui = s.m.cast(b, Cast::UiToFp, xi, f32t);
                     let tiny = s.m.f32(1e-35f32.to_bits());
                     let q = s.m.bin(b, Bin::SDiv, ui, tiny);
-                    emit_legacy_mul(&mut s, b, q, sat_x)
+                    emit_legacy_mul(&mut s, b, q, sat_y)
                 }
                 // 8: FDiv sat_x / f32::MIN_POSITIVE hits bound 0 - (-126) = 126 (must stay unbounded)
                 8 => {
                     let min_pos = s.m.f32(f32::MIN_POSITIVE.to_bits());
                     let q = s.m.bin(b, Bin::SDiv, sat_x, min_pos);
-                    emit_legacy_mul(&mut s, b, q, sat_x)
+                    emit_legacy_mul(&mut s, b, q, sat_y)
                 }
-                // 9: FAbs(x) * saturate(y): FAbs(x) can be +Inf, and +Inf * +0.0 = NaN
-                9 => emit_legacy_mul(&mut s, b, abs_x, sat_x),
+                // 9: FAbs(x) * saturate(abs(y)): FAbs(x) can be +Inf, and +Inf * +0.0 = NaN
+                9 => emit_legacy_mul(&mut s, b, abs_x, sat_y),
                 // 10: arbitrary unknown floats
                 10 => emit_legacy_mul(&mut s, b, xf, yf),
                 // 11: Round(unknown) can return -0.0 for x = -0.1
@@ -10571,7 +10638,7 @@ mod legacy_mul_fold_tests {
                 // 12: Frc(unknown) can be NaN for x = ±Inf
                 _ => {
                     let fr = s.op(b, "unary.f32", Attr::ReadNone, f32t, 22, &[xf]);
-                    emit_legacy_mul(&mut s, b, fr, sat_x)
+                    emit_legacy_mul(&mut s, b, fr, sat_y)
                 }
             };
             sink_f32(&mut s, b, out);
@@ -10609,8 +10676,10 @@ mod legacy_mul_fold_tests {
         let (xi, yi) = load_two_u32s(&mut s_fmin, bf);
         let xf = s_fmin.m.cast(bf, Cast::Bitcast, xi, f32t);
         let yf = s_fmin.m.cast(bf, Cast::Bitcast, yi, f32t);
-        let sat_x = s_fmin.op(bf, "saturate.f32", Attr::ReadNone, f32t, 7, &[xf]);
-        let sat_y = s_fmin.op(bf, "saturate.f32", Attr::ReadNone, f32t, 7, &[yf]);
+        let abs_x = s_fmin.op(bf, "unary.f32", Attr::ReadNone, f32t, 6, &[xf]);
+        let abs_y = s_fmin.op(bf, "unary.f32", Attr::ReadNone, f32t, 6, &[yf]);
+        let sat_x = s_fmin.op(bf, "unary.f32", Attr::ReadNone, f32t, 7, &[abs_x]);
+        let sat_y = s_fmin.op(bf, "unary.f32", Attr::ReadNone, f32t, 7, &[abs_y]);
         let out_fmin = emit_legacy_mul_fmin(&mut s_fmin, bf, sat_x, sat_y);
         sink_f32(&mut s_fmin, bf, out_fmin);
         let min_sub = s_fmin.m.f32(0x0000_0001);

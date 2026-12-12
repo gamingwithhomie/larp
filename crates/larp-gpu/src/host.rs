@@ -12518,6 +12518,21 @@ impl Host {
         Ok(())
     }
 
+    pub(crate) fn initialize_marker_layer(&self, markers: &ID3D12Resource) -> windows::core::Result<()> {
+        let list = self.new_list()?;
+        list.keep(markers);
+        // SAFETY: the target starts in render-target state on this open list.
+        unsafe { list.list.ClearRenderTargetView(self.rtv(0, Some(markers), None), &[0.0; 4], None) };
+        list.close();
+        if late() {
+            self.execute_own(&list, std::iter::empty());
+        } else {
+            self.execute(&[&list]);
+        }
+        retire(list);
+        Ok(())
+    }
+
     /// Sends `list`, a closed list of ours (the present's copy), as a
     /// flight ([`late`]): not waited for, settled with the
     /// others. `textures` are the title textures the copy or plane draws
@@ -16336,66 +16351,122 @@ fn for_pieces(start: usize, len: usize, step: usize, mut f: impl FnMut(usize, us
     }
 }
 
+/// A buffer of `size` bytes the card writes and we read (a read back), in
+/// the state copies into it need, counted in `pool` (`crate::hostmem`).
+#[track_caller]
+pub(crate) fn read_back_buffer_on(device: &ID3D12Device, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+    // A piece of a heap of ours (`crate::heaps`): a copy fills what is
+    // read from it.
+    if let Some(buffer) = crate::heaps::buffer(
+        device,
+        crate::heaps::Kind::ReadBack,
+        pool,
+        size,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_FLAG_NONE,
+    ) {
+        note_buffer("read-back", &buffer, size);
+        return Some(buffer);
+    }
+    crate::made::at("read-back buffer", size);
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_READBACK,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of a read-back buffer.
+    let made = unsafe {
+        device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            &mut buffer,
+        )
+    };
+    match made {
+        Ok(()) => buffer.inspect(|b| {
+            crate::hostmem::committed(pool, &heap, b);
+            crate::residency::set_resource(device, b, crate::residency::Priority::Low);
+            note_buffer("read-back", b, size);
+        }),
+        Err(e) => {
+            tracing::warn!(error = %e, size, "host buffers: no read-back buffer");
+            None
+        }
+    }
+}
+
+/// A device-local buffer shaders may write (unordered access) and indirect
+/// execution may read, starting in the common state, counted in `pool`
+/// (`crate::hostmem`).
+#[track_caller]
+pub(crate) fn uav_buffer_on(device: &ID3D12Device, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+    crate::made::at("card buffer", size);
+    MADE[4].fetch_add(1, Ordering::Relaxed);
+    MADE[5].fetch_add(size, Ordering::Relaxed);
+    let heap = D3D12_HEAP_PROPERTIES {
+        Type: D3D12_HEAP_TYPE_DEFAULT,
+        ..Default::default()
+    };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size.max(1),
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of a device-local buffer.
+    let made = unsafe {
+        device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut buffer,
+        )
+    };
+    match made {
+        Ok(()) => buffer.inspect(|b| {
+            crate::hostmem::committed(pool, &heap, b);
+            crate::residency::set_resource(device, b, crate::residency::Priority::Elevated);
+            note_buffer("unordered access", b, size);
+        }),
+        Err(e) => {
+            tracing::warn!(error = %e, size, "host buffers: no unordered-access buffer");
+            None
+        }
+    }
+}
+
 impl Host {
-    /// A buffer of `size` bytes the card writes and we read (a read back),
-    /// in the state copies into it need, counted in `pool`
-    /// (`crate::hostmem`).
+    /// [`read_back_buffer_on`] this host's device.
     #[track_caller]
     pub(crate) fn read_back_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
-        // A piece of a heap of ours (`crate::heaps`): a copy fills what is
-        // read from it.
-        if let Some(buffer) = crate::heaps::buffer(
-            &self.device,
-            crate::heaps::Kind::ReadBack,
-            pool,
-            size,
-            D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_FLAG_NONE,
-        ) {
-            note_buffer("read-back", &buffer, size);
-            return Some(buffer);
-        }
-        crate::made::at("read-back buffer", size);
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_READBACK,
-            ..Default::default()
-        };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: size.max(1),
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
-        };
-        let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a read-back buffer.
-        let made = unsafe {
-            self.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                None,
-                &mut buffer,
-            )
-        };
-        match made {
-            Ok(()) => buffer.inspect(|b| {
-                crate::hostmem::committed(pool, &heap, b);
-                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Low);
-                note_buffer("read-back", b, size);
-            }),
-            Err(e) => {
-                tracing::warn!(error = %e, size, "host buffers: no read-back buffer");
-                None
-            }
-        }
+        read_back_buffer_on(&self.device, pool, size)
     }
 
     /// A buffer in the upload heap, mapped for writing, counted in `pool`
@@ -20386,11 +20457,8 @@ impl Host {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| println!("resolution     title presented a {}x{} primary plane", own.0, own.1));
         }
-        // The first plane is copied where it has the picture's size and no
-        // exposure adjustment is active; otherwise it is drawn through `planes`.
-        let whole = own == (width, height)
-            && !crate::planes::exposure_active()
-            && crate::planes::aspect_viewport([width, height]).is_none();
+        let ui = crate::hud_layout::frame();
+        let whole = crate::planes::can_copy_scene([own.0, own.1], [width, height], ui);
         if !over.is_empty() {
             static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !ONCE.swap(true, Ordering::Relaxed) {
@@ -20559,10 +20627,20 @@ impl Host {
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false, ui);
                 }
                 for plane in &over {
-                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                    if ui.canvas.is_some()
+                        && let Some(markers) = crate::world_marker::layer(&plane.0.texture)
+                    {
+                        let draw = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                        let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                        list.ResourceBarrier(&[transition(&markers, draw, read)]);
+                        crate::planes::record_markers(self, list, &back, [width, height], format, &markers, plane.1);
+                        list.ResourceBarrier(&[transition(&markers, read, draw)]);
+                        copy.keep(&markers);
+                    }
+                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true, ui);
                 }
             }
             let capture = crate::capture::wanted(frame)
@@ -20595,6 +20673,7 @@ impl Host {
             }
             crate::cardzones::layer_close(list);
             copy.close();
+            let cuts = crate::hud_plane::recorded_into(list);
             let flown = match slot {
                 Some(i) => {
                     let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
@@ -20613,6 +20692,9 @@ impl Host {
             if let Some(panel) = overlay {
                 // Until the list that copies from it has run.
                 retire(panel);
+            }
+            for cuts in cuts {
+                retire(cuts);
             }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
@@ -21526,55 +21608,10 @@ impl Host {
             .as_ref()
     }
 
-    /// A device-local buffer shaders may write (unordered access) and indirect
-    /// execution may read, starting in the common state, counted in `pool`
-    /// (`crate::hostmem`).
+    /// [`uav_buffer_on`] this host's device.
     #[track_caller]
     pub(crate) fn uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
-        crate::made::at("card buffer", size);
-        MADE[4].fetch_add(1, Ordering::Relaxed);
-        MADE[5].fetch_add(size, Ordering::Relaxed);
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
-        };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: size.max(1),
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        };
-        let mut buffer: Option<ID3D12Resource> = None;
-        // SAFETY: plain creation of a device-local buffer.
-        let made = unsafe {
-            self.device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut buffer,
-            )
-        };
-        match made {
-            Ok(()) => buffer.inspect(|b| {
-                crate::hostmem::committed(pool, &heap, b);
-                crate::residency::set_resource(&self.device, b, crate::residency::Priority::Elevated);
-                note_buffer("unordered access", b, size);
-            }),
-            Err(e) => {
-                tracing::warn!(error = %e, size, "host buffers: no unordered-access buffer");
-                None
-            }
-        }
+        uav_buffer_on(&self.device, pool, size)
     }
 
     /// Title memory synchronized with enhanced barriers. Creating the buffer

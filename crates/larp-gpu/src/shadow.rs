@@ -1681,14 +1681,7 @@ static OWNED_COPY_STATS: [[AtomicU64; OWNED_COPY_STAT_FIELDS]; OWNED_COPY_ROUTES
     [const { [const { AtomicU64::new(0) }; OWNED_COPY_STAT_FIELDS] }; OWNED_COPY_ROUTES];
 
 fn owned_copy_stats_enabled() -> bool {
-    *OWNED_COPY_STATS_ENABLED.get_or_init(|| {
-        std::env::var("LARP_OWNED_COPY_STATS").is_ok_and(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "on" | "true"
-            )
-        })
-    })
+    *OWNED_COPY_STATS_ENABLED.get_or_init(|| larp_core::switch::on("LARP_OWNED_COPY_STATS"))
 }
 
 fn owned_copy_size_bucket(size: u64) -> usize {
@@ -1732,6 +1725,8 @@ fn record_owned_copy_stats(route: usize, padded_size: u64) {
     OWNED_COPY_STATS[route][OWNED_COPY_SIZE_BUCKETS].fetch_add(padded_size, Ordering::Relaxed);
 }
 
+/// Takes the counts and zeroes them, one field at a time: a copy recorded
+/// meanwhile can have its count in one report and its bytes in the next.
 fn take_owned_copy_stats() -> Option<[[u64; OWNED_COPY_STAT_FIELDS]; OWNED_COPY_ROUTES]> {
     owned_copy_stats_enabled().then(|| {
         std::array::from_fn(|route| {

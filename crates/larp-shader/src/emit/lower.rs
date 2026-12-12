@@ -8224,6 +8224,31 @@ impl<'a> Lower<'a> {
 
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         if !rtz {
+            if host_uses_native_f16() {
+                let c = self.cur;
+                let x = self.as_int(f);
+                let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+                let (k13, k16) = (k(self, 13), k(self, 16));
+                let t = self.s.m.bin(c, Bin::LShr, x, k16);
+                let m = k(self, 0x8000);
+                let sign = self.s.m.bin(c, Bin::And, t, m);
+                let m = k(self, 0x7FFF_FFFF);
+                let a = self.s.m.bin(c, Bin::And, x, m);
+                let infinity = k(self, 0x7F80_0000);
+                self.s.flags |= flags::NATIVE_LOW_PRECISION;
+                let f16t = self.s.m.half();
+                let h = self.s.m.cast(c, Cast::FpTrunc, f, f16t);
+                let r = self.half_to_i32(h);
+                // Hardware `fptrunc` canonicalizes NaNs; preserve the sign and top
+                // quieted payload bits to match RDNA2 and the software path below.
+                let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+                let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+                let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+                let payload = self.s.m.bin(c, Bin::And, payload, low10);
+                let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+                let nan = self.s.m.bin(c, Bin::Or, nan, sign);
+                return self.s.m.select(c, is_nan, nan, r);
+            }
             // The nearest-even branches below are kept as the reference this
             // conversion-free form must match; `rne_tests` compares them.
             return self.f16_bits_rne(f);
@@ -8238,21 +8263,6 @@ impl<'a> Lower<'a> {
         let m = k(self, 0x7FFF_FFFF);
         let a = self.s.m.bin(c, Bin::And, x, m);
         let infinity = k(self, 0x7F80_0000);
-        if !rtz && host_uses_native_f16() {
-            self.s.flags |= flags::NATIVE_LOW_PRECISION;
-            let f16t = self.s.m.half();
-            let h = self.s.m.cast(c, Cast::FpTrunc, f, f16t);
-            let r = self.half_to_i32(h);
-            // Hardware `fptrunc` canonicalizes NaNs; preserve the sign and top
-            // quieted payload bits to match RDNA2 and the software path below.
-            let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
-            let payload = self.s.m.bin(c, Bin::LShr, a, k13);
-            let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
-            let payload = self.s.m.bin(c, Bin::And, payload, low10);
-            let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
-            let nan = self.s.m.bin(c, Bin::Or, nan, sign);
-            return self.s.m.select(c, is_nan, nan, r);
-        }
         // Normal halves: the exponent rebased, the mantissa rounded.
         let bias = k(self, 0x3800_0000);
         let rebased = self.s.m.bin(c, Bin::Sub, a, bias);
@@ -15782,13 +15792,11 @@ impl<'a> Lower<'a> {
         };
         let h = self.half_src(inst, k)?;
         let f32t = self.s.t.f32;
-        let mut f = if host_uses_native_f16() {
-            let half = self.i32_to_half(h);
-            self.s.m.cast(self.cur, Cast::FpExt, half, f32t)
-        } else {
-            self.s
-                .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h])
-        };
+        // Keep single-op `legacyF16ToF32` on the f32 path even when native f16 is on:
+        // it is exact for every half and avoids emitting 3 ops (`trunc` + `bitcast` + `fpext`).
+        let mut f = self
+            .s
+            .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
         if v.abs >> k & 1 != 0 {
             f = self.unary(6, f);
         }
@@ -21831,7 +21839,9 @@ pub(in crate::emit) mod int_image_load_tests {
         let body = vop3_omod(0x135, 0, 256 + 1, 256 + 2, 0, 3);
         let dxil = with_native_f16(true, || emit_image_load_cs(&body));
         let (muls, fpexts, fptruncs, f32_consts, f16_consts) = inspect_f16_ops(&dxil);
-        assert_eq!(fpexts, 2, "expected 2 fpext half->float before f32 mul+omod");
+        let names = dxil_names(&dxil);
+        assert!(names.iter().any(|n| n == "dx.op.legacyF16ToF32"), "expected legacyF16ToF32 on f32 omod path: {names:?}");
+        assert_eq!(fpexts, 0, "half_fsrc on f32 path should keep single-op legacyF16ToF32 without fpext");
         assert_eq!(muls, 2, "expected f32 product mul + f32 omod mul");
         assert_eq!(fptruncs, 1, "expected single final fptrunc float->half after omod");
         assert!(f32_consts.contains(&0.5f32.to_bits()), "expected f32 0.5 omod constant: {f32_consts:?}");
@@ -21854,7 +21864,9 @@ pub(in crate::emit) mod int_image_load_tests {
         let body = vop3_omod(0x135, 0, 256 + 1, 256 + 2, 0, 2);
         let dxil = with_native_f16(true, || emit_image_load_cs(&body));
         let (muls, fpexts, fptruncs, f32_consts, f16_consts) = inspect_f16_ops(&dxil);
-        assert_eq!(fpexts, 2, "expected 2 fpext half->float before f32 mul+omod");
+        let names = dxil_names(&dxil);
+        assert!(names.iter().any(|n| n == "dx.op.legacyF16ToF32"), "expected legacyF16ToF32 on f32 omod path: {names:?}");
+        assert_eq!(fpexts, 0, "half_fsrc on f32 path should keep single-op legacyF16ToF32 without fpext");
         assert_eq!(muls, 2, "expected f32 product mul + f32 omod mul");
         assert_eq!(fptruncs, 1, "expected single final fptrunc float->half after omod");
         assert!(f32_consts.contains(&4.0f32.to_bits()), "expected f32 4.0 omod constant: {f32_consts:?}");

@@ -172,7 +172,6 @@ pub(crate) enum Cast {
     UiToFp = 5,
     SiToFp = 6,
     FpTrunc = 7,
-    FpExt = 8,
     Bitcast = 11,
 }
 

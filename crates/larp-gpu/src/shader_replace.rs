@@ -1468,9 +1468,8 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+    use super::{File, NvidiaShadowPolicy, attach_variants_with, nvidia_shadow_policy, o3_for_heap};
 
-    use super::{File, attach_variants_with, o3_for_heap};
     use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
 

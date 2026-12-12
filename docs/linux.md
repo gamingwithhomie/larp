@@ -105,7 +105,7 @@ The file is read at each launch. A copy in `~/.config/larp/launch.ini` wins over
 cp linux/launch.ini ~/.config/larp/launch.ini
 ```
 
-A `LARP_*` variable already in your environment, or set in `linux.env`, wins over both files. Only the switches named in `launch.ini` are read: a variable that names a file or folder (`LARP_SDL_PATH`, `LARP_DLSS_PATH`, `LARP_FSR_PATH`, `LARP_DITTOSR_PATH`, `LARP_GAME_EXE`, `LARP_HOME`, `LARP_PIPELINE_CACHE_DIR`, `LARP_CONTROLS_INI`, the `LARP_LINUX_*` folders) is refused with a warning and belongs in `linux.env`, since it says what `larp` opens rather than how it behaves. `linux/run.sh --print-env` prints what a run will actually use: every switch `launch.ini` may set, with the ones nothing set marked `(unset)` so a blank value and an unset one are told apart.
+A `LARP_*` variable already in your environment, or set in `linux.env`, wins over both files. A switch named in a file wins over `settings.ini` for the run, and where it is one of `F10`'s rows it fixes that row, so `F10` cannot change it until the next launch; a switch left commented is `F10`'s and `settings.ini`'s to choose. Only the switches named in `launch.ini` are read: a variable that names a file or folder (`LARP_SDL_PATH`, `LARP_DLSS_PATH`, `LARP_FSR_PATH`, `LARP_DITTOSR_PATH`, `LARP_GAME_EXE`, `LARP_HOME`, `LARP_PIPELINE_CACHE_DIR`, `LARP_CONTROLS_INI`, the `LARP_LINUX_*` folders) is refused with a warning and belongs in `linux.env`, since it says what `larp` opens rather than how it behaves. `linux/run.sh --print-env` prints what a run will actually use: every switch `launch.ini` may set, with the ones nothing set marked `(unset)` so a blank value and an unset one are told apart.
 
 ---
 

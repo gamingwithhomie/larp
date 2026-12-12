@@ -53,6 +53,10 @@
 //! Sharing is for a card that has no room for a host copy each
 //! (`crate::cardmem::share_pool`); with room, nothing here is used.
 //!
+//! The memory of a texture taken into use holds what the member before it
+//! left: `crate::barriers` gives it zeros where the title's shaders may read
+//! it unwritten.
+//!
 //! Lock order: [`STATE`] is taken under a texture's own lock
 //! (`crate::resource` `hosted`); a buffer's copy asks for its place with no
 //! lock of `crate::shadow`'s held. Under it only the reservations' lock

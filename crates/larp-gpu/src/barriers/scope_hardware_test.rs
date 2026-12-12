@@ -5,16 +5,17 @@ use std::sync::atomic::{AtomicI32, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
-    DXGI_SAMPLE_DESC,
+    DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_SAMPLE_DESC,
 };
 use windows::core::{IUnknown, Interface, PCSTR};
 
 use super::{
     ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_DEPTH_STENCIL_WRITE, ACCESS_NO_ACCESS,
-    GROUP_TEXTURE, Group, LAYOUT_COPY_DEST, LAYOUT_COPY_SOURCE, LAYOUT_DEPTH_STENCIL_READ,
-    LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_RENDER_TARGET, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS,
-    SYNC_COPY, SYNC_DEPTH_STENCIL, SYNC_NONE, TextureRecord, WHOLE, title_groups,
-    title_transition,
+    ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS, GROUP_TEXTURE, Group,
+    LAYOUT_COPY_DEST, LAYOUT_COPY_SOURCE, LAYOUT_DEPTH_STENCIL_READ, LAYOUT_DEPTH_STENCIL_WRITE,
+    LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS,
+    SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_DEPTH_STENCIL, SYNC_NONE,
+    SYNC_RENDER_TARGET, TextureRecord, WHOLE, title_groups, title_transition,
 };
 use crate::copyback::{self, buffers};
 use crate::host::{Host, HostList, host, transition, wait_test_support};
@@ -117,10 +118,14 @@ fn mip_one_barrier(list: &HostList, texture: This, from_undefined: bool) {
 }
 
 fn title_barrier(list: &HostList, entry: TextureRecord) {
+    title_barriers(list, &[entry]);
+}
+
+fn title_barriers(list: &HostList, entries: &[TextureRecord]) {
     let group = Group {
         kind: GROUP_TEXTURE,
-        count: 1,
-        records: from_ref(&entry).cast(),
+        count: entries.len() as u32,
+        records: entries.as_ptr().cast(),
     };
     title_groups(list, 1, from_ref(&group).cast());
 }
@@ -434,6 +439,194 @@ fn place_pool(base: usize, parts: usize) {
     crate::regions::reserved(base, len, kind, flags, protect, false);
 }
 
+/// The title's members of a pool that shares memory, through the calls the
+/// title makes: one is filled, another of the same pages is discarded into
+/// a layout shaders read, part of it is written, and the rest must be zero.
+/// With no discard it holds the first one's texels, which shows the two do
+/// share memory here.
+#[test]
+#[ignore = "requires hardware D3D12 enhanced barriers and LARP_D3D12_DEBUG=1; run in isolation"]
+fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
+    // Read once, at the first host copy in a pool. (Run in isolation.)
+    unsafe { std::env::set_var("LARP_ALIAS_SHARE", "1") };
+    let host = host().expect("D3D12 host with enhanced barriers");
+    eprintln!("D3D12 adapter: {}", wait_test_support::adapter_name(host));
+    static ERROR: AtomicI32 = AtomicI32::new(-1);
+    let callback = Callback::listen(host, &ERROR)
+        .expect("enable LARP_D3D12_DEBUG=1 with Windows Graphics Tools installed");
+    const HALF: usize = 64 << 20;
+    // Never given back: the title's memory outlives its resources.
+    let room = std::alloc::Layout::from_size_align(2 * HALF, 64 << 10).unwrap();
+    let base = unsafe { std::alloc::alloc_zeroed(room) } as usize;
+    assert_ne!(base, 0);
+    POOL_AT.store(base, Relaxed);
+    POOL_PART.store(HALF, Relaxed);
+    crate::regions::mapped_pages_from(parts_share);
+
+    const NOTHING: (u32, u32, u32) = (SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED);
+    const TARGET: (u32, u32, u32) = (
+        SYNC_RENDER_TARGET,
+        ACCESS_RENDER_TARGET,
+        LAYOUT_RENDER_TARGET,
+    );
+    const UNORDERED: (u32, u32, u32) = (
+        SYNC_COMPUTE_SHADING,
+        ACCESS_UNORDERED_ACCESS,
+        LAYOUT_UNORDERED_ACCESS,
+    );
+    const READ: (u32, u32, u32) = (
+        SYNC_ALL_SHADING,
+        ACCESS_SHADER_RESOURCE,
+        LAYOUT_SHADER_RESOURCE,
+    );
+    const COPY_TO: (u32, u32, u32) = (SYNC_COPY, ACCESS_COPY_DEST, LAYOUT_COPY_DEST);
+    const COPY_FROM: (u32, u32, u32) = (SYNC_COPY, ACCESS_COPY_SOURCE, LAYOUT_COPY_SOURCE);
+    let (rt, ua) = (
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    );
+    let (typed, typeless) = (
+        DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R16G16B16A16_TYPELESS,
+    );
+    // 8 bytes a texel: 16 MiB flat, past one copy of zeros; 16 MiB deep.
+    let shaped = |deep: bool, format, flags| D3D12_RESOURCE_DESC1 {
+        Dimension: if deep {
+            D3D12_RESOURCE_DIMENSION_TEXTURE3D
+        } else {
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        },
+        Width: if deep { 256 } else { 2048 },
+        Height: if deep { 256 } else { 1024 },
+        DepthOrArraySize: if deep { 32 } else { 1 },
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Flags: flags,
+        ..Default::default()
+    };
+    let filler = D3D12_RESOURCE_DESC1 {
+        Height: 3072,
+        ..shaped(false, typed, rt | ua)
+    };
+    const DISCARD: u32 = 1;
+    const WRITTEN: usize = 512;
+    for (what, desc, to, flags, zero) in [
+        ("no discard", shaped(false, typed, ua), UNORDERED, 0, false),
+        (
+            "target, unordered",
+            shaped(false, typed, rt | ua),
+            UNORDERED,
+            DISCARD,
+            true,
+        ),
+        (
+            "target, read",
+            shaped(false, typed, rt | ua),
+            READ,
+            DISCARD,
+            true,
+        ),
+        (
+            "unordered only",
+            shaped(false, typed, ua),
+            UNORDERED,
+            DISCARD,
+            true,
+        ),
+        (
+            "volume, unordered only",
+            shaped(true, typed, ua),
+            UNORDERED,
+            DISCARD,
+            true,
+        ),
+        (
+            "typeless, unordered only",
+            shaped(false, typeless, ua),
+            UNORDERED,
+            DISCARD,
+            true,
+        ),
+    ] {
+        // The title's pool is placed anew, and its members made, before one is used.
+        place_pool(base, 2);
+        let [first, second] = TitleTexture::in_pool([(base, &filler), (base + HALF, &desc)]);
+        assert!(
+            first.1.pooled() && second.1.pooled(),
+            "placed in the pool's heap"
+        );
+
+        let mut list = host.new_list().unwrap();
+        list.mark_title();
+        title_barrier(&list, first.entry(NOTHING, TARGET, DISCARD));
+        let rtv = host.rtv(0, Some(&first.1.texture), None);
+        unsafe { list.list.ClearRenderTargetView(rtv, &[0.75; 4], None) };
+        // One is let go and the other taken into use in one call, with no
+        // wait for the first's draws but its own.
+        title_barriers(
+            &list,
+            &[
+                first.entry(TARGET, NOTHING, 0),
+                second.entry(NOTHING, to, flags),
+            ],
+        );
+        callback.assert_clean();
+        // What the title writes then stands: a run of texels of the first's.
+        title_barriers(&list, &[second.entry(to, COPY_TO, 0)]);
+        let written = [0x3Cu8; WRITTEN];
+        let (source, bytes) = list.upload(host, WRITTEN as u64).unwrap();
+        unsafe { bytes.copy_from(written.as_ptr(), WRITTEN) };
+        let at = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(&second.1.texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: 0,
+            },
+        };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(&source) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: desc.Format,
+                        Width: (WRITTEN / 8) as u32,
+                        Height: 1,
+                        Depth: 1,
+                        RowPitch: WRITTEN as u32,
+                    },
+                },
+            },
+        };
+        // Both are borrowed, and outlive the synchronous submission.
+        unsafe { list.list.CopyTextureRegion(&at, 0, 0, 0, &from, None) };
+        title_barrier(&list, second.entry(COPY_TO, COPY_FROM, 0));
+        let (buffer, placed) =
+            crate::capture::read_back(&host.device, &list.list, &second.1.texture).unwrap();
+        let shape = placed.Footprint;
+        let rows = (shape.Height * shape.Depth) as usize;
+        let (row, pitch) = (shape.Width as usize * 8, shape.RowPitch as usize);
+        let mut texels = vec![0xAAu8; row * rows];
+        list.defer_read_back(buffer, texels.as_mut_ptr(), [row, rows, pitch]);
+        list.close();
+        host.execute(&[&list]);
+        callback.assert_clean();
+        assert_eq!(texels[..WRITTEN], written, "{what}: what the title wrote");
+        let stale = texels[WRITTEN..].iter().filter(|&&b| b != 0).count();
+        eprintln!("{what}: {stale} of {} bytes not zero", texels.len());
+        if zero {
+            assert_eq!(stale, 0, "{what}: bytes that hold another member's texels");
+        } else {
+            assert_ne!(stale, 0, "{what}: the two members do not share memory");
+        }
+    }
+}
+
 /// The title places its pool again while view slots still show members of
 /// the one before: a slot whose view has ended lets go of its resource, one
 /// whose view is live goes on showing it, and the old heap goes with the
@@ -528,9 +721,6 @@ fn a_replaced_pool_goes_once_no_live_view_shows_it_on_hardware() {
 
     // The live one has texels to be found after the pool is placed again.
     const NOTHING: (u32, u32, u32) = (SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED);
-    // D3D12's barrier values for a render target.
-    const SYNC_RENDER_TARGET: u32 = 0x40;
-    const ACCESS_RENDER_TARGET: u32 = 0x8;
     const TARGET: (u32, u32, u32) = (
         SYNC_RENDER_TARGET,
         ACCESS_RENDER_TARGET,
@@ -603,6 +793,6 @@ fn a_replaced_pool_goes_once_no_live_view_shows_it_on_hardware() {
     assert_eq!(shared(), one);
     still(ALONE, &alone);
     still(NEXT, &next);
-    assert!(crate::poolheap::heap_of(&next.1.texture).is_some());
+    assert!(next.1.pooled());
     callback.assert_clean();
 }

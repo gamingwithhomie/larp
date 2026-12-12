@@ -89,8 +89,8 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
     D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
-    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12Fence,
-    ID3D12GraphicsCommandList, ID3D12Resource,
+    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATES, ID3D12CommandAllocator, ID3D12CommandList,
+    ID3D12Fence, ID3D12GraphicsCommandList, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
@@ -1671,9 +1671,306 @@ fn late_pacer_skips_only_superseded_generated_pictures() {
     assert!(q.is_empty());
 }
 
+/// Frame generation's side of the present queue (`crate::present_queue`):
+/// its pictures are copied into the swap chain's buffer and presented
+/// there, each behind our fence's value for the list that made it. A
+/// frame's pictures are shown at even steps of the title's frame time from
+/// when its first generated one is made, so the title's own picture is
+/// often shown after the title's next present: each frame's pictures are one of two sets in turn, so the next
+/// frame is generated into the other set while this one's still waits.
+struct OnPresentQueue {
+    /// Signalled behind each of our lists on the present queue.
+    fence: ID3D12Fence,
+    sent: u64,
+    /// A list of ours was sent with no signal behind it ([`Owed`]).
+    owed: Owed,
+    lists: Vec<OwnList>,
+    /// Things lists of ours on the present queue name, each until `fence`
+    /// passes its value.
+    retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
+    sets: [Option<Arc<Pictures>>; 2],
+    /// Our value on `fence` behind the last list that read each set: the
+    /// graphics queue waits for it before a frame is generated into the set.
+    read: [u64; 2],
+    /// The number of the title's last frame generated to.
+    frame: u64,
+    waiting: VecDeque<Waiting>,
+    /// The frame whose first picture was sent last, and when.
+    first_sent: Option<(u64, Instant)>,
+    /// When the last picture was sent.
+    last_sent: Option<Instant>,
+    /// The frame [`pacer`] saw made last, and when.
+    made: Option<(u64, Instant)>,
+}
+
+/// A picture of ours that waits to be shown on the present queue.
+struct Waiting {
+    /// When it is shown; `None` until its frame is made.
+    at: Option<Instant>,
+    shown: Shown,
+    pictures: Arc<Pictures>,
+    set: usize,
+    /// Our graphics fence's value behind the list that made it.
+    made_by: u64,
+    frame: u64,
+    /// Its place in its frame: 0 the first generated one, `of` the title's own.
+    place: u32,
+    of: u32,
+}
+
+impl OnPresentQueue {
+    fn new(host: &Host) -> Option<OnPresentQueue> {
+        if crate::present_queue::fallback_forced() {
+            return None;
+        }
+        // SAFETY: plain object creation.
+        let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        Some(OnPresentQueue {
+            fence,
+            sent: 0,
+            owed: Owed::default(),
+            lists: Vec::new(),
+            retiring: Vec::new(),
+            sets: [None, None],
+            read: [0, 0],
+            frame: 0,
+            waiting: VecDeque::new(),
+            first_sent: None,
+            last_sent: None,
+            made: None,
+        })
+    }
+
+    /// The set the title's last frame is generated into.
+    fn set(&self) -> usize {
+        (self.frame % 2) as usize
+    }
+
+    /// [`Owed::settle`] on the present queue: true once every list of ours
+    /// sent there has a signal behind it.
+    fn settle_owed(&mut self) -> bool {
+        let Some(present) = crate::present_queue::get() else { return !self.owed.0 };
+        // SAFETY: the present queue and our fence.
+        self.owed.settle(&mut self.sent, |value| unsafe { present.queue().Signal(&self.fence, value) })
+    }
+}
+
+/// A pool's list was sent, or may have been, with no signal on the pool's
+/// fence behind it ([`Tried::Unsignalled`]): no value of the fence says yet
+/// that it has run. Until a signal is sent behind it:
+/// - what is kept for the pool's lists is kept until the next value, the
+///   one that signal will send ([`Self::behind`]);
+/// - no other list of the pool is sent, nothing waits for the pool's
+///   fence, and the pool does not count as run ([`has_run`]).
+#[derive(Clone, Copy, Default)]
+struct Owed(bool);
+
+impl Owed {
+    /// The value of the pool's fence, of which `sent` was signalled last,
+    /// that is behind every list sent so far.
+    fn behind(self, sent: u64) -> u64 {
+        sent + u64::from(self.0)
+    }
+
+    /// Sends the signal that is owed, if one is, with `signal` (the next
+    /// value on the lists' queue); `sent` is then that value. True if none
+    /// is owed any more.
+    fn settle(&mut self, sent: &mut u64, signal: impl FnOnce(u64) -> windows::core::Result<()>) -> bool {
+        if self.0 && signal(*sent + 1).is_ok() {
+            *sent += 1;
+            self.0 = false;
+        }
+        !self.0
+    }
+
+    /// Signals the next value behind a list of the pool just sent, with
+    /// `signal`: [`Tried::Sent`] with that value, which `sent` is then; or,
+    /// where the signal failed, [`Tried::Unsignalled`], and one is owed
+    /// from then on.
+    fn signal_behind(&mut self, sent: &mut u64, signal: impl FnOnce(u64) -> windows::core::Result<()>) -> Tried {
+        match signal(*sent + 1) {
+            Ok(()) => {
+                *sent += 1;
+                Tried::Sent(*sent)
+            }
+            Err(e) => {
+                self.0 = true;
+                tracing::warn!(error = %e, "frame generation: no signal behind a list of ours; no other is sent on its queue until it has one");
+                Tried::Unsignalled
+            }
+        }
+    }
+}
+
+/// Lets go of what lists of a pool name, each kept until the pool's fence
+/// passes its value, where the fence reads `finished`.
+fn let_go_finished(retiring: &mut Vec<(u64, Box<dyn std::any::Any + Send>)>, finished: u64) {
+    retiring.retain(|(value, _)| *value > finished);
+}
+
+/// What a show list on the present queue reads, `things` and a picture of
+/// `set`, is kept until the value of the present side's fence behind it
+/// ([`Owed::behind`]), and `set` is written again on the graphics queue
+/// only after that value ([`OnPresentQueue::read`]). Also where its
+/// signal failed and it was not counted as sent (`sent` false): it may
+/// run all the same, and the value behind it is then the one the owed
+/// signal sends, never the one before.
+fn kept_for_show(
+    sent: bool,
+    (last, owed): (u64, Owed),
+    set: usize,
+    read: &mut [u64; 2],
+    retiring: &mut Vec<(u64, Box<dyn std::any::Any + Send>)>,
+    things: impl IntoIterator<Item = Box<dyn std::any::Any + Send>>,
+) {
+    let behind = owed.behind(last);
+    retiring.extend(things.into_iter().map(|thing| (behind, thing)));
+    if sent || owed.0 {
+        read[set] = behind;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_show_list_whose_signal_fails_keeps_what_it_reads_and_its_set_past_the_fence_before() {
+    use windows::Win32::Foundation::E_FAIL;
+    // The present side's fence: 7 sent and reached; set 0 last read at 3.
+    let (mut sent, mut owed, mut read) = (7, Owed::default(), [3, 7]);
+    let mut retiring: Vec<(u64, Box<dyn std::any::Any + Send>)> = Vec::new();
+    // A show list for set 0 is sent; the signal behind it fails.
+    let tried = owed.signal_behind(&mut sent, |value| {
+        assert_eq!(value, 8);
+        Err(E_FAIL.into())
+    });
+    assert_eq!(tried, Tried::Unsignalled);
+    assert_eq!(sent, 7);
+    kept_for_show(
+        matches!(tried, Tried::Sent(_)),
+        (sent, owed),
+        0,
+        &mut read,
+        &mut retiring,
+        [Box::new("picture") as Box<dyn std::any::Any + Send>, Box::new("panel")],
+    );
+    // The fence is at the value before (7): what the list reads is not let
+    // go, and its set is written only after a value not yet sent.
+    let_go_finished(&mut retiring, 7);
+    assert_eq!(retiring.len(), 2);
+    assert_eq!(read, [8, 7]);
+    assert!(!has_run(7, sent, owed));
+    // Nor is anything written into the set while the signal is owed: the
+    // frame steps aside where it still cannot be sent.
+    assert!(!owed.settle(&mut sent, |_| Err(E_FAIL.into())));
+    // Once it is sent, it is the value the set waits for and what the list
+    // reads goes with.
+    assert!(owed.settle(&mut sent, |value| {
+        assert_eq!(value, 8);
+        Ok(())
+    }));
+    assert_eq!(read[0], sent);
+    let_go_finished(&mut retiring, 7);
+    assert_eq!(retiring.len(), 2);
+    let_go_finished(&mut retiring, 8);
+    assert!(retiring.is_empty());
+    // A show list that was never sent leaves the set as it was.
+    let mut read = [3, 7];
+    kept_for_show(false, (sent, Owed::default()), 0, &mut read, &mut Vec::new(), []);
+    assert_eq!(read, [3, 7]);
+}
+
+#[cfg(test)]
+#[test]
+fn a_list_sent_without_its_signal_is_owed_one_until_it_is_sent() {
+    use windows::Win32::Foundation::E_FAIL;
+    let (mut owed, mut sent) = (Owed::default(), 4);
+    // Nothing owed: what is kept goes with the last value, nothing is sent.
+    assert_eq!(owed.behind(sent), 4);
+    assert!(owed.settle(&mut sent, |_| panic!("no signal is owed")));
+    // A list went without its signal: what it names is kept until the next
+    // value, which nothing has sent yet, and the pool has not run even
+    // where the fence has come to the last value sent.
+    owed = Owed(true);
+    assert_eq!(owed.behind(sent), 5);
+    assert!(!has_run(4, sent, owed));
+    // The signal fails again: still owed, the value is not counted.
+    assert!(!owed.settle(&mut sent, |_| Err(E_FAIL.into())));
+    assert_eq!((sent, owed.behind(sent)), (4, 5));
+    // It is sent: the next value, behind that list too.
+    assert!(owed.settle(&mut sent, |value| {
+        assert_eq!(value, 5);
+        Ok(())
+    }));
+    assert_eq!((sent, owed.behind(sent)), (5, 5));
+    assert!(!has_run(4, sent, owed));
+    assert!(has_run(5, sent, owed));
+    // A removed device runs nothing more: run, owed or not.
+    assert!(has_run(u64::MAX, sent, Owed(true)));
+}
+
+/// Every list of a pool has run: its fence, of which `sent` was signalled
+/// last, has come to that value and no list is [`Owed`] a signal. A removed
+/// device's fence reads `u64::MAX`: nothing more runs on it, so that counts
+/// whatever is owed.
+fn has_run(completed: u64, sent: u64, owed: Owed) -> bool {
+    completed == u64::MAX || (!owed.0 && completed >= sent)
+}
+
+/// Waits until a pool's lists have run ([`has_run`]), `patience` at most:
+/// a queue that is held up, or a list owed its signal, is not waited out.
+fn wait_run(fence: &ID3D12Fence, sent: u64, owed: Owed, patience: Duration) -> bool {
+    let until = Instant::now() + patience;
+    loop {
+        // SAFETY: the pool's fence.
+        if has_run(unsafe { fence.GetCompletedValue() }, sent, owed) {
+            return true;
+        }
+        if owed.0 || Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
+/// How long [`Presenting::ran`] waits for each queue where the caller
+/// cannot go on before our lists have run.
+const RUN_WAIT: Duration = Duration::from_secs(2);
+
+/// Presenting sides let go ([`switch`]) while lists of theirs had not run:
+/// kept, with everything those lists name, until they have
+/// ([`earlier_ran`]).
+static UNFINISHED: Mutex<Vec<Presenting>> = Mutex::new(Vec::new());
+
+/// Lets go the presenting sides kept in [`UNFINISHED`] whose lists have run
+/// by now; true if none is left.
+fn earlier_ran(host: &Host) -> bool {
+    let mut unfinished = held(&UNFINISHED);
+    unfinished.retain_mut(|p| {
+        let ran = p.ran(host, Duration::ZERO);
+        if ran {
+            p.land();
+        }
+        !ran
+    });
+    unfinished.is_empty()
+}
+
+/// What [`pacer`] does next on the present queue.
+enum Next {
+    /// Nothing waits.
+    Idle,
+    /// Look again: a picture was shown or times were set.
+    Again,
+    /// The first picture that waits is due then.
+    At(Instant),
+    /// Our graphics fence must reach this value, for this frame.
+    Made(u64, u64),
+}
+
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
+    /// Where the swap chain is on the present queue (`crate::present_queue`).
+    on_queue: Option<OnPresentQueue>,
     swap_chain: IDXGISwapChain3,
     /// The size and format of the swap chain's buffers.
     window: ([u32; 2], DXGI_FORMAT),
@@ -1682,6 +1979,8 @@ struct Presenting {
     sent: u64,
     /// Auto-reset Win32 event signalled when `fence` reaches `sent`.
     event: HANDLE,
+    /// A list of ours was sent with no signal behind it ([`Owed`]).
+    owed: Owed,
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
     feature: Option<Arc<Feature>>,
@@ -1723,7 +2022,7 @@ static MIDFRAME_TARGET: AtomicUsize = AtomicUsize::new(0);
 /// Whether single-queue GPU-work-midpoint pacing is enabled for 2x FG
 /// ([`midframe_decide`] of `LARP_FG_MIDFRAME` and the driver's graphics
 /// queue count, [`Host::graphics_queues`]). Decided once, and said once.
-fn midframe_on(host: &Host) -> bool {
+pub(crate) fn midframe_on(host: &Host) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let queues = host.graphics_queues();
@@ -2015,12 +2314,26 @@ impl Presenting {
             // SAFETY: plain auto-reset event creation.
             || unsafe { CreateEventW(None, false, false, None) },
         )?;
+        // Without a fence for its side on the present queue, frame
+        // generation's lists run on the graphics queue as they did before
+        // that queue, and only its presents wait across ([`Self::present`]).
+        let on_queue = crate::present_queue::get().and_then(|_| {
+            let side = OnPresentQueue::new(host);
+            if side.is_none() {
+                tracing::warn!(
+                    "frame generation: its pictures are put into the swap chain on the graphics queue, not on the present queue (no fence for it)"
+                );
+            }
+            side
+        });
         Ok(Presenting {
+            on_queue,
             swap_chain: swap_chain.clone(),
             window,
             fence,
             sent: 0,
             event,
+            owed: Owed::default(),
             lists: Vec::new(),
             pictures: None,
             feature: None,
@@ -2056,7 +2369,8 @@ impl Presenting {
     /// Records with `record` into a list of ours whose last run has
     /// finished (a new one if none has), runs it on the graphics queue and
     /// signals our fence behind it. False if there was no list or it did
-    /// not run. The card's time in the list goes under `name` up to where
+    /// not run, and where a list before it is still [`Owed`] its signal.
+    /// The card's time in the list goes under `name` up to where
     /// `record` marks another (`crate::cardzones::OwnerLanded::mark`).
     fn run(
         &mut self,
@@ -2064,88 +2378,142 @@ impl Presenting {
         name: &'static str,
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
     ) -> bool {
+        if !self.settle_owed(host) {
+            return false;
+        }
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
-        self.retiring.retain(|(value, _)| *value > finished);
+        let_go_finished(&mut self.retiring, finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
-        let index = match self.lists.iter().position(|l| l.sent <= finished) {
-            Some(i) => i,
-            None => {
-                // SAFETY: plain object creation.
-                let made = unsafe {
-                    (|| -> windows::core::Result<OwnList> {
-                        let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                        let list: ID3D12GraphicsCommandList =
-                            host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
-                        list.Close()?;
-                        Ok(OwnList {
-                            allocator,
-                            list,
-                            sent: 0,
-                            zones: Default::default(),
-                        })
-                    })()
-                };
-                match made {
-                    Ok(list) => {
-                        self.lists.push(list);
-                        self.lists.len() - 1
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "frame generation: no host list");
-                        return false;
-                    }
-                }
-            }
-        };
+        let Some(index) = free_list(host, &mut self.lists, finished) else { return false };
         let own = &mut self.lists[index];
         // SAFETY: the list's last run has finished; `record` records into
         // an open list; the list is closed before it runs.
-        let ran = unsafe {
+        let recorded = unsafe {
             (|| -> windows::core::Result<()> {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
                 own.zones.begin(&own.list, name);
                 record(&own.list, &own.zones);
                 own.zones.close(host, &own.list);
-                own.list.Close()?;
-                host.run_own(&own.list, &self.fence, self.sent + 1)
+                own.list.Close()
             })()
         };
-        match ran {
-            Ok(()) => {
+        let tried = match recorded.map(|()| host.run_own(&own.list, &self.fence, self.sent + 1)) {
+            Ok(Ok(())) => {
                 self.sent += 1;
-                own.sent = self.sent;
-                true
+                Tried::Sent(self.sent)
             }
             Err(e) => {
                 own.zones.not_sent();
-                tracing::warn!(error = %e, "frame generation: a list of ours did not run");
-                false
+                tracing::warn!(error = %e, "frame generation: a list of ours was not recorded; it is dropped");
+                Tried::Unsent
             }
+            Ok(Err(e)) => {
+                own.zones.not_sent();
+                self.owed = Owed(true);
+                tracing::warn!(error = %e, "frame generation: a list of ours has no signal behind it; no other is sent until it has one");
+                Tried::Unsignalled
+            }
+        };
+        settle(&mut self.lists, index, tried, |l| &mut l.sent);
+        matches!(tried, Tried::Sent(_))
+    }
+
+    /// As [`Self::run`], on the present queue behind our graphics fence's
+    /// `made_by` (the list that made what it reads); signals the present
+    /// side's fence behind it.
+    fn run_on_present_queue(&mut self, host: &Host, made_by: u64, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+        let Some(present) = crate::present_queue::get() else { return false };
+        let made_on = self.fence.clone();
+        let Some(side) = self.on_queue.as_mut() else { return false };
+        if !side.settle_owed() {
+            return false;
         }
+        // SAFETY: our fence.
+        let finished = unsafe { side.fence.GetCompletedValue() };
+        let_go_finished(&mut side.retiring, finished);
+        let Some(index) = free_list(host, &mut side.lists, finished) else { return false };
+        let own = &mut side.lists[index];
+        let queue = present.queue();
+        // SAFETY: the list's last run has finished; `record` records into
+        // an open list; the list is closed before it runs; the fence it
+        // waits for was signalled on the graphics queue before.
+        let recorded = unsafe {
+            (|| -> windows::core::Result<ID3D12CommandList> {
+                own.allocator.Reset()?;
+                own.list.Reset(&own.allocator, None)?;
+                record(&own.list);
+                own.list.Close()?;
+                queue.Wait(&made_on, made_by)?;
+                own.list.cast()
+            })()
+        };
+        let tried = match recorded {
+            Ok(closed) => {
+                // SAFETY: a closed list, on our queue.
+                unsafe { queue.ExecuteCommandLists(&[Some(closed)]) };
+                // SAFETY: our fence's next value, on our queue, behind it.
+                side.owed.signal_behind(&mut side.sent, |value| unsafe { queue.Signal(&side.fence, value) })
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "frame generation: a list of ours did not run on the present queue; it is dropped");
+                Tried::Unsent
+            }
+        };
+        settle(&mut side.lists, index, tried, |l| &mut l.sent);
+        matches!(tried, Tried::Sent(_))
     }
 
     /// Keeps `thing` until the list of ours run last has finished.
     fn retire(&mut self, thing: Box<dyn std::any::Any + Send>) {
-        self.retiring.push((self.sent, thing));
+        self.retiring.push((self.owed.behind(self.sent), thing));
+    }
+
+    /// [`Owed::settle`] on the graphics queue: true once every list of
+    /// ours sent there has a signal behind it.
+    fn settle_owed(&mut self, host: &Host) -> bool {
+        self.owed.settle(&mut self.sent, |value| crate::present_queue::Graphics::signal(host, &self.fence, value))
     }
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
     fn show(&mut self, host: &Host, shown: Shown) {
         let Some(pictures) = self.pictures.clone() else { return };
+        self.show_from(host, &pictures, shown, None);
+    }
+
+    /// As [`Self::show`], from `pictures`; with `on_queue` (our graphics
+    /// fence's value behind the list that made them, and their set), on
+    /// the present queue.
+    fn show_from(&mut self, host: &Host, pictures: &Arc<Pictures>, shown: Shown, on_queue: Option<(u64, usize)>) {
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
         };
         // SAFETY: our swap chain.
-        let back = unsafe {
+        let buffer = unsafe {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
-        let Ok(back) = back else { return };
+        let Ok(buffer) = buffer else { return };
+        // Our list on the graphics queue, the swap chain on the present
+        // queue: only that queue may write the buffer, so the list draws
+        // into a texture of its own, copied there at the present.
+        // Without that texture, or where the list cannot wait until what
+        // it writes is free, the picture is not shown.
+        let staged = match (on_queue, crate::present_queue::get()) {
+            (None, Some(own)) if self.on_queue.is_none() => {
+                if !own.before_copy(host) {
+                    return;
+                }
+                let Some(staging) = own.staging(&host.device, &buffer) else { return };
+                Some(staging)
+            }
+            _ => None,
+        };
+        let back = staged.clone().unwrap_or_else(|| buffer.clone());
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size
@@ -2153,7 +2521,7 @@ impl Presenting {
             && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
-        let ran = self.run(host, CARD_SHOWN, |list, _| {
+        let mut record = |list: &ID3D12GraphicsCommandList| {
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
                 if *state != next {
@@ -2185,27 +2553,126 @@ impl Presenting {
                 }
                 to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
             }
-        });
-        if let Some(panel) = panel {
-            // Until that list has run (or at once, if it did not).
-            self.retire(Box::new(panel));
+        };
+        let ran = match on_queue {
+            None => self.run(host, CARD_SHOWN, |list, _| record(list)),
+            Some((made_by, _)) => self.run_on_present_queue(host, made_by, record),
+        };
+        match (on_queue, self.on_queue.as_mut()) {
+            (Some((_, set)), Some(side)) => {
+                // Until that list has run (or at once, if it was not sent).
+                let things = panel
+                    .map(|panel| Box::new(panel) as Box<dyn std::any::Any + Send>)
+                    .into_iter()
+                    .chain([Box::new(pictures.clone()) as Box<dyn std::any::Any + Send>]);
+                kept_for_show(ran, (side.sent, side.owed), set, &mut side.read, &mut side.retiring, things);
+                if ran {
+                    side.last_sent = Some(Instant::now());
+                }
+            }
+            _ => {
+                if let Some(panel) = panel {
+                    // Until that list has run (or at once, if it did not).
+                    self.retire(Box::new(panel));
+                }
+            }
         }
         if ran {
-            self.present(host);
-            // The first generated picture is counted when the card has made it
-            // (`ShownMeter::anchored`), where the pacer waits for that.
-            if !(shown == Shown::Generated(0) && pace_from_made()) {
+            self.present(host, staged.as_ref().map(|staging| (&buffer, staging)));
+            // The first generated picture is counted when the card has made
+            // it (`ShownMeter::anchored`), where the pacer waits for that; on
+            // the present queue each picture as it is shown.
+            if on_queue.is_some() || !(shown == Shown::Generated(0) && pace_from_made()) {
                 self.meter.shown(shown, 0, Instant::now());
             }
         }
     }
 
-    fn present(&self, host: &Host) {
+    /// On the present queue: of what waits of the frames before `before`,
+    /// the generated pictures are let go and the title's own are shown now,
+    /// in order.
+    fn let_go(&mut self, host: &Host, before: u64) {
+        while let Some(side) = self.on_queue.as_mut()
+            && side.waiting.front().is_some_and(|w| w.frame < before)
+            && let Some(w) = side.waiting.pop_front()
+        {
+            match w.shown {
+                Shown::Generated(_) => {
+                    DROPPED.fetch_add(1, Relaxed);
+                }
+                Shown::Kept => {
+                    LATE.fetch_add(1, Relaxed);
+                    self.show_from(host, &w.pictures, Shown::Kept, Some((w.made_by, w.set)));
+                }
+            }
+        }
+    }
+
+    /// On the present queue: [`pacer`]'s next step at `now`. A frame's
+    /// pictures are timed once the card has made them: the first at once,
+    /// the others at even steps of the title's frame time from when the
+    /// first was made, or sent if that was later. None follows the one
+    /// before by less than half a step: after a frame the card made late,
+    /// its own picture is late too, and the next frame's first, made on
+    /// time, would land right behind it; held back, the steps catch up
+    /// over the next frames.
+    fn next_on_queue(&mut self, host: &Host, now: Instant) -> Next {
+        let interval = self.interval;
+        // SAFETY: our fence.
+        let made_to = unsafe { self.fence.GetCompletedValue() };
+        let Some(side) = self.on_queue.as_mut() else { return Next::Idle };
+        let Some(front) = side.waiting.front() else { return Next::Idle };
+        let half_step = interval / (2 * (front.of.max(1) + 1));
+        let at = front.at.map(|at| side.last_sent.map_or(at, |last| at.max(last + half_step)));
+        match at {
+            Some(at) if at <= now => {
+                let Some(w) = side.waiting.pop_front() else { return Next::Again };
+                if w.place == 0 {
+                    side.first_sent = Some((w.frame, Instant::now()));
+                }
+                let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
+                self.show_from(host, &w.pictures, w.shown, Some((w.made_by, w.set)));
+                Next::Again
+            }
+            Some(at) => Next::At(at),
+            None if made_to < front.made_by => Next::Made(front.made_by, front.frame),
+            None => {
+                let frame = front.frame;
+                let made = side.made.filter(|(f, _)| *f == frame).map_or(now, |(_, t)| t);
+                let from = side.first_sent.filter(|(f, _)| *f == frame).map_or(made, |(_, t)| t.max(made));
+                for w in side.waiting.iter_mut().filter(|w| w.frame == frame && w.at.is_none()) {
+                    w.at = Some(from + interval.mul_f64(f64::from(w.place) / f64::from(w.of + 1)));
+                }
+                Next::Again
+            }
+        }
+    }
+
+    /// `staged`: the swap chain's buffer and the texture our list drew
+    /// into in its place ([`Self::show_from`]).
+    fn present(&self, host: &Host, staged: Option<(&ID3D12Resource, &ID3D12Resource)>) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        // Serialize Present against concurrent GRAPHICS queue submissions
-        // (`Host::graphics_queue_lock`) to avoid driver-internal queue races
-        // (`nvwgf2umx.dll` crash #4785 / #2568).
-        if crate::host::presented(host.present_swap_chain(&self.swap_chain)) {
+        // On the present queue: in this present's turn, until the signal
+        // behind it.
+        let turn = crate::present_queue::get().map(|own| own.present());
+        // Our list ran on the graphics queue: the present waits for it,
+        // behind the copy of what it drew into the buffer.
+        if self.on_queue.is_none()
+            && let (Some(turn), Some((buffer, staging))) = (&turn, staged)
+        {
+            turn.copy_to_back(&host.device, host, buffer, staging);
+        }
+        let presented = crate::host::presented(match &turn {
+            // SAFETY: our swap chain, on the present queue, in this present's turn.
+            Some(_) => unsafe { self.swap_chain.Present(0, crate::host::present_flags()) },
+            // On the graphics queue: not while something is sent to it
+            // (`Host::present_swap_chain`, #4785 / #2568).
+            None => host.present_swap_chain(&self.swap_chain),
+        });
+        if let Some(turn) = turn {
+            turn.presented();
+        }
+        if presented {
             PRESENTED.fetch_add(1, Relaxed);
         }
     }
@@ -2224,6 +2691,10 @@ impl Presenting {
     /// pictures are let go and the title's own picture is shown now.
     fn catch_up(&mut self, host: &Host) {
         MIDFRAME_TARGET.store(0, Release);
+        if self.on_queue.is_some() {
+            self.let_go(host, u64::MAX);
+            return;
+        }
         self.let_go_of_anchor();
         let waiting = std::mem::take(&mut self.waiting);
         for (_, shown) in waiting {
@@ -2239,32 +2710,17 @@ impl Presenting {
         }
     }
 
-    /// Waits until every list of ours has run (bounded: a removed device
-    /// never signals).
-    fn wait(&self) {
-        // SAFETY: our fence.
-        if unsafe { self.fence.GetCompletedValue() } >= self.sent {
-            return;
-        }
-        let until = Instant::now() + Duration::from_secs(2);
-        // The event may still be signalled by a completion an earlier wait
-        // gave up on: cleared first, and the fence read again after the wait
-        // (the loop below), so a stale signal never ends this wait early.
-        // SAFETY: our fence and event; wait at most 2 seconds.
-        if !self.event.is_invalid()
-            && unsafe {
-                let _ = ResetEvent(self.event);
-                self.fence.SetEventOnCompletion(self.sent, self.event)
-            }
-            .is_ok()
-        {
-            // SAFETY: live event handle with finite timeout.
-            unsafe { WaitForSingleObject(self.event, 2000) };
-        }
-        // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
-            std::thread::sleep(Duration::from_micros(200));
-        }
+    /// Waits until every list of ours has run, on the present queue and on
+    /// the graphics queue, `patience` at most on each; whether they have
+    /// ([`has_run`]). A signal still owed is sent first if it can be.
+    fn ran(&mut self, host: &Host, patience: Duration) -> bool {
+        let on_queue = self.on_queue.as_mut().is_none_or(|side| {
+            side.settle_owed();
+            wait_run(&side.fence, side.sent, side.owed, patience)
+        });
+        self.settle_owed(host);
+        // (Waited for even if the present queue's have not run.)
+        wait_run(&self.fence, self.sent, self.owed, patience) && on_queue
     }
 
     /// Our pictures for a frame of this size and format, with `count`
@@ -2272,9 +2728,13 @@ impl Presenting {
     fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
         let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
-        if let Some(p) =
-            self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
-        {
+        // On the present queue, the set of the title's last frame.
+        let set = self.on_queue.as_ref().map(OnPresentQueue::set);
+        let current = match (set, &self.on_queue) {
+            (Some(set), Some(side)) => side.sets[set].as_ref(),
+            _ => self.pictures.as_ref(),
+        };
+        if let Some(p) = current.filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for) {
             return Some(p.clone());
         }
         let desc = D3D12_RESOURCE_DESC {
@@ -2302,11 +2762,114 @@ impl Presenting {
             })
             .collect::<Option<Vec<_>>>()?;
         let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
-        if let Some(old) = self.pictures.replace(made.clone()) {
-            self.retire(Box::new(old));
+        match (set, self.on_queue.as_mut()) {
+            (Some(set), Some(side)) => {
+                if let Some(old) = side.sets[set].replace(made.clone()) {
+                    side.retiring.push((side.owed.behind(side.sent), Box::new(old)));
+                }
+            }
+            _ => {
+                if let Some(old) = self.pictures.replace(made.clone()) {
+                    self.retire(Box::new(old));
+                }
+            }
         }
         Some(made)
     }
+}
+
+/// A list of `lists` whose last run has finished by our fence's `finished`,
+/// or a new one: its index.
+fn free_list(host: &Host, lists: &mut Vec<OwnList>, finished: u64) -> Option<usize> {
+    free_or_new(lists, finished, |l| &mut l.sent, || {
+        // SAFETY: plain object creation.
+        let made = unsafe {
+            (|| -> windows::core::Result<OwnList> {
+                let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList =
+                    host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                list.Close()?;
+                Ok(OwnList { allocator, list, sent: 0, zones: Default::default() })
+            })()
+        };
+        made.inspect_err(|e| tracing::warn!(error = %e, "frame generation: no host list")).ok()
+    })
+}
+
+/// In a pool of lists, each with `sent`, the value of the pool's fence
+/// behind its last run: the index of one whose run has finished by
+/// `finished`, or else of the one `new` adds.
+pub(crate) fn free_or_new<T>(
+    lists: &mut Vec<T>,
+    finished: u64,
+    sent: impl Fn(&mut T) -> &mut u64,
+    new: impl FnOnce() -> Option<T>,
+) -> Option<usize> {
+    if let Some(i) = lists.iter_mut().position(|l| *sent(l) <= finished) {
+        return Some(i);
+    }
+    lists.push(new()?);
+    Some(lists.len() - 1)
+}
+
+/// What became of a try to record a list of a pool and send it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Tried {
+    /// Sent, with this value of the pool's fence signalled behind it.
+    Sent(u64),
+    /// Not sent: what failed came before (the resets, the recording,
+    /// `Close()`, a wait).
+    Unsent,
+    /// Perhaps sent, with no value signalled behind it.
+    Unsignalled,
+}
+
+/// Puts list `index` of a pool ([`free_or_new`]) back after a try:
+/// - sent: free again once the fence passes the value behind it;
+/// - unsent: dropped with its allocator. A list whose `Close()` failed can
+///   never be reset again, so one kept would fail every later try; its
+///   last run has finished, so nothing runs it, and the next try gets a
+///   new pair;
+/// - unsignalled: it may run, and no value says when it has finished: kept,
+///   never free again.
+pub(crate) fn settle<T>(lists: &mut Vec<T>, index: usize, tried: Tried, sent: impl Fn(&mut T) -> &mut u64) {
+    match tried {
+        Tried::Sent(value) => *sent(&mut lists[index]) = value,
+        Tried::Unsent => {
+            lists.swap_remove(index);
+        }
+        Tried::Unsignalled => *sent(&mut lists[index]) = u64::MAX,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_list_whose_recording_failed_is_never_tried_again() {
+    fn sent(l: &mut (u32, u64)) -> &mut u64 {
+        &mut l.1
+    }
+    let mut made = 0;
+    let mut new = || {
+        made += 1;
+        Some((made, 0))
+    };
+    let mut lists = Vec::new();
+    // `Close()` fails on the first list: the next try gets a new one.
+    let i = free_or_new(&mut lists, 0, sent, &mut new).unwrap();
+    settle(&mut lists, i, Tried::Unsent, sent);
+    assert!(lists.is_empty());
+    let i = free_or_new(&mut lists, 0, sent, &mut new).unwrap();
+    assert_eq!(lists[i], (2, 0));
+    settle(&mut lists, i, Tried::Sent(1), sent);
+    // While that one runs, a third; the signal behind it fails.
+    let i = free_or_new(&mut lists, 0, sent, &mut new).unwrap();
+    assert_eq!(lists[i], (3, 0));
+    settle(&mut lists, i, Tried::Unsignalled, sent);
+    // The second is free again once its run has finished; the third never is.
+    assert_eq!(free_or_new(&mut lists, 1, sent, || None), Some(0));
+    settle(&mut lists, 0, Tried::Sent(2), sent);
+    assert_eq!(free_or_new(&mut lists, 1, sent, || None), None);
+    assert_eq!(lists, [(2, 2), (3, u64::MAX)]);
 }
 
 /// Makes the feature `made` names (NGX's on `list`).
@@ -2783,9 +3346,15 @@ fn switch(
             // The last frame's own picture before the caller presents this
             // one; then nothing of ours runs when all of it is released.
             p.catch_up(host);
-            p.wait();
-            p.land();
+            if p.ran(host, RUN_WAIT) {
+                p.land();
+            } else {
+                // Its lists, and what they name, outlive it until they have.
+                tracing::warn!("frame generation: off before its lists have run; they are kept until they have");
+                held(&UNFINISHED).push(p);
+            }
         }
+        earlier_ran(host);
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
         RUNNING.store(0, Relaxed);
@@ -2867,7 +3436,12 @@ pub(crate) fn present(
     // (A frame that steps aside below records no list of ours.)
     p.land();
     // What still waits is shown in the window as it was when it was made.
-    p.catch_up(host);
+    // On the present queue the last frame's pictures go on waiting (their
+    // set is not the one this frame is generated into); older ones go.
+    match p.on_queue.as_ref().map(|side| side.frame) {
+        Some(last) => p.let_go(host, last),
+        None => p.catch_up(host),
+    }
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let now = Instant::now();
@@ -2881,6 +3455,8 @@ pub(crate) fn present(
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
+        // The caller presents this frame now: all of ours before it.
+        p.catch_up(host);
         counter.fetch_add(1, Relaxed);
         p.anew = true;
         p.earlier = None;
@@ -2936,6 +3512,20 @@ pub(crate) fn present(
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
+    // On the present queue: this frame's set, written on the graphics queue
+    // only once the last list of ours that read it has run.
+    if p.on_queue.as_mut().is_some_and(|side| !side.settle_owed()) {
+        // No value says when the last list of ours there has read its set.
+        return aside(p, failed);
+    }
+    let set = p.on_queue.as_mut().map(|side| {
+        side.frame += 1;
+        let set = side.set();
+        if side.read[set] != 0 {
+            host.graphics_waits_for(&side.fence, side.read[set]);
+        }
+        set
+    });
     let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
         give_up(
             generator,
@@ -3154,6 +3744,23 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
+        if let (Some(set), Some(side)) = (set, p.on_queue.as_mut()) {
+            // After what still waits.
+            let (made_by, frame) = (p.sent, side.frame);
+            side.waiting.push_back(Waiting {
+                at: Some(now),
+                shown: Shown::Kept,
+                pictures,
+                set,
+                made_by,
+                frame,
+                place: 0,
+                of: 0,
+            });
+            drop(presenting);
+            wake_pacer();
+            return true;
+        }
         p.show(host, Shown::Kept);
         return true;
     }
@@ -3163,6 +3770,26 @@ pub(crate) fn present(
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     crate::host::frames_generated();
+    if let (Some(set), Some(side)) = (set, p.on_queue.as_mut()) {
+        // All of them wait (the first as soon as it can be shown), timed by
+        // [`pacer`] once the card has made them.
+        let (made_by, frame) = (p.sent, side.frame);
+        for place in 0..=each {
+            side.waiting.push_back(Waiting {
+                at: (place == 0).then_some(now),
+                shown: if place == each { Shown::Kept } else { Shown::Generated(place as usize) },
+                pictures: pictures.clone(),
+                set,
+                made_by,
+                frame,
+                place,
+                of: each,
+            });
+        }
+        drop(presenting);
+        wake_pacer();
+        return true;
+    }
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
     let before = p.sent;
@@ -3191,19 +3818,29 @@ pub(crate) fn present(
     true
 }
 
-/// The swap chain's buffers are about to be made again: nothing of ours
-/// waits to be shown, and no list of ours that names a buffer still runs.
-pub(crate) fn before_resize() {
+/// The swap chain's buffers are about to be made again, or the swap chain
+/// let go: nothing of ours waits to be shown any more. True if no list of
+/// ours that names a buffer still runs either, of this presenting side or
+/// of one let go before ([`UNFINISHED`]); false after waits that ran out,
+/// and the caller then leaves the swap chain as it is.
+#[must_use]
+pub(crate) fn before_resize(host: &Host) -> bool {
     MIDFRAME_TARGET.store(0, Release);
     let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else { return };
-    p.mid.observe.clear();
-    DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
-    p.waiting.clear();
-    p.let_go_of_anchor();
-    p.anew = true;
-    p.earlier = None;
-    p.wait();
+    let ours = presenting.as_mut().is_none_or(|p| {
+        p.mid.observe.clear();
+        DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
+        p.waiting.clear();
+        if let Some(side) = p.on_queue.as_mut() {
+            DROPPED.fetch_add(side.waiting.len() as u64, Relaxed);
+            side.waiting.clear();
+        }
+        p.let_go_of_anchor();
+        p.anew = true;
+        p.earlier = None;
+        p.ran(host, RUN_WAIT)
+    });
+    earlier_ran(host) && ours
 }
 
 /// Whether the steps between shown pictures start when the card has made
@@ -3544,6 +4181,42 @@ fn pacer() {
             if midframe_on(host) {
                 p.mid.drain_completed(&p.fence);
             }
+        }
+        // On the present queue ([`Presenting::next_on_queue`]).
+        if let Some(p) = presenting.as_mut()
+            && p.on_queue.is_some()
+        {
+            match p.next_on_queue(host, Instant::now()) {
+                Next::Again => {}
+                Next::Idle => {
+                    presenting = WAITING.wait(presenting).unwrap_or_else(|e| e.into_inner());
+                }
+                Next::At(at) => {
+                    let now = Instant::now();
+                    if at > now {
+                        presenting = WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0;
+                    }
+                }
+                Next::Made(value, frame) => {
+                    let fence = p.fence.clone();
+                    // Looked at every half millisecond, and woken at once by a
+                    // new picture ([`wake_pacer`]).
+                    presenting = WAITING
+                        .wait_timeout(presenting, Duration::from_micros(500))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                    // SAFETY: our fence.
+                    let made = unsafe { fence.GetCompletedValue() } >= value;
+                    let seen = Instant::now();
+                    if made
+                        && let Some(side) = presenting.as_mut().and_then(|p| p.on_queue.as_mut())
+                        && side.made.is_none_or(|(f, _)| f != frame)
+                    {
+                        side.made = Some((frame, seen));
+                    }
+                }
+            }
+            continue;
         }
         // The first generated picture not yet made: once the card has made
         // it, the pictures that wait move by the time that took, so that

@@ -4205,6 +4205,22 @@ mod tests {
     }
 
     #[test]
+    fn different_hashes_of_the_same_length_share_only_the_right_subtrees() {
+        let text = "s".repeat(4097);
+        let described = Described::new(text.clone());
+        let first = [("compute", "0123456789abcdef")];
+        let second = [("compute", "fedcba9876543210")];
+
+        let first_plain = key_of_described(first.iter().copied(), &text);
+        let second_plain = key_of_described(second.iter().copied(), &text);
+        assert_ne!(first_plain, second_plain);
+
+        assert_eq!(described.key(first.iter().copied()), first_plain);
+        assert_eq!(described.key(second.iter().copied()), second_plain);
+        assert_eq!(described.key(first.iter().copied()), first_plain);
+    }
+
+    #[test]
     fn a_paused_guard_is_sampled_with_every_retention_setting_off() {
         assert!(commit_sample_wanted(false, false, true));
         assert!(!commit_sample_wanted(false, false, false));

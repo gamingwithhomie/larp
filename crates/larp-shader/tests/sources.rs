@@ -63,6 +63,7 @@ const AUX: &[&str] = &[
     "emit/partial_wave_tests.rs",
     "emit/rect.rs",
     "emit/validator.rs",
+    "gfx10/test_encoder.rs",
     "ir/tests.rs",
 ];
 

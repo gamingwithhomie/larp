@@ -140,6 +140,7 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/partial_wave_tests.rs"),
         include_str!("emit/rect.rs"),
         include_str!("emit/validator.rs"),
+        include_str!("gfx10/test_encoder.rs"),
         include_str!("ir/tests.rs"),
     ]
 }

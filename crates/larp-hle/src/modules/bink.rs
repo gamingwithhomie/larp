@@ -134,13 +134,10 @@ pub fn wrap(dll: &str, name: &str, address: usize) -> usize {
         }
         mode
     });
-    wrap_with(
-        mode,
-        larp_gpu::hud_layout::virtual_hud(),
-        dll,
-        name,
-        address,
-    )
+    // The virtual HUD installs only on Series X; the resolution it needs is read after binding.
+    let observe_intro = larp_gpu::hud_layout::virtual_hud()
+        && crate::console::current() == crate::console::Console::SeriesX;
+    wrap_with(mode, observe_intro, dll, name, address)
 }
 
 fn intro_observation_export(index: usize) -> bool {

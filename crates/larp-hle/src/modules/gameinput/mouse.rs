@@ -3915,7 +3915,7 @@ fn let_go_of_buttons_the_mouse_has_up() {
     }
     // `GetAsyncKeyState` reads the physical buttons; the window messages
     // are the logical ones, left and right swapped by that setting.
-    // SAFETY: a plain query without arguments to check.
+    // SAFETY: a plain system metric query, no pointers.
     let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
     let vk = |bit: u32| -> i32 {
         match bit {

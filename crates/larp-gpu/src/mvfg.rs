@@ -527,13 +527,13 @@ impl Context {
         // run; the caller's inputs and pictures, likewise).
         unsafe {
             let mut barriers = [uav_barrier_for(&self.keys), uav_barrier_for(&self.levels[0])];
-            let mut dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2], next_frame: bool| {
+            let mut dispatch = |pass: usize, table: D3D12_GPU_DESCRIPTOR_HANDLE, c: &Constants, size: [u32; 2]| {
                 list.SetPipelineState(&shared.pipelines[pass]);
                 list.SetComputeRoot32BitConstants(0, CONSTANTS, (c as *const Constants).cast(), 0);
                 list.SetComputeRootDescriptorTable(1, table);
                 let (x, y) = groups(size);
                 list.Dispatch(x, y, 1);
-                let targets = post_pass_uavs(pass, c.level as usize, next_frame);
+                let targets = post_pass_uavs(pass, c.level as usize);
                 if !targets.is_empty() {
                     for (i, target) in targets.iter().enumerate() {
                         barriers[i] = uav_barrier_for(match *target {
@@ -548,27 +548,26 @@ impl Context {
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);
             if !show_b {
-                dispatch(PREP, tables[0], &base, f.render, false);
+                dispatch(PREP, tables[0], &base, f.render);
             }
             for (k, &table) in tables.iter().enumerate() {
                 let mut c = base;
                 c.t = (k + 1) as f32 / (count + 1) as f32;
-                let next_frame = !show_b && k + 1 < count;
                 if !show_b {
-                    dispatch(CLEAR, table, &c, f.render, false);
-                    dispatch(KEYS, table, &c, f.render, false);
-                    dispatch(SCATTER, table, &c, f.render, false);
+                    dispatch(CLEAR, table, &c, f.render);
+                    dispatch(KEYS, table, &c, f.render);
+                    dispatch(SCATTER, table, &c, f.render);
                     for l in 0..LEVELS {
                         c.level = l as u32;
-                        dispatch(DOWN, table, &c, self.level_size[l + 1], false);
+                        dispatch(DOWN, table, &c, self.level_size[l + 1]);
                     }
                     for l in (0..LEVELS).rev() {
                         c.level = l as u32;
-                        dispatch(UP, table, &c, self.level_size[l], false);
+                        dispatch(UP, table, &c, self.level_size[l]);
                     }
                     c.level = 0;
                 }
-                dispatch(RESOLVE, table, &c, f.size, next_frame);
+                dispatch(RESOLVE, table, &c, f.size);
             }
             // This frame becomes the frame before.
             let copy = |from: &ID3D12Resource, to: &ID3D12Resource| {
@@ -696,35 +695,19 @@ enum UavTarget {
     Level(usize),
 }
 
-/// Returns the targeted scratch UAV barriers required after `pass` (`level` for pyramid passes; `has_next_frame` for
-/// `RESOLVE` when `CLEAR` will overwrite scratch UAVs in the same `generate` call).
-fn post_pass_uavs(pass: usize, level: usize, has_next_frame: bool) -> &'static [UavTarget] {
+/// The scratch UAV barriers required after `pass` (`level` for pyramid passes): every scratch resource the pass wrote
+/// or read, because a read must also be ordered before the next pass that overwrites the resource. `RESOLVE` reads
+/// `keys` and `lvl[0]`, which the next `generate` call's `CLEAR` overwrites, so it always ends with its barriers.
+fn post_pass_uavs(pass: usize, level: usize) -> Vec<UavTarget> {
     match pass {
-        PREP => &[UavTarget::Dilated],
-        CLEAR => &[UavTarget::Keys, UavTarget::Level(0)],
-        KEYS => &[UavTarget::Keys],
-        SCATTER => &[UavTarget::Level(0)],
-        DOWN => match level {
-            0 => &[UavTarget::Level(1)],
-            1 => &[UavTarget::Level(2)],
-            2 => &[UavTarget::Level(3)],
-            3 => &[UavTarget::Level(4)],
-            4 => &[UavTarget::Level(5)],
-            5 => &[UavTarget::Level(6)],
-            _ => &[],
-        },
-        UP => match level {
-            0 => &[UavTarget::Level(0)],
-            1 => &[UavTarget::Level(1)],
-            2 => &[UavTarget::Level(2)],
-            3 => &[UavTarget::Level(3)],
-            4 => &[UavTarget::Level(4)],
-            5 => &[UavTarget::Level(5)],
-            _ => &[],
-        },
-        RESOLVE if has_next_frame => &[UavTarget::Keys, UavTarget::Level(0)],
-        RESOLVE => &[],
-        _ => &[],
+        PREP => vec![UavTarget::Dilated],
+        CLEAR => vec![UavTarget::Keys, UavTarget::Level(0)],
+        KEYS => vec![UavTarget::Keys, UavTarget::Dilated],
+        SCATTER => vec![UavTarget::Level(0)],
+        DOWN if level < LEVELS => vec![UavTarget::Level(level + 1), UavTarget::Level(level)],
+        UP if level < LEVELS => vec![UavTarget::Level(level), UavTarget::Level(level + 1)],
+        RESOLVE => vec![UavTarget::Keys, UavTarget::Level(0)],
+        _ => vec![],
     }
 }
 
@@ -762,16 +745,15 @@ mod tests {
     }
 
     #[test]
-    fn post_pass_uavs_covers_all_passes_without_global_barriers() {
-        assert_eq!(post_pass_uavs(PREP, 0, false), &[UavTarget::Dilated]);
-        assert_eq!(post_pass_uavs(CLEAR, 0, false), &[UavTarget::Keys, UavTarget::Level(0)]);
-        assert_eq!(post_pass_uavs(KEYS, 0, false), &[UavTarget::Keys]);
-        assert_eq!(post_pass_uavs(SCATTER, 0, false), &[UavTarget::Level(0)]);
+    fn post_pass_uavs_covers_reads_and_writes_without_global_barriers() {
+        assert_eq!(post_pass_uavs(PREP, 0), [UavTarget::Dilated]);
+        assert_eq!(post_pass_uavs(CLEAR, 0), [UavTarget::Keys, UavTarget::Level(0)]);
+        assert_eq!(post_pass_uavs(KEYS, 0), [UavTarget::Keys, UavTarget::Dilated]);
+        assert_eq!(post_pass_uavs(SCATTER, 0), [UavTarget::Level(0)]);
         for l in 0..LEVELS {
-            assert_eq!(post_pass_uavs(DOWN, l, false), &[UavTarget::Level(l + 1)]);
-            assert_eq!(post_pass_uavs(UP, l, false), &[UavTarget::Level(l)]);
+            assert_eq!(post_pass_uavs(DOWN, l), [UavTarget::Level(l + 1), UavTarget::Level(l)]);
+            assert_eq!(post_pass_uavs(UP, l), [UavTarget::Level(l), UavTarget::Level(l + 1)]);
         }
-        assert_eq!(post_pass_uavs(RESOLVE, 0, true), &[UavTarget::Keys, UavTarget::Level(0)]);
-        assert_eq!(post_pass_uavs(RESOLVE, 0, false), &[]);
+        assert_eq!(post_pass_uavs(RESOLVE, 0), [UavTarget::Keys, UavTarget::Level(0)]);
     }
 }

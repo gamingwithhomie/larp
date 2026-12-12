@@ -155,6 +155,8 @@ fn retry_due(last_fail_ms: u64, now_ms: u64) -> bool {
 /// which may drain `pending` only on success (mirroring the queued writes
 /// into the new heap). A failed make publishes nothing, records the
 /// failure time, and leaves `pending` intact for the retry after the rest.
+/// `now` is the clock, asked again after a failed make: the rest runs
+/// from the failure, not from before the (possibly slow) make started.
 ///
 /// # Safety
 /// The caller must hold, for the whole call, the lock that serializes every
@@ -165,19 +167,19 @@ fn retry_due(last_fail_ms: u64, now_ms: u64) -> bool {
 unsafe fn make_or_retry<'a, T>(
     cell: &'a HostCell<T>,
     pending: &mut Vec<u32>,
-    now_ms: u64,
+    now: impl Fn() -> u64,
     make: impl FnOnce(&mut Vec<u32>) -> Option<T>,
 ) -> Option<&'a T> {
     if let Some(h) = cell.get() {
         return h.as_ref();
     }
-    if !retry_due(cell.last_fail_ms.load(std::sync::atomic::Ordering::Relaxed), now_ms) {
+    if !retry_due(cell.last_fail_ms.load(std::sync::atomic::Ordering::Relaxed), now()) {
         return None;
     }
     let made = make(pending);
     if made.is_none() {
         // At least 1, so `retry_due`'s never-failed 0 stays distinct.
-        cell.last_fail_ms.store(now_ms.max(1), std::sync::atomic::Ordering::Relaxed);
+        cell.last_fail_ms.store(now().max(1), std::sync::atomic::Ordering::Relaxed);
     }
     // SAFETY: the caller's lock (this function's Safety contract) serializes
     // publishers, and the re-check in `cell.get` above observed not ready.
@@ -264,7 +266,7 @@ impl Heap {
         // for the whole call, and every make attempt for this cell takes
         // the same lock.
         unsafe {
-            make_or_retry(&self.host, &mut pending, crate::host::now_ms(), |pending| {
+            make_or_retry(&self.host, &mut pending, crate::host::now_ms, |pending| {
                 let step = u64::from(increment(self.desc.kind)?);
                 let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
                 for i in pending.drain(..) {
@@ -2162,11 +2164,12 @@ mod tests {
         let cell = super::HostCell::<Vec<u32>>::new();
         let mut pending = vec![3, 7];
         let attempts = std::cell::Cell::new(0);
+        let now = std::cell::Cell::new(100);
         // SAFETY: single-threaded test; every call passes the one queue and
         // no other thread touches the cell, as the pending lock would
         // serialize in `Heap::host`.
         let first = unsafe {
-            super::make_or_retry(&cell, &mut pending, 100, |_| {
+            super::make_or_retry(&cell, &mut pending, || now.get(), |_| {
                 attempts.set(attempts.get() + 1);
                 None
             })
@@ -2175,9 +2178,10 @@ mod tests {
         assert!(cell.get().is_none(), "a failed make must not be cached");
         assert_eq!(pending, [3, 7], "queued writes survive a failed make");
         // Inside the rest (1s) the make is not even attempted.
+        now.set(200);
         // SAFETY: as above.
         let resting = unsafe {
-            super::make_or_retry(&cell, &mut pending, 200, |_| {
+            super::make_or_retry(&cell, &mut pending, || now.get(), |_| {
                 attempts.set(attempts.get() + 1);
                 None
             })
@@ -2186,8 +2190,9 @@ mod tests {
         assert_eq!(attempts.get(), 1, "no retry during the cooldown");
         assert_eq!(pending, [3, 7], "queued writes survive the rest too");
         // SAFETY: as above.
+        now.set(1100);
         let second = unsafe {
-            super::make_or_retry(&cell, &mut pending, 1100, |pending| {
+            super::make_or_retry(&cell, &mut pending, || now.get(), |pending| {
                 attempts.set(attempts.get() + 1);
                 Some(std::mem::take(pending))
             })
@@ -2195,10 +2200,63 @@ mod tests {
         assert_eq!(second, Some(&vec![3, 7]), "the retry replays the queued writes");
         assert!(pending.is_empty());
         // SAFETY: as above.
+        now.set(1200);
         let third = unsafe {
-            super::make_or_retry(&cell, &mut pending, 1200, |_| panic!("make must not run once published"))
+            super::make_or_retry(&cell, &mut pending, || now.get(), |_| panic!("make must not run once published"))
         };
         assert_eq!(third, Some(&vec![3, 7]), "a published heap is reused, not remade");
+        assert_eq!(attempts.get(), 2);
+    }
+
+    /// A make that takes longer than the rest and then fails: the rest
+    /// runs from the failure, so the next try waits a full
+    /// [`super::RETRY_AFTER_MS`] past it, not past when the make started.
+    #[test]
+    fn a_slow_failed_make_rests_a_full_rest_from_its_failure() {
+        let cell = super::HostCell::<Vec<u32>>::new();
+        let mut pending = vec![3];
+        let attempts = std::cell::Cell::new(0);
+        let now = std::cell::Cell::new(100);
+        // The make starts at t=100 and fails at t=1600.
+        // SAFETY: single-threaded test, as in
+        // `a_failed_make_retries_and_replays_pending_writes`.
+        let first = unsafe {
+            super::make_or_retry(&cell, &mut pending, || now.get(), |_| {
+                attempts.set(attempts.get() + 1);
+                now.set(now.get() + 1500);
+                None
+            })
+        };
+        assert!(first.is_none());
+        assert_eq!(attempts.get(), 1);
+        // 400 ms after the failure (well past a rest from the start):
+        // still resting, the make is not attempted, the queue survives.
+        now.set(2000);
+        // SAFETY: as above.
+        let resting = unsafe {
+            super::make_or_retry(&cell, &mut pending, || now.get(), |_| panic!("make must not run during the rest"))
+        };
+        assert!(resting.is_none());
+        assert_eq!(attempts.get(), 1, "no retry until a full rest after the failure");
+        assert_eq!(pending, [3]);
+        // 999 ms after the failure: still resting.
+        now.set(2599);
+        // SAFETY: as above.
+        let still_resting = unsafe {
+            super::make_or_retry(&cell, &mut pending, || now.get(), |_| panic!("make must not run during the rest"))
+        };
+        assert!(still_resting.is_none());
+        assert_eq!(attempts.get(), 1);
+        // A full rest after the failure: tried again, queue replayed.
+        now.set(2600);
+        // SAFETY: as above.
+        let second = unsafe {
+            super::make_or_retry(&cell, &mut pending, || now.get(), |pending| {
+                attempts.set(attempts.get() + 1);
+                Some(std::mem::take(pending))
+            })
+        };
+        assert_eq!(second, Some(&vec![3]));
         assert_eq!(attempts.get(), 2);
     }
 

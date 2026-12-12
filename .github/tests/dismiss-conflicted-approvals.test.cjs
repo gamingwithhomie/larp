@@ -9,6 +9,7 @@ function fakeFetch({ pages, pullRequests, mutationErrors = null }) {
   const dismissed = [];
   let activeNumber;
   let activeSnapshot;
+  const activeSnapshotIndexes = new Map();
 
   const fetchImpl = async (_url, options) => {
     const request = JSON.parse(options.body);
@@ -22,8 +23,10 @@ function fakeFetch({ pages, pullRequests, mutationErrors = null }) {
       activeNumber = request.variables.number;
       const snapshots = pullRequests[activeNumber];
       const cursor = request.variables.cursor ?? null;
-      if (!cursor) activeSnapshot = snapshots.length > 1 ? snapshots.shift() : snapshots[0];
-      const snapshot = activeSnapshot;
+      const snapshotIndex = activeSnapshotIndexes.get(activeNumber) ?? 0;
+      const snapshot = snapshots[Math.min(snapshotIndex, snapshots.length - 1)];
+      activeSnapshotIndexes.set(activeNumber, snapshotIndex + 1);
+      activeSnapshot = snapshot;
       const latestReviews = cursor
         ? snapshot?.reviewPages?.[cursor]
         : snapshot?.latestReviews;
@@ -297,6 +300,39 @@ test('fails closed when the write token is missing', async () => {
     run({ owner: 'larpcity', repo: 'larp', fetchImpl: async () => assert.fail('must not call API') }),
     /GITHUB_TOKEN is required/,
   );
+});
+
+test('stops review pagination when a conflict resolves between pages', async () => {
+  const firstPage = Array.from({ length: 100 }, (_, index) => ({
+    id: `review-commented-${index}`,
+    state: 'COMMENTED',
+  }));
+  const mock = fakeFetch({
+    pages: { first: page([{ number: 50, mergeable: 'CONFLICTING' }]) },
+    pullRequests: {
+      50: [
+        pullRequest('CONFLICTING', firstPage, 'OPEN', {
+          cursor: 'reviews-page-2',
+          nodes: [approved('review-after-conflict-resolves')],
+        }),
+        pullRequest('MERGEABLE', [approved('review-after-conflict-resolves')]),
+      ],
+    },
+  });
+
+  const result = await run({
+    token: 'test-token',
+    owner: 'larpcity',
+    repo: 'larp',
+    fetchImpl: mock.fetchImpl,
+    log: () => {},
+  });
+
+  assert.deepEqual(result, { conflicted: 1, dismissed: 0 });
+  assert.deepEqual(mock.dismissed, []);
+  const reviewQueries = mock.calls.filter((call) => call.query.includes('query PullRequestForReview'));
+  assert.equal(reviewQueries.length, 2);
+  assert.equal(reviewQueries[1].variables.cursor, 'reviews-page-2');
 });
 
 test('re-checks mergeability before starting another dismissal batch', async () => {

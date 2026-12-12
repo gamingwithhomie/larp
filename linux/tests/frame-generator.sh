@@ -41,7 +41,7 @@ assert_value "$defaults" LARP_FRAME_GENERATOR '(unset)'
 assert_value "$(print_env LARP_FRAME_GENERATOR=fsr)" LARP_FRAME_GENERATOR fsr
 
 # Without the library nothing turns frame generation on: the switch stays unset,
-# which --print-env reports with the same marker as an unset generator (#2262).
+# which --print-env reports with the same marker as an unset generator.
 rm "$tmp/dlss/nvngx_dlssg.dll"
 assert_value "$(print_env)" LARP_FRAME_GENERATION '(unset)'
 

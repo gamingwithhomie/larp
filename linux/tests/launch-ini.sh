@@ -17,6 +17,14 @@ trap 'rm -rf "$WORK"' EXIT
 # shellcheck source=/dev/null
 source "$COMMON_SH"
 
+# A launch below is decided by launch.ini and by what this suite names, not by a
+# LARP_* value inherited from the shell that runs it: `LARP_HDR=0
+# ./linux/tests/launch-ini.sh` would otherwise override what a file sets. The
+# allowlist array itself is kept -- only the switches it names are cleared.
+for name in "${LARP_LAUNCH_INI_KEYS[@]}"; do
+  unset "$name"
+done
+
 FAILED=0
 
 fail() {
@@ -106,15 +114,71 @@ printf 'LARP_UPSCALER = dlss\n' > "$WORK/package.ini"
 assert_eq "the earlier file wins" "fsr" \
   "$(value_of LARP_UPSCALER "$WORK/user.ini" "$WORK/package.ini")"
 
-# A value from the environment (or linux.env) wins over the file, even when
-# the file names it.
-assert_eq "the environment wins over the file" "dlss" \
+# A value from the environment (or linux.env) wins over the file: the file's
+# line is not read at all. The two sides must hold different values -- with the
+# same value on both, a reader that took the file's anyway would pass for the
+# wrong reason. An explicitly empty value is a choice too, and counts as set.
+cat > "$WORK/env.ini" <<'EOF'
+LARP_UPSCALER = dlss
+LARP_NO_TEARING = 1
+LARP_CVV = 1
+EOF
+assert_eq "an environment value wins over the file's" "off" \
   "$(
-    LARP_UPSCALER=dlss
+    LARP_UPSCALER=off
     export LARP_UPSCALER
-    larp_load_launch_ini "$WORK/package.ini" 2>/dev/null
+    larp_load_launch_ini "$WORK/env.ini" 2>/dev/null
     printf '%s' "$LARP_UPSCALER"
   )"
+assert_eq "0 in the environment wins over 1 in the file" "0" \
+  "$(
+    LARP_NO_TEARING=0
+    export LARP_NO_TEARING
+    larp_load_launch_ini "$WORK/env.ini" 2>/dev/null
+    printf '%s' "$LARP_NO_TEARING"
+  )"
+assert_eq "an empty environment value wins over the file's" "" \
+  "$(
+    LARP_CVV=
+    export LARP_CVV
+    larp_load_launch_ini "$WORK/env.ini" 2>/dev/null
+    printf '%s' "$LARP_CVV"
+  )"
+
+# A file copied from a Windows install can start with a UTF-8 BOM. It is not
+# whitespace, so line 1 is read with it taken off: a comment there must not
+# warn, and a switch there must still be read.
+printf '\xef\xbb\xbf; a comment on line 1\nLARP_GUARD_HOT = 40\n' > "$WORK/bom-comment.ini"
+warnings="$(larp_load_launch_ini "$WORK/bom-comment.ini" 2>&1 >/dev/null)"
+assert_eq "a BOM-prefixed comment warns nothing" "" "$warnings"
+assert_eq "a switch after a BOM is read" "40" \
+  "$(value_of LARP_GUARD_HOT "$WORK/bom-comment.ini")"
+printf '\xef\xbb\xbfLARP_GUARD_HOT = 40\n' > "$WORK/bom-key.ini"
+assert_eq "a BOM-prefixed switch is read" "40" \
+  "$(value_of LARP_GUARD_HOT "$WORK/bom-key.ini")"
+
+# A value with spaces in it is quoted, as docs/linux.md tells users to do. larp
+# reads a value as written, so the quotes are taken off here; a quote that is
+# not a matching pair stays, because that is what the user typed.
+cat > "$WORK/quoted.ini" <<'EOF'
+LARP_TEXTURE_DETAIL = "1 level down"
+LARP_UPSCALER_SCALE = 'ultra performance'
+LARP_CVV = "1"
+LARP_DISPLAY_MODE = "borderless
+EOF
+cat > "$WORK/quoted-comment.ini" <<'EOF'
+LARP_TEXTURE_DETAIL = "2 levels down" ; coarser still
+EOF
+assert_eq "double quotes around a value are taken off" "1 level down" \
+  "$(value_of LARP_TEXTURE_DETAIL "$WORK/quoted.ini")"
+assert_eq "single quotes around a value are taken off" "ultra performance" \
+  "$(value_of LARP_UPSCALER_SCALE "$WORK/quoted.ini")"
+assert_eq "quotes around a single word are taken off" "1" \
+  "$(value_of LARP_CVV "$WORK/quoted.ini")"
+assert_eq "a quoted value with a comment after it" "2 levels down" \
+  "$(value_of LARP_TEXTURE_DETAIL "$WORK/quoted-comment.ini")"
+assert_eq "an unbalanced quote stays as written" '"borderless' \
+  "$(value_of LARP_DISPLAY_MODE "$WORK/quoted.ini")"
 
 # A file that is not there is not an error.
 assert_eq "a missing file is skipped" "<unset>" \
@@ -173,11 +237,17 @@ allow_keys="$(printf '%s\n' "${LARP_LAUNCH_INI_KEYS[@]}" | sort -u)"
 assert_eq "launch.ini names exactly the switches the allowlist sets" "$allow_keys" "$file_keys"
 
 # The package's launch.ini must stay a file of commented-out defaults: an
-# untouched copy changes nothing.
+# untouched copy changes nothing, for every switch the allowlist can set.
 package_ini="$TESTS_DIR/../launch.ini"
 if [[ -f "$package_ini" ]]; then
-  assert_eq "the shipped launch.ini sets nothing by itself" "<unset>" \
-    "$(value_of LARP_TEXTURE_DETAIL "$package_ini")"
+  left=""
+  for key in "${LARP_LAUNCH_INI_KEYS[@]}"; do
+    got="$(value_of "$key" "$package_ini")"
+    if [[ "$got" != "<unset>" ]]; then
+      left+="$key=$got "
+    fi
+  done
+  assert_eq "the shipped launch.ini sets nothing by itself" "" "$left"
 else
   fail "the shipped linux/launch.ini is there"
 fi

@@ -137,6 +137,12 @@ larp_load_launch_ini() {
     while IFS= read -r line || [[ -n "$line" ]]; do
       n=$((n + 1))
       line="${line%$'\r'}"
+      # A file edited on Windows can carry a UTF-8 BOM. U+FEFF is not a POSIX
+      # space, so on line 1 it would make a comment look like a bad line and a
+      # switch look like a name that is not LARP_*.
+      if [[ "$n" -eq 1 ]]; then
+        line="${line#$'\xef\xbb\xbf'}"
+      fi
       line="${line#"${line%%[![:space:]]*}"}"
       case "$line" in
         ''|';'*) continue ;;
@@ -154,6 +160,16 @@ larp_load_launch_ini() {
       key="${key%"${key##*[![:space:]]}"}"
       value="${value#"${value%%[![:space:]]*}"}"
       value="${value%"${value##*[![:space:]]}"}"
+      # docs/linux.md tells users to quote a value that has spaces in it. Left
+      # quoted, larp reads the quotes as part of the value and rejects it, so
+      # one matching pair of outer quotes is taken off here; an unbalanced
+      # quote stays as written, because the user meant what they typed.
+      case "$value" in
+        '"'*'"') value="${value:1:${#value}-2}" ;;
+        "'"*"'") value="${value:1:${#value}-2}" ;;
+      esac
+      value="${value#"${value%%[![:space:]]*}"}"
+      value="${value%"${value##*[![:space:]]}"}"
       if [[ ! "$key" =~ ^LARP_[A-Z0-9_]+$ ]]; then
         printf 'warning: %s:%s: "%s" is not a LARP_* switch; ignored.\n' \
           "$file" "$n" "$key" >&2
@@ -166,6 +182,11 @@ larp_load_launch_ini() {
       fi
       vals["$key"]="$value"
     done < "$file"
+    # An empty array expanded as `"${!vals[@]}"` is an unset-variable error on
+    # Bash before 4.4, and this file may name no switch at all.
+    if [[ "${#vals[@]}" -eq 0 ]]; then
+      continue
+    fi
     for key in "${!vals[@]}"; do
       [[ -n "${chosen[$key]:-}" ]] && continue
       chosen["$key"]=1

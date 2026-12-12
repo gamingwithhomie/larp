@@ -13,7 +13,13 @@ larp_load_config "$REPO_ROOT"
 # copy next to linux.env (the user's) wins over the one shipped in linux/;
 # linux.env and the environment win over both.
 larp_config_dir="$(dirname "${LARP_LINUX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/larp/linux.env}")"
-larp_load_launch_ini "$larp_config_dir/launch.ini" "$SCRIPT_DIR/launch.ini"
+# LARP_LINUX_CONFIG=/dev/null says "read no configuration at all", which the
+# tests use to isolate a launch; the shipped launch.ini is configuration too.
+larp_ini_files=("$larp_config_dir/launch.ini")
+if [[ "${LARP_LINUX_CONFIG:-}" != "/dev/null" ]]; then
+  larp_ini_files+=("$SCRIPT_DIR/launch.ini")
+fi
+larp_load_launch_ini "${larp_ini_files[@]}"
 
 DRY_RUN=0
 RUN_SETUP=0

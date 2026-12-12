@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { run, DISMISS_BATCH_SIZE } = require('../scripts/dismiss-conflicted-approvals.cjs');
+const { run } = require('../scripts/dismiss-conflicted-approvals.cjs');
 
 function fakeFetch({ pages, pullRequests, mutationErrors = null }) {
   const calls = [];
@@ -335,15 +335,15 @@ test('stops review pagination when a conflict resolves between pages', async () 
   assert.equal(reviewQueries[1].variables.cursor, 'reviews-page-2');
 });
 
-test('re-checks mergeability before starting another dismissal batch', async () => {
-  const approvals = Array.from({ length: DISMISS_BATCH_SIZE + 1 }, (_, index) => approved(`review-${index}`));
-  const remaining = approvals.slice(DISMISS_BATCH_SIZE);
+test('re-checks mergeability before each individual dismissal and stops when the conflict resolves', async () => {
+  const approvals = [approved('review-0'), approved('review-1')];
   const mock = fakeFetch({
     pages: { first: page([{ number: 46, mergeable: 'CONFLICTING' }]) },
     pullRequests: {
       46: [
         pullRequest('CONFLICTING', approvals),
-        pullRequest('MERGEABLE', remaining),
+        pullRequest('CONFLICTING', approvals),
+        pullRequest('MERGEABLE', [approved('review-1')]),
       ],
     },
   });
@@ -356,6 +356,57 @@ test('re-checks mergeability before starting another dismissal batch', async () 
     log: () => {},
   });
 
-  assert.deepEqual(result, { conflicted: 1, dismissed: DISMISS_BATCH_SIZE });
-  assert.equal(mock.dismissed.length, DISMISS_BATCH_SIZE);
+  assert.deepEqual(result, { conflicted: 1, dismissed: 1 });
+  assert.deepEqual(mock.dismissed.map(({ reviewId }) => reviewId), ['review-0']);
+  const reviewQueries = mock.calls.filter((call) => call.query.includes('query PullRequestForReview'));
+  assert.equal(reviewQueries.length, 3);
+  const mutations = mock.calls.filter((call) => call.query.includes('mutation DismissConflictedApprovals'));
+  assert.equal(mutations.length, 1);
+  assert.deepEqual(
+    Object.keys(mutations[0].variables).filter((key) => /^reviewId\d+$/.test(key)),
+    ['reviewId0'],
+  );
+});
+
+test('skips approvals replaced by newer COMMENTED or CHANGES_REQUESTED reviews', async () => {
+  const initialApprovals = [
+    approved('old-commented-review'),
+    approved('old-changes-requested-review'),
+    approved('still-latest-review'),
+  ];
+  const latestReviews = [
+    { id: 'new-commented-review', state: 'COMMENTED' },
+    { id: 'new-changes-requested-review', state: 'CHANGES_REQUESTED' },
+    approved('still-latest-review'),
+  ];
+  const mock = fakeFetch({
+    pages: { first: page([{ number: 47, mergeable: 'CONFLICTING' }]) },
+    pullRequests: {
+      47: [
+        pullRequest('CONFLICTING', initialApprovals),
+        pullRequest('CONFLICTING', latestReviews),
+        pullRequest('CONFLICTING', latestReviews),
+        pullRequest('CONFLICTING', latestReviews),
+      ],
+    },
+  });
+
+  const result = await run({
+    token: 'test-token',
+    owner: 'larpcity',
+    repo: 'larp',
+    fetchImpl: mock.fetchImpl,
+    log: () => {},
+  });
+
+  assert.deepEqual(result, { conflicted: 1, dismissed: 1 });
+  assert.deepEqual(mock.dismissed.map(({ reviewId }) => reviewId), ['still-latest-review']);
+  const reviewQueries = mock.calls.filter((call) => call.query.includes('query PullRequestForReview'));
+  assert.equal(reviewQueries.length, 4);
+  const mutations = mock.calls.filter((call) => call.query.includes('mutation DismissConflictedApprovals'));
+  assert.equal(mutations.length, 1);
+  assert.deepEqual(
+    Object.keys(mutations[0].variables).filter((key) => /^reviewId\d+$/.test(key)),
+    ['reviewId0'],
+  );
 });

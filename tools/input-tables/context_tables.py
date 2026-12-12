@@ -22,6 +22,8 @@ import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from namehash import joaat
+
 # Fields of the control-data entry (metadata root ``hash_BC2A7828``) as the XML converter writes
 # them: the title stores them by hash only. The meaning of each was read off the data.
 ROOT = "hash_BC2A7828"
@@ -74,18 +76,6 @@ HEADER_UI = (
     "# The UI's menu input contexts that let the mouse go (inputrules::ui_menu_context): the hash of\n"
     "# the context's ActionContext, its name, menu (1).\n"
 )
-
-
-def joaat(name: str) -> int:
-    """The title's hash of a name, case ignored (``namehash::joaat``)."""
-    h = 0
-    for b in name.lower().encode("utf-8"):
-        h = (h + b) & 0xFFFFFFFF
-        h = (h + (h << 10)) & 0xFFFFFFFF
-        h ^= h >> 6
-    h = (h + (h << 3)) & 0xFFFFFFFF
-    h ^= h >> 11
-    return (h + (h << 15)) & 0xFFFFFFFF
 
 
 def hash_of(value: str) -> int:

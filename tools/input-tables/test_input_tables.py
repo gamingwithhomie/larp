@@ -8,7 +8,8 @@ from pathlib import Path
 
 import action_names_check
 import context_tables
-from context_tables import joaat
+import namehash
+from namehash import joaat
 
 CONTEXTS_XML = """<?xml version="1.0" encoding="UTF-8"?>
 <hash_BC2A7828>
@@ -167,6 +168,17 @@ class ActionNames(unittest.TestCase):
     def test_joaat_is_the_titles(self):
         self.assertEqual(joaat("GameMenu"), 0x0F1B373C)
         self.assertEqual(joaat("INPUT_PREV_CAMERA"), 0x098C0832)
+
+    def test_both_scripts_share_one_hash_with_both_case_modes(self):
+        # One helper for both scripts (namehash.py), as the Rust side has one module.
+        self.assertIs(context_tables.joaat, namehash.joaat)
+        self.assertIs(action_names_check.joaat, namehash.joaat)
+        # Folded: the case of the name does not matter.
+        self.assertEqual(joaat("gamemenu"), joaat("GameMenu"))
+        self.assertEqual(joaat("GAMEMENU", ignore_case=True), 0x0F1B373C)
+        # As written: the case matters, and an all-lower name hashes as the folded one.
+        self.assertNotEqual(joaat("GameMenu", ignore_case=False), joaat("GameMenu"))
+        self.assertEqual(joaat("gamemenu", ignore_case=False), joaat("GameMenu"))
 
     def run_check(self, exe_names, source_names, *extra):
         with tempfile.TemporaryDirectory() as d:

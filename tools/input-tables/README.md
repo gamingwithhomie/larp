@@ -8,6 +8,7 @@ here: you pass the files, and the tools only read them.
 |---|---|---|
 | `context_tables.py` | Builds the input-context tables | `keymap_context_actions.tsv`, `keymap_ui_menu_contexts.tsv` |
 | `action_names_check.py` | Checks every action name against the executable's two hashes | `actionnames.rs` |
+| `namehash.py` | The title's name hash (folded or as written), shared by both scripts | (none) |
 
 Run the tests from this folder:
 

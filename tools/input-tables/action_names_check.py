@@ -26,6 +26,8 @@ import sys
 from pathlib import Path
 from typing import NamedTuple
 
+from namehash import joaat
+
 
 class Layout(NamedTuple):
     """Where a build keeps the two tables (RVAs from the preferred base 0x140000000)."""
@@ -43,18 +45,6 @@ KNOWN_BUILDS = {
         Layout(0x618E9F0, 0x6191240, 858),
     ),
 }
-
-
-def joaat(name: str, ignore_case: bool = True) -> int:
-    """The title's hash of a name (``namehash::joaat`` / ``joaat_as_written``)."""
-    h = 0
-    for b in (name.lower() if ignore_case else name).encode("utf-8"):
-        h = (h + b) & 0xFFFFFFFF
-        h = (h + (h << 10)) & 0xFFFFFFFF
-        h ^= h >> 6
-    h = (h + (h << 3)) & 0xFFFFFFFF
-    h ^= h >> 11
-    return (h + (h << 15)) & 0xFFFFFFFF
 
 
 class BadInput(Exception):

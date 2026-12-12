@@ -460,7 +460,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         let mut count = 0;
         for (i, &resource) in named.iter().enumerate() {
             if !resource.is_null()
-                && crate::resource::host_side(resource).is_some()
+                && crate::resource::host_copy(resource).is_some()
                 && title.resources[i].state & needs(i) == 0
             {
                 transitions[count] = (i, legacy_state(title.resources[i].state), legacy_state(needs(i)));

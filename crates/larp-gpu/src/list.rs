@@ -1094,7 +1094,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
         if b.flags & BEGIN_ONLY != 0 {
             return None;
         }
-        if crate::resource::host_side(b.first).is_some() {
+        if crate::resource::host_copy(b.first).is_some() {
             let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
             crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
         }
@@ -1111,7 +1111,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             std::sync::Arc<crate::resource::HostTexture>,
         >,
     > {
-        let (copy, twin) = crate::resource::host_side(r)?;
+        let crate::resource::Made { copy, twin, .. } = crate::resource::host_side(r, prefer_twin)?;
         if prefer_twin
             && let Some(twin) = twin
         {
@@ -1197,7 +1197,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 /// texture.
 #[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn uses(list: &crate::host::HostList, resource: This, state: u32) {
-    if let Some((copy, _)) = crate::resource::host_side(resource) {
+    if let Some(copy) = crate::resource::host_copy(resource) {
         list.uses(resource, &copy, state);
     }
 }

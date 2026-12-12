@@ -261,7 +261,7 @@ fn generated_copyback_scopes_on_hardware() {
 }
 
 fn read_twin_texel(host: &Host, depth: &TitleTexture) -> u32 {
-    let (_, twin) = resource::host_side(depth.guest()).expect("host depth texture");
+    let twin = resource::host_side(depth.guest(), false).expect("host depth texture").twin;
     let twin = twin.expect("D32 colour twin");
     let texture = &twin.colour.texture;
     let (rest, source) = (

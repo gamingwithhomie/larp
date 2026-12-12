@@ -168,14 +168,27 @@ printf 'frame_rate = 60\nstream_budget = 2500\n' > "$PKG/options.ini"
 # because it is the throwaway package's own path. run.sh reads options.ini from
 # the package root, which is why options.ini is written there.
 launch_argv() {
-  # LARP_PRELOAD_THREADS is set for the same reason --print-env needs it.
+  # LARP_PRELOAD_THREADS is set for the same reason --print-env needs a value.
+  # Both records are removed first and the launch's exit status is taken: a
+  # launcher that dies or writes nothing must fail the check, not report the
+  # previous launch's argv or frame rate.
+  local status=0
+  rm -f "$WORK/argv.txt" "$WORK/argv.txt.frame_rate"
   # shellcheck disable=SC2016  # $PKG and $@ are the inner shell's.
   env PATH="$STUBS:$PATH" STUBS="$STUBS" PKG="$PKG" LARP_ARGV_FILE="$WORK/argv.txt" \
     LARP_LINUX_CONFIG="$PKG/linux.env" LARP_LINUX_DATA="$WORK/data" \
     LARP_LINUX_CACHE="$WORK/cache" WINEPREFIX="$WORK/pfx" PROTONPATH="$PKG/proton" \
     LARP_GAME_EXE="$PKG/game.exe" LARP_PRELOAD_THREADS=1 \
     bash -c 'cd "$PKG" && bash linux/run.sh --no-tail "$PKG/game.exe" -- "$@"' _ "$@" \
-    > "$WORK/launch.out" 2>&1
+    > "$WORK/launch.out" 2>&1 || status=$?
+  if [[ "$status" -ne 0 ]]; then
+    printf 'launch_argv: run.sh exited %s\n' "$status" >&2
+    return "$status"
+  fi
+  if [[ ! -f "$WORK/argv.txt" ]]; then
+    printf 'launch_argv: the launch wrote no argv record\n' >&2
+    return 1
+  fi
   sed -E 's|^.*/game\.exe$|<game>|' "$WORK/argv.txt"
 }
 # options.ini alone: the budget reaches the title once, right after --execute.
@@ -229,7 +242,13 @@ budget_count="$(launch_argv --console series-s --stream-budget=1800 | grep -c --
 assert_eq "argv: the budget is passed exactly once" "1" "$budget_count"
 
 # The frame rate reaches larp.exe in its environment, not its argv.
-launched_frame_rate() { cat "$WORK/argv.txt.frame_rate"; }
+launched_frame_rate() {
+  if [[ ! -f "$WORK/argv.txt.frame_rate" ]]; then
+    printf 'no frame-rate record from the launch\n' >&2
+    return 1
+  fi
+  cat "$WORK/argv.txt.frame_rate"
+}
 
 # Malformed values: the launcher warns, and the title gets its default.
 printf 'frame_rate = 45\nstream_budget = lots\n' > "$PKG/options.ini"

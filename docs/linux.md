@@ -84,7 +84,6 @@ mkdir -p ~/.config/larp
 cp linux/config.example.env ~/.config/larp/linux.env
 ```
 
-
 Once configured, you can start the game simply with:
 
 ```bash

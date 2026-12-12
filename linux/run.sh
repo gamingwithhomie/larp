@@ -242,6 +242,10 @@ fi
 # becomes --stream-budget unless the caller passes one of their own.
 OPTIONS_FRAME_RATE="$(larp_options_ini "$REPO_ROOT" frame_rate)"
 if [[ -n "$OPTIONS_FRAME_RATE" && -z "${LARP_FRAME_RATE:-}" ]]; then
+  # launch.ps1 takes 30, 40 and 60 only. LARP_FRAME_RATE itself takes any whole
+  # number from 1 to 1000 (docs/environment-variables.md), and the menu's cap
+  # row offers 15, 20 and 25, so those are accepted here too: a Linux user who
+  # names one gets it rather than a fallback to 60.
   case "$OPTIONS_FRAME_RATE" in
     15|20|25|30|40|60) LARP_FRAME_RATE="$OPTIONS_FRAME_RATE" ;;
     *)
@@ -254,7 +258,8 @@ export LARP_FRAME_RATE="${LARP_FRAME_RATE:-60}"
 
 OPTIONS_STREAM_BUDGET="$(larp_options_ini "$REPO_ROOT" stream_budget)"
 STREAM_BUDGET_ARGS=()
-case "$OPTIONS_STREAM_BUDGET" in
+# launch.ps1 lowercases the value before it checks it, so `Default` is default.
+case "${OPTIONS_STREAM_BUDGET,,}" in
   ''|default) ;;
   *)
     # The CLI's own ceiling, not just a digit count: larp.exe parses the budget

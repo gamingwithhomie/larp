@@ -19,6 +19,18 @@ trap 'rm -rf "$WORK"' EXIT
 # shellcheck source=/dev/null
 source "$COMMON_SH"
 
+# A launch below is decided by options.ini and by what this suite names, not by
+# a LARP_* value inherited from the shell that runs it: `LARP_FRAME_RATE=144
+# ./linux/tests/options-ini.sh` would otherwise decide the cap before the file
+# is read. common.sh's own LARP_* arrays are left alone: they are the launcher's
+# data, not a user's choice.
+for name in "${!LARP_@}"; do
+  if [[ "$(declare -p "$name" 2>/dev/null)" == declare\ -a* ]]; then
+    continue
+  fi
+  unset "$name"
+done
+
 FAILED=0
 
 fail() {
@@ -93,6 +105,30 @@ printf 'frame_rate = 40\r\nstream_budget = 2000\r\n' > "$WORK/options.ini"
 assert_eq "CRLF: frame_rate" "40" "$(larp_options_ini "$WORK" frame_rate)"
 assert_eq "CRLF: stream_budget" "2000" "$(larp_options_ini "$WORK" stream_budget)"
 
+# An options.ini saved by Notepad or PowerShell 5.1 starts with a UTF-8 byte
+# order mark. It is not a space, so without it taken off the first line is read
+# as a name that is not a key, and a `[section]` header on line 1 does not stop
+# the sections below it.
+printf '\xef\xbb\xbfframe_rate = 40\nstream_budget = 2000\n' > "$WORK/options.ini"
+assert_eq "BOM: the first key is read" "40" "$(larp_options_ini "$WORK" frame_rate)"
+assert_eq "BOM: the second key is read" "2000" "$(larp_options_ini "$WORK" stream_budget)"
+printf '\xef\xbb\xbf[menu]\nstream_budget = 4000\n' > "$WORK/options.ini"
+assert_eq "BOM: a leading section header still suppresses its keys" "" \
+  "$(larp_options_ini "$WORK" stream_budget)"
+
+# Spaces around the `=` are not part of the value; spaces inside one are, as in
+# launch.ps1. `frame_rate = 3 0` is not 30: the caller who reads the value has
+# to reject it rather than read a number the user never wrote.
+printf 'frame_rate = 3 0\nstream_budget = 2 500\n' > "$WORK/options.ini"
+assert_eq "spaces inside a value stay part of it" "3 0" "$(larp_options_ini "$WORK" frame_rate)"
+assert_eq "spaces inside a budget stay part of it" "2 500" \
+  "$(larp_options_ini "$WORK" stream_budget)"
+
+# A line with a key and no `=` is not an option; launch.ps1 refuses it.
+printf 'frame_rate\nstream_budget = 1500\n' > "$WORK/options.ini"
+assert_eq "a key without a value is not read" "" "$(larp_options_ini "$WORK" frame_rate)"
+assert_eq "the line after it is still read" "1500" "$(larp_options_ini "$WORK" stream_budget)"
+
 # The last line without a newline is still read.
 printf 'frame_rate = 60\nstream_budget = 2048' > "$WORK/options.ini"
 assert_eq "last line without a newline" "2048" "$(larp_options_ini "$WORK" stream_budget)"
@@ -108,6 +144,12 @@ assert_eq "no budget passed" "1" "$(larp_has_stream_budget run Z:\\game.exe --ex
 assert_eq "a flag that only starts with the name" "1" "$(larp_has_stream_budget --stream-budgetx 1800; printf '%s' "$?")"
 assert_eq "no arguments at all" "1" "$(larp_has_stream_budget; printf '%s' "$?")"
 
+# Past `--` the rest belongs to the title, not to larp: clap hands those
+# arguments on untouched. A flag there is not the launcher's budget to step
+# aside for, so options.ini's still goes in.
+assert_eq "a title argument past -- is not larp's flag" "1" \
+  "$(larp_has_stream_budget run Z:\\game.exe --execute -- --stream-budget 1800; printf '%s' "$?")"
+
 # The command line run.sh builds goes into the batch file it hands Proton, not
 # to the terminal. A leftover debug dump of it would print on every launch, so
 # the launcher's own output is checked here rather than only the helpers: a
@@ -120,7 +162,7 @@ cp "$COMMON_SH" "$PKG/linux/common.sh"
 touch "$PKG/bin/larp.exe" "$PKG/proton/proton" "$PKG/game.exe"
 
 # LARP_PRELOAD_THREADS is set because --print-env prints it unconditionally and
-# `set -u` in run.sh would otherwise trip over it until PR #2245 binds it.
+# `set -u` in run.sh would stop the diagnostic when nothing ever set it.
 rc=0
 out="$(
   cd "$PKG" || exit 1
@@ -133,8 +175,8 @@ out="$(
 assert_eq "--print-env on a throwaway package" "0" "$rc"
 assert_eq "the launcher prints no argument dump" "0" "$(printf '%s\n' "$out" | grep -c 'ARGS:')"
 
-# The assembly at run.sh:302-310 is what actually reaches larp.exe, so it is
-# tested on the argv itself rather than on the helpers: a stub `umu-run` reads
+# The command line run.sh assembles for larp.exe is what reaches the title, so
+# it is tested on the argv itself rather than on the helpers: a stub `umu-run` reads
 # the batch file the launcher writes and replays its larp.exe line against a
 # fake larp.exe that records what it was given. No Proton, no title, no network.
 STUBS="$PKG/stubs"
@@ -237,9 +279,12 @@ series-s
 4000" \
   "$(launch_argv --console series-s --card-budget 4000)"
 
-# Never twice, whichever form the caller used.
-budget_count="$(launch_argv --console series-s --stream-budget=1800 | grep -c -- '--stream-budget')"
-assert_eq "argv: the budget is passed exactly once" "1" "$budget_count"
+# Never twice, whichever form the caller used. The status is read before the
+# count, so an empty argv from a launcher that died cannot read as "once".
+status=0
+once="$(launch_argv --console series-s --stream-budget=1800)" || status=$?
+assert_eq "the caller's equals form: the launcher exits 0" "0" "$status"
+assert_eq "argv: the budget is passed exactly once" "1" "$(printf '%s\n' "$once" | grep -c -- '--stream-budget')"
 
 # The frame rate reaches larp.exe in its environment, not its argv.
 launched_frame_rate() {
@@ -250,21 +295,59 @@ launched_frame_rate() {
   cat "$WORK/argv.txt.frame_rate"
 }
 
+# The argv of a launch that passes no budget at all: compared in full rather
+# than counted, because `grep -c` on a piped launch says "0" when the launcher
+# died or printed nothing -- a pass that proves nothing. Each one reads the
+# launch's status first.
+NO_BUDGET_ARGV="run
+<game>
+--execute
+--console
+series-s"
+
 # Malformed values: the launcher warns, and the title gets its default.
 printf 'frame_rate = 45\nstream_budget = lots\n' > "$PKG/options.ini"
-argv="$(launch_argv --console series-s)"
-assert_eq "malformed stream_budget: no budget passed" "0" "$(printf '%s\n' "$argv" | grep -c -- '--stream-budget')"
+status=0
+argv="$(launch_argv --console series-s)" || status=$?
+assert_eq "malformed values: the launcher exits 0" "0" "$status"
+assert_eq "malformed stream_budget: no budget passed" "$NO_BUDGET_ARGV" "$argv"
 assert_eq "malformed frame_rate: 60" "60" "$(launched_frame_rate)"
 assert_eq "malformed values are warned about" "2" \
   "$(grep -cE 'frame_rate is 15, 20, 25, 30, 40 or 60, not "45"|stream_budget is default or a number of MB .*not "lots"' "$WORK/launch.out")"
-printf 'stream_budget = 0\n' > "$PKG/options.ini"
-assert_eq "a budget of 0 is malformed: none passed" "0" "$(launch_argv --console series-s | grep -c -- '--stream-budget')"
 
-# Defaults: `default`, or no options.ini at all, passes no budget and runs at 60.
+# A budget with spaces inside it is the value as written, not the number it
+# looks like: the launcher rejects it and passes none.
+printf 'stream_budget = 2 500\n' > "$PKG/options.ini"
+status=0
+argv="$(launch_argv --console series-s)" || status=$?
+assert_eq "a budget with spaces: the launcher exits 0" "0" "$status"
+assert_eq "a budget with spaces: none passed" "$NO_BUDGET_ARGV" "$argv"
+
+printf 'stream_budget = 0\n' > "$PKG/options.ini"
+status=0
+argv="$(launch_argv --console series-s)" || status=$?
+assert_eq "a budget of 0: the launcher exits 0" "0" "$status"
+assert_eq "a budget of 0 is malformed: none passed" "$NO_BUDGET_ARGV" "$argv"
+
+# Defaults: `default` (any case, as launch.ps1 lowercases it), or no options.ini
+# at all, passes no budget and runs at 60.
+printf 'stream_budget = Default\n' > "$PKG/options.ini"
+status=0
+argv="$(launch_argv --console series-s)" || status=$?
+assert_eq "stream_budget = Default: the launcher exits 0" "0" "$status"
+assert_eq "stream_budget = Default: no budget passed" "$NO_BUDGET_ARGV" "$argv"
+assert_eq "stream_budget = Default is not warned about" "0" \
+  "$(grep -c 'stream_budget is default or a number of MB' "$WORK/launch.out")"
 printf 'stream_budget = default\n' > "$PKG/options.ini"
-assert_eq "stream_budget = default: no budget passed" "0" "$(launch_argv --console series-s | grep -c -- '--stream-budget')"
+status=0
+argv="$(launch_argv --console series-s)" || status=$?
+assert_eq "stream_budget = default: the launcher exits 0" "0" "$status"
+assert_eq "stream_budget = default: no budget passed" "$NO_BUDGET_ARGV" "$argv"
 rm -f "$PKG/options.ini"
-assert_eq "no options.ini: no budget passed" "0" "$(launch_argv --console series-s | grep -c -- '--stream-budget')"
+status=0
+argv="$(launch_argv --console series-s)" || status=$?
+assert_eq "no options.ini: the launcher exits 0" "0" "$status"
+assert_eq "no options.ini: no budget passed" "$NO_BUDGET_ARGV" "$argv"
 assert_eq "no options.ini: 60" "60" "$(launched_frame_rate)"
 
 # The CLI's own ceiling: larp.exe accepts a budget of 1..=1048576 MB
@@ -282,30 +365,41 @@ assert_eq "argv: the CLI's ceiling reaches the title" \
 series-s" \
   "$(launch_argv --console series-s)"
 printf 'stream_budget = 1048577\n' > "$PKG/options.ini"
-assert_eq "argv: one over the ceiling passes no budget" "0" \
-  "$(launch_argv --console series-s | grep -c -- '--stream-budget')"
+status=0
+argv="$(launch_argv --console series-s)" || status=$?
+assert_eq "one over the ceiling: the launcher exits 0" "0" "$status"
+assert_eq "argv: one over the ceiling passes no budget" "$NO_BUDGET_ARGV" "$argv"
 assert_eq "one over the ceiling is warned about" "1" \
   "$(grep -cE 'stream_budget is default or a number of MB from 1 to 1048576 .*not "1048577"' "$WORK/launch.out")"
 
-# The app offers 15, 20 and 25 as well since #6109, so options.ini may name them.
+# The menu's Frame-rate cap row offers 15, 20 and 25 as well (the row's choices
+# in crates/larp-game/src/settings.rs), so options.ini may name them too.
 for cap in 15 20 25; do
   printf 'frame_rate = %s\n' "$cap" > "$PKG/options.ini"
-  launch_argv --console series-s > /dev/null
+  status=0
+  launch_argv --console series-s > /dev/null || status=$?
+  assert_eq "options.ini's frame_rate $cap: the launcher exits 0" "0" "$status"
   assert_eq "options.ini's frame_rate $cap" "$cap" "$(launched_frame_rate)"
 done
 
-# An explicitly empty LARP_FRAME_RATE is not a choice: --print-env reports it as
-# empty, not unset, and the file's cap must still apply. The subshell keeps the
-# empty value from leaking into the checks below.
+# An explicitly empty LARP_FRAME_RATE is no choice: run.sh's own check treats it
+# as unset, so the file's cap still applies. The subshell keeps the empty value
+# from leaking into the checks below.
 printf 'frame_rate = 25\n' > "$PKG/options.ini"
 (LARP_FRAME_RATE='' launch_argv --console series-s > /dev/null)
 assert_eq "an empty LARP_FRAME_RATE does not win over options.ini" "25" "$(launched_frame_rate)"
 
-# Precedence for the frame rate: the environment, then options.ini, then 60.
+# Precedence for the frame rate: the environment, then options.ini, then 60. A
+# value inherited from the shell that runs this suite is cleared at the top of
+# the file, so the two checks below decide on their own.
 printf 'frame_rate = 40\n' > "$PKG/options.ini"
-launch_argv --console series-s > /dev/null
+status=0
+launch_argv --console series-s > /dev/null || status=$?
+assert_eq "options.ini alone: the launcher exits 0" "0" "$status"
 assert_eq "options.ini's frame_rate" "40" "$(launched_frame_rate)"
-LARP_FRAME_RATE=30 launch_argv --console series-s > /dev/null
+status=0
+LARP_FRAME_RATE=30 launch_argv --console series-s > /dev/null || status=$?
+assert_eq "LARP_FRAME_RATE set: the launcher exits 0" "0" "$status"
 assert_eq "LARP_FRAME_RATE wins over options.ini" "30" "$(launched_frame_rate)"
 
 if [[ "$FAILED" -eq 0 ]]; then

@@ -167,10 +167,10 @@ fn largest_fog_grid_keeps_both_lists_addressable() {
     assert_eq!(stride.checked_add(stride - 1), Some(8_388_607));
 }
 
-// These tests pin the table's entries against the layout its comments state (the spans, the
-// exit, each word's decoded operands); they do not apply the entries the way `replace_code`
-// does (padding, the host filter), which a test file cannot reach. A change to any entry is
-// a deliberate edit of both the table and its pin here.
+// These tests pin the table's entries (their spans) and what its comments state (the exit,
+// each word's decoded operands); they do not run `replace_code` (padding, the host filter),
+// which only acts on code of this program's length and FNV-1a, and the program is not in
+// the repo. A change to any entry is a deliberate edit of both the table and its pin here.
 
 /// A stretch of a program's code that `emit::by_hash` replaces, as its data file writes it:
 /// a copy of `by_hash::Code`, which a test file cannot reach. A field `code.rs` sets and
@@ -250,11 +250,27 @@ fn both_fog_skips_go_to_the_exit() {
         "the fog classifier's entries are not in the table"
     );
     let first = reached(s[0].from, s[0].words);
-    assert_eq!(first[0], (0x708, "s_cbranch_execz"));
-    assert_eq!(first.last(), Some(&(EXIT, "s_endpgm")));
+    assert_eq!(
+        first[0],
+        (0x708, "s_cbranch_execz"),
+        "first stretch, hex 0x708"
+    );
+    assert_eq!(
+        first.last(),
+        Some(&(EXIT, "s_endpgm")),
+        "first stretch, exit hex 0x7b4"
+    );
     let second = reached(s[1].from, s[1].words);
-    assert_eq!(second[2], (0x758, "s_cbranch_execz"));
-    assert_eq!(second.last(), Some(&(EXIT, "s_endpgm")));
+    assert_eq!(
+        second[2],
+        (0x758, "s_cbranch_execz"),
+        "second stretch, hex 0x758"
+    );
+    assert_eq!(
+        second.last(),
+        Some(&(EXIT, "s_endpgm")),
+        "second stretch, exit hex 0x7b4"
+    );
 }
 
 /// The stretches as the code they make, in place, with `s_nop` around them: every word's
@@ -276,7 +292,7 @@ fn fog_stretches_are_the_bounds_check_in_place() {
     }
     let bytes: Vec<_> = code.into_iter().flat_map(u32::to_le_bytes).collect();
     let made: Vec<String> = gfx10::decode(&bytes)
-        .unwrap()
+        .unwrap_or_else(|e| panic!("the stretches in place do not decode: {e:?}"))
         .iter()
         .filter(|i| i.name() != Some("s_nop"))
         .map(|i| format!("{:#06x} {}", i.offset, i.text(false)))

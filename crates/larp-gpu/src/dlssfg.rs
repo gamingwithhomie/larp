@@ -1720,17 +1720,40 @@ struct Presenting {
 static MIDFRAME_LISTS: AtomicUsize = AtomicUsize::new(0);
 static MIDFRAME_TARGET: AtomicUsize = AtomicUsize::new(0);
 
-/// Whether single-queue GPU-work-midpoint pacing is enabled for 2x FG
-/// (`LARP_FG_MIDFRAME`: `1` enables anywhere, `0` disables anywhere;
-/// unset defaults to on under Wine/Proton where drivers such as RADV expose a
-/// single graphics queue, and off on native Windows).
-fn midframe_on() -> bool {
+/// Whether single-queue GPU-work-midpoint pacing is enabled for 2x FG:
+/// `LARP_FG_MIDFRAME` on or off wins; unset, [`midframe_default`] of the
+/// driver's graphics queue count ([`Host::graphics_queues`]). Decided once,
+/// and said once.
+fn midframe_on(host: &Host) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("LARP_FG_MIDFRAME").ok().as_deref().map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => crate::host::on_wine(),
+    *ON.get_or_init(|| {
+        let queues = host.graphics_queues();
+        let asked = larp_core::switch::asked("LARP_FG_MIDFRAME");
+        let on = asked.unwrap_or_else(|| midframe_default(queues.ok()));
+        let state = if on { "on" } else { "off" };
+        let why = if asked.is_some() { "LARP_FG_MIDFRAME" } else { "by the driver's graphics queues" };
+        match queues {
+            Ok(n) => tracing::info!(
+                graphics_queues = n,
+                "frame generation: midframe pacing {state} ({why}; the Vulkan driver behind vkd3d-proton has \
+                 {n} graphics queues; LARP_FG_MIDFRAME=1 or 0 sets it)"
+            ),
+            Err(e) => tracing::info!(
+                "frame generation: midframe pacing {state} ({why}; the graphics queue count is not known: {e}; \
+                 LARP_FG_MIDFRAME=1 or 0 sets it)"
+            ),
+        }
+        on
     })
+}
+
+/// Midframe pacing's default from the driver's graphics queue count (its
+/// queue family's `queueCount`): on with a single graphics queue, where the
+/// title's work and the generated pictures share it and a picture timed
+/// from the CPU lands before or after the whole next frame; off with more,
+/// and off when the count is not known (`None`).
+fn midframe_default(queue_count: Option<u32>) -> bool {
+    queue_count == Some(1)
 }
 
 struct Midframe {
@@ -1830,7 +1853,7 @@ impl Midframe {
 /// onto `GRAPHICS` so `Gen(N) -> Kept(N)` and `Kept(N) -> Gen(N+1)` split the
 /// GPU frame evenly on a single graphics queue.
 pub(crate) fn graphics_submitted(host: &Host, n_lists: usize) {
-    if !midframe_on() || n_lists == 0 {
+    if !midframe_on(host) || n_lists == 0 {
         return;
     }
     let total = MIDFRAME_LISTS.fetch_add(n_lists, Relaxed) + n_lists;
@@ -3132,7 +3155,7 @@ pub(crate) fn present(
     // even steps of its frame time.
     let before = p.sent;
     p.show(host, Shown::Generated(0));
-    if midframe_on() {
+    if midframe_on(host) {
         let prev = MIDFRAME_LISTS.swap(0, Relaxed);
         let target = p.mid.arm_for_next_frame(prev, each);
         if p.sent > before {
@@ -3506,7 +3529,7 @@ fn pacer() {
     loop {
         if let Some(p) = presenting.as_mut() {
             p.land();
-            if midframe_on() {
+            if midframe_on(host) {
                 p.mid.drain_completed(&p.fence);
             }
         }
@@ -3528,7 +3551,7 @@ fn pacer() {
             let took = since.elapsed();
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);
-            let mid_armed = midframe_on() && MIDFRAME_TARGET.load(Acquire) != 0;
+            let mid_armed = midframe_on(host) && MIDFRAME_TARGET.load(Acquire) != 0;
             if made || (!mid_armed && took >= most) {
                 p.anchor = None;
                 p.meter.anchored(made, since, took);
@@ -3557,7 +3580,7 @@ fn pacer() {
                 // Not on the events while the midframe pacer times completions
                 // it observes (`Midframe::drain_completed`, at the top of this
                 // loop): it looks at every condvar timeout then.
-                let observing = midframe_on() && !p.mid.observe.is_empty();
+                let observing = midframe_on(host) && !p.mid.observe.is_empty();
                 match anchor_wait(took, most, observing, fence_event.zip(wake_event)) {
                     AnchorWait::Event {
                         ms: wait_ms,
@@ -3612,7 +3635,7 @@ fn pacer() {
             }
         }
         let due = presenting.as_ref().and_then(|p| p.waiting.front().map(|(at, _)| *at));
-        let observing = midframe_on() && presenting.as_ref().is_some_and(|p| !p.mid.observe.is_empty());
+        let observing = midframe_on(host) && presenting.as_ref().is_some_and(|p| !p.mid.observe.is_empty());
         presenting = match due {
             None if observing => WAITING
                 .wait_timeout(presenting, Duration::from_micros(500))
@@ -3637,7 +3660,7 @@ fn pacer() {
                         let before = p.sent;
                         p.meter.skipped += skipped;
                         p.show(host, shown);
-                        if midframe_on() {
+                        if midframe_on(host) {
                             MIDFRAME_TARGET.store(0, Release);
                             if p.sent > before {
                                 p.mid.push_observe(p.sent, false, false);
@@ -4220,7 +4243,7 @@ mod card_time_tests {
 
 #[cfg(test)]
 mod midframe_tests {
-    use super::{Duration, Instant, Midframe};
+    use super::{Duration, Instant, Midframe, midframe_default};
 
     #[test]
     fn midframe_converges_when_kept_too_late_or_too_early() {
@@ -4270,5 +4293,33 @@ mod midframe_tests {
         assert_eq!(mid.arm_for_next_frame(200, 2), 0, "3x+ should stay on the existing pacer");
         let target = mid.arm_for_next_frame(200, 1);
         assert!(target > 0 && target <= 200, "2x with enough lists should arm within frame bounds: {target}");
+    }
+
+    // Counts as drivers report them in their graphics family's
+    // `queueCount`: 1 on RADV, 16 on NVIDIA (also under Proton).
+    #[test]
+    fn midframe_default_is_on_with_one_graphics_queue() {
+        assert!(
+            midframe_default(Some(1)),
+            "one graphics queue: the pictures share it with the title's work"
+        );
+    }
+
+    #[test]
+    fn midframe_default_is_off_with_several_graphics_queues() {
+        for count in [2, 16] {
+            assert!(
+                !midframe_default(Some(count)),
+                "{count} graphics queues: pacing stays off"
+            );
+        }
+    }
+
+    #[test]
+    fn midframe_default_is_off_when_the_count_is_not_known() {
+        assert!(
+            !midframe_default(None),
+            "unknown count (a native D3D12 driver): pacing stays off"
+        );
     }
 }

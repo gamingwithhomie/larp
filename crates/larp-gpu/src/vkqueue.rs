@@ -1,0 +1,186 @@
+//! How many queues the driver offers in the Vulkan queue family behind a
+//! D3D12 queue, where the D3D12 device is vkd3d-proton's (Wine or Proton).
+//!
+//! vkd3d-proton gives its Vulkan instance, physical device and each D3D12
+//! queue's queue family through `ID3D12DXVKInteropDevice`
+//! (`include/vkd3d_device_vkd3d_ext.idl`); the family's properties come from
+//! `vkGetPhysicalDeviceQueueFamilyProperties`, called through the Vulkan
+//! module vkd3d-proton made the instance with. A native D3D12 driver has no
+//! such interface, so there the count is not known.
+
+use std::ffi::c_void;
+
+use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device};
+use windows::core::{GUID, HRESULT, Interface};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+
+/// `ID3D12DXVKInteropDevice`.
+const IID_DXVK_INTEROP_DEVICE: GUID = GUID::from_u128(0x39da4e09_bd1c_4198_9fae_86bbe3be41fd);
+
+/// `ID3D12DXVKInteropDevice`'s methods up to `GetVulkanQueueInfo`, in the
+/// IDL's order after `IUnknown`'s three.
+#[repr(C)]
+struct InteropVtbl {
+    _query_interface: usize,
+    _add_ref: usize,
+    release: unsafe extern "system" fn(this: *mut c_void) -> u32,
+    _get_dxgi_adapter: usize,
+    _get_instance_extensions: usize,
+    _get_device_extensions: usize,
+    _get_device_features: usize,
+    get_vulkan_handles: unsafe extern "system" fn(
+        this: *mut c_void,
+        instance: *mut *mut c_void,
+        physical_device: *mut *mut c_void,
+        device: *mut *mut c_void,
+    ) -> HRESULT,
+    get_vulkan_queue_info: unsafe extern "system" fn(
+        this: *mut c_void,
+        queue: *mut c_void,
+        vk_queue: *mut *mut c_void,
+        family: *mut u32,
+    ) -> HRESULT,
+}
+/// `GetVulkanQueueInfo` is the ninth method pointer.
+const _: () = assert!(
+    std::mem::offset_of!(InteropVtbl, get_vulkan_queue_info) == 8 * size_of::<*const c_void>()
+);
+
+/// `VkQueueFamilyProperties`: flags, queue count, timestamp bits and the
+/// minimum image transfer granularity (a `VkExtent3D`).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct QueueFamilyProperties {
+    queue_flags: u32,
+    queue_count: u32,
+    timestamp_valid_bits: u32,
+    min_image_transfer_granularity: [u32; 3],
+}
+const _: () = assert!(size_of::<QueueFamilyProperties>() == 24);
+const _: () = assert!(std::mem::offset_of!(QueueFamilyProperties, queue_count) == 4);
+
+type GetInstanceProcAddr =
+    unsafe extern "system" fn(instance: *mut c_void, name: *const u8) -> *const c_void;
+type GetQueueFamilyProperties = unsafe extern "system" fn(
+    physical_device: *mut c_void,
+    count: *mut u32,
+    properties: *mut QueueFamilyProperties,
+);
+
+/// The interface, released when dropped.
+struct Interop(*mut c_void);
+
+impl Interop {
+    fn vtbl(&self) -> &InteropVtbl {
+        // SAFETY: a live COM interface: its first word points at its vtable,
+        // which lives as long as the object.
+        unsafe { &**(self.0 as *const *const InteropVtbl) }
+    }
+}
+
+impl Drop for Interop {
+    fn drop(&mut self) {
+        // SAFETY: `Interop` owns the one reference `QueryInterface` gave.
+        unsafe { (self.vtbl().release)(self.0) };
+    }
+}
+
+/// The number of queues the driver offers in the Vulkan queue family that
+/// vkd3d-proton runs `queue` (one of `device`'s) on: its `queueCount`.
+/// An error says why it is not known: the device is not vkd3d-proton's
+/// (a native D3D12 driver), or a step of the reading failed.
+pub(crate) fn family_queue_count(
+    device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+) -> Result<u32, String> {
+    let mut raw = std::ptr::null_mut();
+    // SAFETY: a live device; `raw` receives a referenced interface on success.
+    unsafe { device.query(&IID_DXVK_INTEROP_DEVICE, &mut raw) }
+        .ok()
+        .map_err(|e| {
+            format!("the D3D12 device is not vkd3d-proton's (no ID3D12DXVKInteropDevice: {e})")
+        })?;
+    let interop = Interop(raw);
+    let (mut instance, mut physical_device, mut vk_device) = (
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    );
+    // SAFETY: a live interface and three out pointers that live through the call.
+    unsafe {
+        (interop.vtbl().get_vulkan_handles)(
+            interop.0,
+            &mut instance,
+            &mut physical_device,
+            &mut vk_device,
+        )
+    }
+    .ok()
+    .map_err(|e| format!("vkd3d-proton gave no Vulkan handles: {e}"))?;
+    let mut vk_queue = std::ptr::null_mut();
+    let mut family = u32::MAX;
+    // SAFETY: a live interface, a live queue of its device, and out pointers
+    // that live through the call.
+    unsafe {
+        (interop.vtbl().get_vulkan_queue_info)(
+            interop.0,
+            queue.as_raw(),
+            &mut vk_queue,
+            &mut family,
+        )
+    }
+    .ok()
+    .map_err(|e| format!("vkd3d-proton gave no Vulkan queue family for the queue: {e}"))?;
+    let get_proc = instance_proc_addr()?;
+    // SAFETY: the instance vkd3d-proton made through this module, and a
+    // terminated name.
+    let properties = unsafe {
+        get_proc(
+            instance,
+            c"vkGetPhysicalDeviceQueueFamilyProperties".as_ptr().cast(),
+        )
+    };
+    if properties.is_null() {
+        return Err("Vulkan gave no vkGetPhysicalDeviceQueueFamilyProperties".to_owned());
+    }
+    // SAFETY: the function the Vulkan loader gave for that name.
+    let properties: GetQueueFamilyProperties = unsafe { std::mem::transmute(properties) };
+    let mut count = 0;
+    // SAFETY: the instance's physical device; with no array the call only
+    // writes the family count.
+    unsafe { properties(physical_device, &mut count, std::ptr::null_mut()) };
+    let mut families = vec![QueueFamilyProperties::default(); count as usize];
+    // SAFETY: `families` holds `count` entries, and the call writes at most `count`.
+    unsafe { properties(physical_device, &mut count, families.as_mut_ptr()) };
+    families
+        .get(family as usize)
+        .map(|f| f.queue_count)
+        .ok_or_else(|| format!("Vulkan has no queue family {family} ({count} families)"))
+}
+
+/// `vkGetInstanceProcAddr` of the Vulkan module vkd3d-proton loaded: it
+/// tries `winevulkan.dll`, then `vulkan-1.dll` (`libs/d3d12core/main.c`),
+/// and its handles are that module's.
+fn instance_proc_addr() -> Result<GetInstanceProcAddr, String> {
+    for name in ["winevulkan.dll", "vulkan-1.dll"] {
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: a terminated name. No reference to the module is taken:
+        // vkd3d-proton keeps it loaded while its device lives.
+        let module = unsafe { GetModuleHandleW(wide.as_ptr()) };
+        if module.is_null() {
+            continue;
+        }
+        // SAFETY: a loaded module and a terminated name.
+        let Some(proc) =
+            (unsafe { GetProcAddress(module, c"vkGetInstanceProcAddr".as_ptr().cast()) })
+        else {
+            continue;
+        };
+        // SAFETY: `vkGetInstanceProcAddr` has this signature (Vulkan's
+        // `PFN_vkGetInstanceProcAddr`).
+        return Ok(unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, GetInstanceProcAddr>(proc)
+        });
+    }
+    Err("neither winevulkan.dll nor vulkan-1.dll is loaded with vkGetInstanceProcAddr".to_owned())
+}

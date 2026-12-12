@@ -673,6 +673,34 @@ class WorkflowPinTest(unittest.TestCase):
             self.assertTrue(
                 permission_writes(f"? {properties} permissions\n: write-all\n")
             )
+
+        # Ordinary block and flow mapping keys also accept repeated node properties.
+        # Exercise both anchor/tag orders on the actual workflow keys, not only the
+        # explicit-key form above.
+        for properties in ("&a !!str", "!!str &a"):
+            with self.subTest(properties=properties):
+                self.assertTrue(
+                    find_unpinned(
+                        "x.yml",
+                        f"steps:\n  - {properties} uses: actions/checkout@v4\n",
+                    )
+                )
+                self.assertTrue(
+                    permission_writes(
+                        f"{properties} permissions:\n  contents: write\n"
+                    )
+                )
+                self.assertTrue(
+                    find_unpinned(
+                        "x.yml",
+                        f"steps: [{{{properties} uses: actions/checkout@v4}}]\n",
+                    )
+                )
+                self.assertTrue(
+                    permission_writes(
+                        f"jobs: {{build: {{{properties} permissions: write-all}}}}\n"
+                    )
+                )
         self.assertTrue(
             find_unpinned(
                 "x.yml", "steps:\n  - ?\n    !!str uses\n    : actions/checkout@v4\n"

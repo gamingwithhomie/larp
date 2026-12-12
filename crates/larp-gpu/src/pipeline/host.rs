@@ -1997,6 +1997,8 @@ mod replacement_fallback_tests {
             stores: false,
             stores_by_address: false,
             stores_images: false,
+            depth_first: false,
+            diag: None,
             threads: None,
             replaced,
         }

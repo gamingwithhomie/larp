@@ -821,9 +821,9 @@ pub fn range_allocator(blake3_hex: &str, base: usize) {
 /// empty pool, in the image at `base`, if it is a build we have it for
 /// (`larp_game::hooks::FrameBatchTake`, issue #2989): the take's breakpoint
 /// is caught and the take sent back to its test once a context is back
-/// (`larp_loader::frame_batch_take`). Under Wine only: the pool has been
-/// seen running dry only under Proton (every report in #2989 and #2866),
-/// and on Windows nothing is put in. Call before the title runs.
+/// (`larp_loader::frame_batch_take`). Call before the title runs.
+/// Registration adds a process-wide exception callback, so keep it on
+/// Wine while native Windows lacks a reproducer for this stall.
 pub fn frame_batch_take(blake3_hex: &str, base: usize) {
     const WITHOUT: &str = "a take that finds the frame batch pool empty breaks the title (#2989)";
     let Some(t) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.frame_batch_take.as_ref()) else {

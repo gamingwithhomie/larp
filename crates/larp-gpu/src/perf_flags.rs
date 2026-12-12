@@ -136,9 +136,99 @@ fn record_priority_mode(value: Option<&std::ffi::OsStr>) -> u8 {
     }
 }
 
+/// Whether an opt-in flag (default OFF) is enabled: `1`, `on`, `true`, or `yes`.
+fn flag_opt_in(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_some_and(|v| {
+            v == "1"
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes")
+        })
+}
+
+#[inline]
+pub(crate) fn env_bool_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    *cell.get_or_init(|| {
+        let on = flag_opt_in(std::env::var_os(var).as_deref());
+        if on {
+            tracing::info!(on, "perf: {label} ({var})");
+        }
+        on
+    })
+}
+
+/// Opt-in (default OFF): defer & coalesce back-to-back title `Barrier` calls
+/// with global barrier subsumption before the next GPU command.
+#[inline]
+pub(crate) fn barrier_coalesce() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_opt_in(&ON, "LARP_BARRIER_COALESCE", "barrier coalescing & subsumption")
+}
+
+/// Opt-in (default OFF): narrow pure-shading `SyncAfter` to
+/// `SYNC_COMPUTE_SHADING` before compute dispatches so graphics waves overlap
+/// with compute, deferring the compute->graphics sync until the next non-compute op.
+#[inline]
+pub(crate) fn sync_after_compute() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_opt_in(&ON, "LARP_SYNC_AFTER_COMPUTE", "SyncAfter compute narrowing")
+}
+
+/// Opt-in (default OFF): drop pure read-to-read same-layout texture barriers,
+/// narrow RT/DSV `SyncBefore`, and narrow `GENERIC_READ` graphics shading
+/// before compute dispatches.
+#[inline]
+pub(crate) fn deep_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_opt_in(&ON, "LARP_DEEP_BARRIERS", "deep Enhanced Barrier narrowing")
+}
+
+/// Opt-in (default OFF): defer `Wait::CopyAfter` so back-to-back copies
+/// collapse into a full RAW/WAR/WAW copy-to-copy barrier or subsume into a wider barrier.
+#[inline]
+pub(crate) fn copy_batch_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_opt_in(&ON, "LARP_COPY_BATCH_BARRIERS", "deferred CopyAfter batching")
+}
+
+/// Opt-in (default OFF): scoped Enhanced Barriers for ray-tracing builds
+/// instead of legacy all-stage UAV barriers, avoiding graphics wave stalls.
+#[inline]
+pub(crate) fn rt_narrow_barriers() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_opt_in(&ON, "LARP_RT_NARROW_BARRIERS", "enhanced RT build barriers")
+}
+
+/// Opt-in (default OFF): defer post-build RT barriers across disjoint
+/// consecutive pure-BLAS batches so BLAS builds overlap on RT cores.
+#[inline]
+pub(crate) fn rt_parallel_blas() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_opt_in(&ON, "LARP_RT_PARALLEL_BLAS", "parallel RT BLAS overlap")
+}
+
+/// Opt-in (default OFF): deduplicate redundant `OMSetRenderTargets` calls keyed on
+/// resolved host render-target and depth-stencil views.
+#[inline]
+pub(crate) fn opt_rtv_dedup() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_opt_in(&ON, "LARP_OPT_RTV_DEDUP", "OMSetRenderTargets deduplication")
+}
+
+/// Opt-in (default OFF): reuse retired `decoded`, `instances`, and `scratch` buffers
+/// across ray-tracing acceleration-structure builds.
+#[inline]
+pub(crate) fn opt_rt_pool() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_opt_in(&ON, "LARP_OPT_RT_POOL", "RT build scratch/decoded/instances buffer pool")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
+    use super::{flag_on, flag_opt_in};
     use std::ffi::OsStr;
 
     #[test]
@@ -175,6 +265,22 @@ mod tests {
             (Some("AB\r\n"), 2),
         ] {
             assert_eq!(record_priority_mode(v.map(std::ffi::OsStr::new)), mode, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn opt_in_flags_default_off_and_accept_truthy_values() {
+        for v in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no"), Some("2")] {
+            assert!(
+                !flag_opt_in(v.map(OsStr::new)),
+                "{v:?} should leave opt-in flag off"
+            );
+        }
+        for v in ["1", "on", "ON", "true", "True", "yes", " 1 ", "\ton\r\n"] {
+            assert!(
+                flag_opt_in(Some(OsStr::new(v))),
+                "{v:?} should turn opt-in flag on"
+            );
         }
     }
 }

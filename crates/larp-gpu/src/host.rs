@@ -2119,6 +2119,7 @@ pub fn log_removal_context() {
         return;
     }
     tracing::error!("device removal: {}", removal_context());
+    crate::removal_mark::leave();
     crate::tdr::note_removal();
     let line = match LINE.try_lock() {
         Ok(line) => line,

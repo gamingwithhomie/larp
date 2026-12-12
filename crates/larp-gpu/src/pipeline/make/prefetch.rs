@@ -249,7 +249,7 @@ fn run(rx: mpsc::Receiver<Sample>, path: PathBuf) {
         ) && super::workers()
             && claim(&p, super::waiting)
         {
-            p.make_inner(true);
+            p.catch_make(true, Pending::make_inner);
             prefetched += u64::from(p.made.get().is_some_and(Option::is_some));
         }
     }
@@ -360,6 +360,24 @@ mod tests {
                     || (ask, made) == (None, Some(Duration::from_millis(32)))
             );
         });
+    }
+
+    #[test]
+    fn a_panicked_prefetch_releases_only_an_unrequested_claim() {
+        let p = Pending::new(Vec::new(), None);
+        p.warmed.store(true, Relaxed);
+        let fail = |_: &Pending, _: bool| -> () {
+            std::panic::resume_unwind(Box::new("simulated pipeline panic"))
+        };
+
+        assert!(claim(&p, || 0));
+        p.catch_make(true, fail);
+        assert!(p.made.get().is_none());
+        assert!(claim(&p, || 0));
+
+        p.asked.store(8, Relaxed);
+        p.catch_make(true, fail);
+        assert!(matches!(p.made.get(), Some(None)));
     }
 
     #[test]

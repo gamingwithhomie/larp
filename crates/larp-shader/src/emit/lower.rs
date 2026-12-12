@@ -3646,8 +3646,9 @@ thread_local! {
 /// Whether the last lowering on this thread ran a console wave as two host waves and put a group
 /// barrier in a loop each lane leaves on its own, in its test or another of its blocks
 /// ([`own_loop_blocks`]): one before an LDS access, one of an exchange between the halves (a lane
-/// mask, a lane read, a total over the wave), or the program's own. The call forgets it. The group's threads pass such a barrier a different
-/// number of times, and then the group's barriers no longer line up. One host wave reads the
+/// mask, a lane read, a total over the wave), a meeting, or the program's own. The call forgets
+/// it. The group's threads pass such a barrier a different number of times, and then the group's
+/// barriers no longer line up. One host wave reads the
 /// other's exchange dwords before they are written, or it waits at a barrier the other never
 /// reaches.
 ///
@@ -6683,6 +6684,7 @@ impl<'a> Lower<'a> {
         // (a console wave as two host waves that meet in a loop each lane leaves on its own:
         // [`take_loop_barriers`])
         if self.halves.is_some()
+            && !self.meets.is_empty()
             && let Some(loops) = own_loop_blocks(self.x.st)
             && self.meets.iter().any(|&b| loops.get(b) == Some(&true))
         {

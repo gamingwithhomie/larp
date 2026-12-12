@@ -1936,17 +1936,84 @@ mod stale_taken_slot_tests {
             return true;
         }
         let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-            .args(["--exact", &format!("draw::stale_taken_slot_tests::{name}")])
+            .args(["--exact", &format!("draw::stale_taken_slot_tests::{name}"), "--include-ignored", "--nocapture"])
             .env(CHILD, name)
             .output()
             .expect("the test binary started again");
         let report = String::from_utf8_lossy(&out.stdout);
+        eprint!("{}", String::from_utf8_lossy(&out.stderr));
         assert!(
             out.status.success() && report.contains("test result: ok. 1 passed;"),
             "{report}\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
         false
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device and a private buffer registry"]
+    fn reused_watch_refreshes_the_new_mapping_on_later_frames() {
+        if !isolated("reused_watch_refreshes_the_new_mapping_on_later_frames") {
+            return;
+        }
+        if crate::host::host().is_none() {
+            eprintln!("skipped: no compatible D3D12 device");
+            return;
+        }
+        const PAGE: usize = 1 << 16;
+        let mut source = vec![0x31u8; 2 * PAGE];
+        let start = source.as_mut_ptr() as usize;
+        let watch = (start as u64, (start + source.len()) as u64);
+        let mut picks = Picks::<crate::shadow::Shadow>::default();
+        let lookup = || crate::shadow::find(watch.0, watch.1 - watch.0).expect("registered mirror");
+        let publish = |copy| Some(Picked { copy: Some((copy, watch.0, watch.1)), watch, entry: None });
+        let check = |copy: &crate::shadow::Shadow, expected: &[u8]| {
+            assert_eq!(copy.span(), (watch.0, expected.len() as u64));
+            assert!(!copy.carded());
+            let mut mapped = std::ptr::null_mut();
+            // SAFETY: the isolated test owns this CPU-visible buffer. No GPU
+            // work is queued, and the checked span covers the complete read.
+            unsafe {
+                copy.buffer.Map(0, None, Some(&mut mapped)).unwrap();
+                let actual = std::slice::from_raw_parts(mapped.cast::<u8>(), expected.len());
+                let mismatch = actual.iter().zip(expected).position(|(a, b)| a != b);
+                copy.buffer.Unmap(0, None);
+                assert_eq!(mismatch, None, "first differing byte");
+            }
+        };
+        crate::shadow::register(1, watch.0, source.len() as u64);
+        let old = lookup();
+        assert_eq!(old.update(start, source.len()), source.len());
+        check(&old, &source);
+        picks.update(7, publish(old.clone()));
+        crate::shadow::unregister(1, watch.0);
+        assert!(crate::regions::take(start, source.len()));
+        let taken = |from, to| crate::regions::touches_taken(from as usize, (to - from) as usize);
+        let registered = |from, to| crate::shadow::keep_mirror(from, to - from);
+        assert!(picks.defer_taken(7, false, taken, registered, || unreachable!()));
+        assert!(picks.published_spans().is_empty());
+        let seq = crate::descriptor::stage::seq();
+        crate::wcheap::released(start, 0);
+        let mut slots = Vec::new();
+        picks.name_changed(&mut slots, crate::descriptor::stage::changes_in(seq, crate::descriptor::stage::seq()).unwrap());
+        assert_eq!(slots, [7]);
+        crate::shadow::register(2, watch.0, source.len() as u64);
+        assert!(!picks.defer_taken(slots[0], false, taken, registered, || unreachable!()));
+        picks.update(slots[0], publish(lookup()));
+        source.fill(0x52);
+        for (frame, page, byte) in [(1, 0, 0x64), (2, 1, 0x89), (3, 0, 0xab)] {
+            source[page * PAGE..(page + 1) * PAGE].fill(byte);
+            let spans = picks.published_spans();
+            assert_eq!(spans.len(), 1);
+            let (copy, from, to) = &spans[0];
+            assert!(!Arc::ptr_eq(copy, &old));
+            assert_eq!((*from, *to), watch);
+            assert!(!copy.unwatched() || copy.whole_due(frame));
+            assert_eq!(copy.update(*from as usize, (to - from) as usize), source.len());
+            check(copy, &source);
+        }
+        check(&old, &vec![0x31; source.len()]);
+        crate::shadow::unregister(2, watch.0);
     }
 
     #[test]

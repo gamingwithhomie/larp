@@ -3,8 +3,10 @@
 //! lanes that hold other scalars elsewhere (`ir::unspill`, `ir::site_pairs`). Both stopped the
 //! translation of title programs before (b22a16a178976e1b and a26a38d61f256901, the sum;
 //! CS_TransmissionVolumetrics 6871d6e4b3ac9a10 and 926c46bab3b86bd6, the mask), and their
-//! dispatches were dropped. These tests run on any host: they translate the programs. On
-//! Windows the sum also runs, on a GPU whose waves can have 64 lanes (`buffer_tests`' runner).
+//! dispatches were dropped. A permlane-only fixture pins the wave-size classification of
+//! `v_permlane16_b32` / `v_permlanex16_b32` on a host of 32-lane waves. These tests run on
+//! any host: they translate the programs. On Windows the sum also runs, on a GPU whose waves
+//! can have 64 lanes (`buffer_tests`' runner).
 
 use super::{HostShader, lower};
 use crate::native::{
@@ -116,6 +118,12 @@ const TITLE_HALF_SUM: [u32; 20] = [
 /// title reads it, moved to `v1`). Through [`super::emit`] (its retries included), as on a host of
 /// 64-lane waves.
 fn translated(body: &[u32]) -> Result<HostShader, ShaderError> {
+    translated_on(body, false)
+}
+
+/// [`translated`], on a host whose waves are 32 lanes (NVIDIA): [`lower::TEST_HOST_WAVE32`]
+/// as [`lower::host_uses_wave32`] reads it.
+fn translated_on(body: &[u32], host_wave32: bool) -> Result<HostShader, ShaderError> {
     let mut words = vec![s_mov_b32(5, 0x80)];
     words.extend_from_slice(&s_load_dwordx4(8, 4));
     words.extend_from_slice(body);
@@ -159,7 +167,7 @@ fn translated(body: &[u32]) -> Result<HostShader, ShaderError> {
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
-    let was = lower::TEST_HOST_WAVE32.replace(Some(false));
+    let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
     let r = (|| {
         let p = ir::build(&native.code, native.wave64, native.vgprs)?;
         let st = structure::structure(&p)?;
@@ -318,6 +326,27 @@ fn a_mask_parked_in_lanes_that_hold_other_scalars_translates_on_a_64_lane_host()
     body.extend_from_slice(&region);
     body.push(s_or_exec64(20));
     translated(&body).expect("the parked mask");
+}
+
+/// The two permlane instructions read lanes of their own 32-lane half, and nothing else in
+/// the body touches lanes: no DPP row, no `v_readlane_b32`, no mask read as a number. So the
+/// classification of `v_permlane16_b32` / `v_permlanex16_b32` alone decides the wave size:
+/// on a host of 32-lane waves the wave64 program runs as waves of 32, each host wave one
+/// half of a console wave, reading the lane index. Without the classification the
+/// cross-lane lowering stops at its debug assert, and this test fails. The lane-index read
+/// the test asserts is emitted either way; the assert is what the classification decides.
+#[test]
+fn a_permlane_only_wave64_program_translates_on_a_host_of_32_lane_waves() {
+    let mut body = vec![vop1(0x01, 6, 256)]; // v_mov_b32 v6, v0
+    body.extend_from_slice(&vop3(0x377, 7, 256 + 6, 128, 128)); // v_permlane16_b32 v7, v6, 0, 0
+    body.extend_from_slice(&vop3(0x378, 8, 256 + 7, 128, 128)); // v_permlanex16_b32 v8, v7, 0, 0
+    body.push(vop1(0x01, 1, 256 + 8)); // v_mov_b32 v1, v8
+    let shader = translated_on(&body, true).expect("the permlane-only program");
+    let names = ops(&shader.dxil);
+    assert!(
+        names.iter().any(|o| o.starts_with("dx.op.waveGetLaneIndex")),
+        "{names:?}"
+    );
 }
 
 #[cfg(windows)]

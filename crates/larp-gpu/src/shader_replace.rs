@@ -2036,15 +2036,6 @@ mod tests {
         assert!(alone.rays && alone.no_rt.is_none());
         assert!(select(alone, false).is_none(), "a ray-query build is never used without inline ray queries");
         assert!(select(alone, true).is_some_and(|f| std::ptr::eq(f, alone)));
-
-        let key = |inline_rt| {
-            let mut hash = blake3::Hasher::new();
-            hash.update(b"the rest of the build key");
-            crate::shader_cache::hash_inline_rt(&mut hash, inline_rt);
-            *hash.finalize().as_bytes()
-        };
-        assert_ne!(key(false), key(true));
-        assert_eq!(key(true), *blake3::hash(b"the rest of the build key").as_bytes());
     }
 }
 

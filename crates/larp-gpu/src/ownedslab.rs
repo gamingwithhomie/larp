@@ -119,6 +119,16 @@ struct Slabs<H> {
     now: Option<Now<H>>,
 }
 
+/// What a placement gave: the heap, the offset and the place to keep with
+/// the copy (`None`: commit it on its own), and the heap placed in before,
+/// if it was let go, to drop once the lock is let go: it may be the last
+/// reference to the heap, and its release waits in the driver.
+#[cfg(test)]
+struct Placing<H> {
+    placed: Option<(H, u64, Placed)>,
+    gone: Option<H>,
+}
+
 impl<H: Clone> Slabs<H> {
     /// Detaches `self.now` when every copy placed in it has already been
     /// dropped (`Arc::strong_count(&n.book) == 1`), dropping `book` under lock
@@ -162,12 +172,12 @@ impl<H: Clone> Slabs<H> {
 
     /// Re-checks `self.now` and `may_grow` under lock after an unlocked `make()`,
     /// installing `heap` only if still needed and within the bound. Returns any
-    /// discarded, empty-retired, or replaced heap for drop outside the lock.
+    /// discarded, replaced, or empty-retired heap for drop outside the lock.
     fn install_and_place(
         &mut self,
         bytes: u64,
         heap: H,
-    ) -> (Option<(H, u64, Placed)>, Option<H>, Option<Now<H>>, Option<H>) {
+    ) -> (Option<(H, u64, Placed)>, Option<H>, Option<H>, Option<H>) {
         let counts = self.counts;
         if let Some(n) = self.now.as_mut()
             && let Some((at, end)) = fit(n.next, bytes)
@@ -187,7 +197,9 @@ impl<H: Clone> Slabs<H> {
         let Some((at, end)) = fit(0, bytes) else {
             return (None, Some(heap), None, retired_empty);
         };
-        let old_now = self.now.take();
+        // The last heap is let go here: the copies in it hold it. Its book
+        // goes now (an atomic); the heap after the lock.
+        let old_now = self.now.take().map(|n| n.heap);
         counts.kept.fetch_add(HEAP, Relaxed);
         let book = Arc::new(Book { counts });
         counts.live.fetch_add(bytes, Relaxed);
@@ -204,16 +216,25 @@ impl<H: Clone> Slabs<H> {
     }
 
     #[cfg(test)]
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Placing<H> {
+        let mut out = Placing { placed: None, gone: None };
         if size == 0 || size > LARGEST {
-            return None;
+            return out;
         }
         let bytes = size.next_multiple_of(ALIGN);
-        match self.try_place_or_need_heap(bytes).0 {
-            Ok(hit) => hit,
+        let (need, retired_empty) = self.try_place_or_need_heap(bytes);
+        out.gone = retired_empty;
+        match need {
+            Ok(hit) => {
+                out.placed = hit;
+                out
+            }
             Err(()) => {
-                let heap = make()?;
-                self.install_and_place(bytes, heap).0
+                let Some(heap) = make() else { return out };
+                let (placed, _unused, old_now, retired_empty2) = self.install_and_place(bytes, heap);
+                out.placed = placed;
+                out.gone = out.gone.or(old_now).or(retired_empty2);
+                out
             }
         }
     }
@@ -378,20 +399,54 @@ mod tests {
             counts: c,
             now: None,
         };
-        let a = slabs.place(1, || Some(1)).unwrap();
-        let b = slabs.place(ALIGN + 1, || unreachable!()).unwrap();
+        let a = slabs.place(1, || Some(1)).placed.unwrap();
+        let b = slabs.place(ALIGN + 1, || unreachable!()).placed.unwrap();
         assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
         assert_eq!(
             (c.live.load(Relaxed), c.kept.load(Relaxed)),
             (3 * ALIGN, HEAP)
         );
-        assert!(slabs.place(LARGEST + 1, || unreachable!()).is_none());
+        assert!(slabs.place(LARGEST + 1, || unreachable!()).placed.is_none());
         drop((a, b));
         assert_eq!(c.live.load(Relaxed), 0);
         // The heap placed in now is still kept.
         assert_eq!(c.kept.load(Relaxed), HEAP);
         slabs.now = None;
         assert_eq!(c.kept.load(Relaxed), 0);
+    }
+
+    /// The heap let go for a new one comes back to the caller (to be
+    /// dropped after the lock), also when no new heap may be made; its
+    /// share of the heaps kept goes at once.
+    #[test]
+    fn the_heap_let_go_is_handed_back() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> {
+            counts: c,
+            now: None,
+        };
+        let first = slabs.place(LARGEST, || Some(1));
+        assert!(first.gone.is_none());
+        let (_, _, keep) = first.placed.unwrap();
+        // Fill heap 1, then one more: heap 2 is made and heap 1 handed back.
+        let mut alive = vec![keep];
+        while slabs.now.as_ref().is_some_and(|n| fit(n.next, LARGEST).is_some()) {
+            alive.push(slabs.place(LARGEST, || unreachable!()).placed.unwrap().2);
+        }
+        let second = slabs.place(LARGEST, || Some(2));
+        assert_eq!(second.gone, Some(1));
+        assert_eq!(second.placed.as_ref().map(|p| (p.0, p.1)), Some((2, 0)));
+        drop(alive);
+        drop(second);
+        // No new heap may be made (nothing alive, the bound reached): the
+        // heap let go still comes back.
+        c.kept.store(4 * HEAP + SLACK, Relaxed);
+        while slabs.now.as_ref().is_some_and(|n| fit(n.next, LARGEST).is_some()) {
+            drop(slabs.place(LARGEST, || unreachable!()));
+        }
+        let refused = slabs.place(LARGEST, || unreachable!());
+        assert!(refused.placed.is_none());
+        assert_eq!(refused.gone, Some(2));
     }
 
     /// Places 200,000 copies of 64 KiB, the `n`th let go `life(n)` copies
@@ -410,7 +465,7 @@ mod tests {
         let (mut placed, mut committed, mut most) = (0, 0, 0);
         for n in 0..200_000u32 {
             alive.remove(&n);
-            match slabs.place(ALIGN, || Some(n)) {
+            match slabs.place(ALIGN, || Some(n)).placed {
                 Some((_, _, p)) => {
                     placed += 1;
                     match life(n) {
@@ -578,7 +633,7 @@ mod tests {
     }
 
     /// Copies placed in both pools, as `crate::shadow` places them
-    /// (`uploaded_copy`: a device-local unordered-access buffer;
+    /// (`owned_copy`: a device-local unordered-access buffer;
     /// `mirrored`: a mapped `WRITE_BACK` L0 buffer), held by their heaps,
     /// past more than one heap each, then let go out of order: the debug
     /// layer says nothing. Run alone: the host is made with the debug layer

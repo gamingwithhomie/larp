@@ -443,13 +443,27 @@ fn place_pool(base: usize, parts: usize) {
 /// of it, before a host copy of any member is made; a placement after one
 /// that shares does too.
 #[test]
-#[ignore = "requires a discrete NVIDIA card with a budget of 10 GiB or more on Windows; run in isolation without LARP_ALIAS_SHARE"]
+#[ignore = "requires a discrete NVIDIA card with a budget of 10 GiB to under 16 GiB on Windows; run in isolation without LARP_ALIAS_SHARE"]
 fn a_placement_of_the_pool_shares_by_its_need_on_hardware() {
-    let host = host().expect("D3D12 host with enhanced barriers");
-    let budget = crate::cardmem::figures()
-        .expect("the card's figures")
-        .budget;
-    assert!(host.is_discrete_nvidia() && budget >= 10 << 30);
+    if host().is_none() {
+        eprintln!("skipped: no D3D12 host with enhanced barriers here");
+        return;
+    }
+    let Some(budget) = crate::cardmem::figures().map(|f| f.budget) else {
+        eprintln!("skipped: the card gives no memory figures");
+        return;
+    };
+    // Under 10 GiB the pool shares by the card alone; from 16 GiB on, on
+    // another vendor's card, under Wine or with LARP_ALIAS_SHARE set, it
+    // never shares by its need.
+    if !crate::cardmem::may_share_by_need() || !(10 << 30..16 << 30).contains(&budget) {
+        eprintln!(
+            "skipped: needs a discrete NVIDIA card with a budget of 10 GiB to under 16 GiB on Windows, \
+             without LARP_ALIAS_SHARE (budget here: {} MB)",
+            budget >> 20
+        );
+        return;
+    }
     // 512 MiB at 8 bytes a texel, as many as come to about a third of the budget.
     const PART: usize = 1 << 30;
     let member = |side: u32| D3D12_RESOURCE_DESC1 {

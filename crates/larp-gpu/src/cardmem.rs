@@ -496,12 +496,19 @@ fn by_card() -> Option<&'static str> {
                 tracing::info!("alias pool: host memory sharing on (UMA host); LARP_ALIAS_SHARE=0 turns it off");
             }
             ShareSource::Budget { budget, threshold } => tracing::info!(
-                "alias pool: host memory sharing {} (card budget {} MB, threshold {} MB, wine {}); \
+                "alias pool: host memory sharing {} (card budget {} MB, threshold {} MB, wine {}){}; \
                  LARP_ALIAS_SHARE=1 or 0 sets it",
                 if decision.share { "on" } else { "off" },
                 budget >> 20,
                 threshold >> 20,
-                crate::host::on_wine()
+                crate::host::on_wine(),
+                // Whether a pool of any size would share here by its need:
+                // the line of its layout then says the opposite of "off".
+                if !decision.share && shares_by_need(may_share_by_need(), budget, u64::MAX).is_some() {
+                    format!("; a pool whose members would take over {SHARE_OVER}% of that budget still shares")
+                } else {
+                    String::new()
+                }
             ),
         }
         decision.share.then(|| decision.source.why())
@@ -521,19 +528,24 @@ fn share_asked() -> Option<bool> {
 /// on Windows' own driver: no other was measured sharing above
 /// [`share_under`]. Not before there are figures to go by.
 pub(crate) fn may_share_by_need() -> bool {
+    // Asked for every member placed while the pool does not share; the
+    // card is the same one for the run.
+    static NVIDIA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     share_asked().is_none()
         && figures().is_some()
         && !crate::host::on_wine()
-        && crate::host::host().is_some_and(|h| h.is_discrete_nvidia())
+        && crate::host::host().is_some_and(|h| *NVIDIA.get_or_init(|| h.is_discrete_nvidia()))
 }
 
 /// Whether the members of a placement of the pool share memory, whose host
 /// copies come to `own` bytes with memory of their own each: the reason, if
 /// they do. Asked once for a placement, before any host copy of it is made.
-/// Once one shares, every later one does.
-pub(crate) fn share_pool_of(own: u64) -> Option<&'static str> {
+/// Once one shares, every later one does. `budget`: the card's
+/// ([`figures`]), as the caller read it for the line it logs, so the line
+/// and the decision go by one figure.
+pub(crate) fn share_pool_of(own: u64, budget: Option<u64>) -> Option<&'static str> {
     share_pool_why().or_else(|| {
-        let why = shares_by_need(may_share_by_need(), figures()?.budget, own)?;
+        let why = shares_by_need(may_share_by_need(), budget?, own)?;
         Some(*BY_NEED.get_or_init(|| why))
     })
 }
@@ -545,9 +557,10 @@ static BY_NEED: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
 /// [`share_pool_of`]'s rule past the card's own ([`share_decision`]): why a
 /// pool shares whose members come to `own` bytes with memory of their own
 /// each, on a card with `budget`. `by_need`: the card is one whose pool
-/// shares by what it needs ([`may_share_by_need`]).
+/// shares by what it needs ([`may_share_by_need`]). Only under
+/// [`SHARE_BY_NEED_UNDER`]: a card above it has room for the pool.
 fn shares_by_need(by_need: bool, budget: u64, own: u64) -> Option<&'static str> {
-    (by_need && own > budget / 100 * SHARE_OVER)
+    (by_need && budget < SHARE_BY_NEED_UNDER && own > budget / 100 * SHARE_OVER)
         .then_some("memory of their own each would take too much of the card's budget")
 }
 
@@ -671,6 +684,15 @@ const SHARE_UNDER_WINE: u64 = 16 << 30;
 /// Series S at 1080p. The line of the pool's layout (`crate::poolheap`)
 /// says the figure for a run.
 const SHARE_OVER: u64 = 25;
+
+/// The budget from which the alias pool no longer shares by what it needs
+/// ([`shares_by_need`]). A budget is under its card's size, so a card of
+/// 16 GB is under this line and one of 20 GB or more is not. Sharing by need
+/// was measured at budgets of 11 to 12 GB. On a card of 24 GB the pool at
+/// native 4K as a Series X comes to a quarter of the budget, give or take
+/// what else is on the card at that moment: by [`SHARE_OVER`] alone it would
+/// share in one run and not in the next, on a card with room either way.
+const SHARE_BY_NEED_UNDER: u64 = 16 << 30;
 
 /// The budget under which the alias pool's host copies share memory.
 fn share_under(wine: bool) -> u64 {
@@ -878,8 +900,16 @@ mod tests {
         assert!(shares_by_need(true, mb(11323), mb(3400)).is_some());
         assert!(shares_by_need(true, mb(12200), mb(3400)).is_some());
         assert!(shares_by_need(true, mb(11323), mb(1800)).is_none());
-        // One of 24 GB has room for the same pool.
-        assert!(shares_by_need(true, mb(23500), mb(5500)).is_none());
+        // One of 24 GB has room for the pool at native 4K, on either side of
+        // the quarter of its budget that pool comes to.
+        assert!(shares_by_need(true, mb(23400), mb(5855)).is_none());
+        assert!(shares_by_need(true, mb(23500), mb(5855)).is_none());
+        // A card of 16 GB is under the line the rule stops at; from that
+        // line on, no pool shares by its need.
+        assert!(shares_by_need(true, mb(15200), mb(5855)).is_some());
+        assert!(shares_by_need(true, mb(16383), mb(5855)).is_some());
+        assert!(shares_by_need(true, mb(16384), mb(5855)).is_none());
+        assert!(shares_by_need(true, mb(16384), u64::MAX).is_none());
         // Another vendor's card, or Wine: as before, by the budget alone.
         assert!(shares_by_need(false, mb(11323), mb(5500)).is_none());
         assert!(shares_by_need(false, mb(15500), mb(15000)).is_none());

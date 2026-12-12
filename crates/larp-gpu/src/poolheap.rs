@@ -646,16 +646,17 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
     }
     let own: u64 = ones.iter().map(|o| o.size).sum();
-    // The figure [`crate::cardmem::share_pool_of`] goes by, for every run.
-    let budget = crate::cardmem::figures().map_or(0, |f| f.budget);
+    // The figure [`crate::cardmem::share_pool_of`] goes by, for every run:
+    // read once, so the line states the budget the decision was made on.
+    let budget = crate::cardmem::figures().map(|f| f.budget);
     let said = format!(
         "alias pool: {} members, {} MB with memory of their own each ({}% of the card's budget of {} MB)",
         ones.len(),
         own >> 20,
-        (own * 100).checked_div(budget).unwrap_or(0),
-        budget >> 20,
+        (u128::from(own) * 100).checked_div(u128::from(budget.unwrap_or(0))).unwrap_or(0),
+        budget.unwrap_or(0) >> 20,
     );
-    let Some(why) = crate::cardmem::share_pool_of(own) else {
+    let Some(why) = crate::cardmem::share_pool_of(own, budget) else {
         tracing::info!("{said}: not shared, the card has room for it");
         return Err(Why::Room);
     };

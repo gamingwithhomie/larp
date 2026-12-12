@@ -623,6 +623,12 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     ]);
     let quads = larp_shader::emit::no_live_quads_key();
     feed_bytes(&mut hash, quads.as_deref().unwrap_or_default().as_bytes());
+    // `LARP_KILLS_GO_ON` as this host takes it, as the shader cache's identity hashes it:
+    // nothing where it takes no program.
+    if let Some(go_on) = larp_shader::emit::kills_go_on_key() {
+        hash.update(b"LARP_KILLS_GO_ON=");
+        feed_bytes(&mut hash, go_on.as_bytes());
+    }
     // `LARP_HOST_FLOAT`: the shader cache hashes it, so a warm entry made
     // under another mode must not be reused.
     hash.update(&float_bits.to_le_bytes());

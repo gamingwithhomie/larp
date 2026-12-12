@@ -21670,16 +21670,19 @@ pub(in crate::emit) mod int_image_load_tests {
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
     }
 
-    // Two loops, each with a conditional exit followed by a dedicated latch.
-    const NESTED_LOOPS: [u32; 8] = [
-        0xBF80_0000, // keep the outer header off program entry
-        0xBF06_0100, // s_cmp_eq_u32 s0, s1
-        0xBF06_0100, // inner condition
-        0xBF84_0001, // exit inner loop
-        0xBF82_FFFD, // back to word 2
-        0xBF06_0100, // outer condition
-        0xBF84_0001, // exit outer loop
-        0xBF82_FFF9, // back to word 1
+    // Independent induction variables keep both loops live after CFG cleanup.
+    // Each exit skips its latch (increment and branch back to the header).
+    const NESTED_LOOPS: [u32; 10] = [
+        s_mov_b32(12, 0), // outer = s0
+        s_mov_b32(13, 1), // inner = s1
+        0xBF06_020D, // s_cmp_eq_u32 s13, s2
+        0xBF85_0002, // exit inner loop
+        0x800D_810D, // s_add_u32 s13, s13, 1
+        0xBF82_FFFC, // back to word 2
+        0xBF06_030C, // s_cmp_eq_u32 s12, s3
+        0xBF85_0002, // exit outer loop
+        0x800C_810C, // s_add_u32 s12, s12, 1
+        0xBF82_FFF7, // back to word 1
     ];
 
     fn check_budget(dxil: &[u8]) {

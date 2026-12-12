@@ -15,8 +15,9 @@ use std::thread::ThreadId;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, SetLastError, WPARAM,
+    GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SetLastError, WPARAM,
 };
+use windows_sys::Win32::Graphics::Gdi as gdi;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
 use windows_sys::Win32::UI::WindowsAndMessaging::{self as wm, HMENU};
 use windows_sys::core::{PCSTR, PCWSTR};
@@ -165,8 +166,9 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
+    let (width, height) = adjust_client_size(parent, ex_style, style, menu, x, y, width, height);
     let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    // SAFETY: the title's own arguments, forwarded (the size adjusted and fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
@@ -191,8 +193,9 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
+    let (width, height) = adjust_client_size(parent, ex_style, style, menu, x, y, width, height);
     let (x, y, width, height) = fit(parent, x, y, width, height);
-    // SAFETY: the title's own arguments, forwarded (the size fitted).
+    // SAFETY: the title's own arguments, forwarded (the size adjusted and fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
@@ -200,6 +203,132 @@ pub extern "system" fn CreateWindowExA(
     };
     hook(hwnd);
     hwnd
+}
+
+/// Queries the effective DPI of the monitor where the top-level window at
+/// `(x, y, width, height)` will be created, using per-monitor DPI awareness
+/// v2 to match `larp_gpu::host` regardless of the calling thread's context.
+fn target_monitor_dpi(x: i32, y: i32, width: i32, height: i32) -> Option<u32> {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetThreadDpiAwarenessContext(context: isize) -> isize;
+    }
+    #[link(name = "shcore")]
+    unsafe extern "system" {
+        fn GetDpiForMonitor(monitor: *mut c_void, kind: u32, x: *mut u32, y: *mut u32) -> i32;
+    }
+    /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`.
+    const PER_MONITOR: isize = -4;
+    /// `MDT_EFFECTIVE_DPI`.
+    const EFFECTIVE: u32 = 0;
+
+    // SAFETY: plain GDI/DPI queries; the thread's previous DPI context is restored.
+    unsafe {
+        let was = SetThreadDpiAwarenessContext(PER_MONITOR);
+        let monitor = if x == wm::CW_USEDEFAULT || y == wm::CW_USEDEFAULT {
+            gdi::MonitorFromPoint(POINT { x: 0, y: 0 }, gdi::MONITOR_DEFAULTTOPRIMARY)
+        } else {
+            let rect = RECT {
+                left: x,
+                top: y,
+                right: x.saturating_add(width),
+                bottom: y.saturating_add(height),
+            };
+            gdi::MonitorFromRect(&raw const rect, gdi::MONITOR_DEFAULTTONEAREST)
+        };
+        let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
+        let asked = if monitor.is_null() {
+            -1
+        } else {
+            GetDpiForMonitor(monitor, EFFECTIVE, &raw mut dpi_x, &raw mut dpi_y)
+        };
+        if was != 0 {
+            SetThreadDpiAwarenessContext(was);
+        }
+        (asked >= 0 && dpi_y > 0).then_some(dpi_y)
+    }
+}
+
+fn is_adjustable_top_level(parent: HWND, style: u32, width: i32, height: i32) -> bool {
+    parent.is_null()
+        && width > 0
+        && height > 0
+        && (style & (wm::WS_CHILD | wm::WS_POPUP)) == 0
+        && (style & (wm::WS_CAPTION | wm::WS_THICKFRAME | wm::WS_BORDER)) != 0
+}
+
+/// Expands a top-level windowed title window's requested client size
+/// (`width` x `height`, e.g. `1920x1080`) into the matching outer window
+/// rectangle via `AdjustWindowRectExForDpi` for the target monitor's effective
+/// DPI (falling back to `AdjustWindowRectEx` if DPI lookup or adjustment
+/// fails), assuming per-monitor DPI awareness matching `larp_gpu::host`.
+///
+/// Scope: adjusts initial window creation (`CreateWindowExW`/`CreateWindowExA`)
+/// only; later title-issued `SetWindowPos`/`MoveWindow` calls are unchanged.
+/// Borderless/popup windows (`WS_POPUP`), child windows, and default/non-positive
+/// sizes are left untouched; [`fit`] still clamps the adjusted outer size on
+/// smaller displays.
+fn adjust_client_size(
+    parent: HWND,
+    ex_style: u32,
+    style: u32,
+    menu: HMENU,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> (i32, i32) {
+    if !is_adjustable_top_level(parent, style, width, height) {
+        return (width, height);
+    }
+    let dpi = target_monitor_dpi(x, y, width, height);
+    adjust_client_size_for_dpi(parent, ex_style, style, menu, width, height, dpi)
+}
+
+fn adjust_client_size_for_dpi(
+    parent: HWND,
+    ex_style: u32,
+    style: u32,
+    menu: HMENU,
+    width: i32,
+    height: i32,
+    dpi: Option<u32>,
+) -> (i32, i32) {
+    if !is_adjustable_top_level(parent, style, width, height) {
+        return (width, height);
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn AdjustWindowRectExForDpi(
+            rect: *mut RECT,
+            style: u32,
+            menu: i32,
+            ex_style: u32,
+            dpi: u32,
+        ) -> i32;
+    }
+    let has_menu = i32::from(!menu.is_null());
+    let mut rect = RECT { left: 0, top: 0, right: width, bottom: height };
+    let mut ok = 0;
+    if let Some(dpi) = dpi.filter(|&d| d > 0) {
+        // SAFETY: `rect` is a valid mutable `RECT` for Win32 `AdjustWindowRectExForDpi`.
+        ok = unsafe { AdjustWindowRectExForDpi(&raw mut rect, style, has_menu, ex_style, dpi) };
+    }
+    if ok == 0 {
+        rect = RECT { left: 0, top: 0, right: width, bottom: height };
+        // SAFETY: `rect` is a valid mutable `RECT` for Win32 `AdjustWindowRectEx`.
+        ok = unsafe { wm::AdjustWindowRectEx(&raw mut rect, style, has_menu, ex_style) };
+    }
+    if ok == 0 {
+        return (width, height);
+    }
+    let adjusted_w = rect.right.saturating_sub(rect.left);
+    let adjusted_h = rect.bottom.saturating_sub(rect.top);
+    if adjusted_w > 0 && adjusted_h > 0 {
+        (adjusted_w, adjusted_h)
+    } else {
+        (width, height)
+    }
 }
 
 /// A console title sizes its window to its render target (
@@ -681,6 +810,142 @@ mod wndproc_tests {
 
         // SAFETY: unregistering our test class after its window is destroyed.
         unsafe { wm::UnregisterClassA(class_name.as_ptr().cast(), instance) };
+    }
+
+    #[test]
+    fn adjust_client_size_expands_overlapped_window_and_skips_popup_or_child() {
+        let null_hwnd = std::ptr::null_mut();
+        let null_menu = std::ptr::null_mut();
+        // Borderless / popup, child, and CW_USEDEFAULT stay untouched.
+        assert_eq!(
+            adjust_client_size(
+                null_hwnd,
+                0,
+                wm::WS_POPUP | wm::WS_VISIBLE,
+                null_menu,
+                0,
+                0,
+                1920,
+                1080,
+            ),
+            (1920, 1080)
+        );
+        assert_eq!(
+            adjust_client_size(
+                1usize as HWND,
+                0,
+                wm::WS_OVERLAPPEDWINDOW,
+                null_menu,
+                0,
+                0,
+                640,
+                360,
+            ),
+            (640, 360)
+        );
+        assert_eq!(
+            adjust_client_size(
+                null_hwnd,
+                0,
+                wm::WS_OVERLAPPEDWINDOW,
+                null_menu,
+                wm::CW_USEDEFAULT,
+                wm::CW_USEDEFAULT,
+                wm::CW_USEDEFAULT,
+                wm::CW_USEDEFAULT,
+            ),
+            (wm::CW_USEDEFAULT, wm::CW_USEDEFAULT)
+        );
+
+        // End-to-end target monitor adjustment expands overlapped windows.
+        let (outer_w, outer_h) = adjust_client_size(
+            null_hwnd,
+            0,
+            wm::WS_OVERLAPPEDWINDOW,
+            null_menu,
+            wm::CW_USEDEFAULT,
+            wm::CW_USEDEFAULT,
+            1920,
+            1080,
+        );
+        assert!(
+            outer_w > 1920 && outer_h > 1080,
+            "WS_OVERLAPPEDWINDOW must expand outer size past 1920x1080 (got {outer_w}x{outer_h})"
+        );
+
+        // Fallback (dpi = None) agrees with Win32 AdjustWindowRectEx on 1920x1080.
+        let (fallback_w, fallback_h) = adjust_client_size_for_dpi(
+            null_hwnd,
+            0,
+            wm::WS_OVERLAPPEDWINDOW,
+            null_menu,
+            1920,
+            1080,
+            None,
+        );
+        let mut expected = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        // SAFETY: `expected` is a valid mutable RECT.
+        assert_ne!(
+            unsafe { wm::AdjustWindowRectEx(&raw mut expected, wm::WS_OVERLAPPEDWINDOW, 0, 0) },
+            0
+        );
+        assert_eq!(
+            (fallback_w, fallback_h),
+            (expected.right - expected.left, expected.bottom - expected.top)
+        );
+    }
+
+    #[test]
+    fn adjust_client_size_scales_with_dpi_for_125_and_150_percent() {
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn AdjustWindowRectExForDpi(
+                rect: *mut RECT,
+                style: u32,
+                menu: i32,
+                ex_style: u32,
+                dpi: u32,
+            ) -> i32;
+        }
+        let null_hwnd = std::ptr::null_mut();
+        let null_menu = std::ptr::null_mut();
+
+        let mut prev = (1920, 1080);
+        let mut results = Vec::new();
+        for dpi in [96u32, 120, 144] {
+            let actual = adjust_client_size_for_dpi(
+                null_hwnd,
+                0,
+                wm::WS_OVERLAPPEDWINDOW,
+                null_menu,
+                1920,
+                1080,
+                Some(dpi),
+            );
+            let mut expected = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+            // SAFETY: `expected` is a valid mutable RECT.
+            assert_ne!(
+                unsafe {
+                    AdjustWindowRectExForDpi(&raw mut expected, wm::WS_OVERLAPPEDWINDOW, 0, 0, dpi)
+                },
+                0
+            );
+            let expected_size = (expected.right - expected.left, expected.bottom - expected.top);
+            assert_eq!(actual, expected_size, "DPI {dpi} must match AdjustWindowRectExForDpi");
+            assert!(
+                actual.0 >= prev.0 && actual.1 >= prev.1,
+                "DPI {dpi} outer size {actual:?} must not shrink below previous {prev:?}"
+            );
+            prev = actual;
+            results.push(actual);
+        }
+        // 150% (144 DPI) must expand the non-client height past 100% (96 DPI).
+        assert!(
+            results[2].1 > results[0].1,
+            "150% DPI height ({}) must exceed 100% DPI height ({})",
+            results[2].1,
+            results[0].1
+        );
     }
 }
 

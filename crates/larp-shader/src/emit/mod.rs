@@ -215,13 +215,11 @@ thread_local! {
 /// `bitcode::opt::W34_BARRIERS`, same-constant full-word `ds_write` and identical
 /// returnless commutative atomic run coalescing in `lds_left_out`, and
 /// uniform `v_readfirstlane_b32` elision).
-/// Gated on [`host_uses_wave32`]: always returns `false` on Wave64 / non-Wave32
-/// hosts even when `LARP_W32_BARRIER_OPT=1` is set.
-/// Keyed in the shader cache via the effective activation bit in
-/// `shader_cache::build` (not via raw `crate::SWITCHES`, so Wave64 hosts with
-/// `LARP_W32_BARRIER_OPT=1` keep the same cache key as unset).
+/// The shader cache and warm manifest both key on this effective value.
+/// A Wave64 host may retry one unsupported program with Wave32 lowering.
+/// That retry shares the Wave64 cache key and must keep the pass off.
 pub fn w32_barrier_opt() -> bool {
-    if !host_uses_wave32() {
+    if !host_uses_wave32() || lower::retrying_as_wave32() {
         return false;
     }
     #[cfg(test)]
@@ -323,6 +321,14 @@ fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+}
+
+/// Whether mesh primitive exports strip edge flags from their vertex indices.
+/// Only `LARP_MESH_EDGE_FLAGS=1` enables this translation setting. Ignore
+/// surrounding whitespace, including the space cmd keeps before `&&`.
+pub fn mesh_edge_flags() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_MESH_EDGE_FLAGS").is_ok_and(|v| v.trim() == "1"))
 }
 
 /// Whether pixel-shader discard calls are deferred to a unified exit block.
@@ -996,6 +1002,27 @@ fn emit_hashed(
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
     ir::with_gone(by_hash::stripped_gone_of(hash), || {
+        let rewritten = (native.stage == HwStage::Cs)
+            .then(|| ir::reconverge_entry_barrier(p))
+            .flatten()
+            .and_then(|program| {
+                // Splitting a scalar assignment and its use at the barrier hides
+                // the original join. Test the same EXEC wave-wide on both sides
+                // of the meeting, which every thread reaches unconditionally.
+                let structured = if lower::escaping_execz_branches(p, st).contains(&0) {
+                    let ir::Exit::Branch { taken: meeting, .. } = program.blocks[0].exit else { return None };
+                    structure::structure_wide(&program, &[0, meeting].into_iter().collect()).ok()?
+                } else {
+                    structure::structure(&program).ok()?
+                };
+                let tracked = resource::track(&program, &native.layout, native.stage, Some(&structured)).ok()?;
+                let raised = io::raise(&program, native).ok()?;
+                Some((program, structured, raised, tracked))
+            });
+        let (p, st, io, res) = match rewritten.as_ref() {
+            Some((program, structured, raised, tracked)) => (program, structured, raised, tracked),
+            None => (p, st, io, res),
+        };
         match emit_forms(c, hash, native, p, st, io, res) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D
             // images ([`lower::with_measured_descriptors`]).
@@ -1025,6 +1052,27 @@ fn emit_forms(
     let _hash = by_hash::enter_hash(hash);
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering_of(hash));
+    if let crate::native::StageIo::Cs(compute) = native.io {
+        let mut wide = lower::escaping_execz_branches(p, st);
+        wide.extend(st.wide.iter().copied());
+        if !wide.is_empty() {
+            if compute.threads.iter().product::<u32>() > (if native.wave64 { 64 } else { 32 })
+                && lower::unsafe_scalar_widening(p, &wide)
+            {
+                return Err(ShaderError::Unsupported { offset: 0, what: "a wave-wide EXECZ branch can bypass a group barrier" });
+            }
+            if native.wave64 && host_uses_wave32() && compute.threads.iter().product::<u32>() > 64
+                && wide.iter().any(|&block| block != 0)
+                && lower::branch_regions(st, true).is_none_or(|regions| regions.iter().any(|(_, region)| wide.iter().any(|&block| region[block]))) {
+                return Err(ShaderError::Unsupported { offset: 0, what: "a split-wave scalar vote without group convergence" });
+            }
+            let exact = structure::structure_wide(p, &wide)?;
+            let tracked = resource::track(p, &native.layout, native.stage, Some(&exact))?;
+            #[cfg(test)]
+            WIDENED.set(wide.len());
+            return emit_program(c, hash, native, p, &exact, io, &tracked).map(|(shader, _)| shader);
+        }
+    }
     // A program named in [`by_hash`]: each host wave as a wave of its own, where its wave-wide
     // values are the allocation idiom's ([`lower::wave_local`]), before the form that has the
     // two host waves exchange them.
@@ -1211,12 +1259,10 @@ fn emit_forms(
         }
         if !exact_only {
             // Last: every mask and lane read per host wave.
-            for f in &forms {
-                if let Some((p, st, io, res)) = f {
-                    let local = lower::with_local_waves_any(|| emit_program(c, hash, native, p, st, io, res));
-                    if done(&local) {
-                        return local.map(|(shader, _)| shader);
-                    }
+            for (p, st, io, res) in forms.iter().flatten() {
+                let local = lower::with_local_waves_any(|| emit_program(c, hash, native, p, st, io, res));
+                if done(&local) {
+                    return local.map(|(shader, _)| shader);
                 }
             }
             let local = lower::with_local_waves_any(|| emit_program(c, hash, native, p, st, io, res));
@@ -1670,8 +1716,7 @@ fn widen_loop(
 /// without it all ten bits are taken as the index, and a primitive with an edge flag set
 /// names a vertex past the declared count and is culled.
 fn corner_index_mask() -> u32 {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("LARP_MESH_EDGE_FLAGS").is_some_and(|v| v == "1")) {
+    if mesh_edge_flags() {
         0x1FF
     } else {
         0x3FF
@@ -2940,8 +2985,12 @@ mod w32_switch_tests {
         TEST_W32_BARRIER_OPT.set(Some(false));
         assert!(!w32_barrier_opt());
 
-        // Raw env var must not be hashed unconditionally via crate::SWITCHES;
-        // shader_cache::build hashes the effective w32_barrier_opt() bit instead.
-        assert!(!crate::SWITCHES.contains(&"LARP_W32_BARRIER_OPT"));
+        // Exercise the real retry path, not the test override for the lowering width.
+        lower::TEST_HOST_WAVE32.set(None);
+        TEST_W32_BARRIER_OPT.set(Some(true));
+        lower::with_forced_wave32(|| {
+            assert!(host_uses_wave32());
+            assert!(!w32_barrier_opt());
+        });
     }
 }

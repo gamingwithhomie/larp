@@ -489,9 +489,17 @@ mod tests {
 
     #[test]
     fn dlssnr_prep_and_resolve_shaders_compile_to_cs_5_1() {
-        let prep = compile_pass(PASS_PREP).expect("PASS 0 (prep) must compile");
-        let resolve = compile_pass(PASS_RESOLVE).expect("PASS 1 (resolve) must compile");
-        assert!(!prep.is_empty());
-        assert!(!resolve.is_empty());
+        for (pass, name) in [(PASS_PREP, "prep"), (PASS_RESOLVE, "resolve")] {
+            match compile_pass(pass) {
+                Ok(code) => assert!(!code.is_empty(), "PASS {pass} ({name}) compiled to nothing"),
+                // Wine's D3DCompile (vkd3d-shader) answers E_NOTIMPL for this
+                // cs_5_1 source; the Windows job compiles it with d3dcompiler_47.
+                // Any other error, or any error on Windows, still fails.
+                Err(e) if crate::host::on_wine() && e.contains("0x80004001") => {
+                    eprintln!("PASS {pass} ({name}) not compiled under Wine: {e}");
+                }
+                Err(e) => panic!("PASS {pass} ({name}) must compile: {e:?}"),
+            }
+        }
     }
 }

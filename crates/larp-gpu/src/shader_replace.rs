@@ -317,7 +317,12 @@ fn entry(hash: &str, stage: &str) -> Option<&'static File> {
 /// the wide heap (`LARP_VIEW_HEAP=uncapped`) only a `heap-2097152` build is
 /// usable: without one the program is the translation's.
 fn pick_heap_variant<'a>(hash: &str, stage: &str, file: &'a File) -> Option<&'a File> {
-    pick_for_heap(larp_shader::emit::view_heap_limit() == (1 << 21) - 1, hash, stage, file)
+    pick_for_heap(wide_heap(), hash, stage, file)
+}
+
+/// Whether the host's view heap is the wide one (2M slots, `LARP_VIEW_HEAP=uncapped`).
+fn wide_heap() -> bool {
+    larp_shader::emit::view_heap_limit() == (1 << 21) - 1
 }
 
 /// [`pick_heap_variant`] for a heap known to be wide (2M slots) or not.
@@ -334,12 +339,11 @@ fn pick_for_heap<'a>(wide_heap: bool, hash: &str, stage: &str, file: &'a File) -
 
 /// The `-O3` build to use for `base` on a heap known to be wide or not: its
 /// counters variant for that heap when it has one (only a diagnostics build
-/// loads those), else the plain build for that heap.
+/// loads those), else the plain build for that heap. A counters variant that
+/// can't serve the heap is skipped, so the pick logs only when nothing can.
 fn o3_for_heap<'a>(wide_heap: bool, hash: &str, stage: &str, base: &'a File) -> Option<&'a File> {
-    base.counted
-        .as_deref()
-        .and_then(|f| pick_for_heap(wide_heap, hash, stage, f))
-        .or_else(|| pick_for_heap(wide_heap, hash, stage, base))
+    let counted = base.counted.as_deref().filter(|c| !wide_heap || c.wide.is_some());
+    pick_for_heap(wide_heap, hash, stage, counted.unwrap_or(base))
 }
 
 /// The usable file for program `hash` of `stage`.
@@ -1131,7 +1135,7 @@ fn initialized_nvidia_shadow_info<T>(
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
     // A diagnostics build's counters variant, when it has one for the heap in use.
-    let o3_variant = o3_for_heap(larp_shader::emit::view_heap_limit() == (1 << 21) - 1, hash, stage, base);
+    let o3_variant = o3_for_heap(wide_heap(), hash, stage, base);
     let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {

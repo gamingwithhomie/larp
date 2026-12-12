@@ -3735,11 +3735,6 @@ static WHEEL_PHONE_BACK: AtomicBool = AtomicBool::new(true);
 /// at the wheel. Past it a lean key leans again, as before.
 const WHEEL_PHONE_IDLE: std::time::Duration = std::time::Duration::from_secs(8);
 
-/// Keep the phone's B/back binding active briefly after a back press. This
-/// lets a second press navigate out of a nested phone screen before Ctrl/Shift
-/// returns to its normal lean action.
-const WHEEL_PHONE_BACK_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
-
 /// Whether the phone is likely open at the wheel. Nothing in the title is
 /// read: the phone key (D-pad Up) pressed at the wheel opens it, phone input
 /// (D-pad, A, B) keeps it open, and [`WHEEL_PHONE_IDLE`] without any, or leaving
@@ -3748,7 +3743,6 @@ const WHEEL_PHONE_BACK_GRACE: std::time::Duration = std::time::Duration::from_se
 struct WheelPhone {
     up_was_held: bool,
     last_input: Option<Instant>,
-    last_back: Option<Instant>,
 }
 
 impl WheelPhone {
@@ -3764,47 +3758,30 @@ impl WheelPhone {
             *self = Self::default();
             return false;
         }
-        let mut open = self
-            .last_input
-            .is_some_and(|t| now.duration_since(t) < WHEEL_PHONE_IDLE)
-            || self
-                .last_back
-                .is_some_and(|t| now.duration_since(t) < WHEEL_PHONE_BACK_GRACE);
         if up_held && !self.up_was_held {
             self.last_input = Some(now);
-            self.last_back = None;
-            open = true;
         }
         self.up_was_held = up_held;
-        if open {
-            if back_held {
-                // B may be held across several polls. Keep it latched as B
-                // until release, then allow a short window for another back.
+        match self.last_input {
+            Some(t) if now.duration_since(t) < WHEEL_PHONE_IDLE => {
+                if back_held {
+                    self.last_input = None;
+                } else if phone_input {
+                    self.last_input = Some(now);
+                }
+                true
+            }
+            _ => {
                 self.last_input = None;
-                self.last_back = Some(now);
-            } else if phone_input {
-                self.last_back = None;
-                self.last_input = Some(now);
+                false
             }
         }
-        let open = self
-            .last_input
-            .is_some_and(|t| now.duration_since(t) < WHEEL_PHONE_IDLE)
-            || self
-                .last_back
-                .is_some_and(|t| now.duration_since(t) < WHEEL_PHONE_BACK_GRACE);
-        if !open {
-            self.last_input = None;
-            self.last_back = None;
-        }
-        open
     }
 }
 
 static WHEEL_PHONE: Mutex<WheelPhone> = Mutex::new(WheelPhone {
     up_was_held: false,
     last_input: None,
-    last_back: None,
 });
 
 /// At the wheel the lean keys (Shift / Ctrl) only lean (`eval_buttons`), so the

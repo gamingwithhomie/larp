@@ -116,8 +116,8 @@ jobs:
           print('Supply-chain and Trojan-Source security guard passed.')
           PY
 
-      - name: Test PR guardrail cache classification
-        run: node --test .github/tests/pr-guardrails-cache.test.cjs
+      - name: Test PR guardrail and issue triage scripts
+        run: node --test .github/tests/pr-guardrails-cache.test.cjs .github/tests/issue-triage.test.cjs
 
   # Shellcheck and the test suites of the Linux scripts. The tests run the
   # scripts against stand-ins (Steam, Proton, Nix, xset, D-Bus): no GPU, game

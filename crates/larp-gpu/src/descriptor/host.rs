@@ -420,14 +420,39 @@ const SAMPLERS: u32 = 2048;
 /// debug. Retries already rest a second apart (the descriptor retry
 /// cooldown); without this, a make that can never succeed still warns once
 /// a second per heap for the whole session.
+///
+/// The warned set is bounded ([`WARNED_CAP`]): a workload that keeps
+/// failing makes at ever-new counts/sizes would otherwise grow it for the
+/// process lifetime, one entry per distinct tuple. At the cap the set is
+/// cleared — kinds seen again after that warn once more, which bounds
+/// retention at the price of an occasional repeated warning in that
+/// pathological case (retries are already a second apart).
+const WARNED_CAP: usize = 64;
+
 fn heap_make_failure_first(key: (u8, bool, u32, u32)) -> bool {
     static WARNED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(u8, bool, u32, u32)>>> =
         std::sync::OnceLock::new();
-    WARNED
+    let mut warned = WARNED
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key)
+        .unwrap_or_else(|e| e.into_inner());
+    warned_insert(&mut warned, key)
+}
+
+/// Records `key` in `warned` ([`WARNED_CAP`]-bounded): true first time,
+/// false on a repeat; at the cap the set is cleared first, so retention
+/// stays bounded however many distinct makes fail.
+fn warned_insert(
+    warned: &mut std::collections::HashSet<(u8, bool, u32, u32)>,
+    key: (u8, bool, u32, u32),
+) -> bool {
+    if warned.contains(&key) {
+        return false;
+    }
+    if warned.len() >= WARNED_CAP {
+        warned.clear();
+    }
+    warned.insert(key)
 }
 
 impl HostHeap {
@@ -4502,6 +4527,26 @@ mod tests {
         assert!(!heap_make_failure_first(key), "a retry of the same make does not");
         assert!(heap_make_failure_first((99, true, 12345, 6790)), "a different make warns again");
         assert!(heap_make_failure_first((98, false, 12345, 6789)), "a different branch warns again");
+    }
+
+    #[test]
+    fn the_warned_set_is_bounded() {
+        let mut warned = std::collections::HashSet::new();
+        let first = (0u8, true, 4242, 1111);
+        assert!(warned_insert(&mut warned, first));
+        // Far more distinct failing makes than the cap: retention never
+        // exceeds it, and the most recent kind is still known.
+        let mut last = first;
+        for i in 0..(WARNED_CAP as u32 * 4) {
+            last = (1, false, 9000 + i, 7000 + i);
+            assert!(warned_insert(&mut warned, last), "a new kind warns");
+            assert!(warned.len() <= WARNED_CAP, "the set holds {} keys, over the cap", warned.len());
+        }
+        assert!(!warned_insert(&mut warned, last), "the last kind was already warned");
+        // The cap cleared the early kinds along the way: one seen again
+        // after that warns once more (bounded retention), then not again.
+        assert!(warned_insert(&mut warned, first), "a cleared kind warns again");
+        assert!(!warned_insert(&mut warned, first), "and then is known again");
     }
 
     #[test]

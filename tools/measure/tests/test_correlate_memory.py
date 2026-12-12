@@ -143,6 +143,30 @@ class MemoryCorrelationTests(unittest.TestCase):
         self.assertEqual(rows[0]["pagefile_usage_percent"], 0)
 
 
+    def test_german_pdh_csv_recognizes_localized_memory_counters(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "perfmon-de.csv"
+            path.write_text(
+                '"(PDH-CSV 4.0) (Mitteleuropäische Zeit)(-60)",'
+                '"\\\\PC\\Arbeitsspeicher\\Zugesicherte Bytes",'
+                '"\\\\PC\\Arbeitsspeicher\\Zusagegrenze",'
+                '"\\\\PC\\Arbeitsspeicher\\Verfügbare MB",'
+                '"\\\\PC\\Arbeitsspeicher\\Seiteneingabe/s",'
+                '"\\\\PC\\Arbeitsspeicher\\Seitenlesevorgänge/s"\n'
+                '"12/11/2026 10:49:02.059","44766248960","68719476736","410","4","5"\n',
+                encoding="utf-8",
+            )
+            rows = MODULE.load_memory_samples(path)
+
+        self.assertEqual(
+            rows[0]["timestamp_utc"].isoformat(), "2026-12-11T09:49:02.059000+00:00"
+        )
+        self.assertEqual(rows[0]["commit_used_bytes"], 44766248960)
+        self.assertEqual(rows[0]["commit_limit_bytes"], 68719476736)
+        self.assertEqual(rows[0]["physical_available_bytes"], 410 * 1024 * 1024)
+        self.assertEqual(rows[0]["pages_input_per_sec"], 4)
+        self.assertEqual(rows[0]["page_reads_per_sec"], 5)
+
 
 if __name__ == "__main__":
     unittest.main()

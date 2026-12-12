@@ -16,6 +16,7 @@ import json
 import math
 import re
 import sys
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -41,15 +42,31 @@ METRIC_ALIASES = {
     "process_page_faults": ("process_page_faults", "pagefaultcount"),
     "disk_read_bytes_per_sec": ("disk_read_bytes_per_sec", "diskreadbytespersec"),
     "disk_read_latency_ms": ("disk_read_latency_ms", "diskreadlatencyms"),
-    "commit_used_bytes": ("commit_used_bytes", "committedbytes", "committotal"),
-    "commit_limit_bytes": ("commit_limit_bytes", "commitlimit"),
+    "commit_used_bytes": (
+        "commit_used_bytes",
+        "committedbytes",
+        "committotal",
+        "zugesichertebytes",
+    ),
+    "commit_limit_bytes": ("commit_limit_bytes", "commitlimit", "zusagegrenze"),
     "physical_available_bytes": (
         "physical_available_bytes",
         "physicalavailablebytes",
         "availablembytes",
+        "verfugbaremb",
     ),
-    "pages_input_per_sec": ("pages_input_per_sec", "pagesinputpersec", "pagesinputsec"),
-    "page_reads_per_sec": ("page_reads_per_sec", "pagereadspersec", "pagereadssec"),
+    "pages_input_per_sec": (
+        "pages_input_per_sec",
+        "pagesinputpersec",
+        "pagesinputsec",
+        "seiteneingabes",
+    ),
+    "page_reads_per_sec": (
+        "page_reads_per_sec",
+        "pagereadspersec",
+        "pagereadssec",
+        "seitenlesevorgange",
+    ),
     "pagefile_usage_percent": (
         "pagefile_usage_percent",
         "pagingfiletotalusage",
@@ -59,7 +76,10 @@ METRIC_ALIASES = {
 
 
 def _normalize_column(value: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", value.casefold())
+    # PerfMon localizes counter names; decompose accents before alias matching.
+    normalized = unicodedata.normalize("NFKD", value.casefold())
+    ascii_value = normalized.encode("ascii", "ignore").decode("ascii")
+    return re.sub(r"[^a-z0-9]", "", ascii_value)
 
 
 def parse_timezone_offset(value: str | None) -> timezone | None:
@@ -207,7 +227,7 @@ def load_memory_samples(
             if value is not None and not math.isfinite(value):
                 value = None
             if metric == "physical_available_bytes" and value is not None:
-                if normalized_names[column] == "availablembytes":
+                if normalized_names[column].endswith(("availablembytes", "verfugbaremb")):
                     value *= 1024 * 1024
             sample[metric] = value
         used, limit = sample.get("commit_used_bytes"), sample.get("commit_limit_bytes")

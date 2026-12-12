@@ -72,10 +72,9 @@ debug = "line-tables-only"
 # `larp-gpu`, and without this nothing is inlined over that line.
 lto = "thin"
 
-# The fastest build for one machine (`cargo build --profile fast -p larp`):
-# release with fat LTO and one codegen unit. Pair it with
-# RUSTFLAGS="-C target-cpu=x86-64-v3" (AVX2/FMA/BMI2, Haswell+/Zen+) for a
-# binary that runs only on such CPUs. From larpcity/larp PR #644.
+# Opt-in profile matching VODKA's fat-LTO / single-codegen-unit settings.
+# Runtime effects vary by CPU; keep the default release profile unchanged
+# and benchmark this profile on the target machine before selecting it.
 [profile.fast]
 inherits = "release"
 lto = "fat"

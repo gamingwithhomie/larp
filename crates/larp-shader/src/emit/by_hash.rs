@@ -616,7 +616,14 @@ pub struct ProgramFacts {
 
 impl ProgramFacts {
     /// Of no program: every scoped source that could apply does (`CodeFeatures::ALL`).
-    const UNKNOWN: Self = Self { own_bits: false, pairs_target: true, bvh: true, perm: true, backward_branch: true, one_wave: false };
+    const UNKNOWN: Self = Self {
+        own_bits: false,
+        pairs_target: true,
+        bvh: true,
+        perm: true,
+        backward_branch: true,
+        one_wave: false,
+    };
 
     /// Keep wave32 eligibility even on a wave64 host that may retry.
     pub fn of(program: Option<&crate::native::NativeProgram>) -> Self {
@@ -1230,12 +1237,26 @@ mod tests {
         };
         // As the shader cache checks a kept translation: from the facts its entry stores.
         let kept_tags = |p: &crate::native::NativeProgram| {
-            let facts = ProgramFacts::from_bits(ProgramFacts::of(Some(p)).bits()).expect("valid facts");
+            let facts =
+                ProgramFacts::from_bits(ProgramFacts::of(Some(p)).bits()).expect("valid facts");
             let k = [0x44u8; 32];
             let mut tags = Vec::new();
             let code = Some((p.code.len() as u32, code_key(&p.code)));
             let _ = rules_digest_with_scoped(
-                UNLISTED, code, facts, Rules::default(), true, &k, &k, &k, &k, &k, &k, &k, &k, Some(&mut tags),
+                UNLISTED,
+                code,
+                facts,
+                Rules::default(),
+                true,
+                &k,
+                &k,
+                &k,
+                &k,
+                &k,
+                &k,
+                &k,
+                &k,
+                Some(&mut tags),
             );
             tags
         };
@@ -1246,10 +1267,16 @@ mod tests {
                 "{threads:?} on wave32: {:?}",
                 tags(&p, true)
             );
-            assert!(kept_tags(&p).contains(&14), "{threads:?} kept: {:?}", kept_tags(&p));
+            assert_eq!(kept_tags(&p), tags(&p, true), "{threads:?} kept");
             assert!(!tags(&p, false).contains(&14), "{threads:?} on wave64");
         }
-        assert!(!kept_tags(&looping(true, [128, 1, 1])).contains(&14), "two console waves, kept");
+        for (p, what) in [
+            (looping(true, [128, 1, 1]), "two console waves"),
+            (looping(false, [64, 1, 1]), "console waves of 32"),
+            (cs_program(true, [64, 1, 1]), "no loop"),
+        ] {
+            assert_eq!(kept_tags(&p), tags(&p, true), "{what}, kept");
+        }
         assert!(
             !tags(&looping(true, [128, 1, 1]), true).contains(&14),
             "two console waves"

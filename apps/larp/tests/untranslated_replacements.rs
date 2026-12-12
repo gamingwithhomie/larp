@@ -43,7 +43,10 @@ fn decal_resolve_layout() -> NativeProgram {
         vgprs: 0,
         layout: vec![table(0, 4), table(1, 5)],
         used: vec![view(0, 4), view(1, 5)],
-        io: StageIo::Cs(ComputeIo { rsrc2: 9 << 1, threads: [64, 1, 1] }),
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 9 << 1,
+            threads: [64, 1, 1],
+        }),
         code: Vec::new(),
     }
 }
@@ -54,41 +57,82 @@ fn decal_resolve_layout() -> NativeProgram {
 fn a_program_that_does_not_translate_takes_its_replacement_only_with_an_interface() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/shader-replace");
     if std::env::var_os("LARP_SHADER_REPLACE").as_deref() != Some(dir.as_os_str()) {
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "a_program_that_does_not_translate_takes_its_replacement_only_with_an_interface"])
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "a_program_that_does_not_translate_takes_its_replacement_only_with_an_interface",
+            ])
             .env("LARP_SHADER_REPLACE", &dir)
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success());
+        let out = String::from_utf8_lossy(&child.stdout);
+        let err = String::from_utf8_lossy(&child.stderr);
+        // (a filter that matches no test passes with nothing checked)
+        assert!(
+            child.status.success() && out.contains("1 passed"),
+            "{out}\n{err}"
+        );
         return;
     }
     let built = include_str!(concat!(env!("OUT_DIR"), "/shader-replacements.txt"));
     // (the control's replacement is built: its refusal below is for its missing interface)
     for hash in [DECAL_RESOLVE, NO_INTERFACE] {
-        assert!(built.lines().any(|name| name == format!("{hash}.compute.dxil")), "{hash} is not built");
+        assert!(
+            built
+                .lines()
+                .any(|name| name == format!("{hash}.compute.dxil")),
+            "{hash} is not built"
+        );
     }
     shader_replace::open(built).unwrap();
     let native = decal_resolve_layout();
     for (limit, folder) in [(999_999, ""), (2_097_151, "heap-2097152")] {
         emit::set_view_heap_limit(limit);
         let mut host = shader_replace::without_translation(DECAL_RESOLVE, "compute", &native)
-            .unwrap_or_else(|| panic!("{DECAL_RESOLVE}: no interface without a translation, heap limit {limit}"));
+            .unwrap_or_else(|| {
+                panic!("{DECAL_RESOLVE}: no interface without a translation, heap limit {limit}")
+            });
         // What the `.interface` file adds to the layout's: the group base at user-data dword
         // 8, the stride table, and the immediate sampler s0 of the console's words.
-        let group_base = host.user_data.iter().find(|u| u.root == RootType::Other(USER_GROUP_BASE));
+        // The layout's: the two tables at user-data dwords 4 and 5.
+        for (index, slot) in [(4, 0), (5, 1)] {
+            let table = host.user_data.iter().find(|u| u.index == index);
+            assert_eq!(
+                table.map(|u| (u.slot, u.root)),
+                Some((slot, RootType::Table)),
+                "user-data dword {index}"
+            );
+        }
+        let group_base = host
+            .user_data
+            .iter()
+            .find(|u| u.root == RootType::Other(USER_GROUP_BASE));
         assert_eq!(group_base.map(|u| u.index), Some(8));
         for slot in [SLOT_TABLES, SLOT_SHIFTS, SLOT_STRIDES] {
-            assert!(host.root_srvs.contains(&slot), "t{slot} missing: {:?}", host.root_srvs);
+            assert!(
+                host.root_srvs.contains(&slot),
+                "t{slot} missing: {:?}",
+                host.root_srvs
+            );
         }
         assert_eq!(host.samplers, vec![[0x92, 0x00c0_0000, 0x1450_0000, 0]]);
         let path = shader_replace::apply(DECAL_RESOLVE, "compute", &mut host)
             .unwrap_or_else(|| panic!("{DECAL_RESOLVE}: replacement refused, heap limit {limit}"));
-        let expected = dir.join(folder).join(format!("{DECAL_RESOLVE}.compute.dxil"));
+        let expected = dir
+            .join(folder)
+            .join(format!("{DECAL_RESOLVE}.compute.dxil"));
         assert_eq!(path, expected);
-        assert!(host.dxil == std::fs::read(&expected).unwrap(), "{DECAL_RESOLVE} heap limit {limit}");
+        assert!(
+            host.dxil == std::fs::read(&expected).unwrap(),
+            "{DECAL_RESOLVE} heap limit {limit}"
+        );
 
         // (its build for this heap is there: the refusal is for the missing interface)
-        assert!(dir.join(folder).join(format!("{NO_INTERFACE}.compute.dxil")).is_file());
+        assert!(
+            dir.join(folder)
+                .join(format!("{NO_INTERFACE}.compute.dxil"))
+                .is_file()
+        );
         assert!(
             shader_replace::without_translation(NO_INTERFACE, "compute", &native).is_none(),
             "{NO_INTERFACE} has no interface, heap limit {limit}"

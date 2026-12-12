@@ -890,5 +890,15 @@ class WorkflowPinTest(unittest.TestCase):
                 self.assertTrue(permission_writes(workflow))
 
 
+    def test_rust_cache_v2_uses_the_peeled_commit_sha(self) -> None:
+        text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        pinned = "uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2"
+        self.assertEqual(text.count(pinned), 2)
+        self.assertNotIn(
+            "Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a",
+            text,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

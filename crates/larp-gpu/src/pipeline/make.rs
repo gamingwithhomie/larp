@@ -75,9 +75,9 @@ pub(crate) struct Pending {
     /// `wait_for` / inline `claim()` while a worker is building the PSO, while
     /// preserving strictly-later-frame full-wait protection (#335).
     dropped_frame: AtomicU64,
-    /// A title thread waited for it ([`waiting_for`]): its creation counts
-    /// towards the in-play split, whichever thread made it
-    /// ([`super::blobs::in_play`]).
+    /// A title thread waited for it while it was pending ([`waiting_for`]):
+    /// its creation counts towards the in-play split, whichever thread made
+    /// it ([`Pending::publish`]).
     waited: AtomicBool,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
@@ -220,8 +220,9 @@ impl Pending {
         let guarded = keep_drawn || keep_quad || world;
         let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
         let warming = self.needs_blob_only(keep_resident);
-        // Counted in play when a title thread waited for it ([`waiting_for`]).
-        let waited = || self.waited.load(Ordering::Relaxed);
+        // The creation this makes, counted in play when it is published
+        // ([`Pending::publish`]) if a title thread waited for it.
+        let created = std::cell::Cell::new(None);
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature.
@@ -237,7 +238,8 @@ impl Pending {
             skip,
             || {
                 forget_described();
-                let (made, passed) = super::blobs::in_play(waited, || super::blobs::unless_on_disk(warming, host));
+                let ((made, passed), c) = super::blobs::in_play(|| super::blobs::unless_on_disk(warming, host));
+                created.set(c);
                 let name = super::blobs::take_last_name();
                 let checked = match (decision, expected.as_deref()) {
                     (super::manifest::Warm::Verify, Some(expected)) => {
@@ -255,7 +257,8 @@ impl Pending {
             || self.release_if_unasked(keep_resident),
             || {
                 forget_described();
-                let made = super::blobs::in_play(waited, host);
+                let (made, c) = super::blobs::in_play(host);
+                created.set(c);
                 if made.is_some() {
                     let name = super::blobs::take_last_name();
                     super::manifest::note(&self.key, name, super::samplers::take_run_own());
@@ -272,9 +275,8 @@ impl Pending {
             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
         }
         let Some(made) = warmed else {
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
+            let waited = self.publish(None);
+            super::blobs::count_in_play(created.take(), waited);
             return;
         };
         // A worker or the progress thread can pause retention while the driver builds.
@@ -282,22 +284,19 @@ impl Pending {
         let keep_finished = always_keep
             || (made.is_some()
                 && retain_built_graphics(guarded, &GUARDED_BUILDS, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard));
-        if made.is_none() || !self.release_if_unasked(keep_finished) {
+        let keep = made.is_none() || !self.release_if_unasked(keep_finished);
+        if keep {
             if world && keep_finished && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
             }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            let _ = self.made.set(made);
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
-            drop(made);
         }
-        {
-            let (lock, done) = &DONE;
-            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
-            done.notify_all();
-        }
+        // A released one is dropped here, before the lock.
+        let waited = self.publish(keep.then_some(made));
+        super::blobs::count_in_play(created.take(), waited);
         #[cfg(feature = "diagnostics")]
         if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
             tracing::debug!(
@@ -308,6 +307,25 @@ impl Pending {
                 "pipeline: made after draws or dispatches with it were dropped while it was being made"
             );
         }
+    }
+
+    /// Publishes what [`Pending::make`] made (`None`: it kept nothing, as
+    /// when it released the pipeline) and wakes the waiters, and says
+    /// whether a title thread waited for it, which its creation then counts
+    /// towards the in-play split ([`super::blobs::count_in_play`]). The
+    /// flag is read and cleared where `made` is set, under the lock a wait
+    /// takes to mark it ([`waiting_for`]): a thread that saw the pipeline
+    /// pending is counted, one that came after it was made is not, and one
+    /// that waited for an earlier making of it does not count this one.
+    fn publish(&self, made: Option<Option<HostPipeline>>) -> bool {
+        let (lock, done) = &DONE;
+        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(made) = made {
+            let _ = self.made.set(made);
+        }
+        let waited = self.waited.swap(false, Ordering::Relaxed);
+        done.notify_all();
+        waited
     }
 
     /// Leaves a disk-warmed pipeline available to be queued by its first
@@ -1729,7 +1747,7 @@ fn claim(p: &Pending) -> bool {
 ///
 /// Its creation counts towards the in-play split as a worker's does: the
 /// wait that called it marked it waited for first ([`waiting_for`],
-/// [`super::blobs::in_play`]).
+/// [`Pending::publish`]).
 fn make_here(p: &Pending) {
     HERE_NOW.fetch_add(1, Ordering::Relaxed);
     waits().making(true);
@@ -2632,12 +2650,17 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
 
 /// A title thread is about to block on `p` (or make it itself): its
 /// creation counts towards the in-play split, whichever thread makes it
-/// ([`super::blobs::in_play`]). Set before the wait, so a worker already in
-/// the driver's call counts too; not set by a wait that returns at once
-/// because the frame's budget is used up ([`run_with_frame_budget`]), which
-/// adds nothing to `BLOCKED_US` either.
+/// ([`super::blobs::count_in_play`]). Marked only if `p` is still pending
+/// under the lock its maker publishes under ([`Pending::publish`]), so a
+/// worker that finished first does not count; and not at all by a wait that
+/// returns at once because the frame's budget is used up
+/// ([`run_with_frame_budget`]), which adds nothing to `BLOCKED_US` either.
 fn waiting_for(p: &Pending) {
-    p.waited.store(true, Ordering::Relaxed);
+    let (lock, _) = &DONE;
+    let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if p.made.get().is_none() {
+        p.waited.store(true, Ordering::Relaxed);
+    }
 }
 
 /// Where a pipeline stands with the makers.
@@ -4653,6 +4676,33 @@ mod tests {
         q.dropped_frame.store(frame, Ordering::Release);
         assert_eq!(ask(&q, frame), BudgetedWait::SkipInFlight);
         assert!(!q.waited.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_wait_that_starts_after_the_pipeline_is_published_does_not_count_it() {
+        // A worker published it between the ask's check and the wait.
+        let p = Pending::new(Vec::new(), None);
+        assert!(!p.publish(Some(None)), "nobody waited yet");
+        waiting_for(&p);
+        assert!(!p.waited.load(Ordering::Relaxed));
+        // The same through a wait that would otherwise block on it.
+        wait_budgeted(&p, u64::MAX - 40, Duration::from_millis(2));
+        assert!(!p.waited.load(Ordering::Relaxed));
+        // Nothing is left to be counted by a later making of it.
+        assert!(!p.publish(None));
+    }
+
+    #[test]
+    fn a_wait_that_started_before_the_pipeline_is_published_counts_it_once() {
+        let p = Pending::new(Vec::new(), None);
+        // Nothing makes it, so the wait runs out its budget with it pending.
+        wait_budgeted(&p, u64::MAX, Duration::from_millis(2)); // no frame is newer, so the budget is whole
+        assert!(p.waited.load(Ordering::Relaxed));
+        assert!(p.publish(Some(None)));
+        // The mark is spent with it: a making of it later is not counted for
+        // this wait.
+        assert!(!p.waited.load(Ordering::Relaxed));
+        assert!(!p.publish(None));
     }
 
     #[test]

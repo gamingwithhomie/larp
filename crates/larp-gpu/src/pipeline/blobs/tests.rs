@@ -523,8 +523,8 @@ fn prepare_host_skips_vkd3d_app_cache_when_blobs_are_off() {
     assert_eq!(vkd3d_app_cache_config(true, true, true, "no_descriptor_heap,pipeline_library_app_cache"), None);
 }
 
-/// The only user of [`in_play`] among the tests, so no other test writes
-/// these counters.
+/// The only user of [`count_in_play`] among the tests, so no other test
+/// writes these counters.
 #[test]
 fn in_play_splits_creations_from_their_blob_and_compiled() {
     let scratch = Scratch::new();
@@ -533,9 +533,11 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     let (before_from_blob, before_compiled) = in_play_counts();
 
     // No entry yet: compiled without one, its blob kept for the next.
-    in_play(|| true, || driver.request(&store, BLOB_A, false));
+    let (_, compiled_one) = in_play(|| driver.request(&store, BLOB_A, false));
+    count_in_play(compiled_one, true);
     // The kept blob: created from it.
-    in_play(|| true, || driver.request(&store, BLOB_A, false));
+    let (_, from_blob_one) = in_play(|| driver.request(&store, BLOB_A, false));
+    count_in_play(from_blob_one, true);
     driver.assert_calls(&[Call::Compiled, Call::Accepted(BLOB_A)]);
 
     let (from_blob, compiled) = in_play_counts();
@@ -545,26 +547,15 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     assert!(from_blob.total_ms >= before_from_blob.total_ms);
 
     // Nobody waited for it: not counted, inside `in_play` or outside.
-    in_play(|| false, || driver.request(&store, BLOB_A, false));
+    let (_, unwaited) = in_play(|| driver.request(&store, BLOB_A, false));
+    count_in_play(unwaited, false);
     driver.request(&store, BLOB_A, false);
     driver.assert_calls(&[Call::Accepted(BLOB_A), Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 
-    // A title thread started waiting while the creation was under way (a
-    // worker in the driver's call): asked after it, so counted.
-    let waited = std::cell::Cell::new(false);
-    in_play(
-        || waited.get(),
-        || {
-            let made = driver.request(&store, BLOB_A, false);
-            waited.set(true);
-            made
-        },
-    );
-    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
-    let (after_from_blob, after_compiled) = in_play_counts();
-    assert_eq!(after_from_blob.n, from_blob.n + 1);
-    assert_eq!(after_compiled.n, compiled.n);
+    // No creation, whoever waited: nothing to count.
+    count_in_play(None, true);
+    assert_eq!(in_play_counts(), (from_blob, compiled));
 }
 
 /// Pins a blob's name on disk, root signature and static sampler places

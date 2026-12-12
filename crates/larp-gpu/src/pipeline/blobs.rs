@@ -513,7 +513,7 @@ thread_local! {
     /// The last pipeline this thread created ([`pipeline_in`]): from its
     /// blob or compiled without one, and the time in the driver's creation
     /// call. Read by [`in_play`].
-    static LAST_CREATED: std::cell::Cell<Option<(bool, Duration)>> = const { std::cell::Cell::new(None) };
+    static LAST_CREATED: std::cell::Cell<Option<Created>> = const { std::cell::Cell::new(None) };
     /// The name of the pipeline [`pipeline`] was last asked for on this
     /// thread ([`take_last_name`]).
     static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
@@ -558,17 +558,26 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
-/// Runs `f`, which makes one pipeline, and counts the creation it did (if
-/// any) towards the in-play split when `waited` says, once it is made, that
-/// a title thread waited for it ([`super::make::ready`]). Checked after the
-/// creation, so a title thread that started waiting while a worker was
-/// already in the driver's call counts too: fresh compiles in play are
-/// mostly made by workers while a title thread waits on another thread.
-pub(crate) fn in_play<R>(waited: impl FnOnce() -> bool, f: impl FnOnce() -> R) -> R {
+/// A creation [`in_play`] saw: made from its blob (else compiled without
+/// one), and the time in the driver's creation call.
+pub(crate) type Created = (bool, Duration);
+
+/// Runs `f`, which makes one pipeline, and returns it with the creation it
+/// did (if any). The creation is counted by [`count_in_play`] once the
+/// pipeline is published and it is known whether a title thread waited for
+/// it ([`super::make::Pending::publish`]).
+pub(crate) fn in_play<R>(f: impl FnOnce() -> R) -> (R, Option<Created>) {
     LAST_CREATED.set(None);
     let made = f();
-    if let Some((from_blob, driver)) = LAST_CREATED.take()
-        && waited()
+    (made, LAST_CREATED.take())
+}
+
+/// Counts `created` towards the in-play split if `waited`: fresh compiles in
+/// play are mostly made by workers while a title thread waits on another
+/// thread.
+pub(crate) fn count_in_play(created: Option<Created>, waited: bool) {
+    if let Some((from_blob, driver)) = created
+        && waited
     {
         let counts = if from_blob {
             &COUNTS.in_play_from_blob
@@ -577,7 +586,6 @@ pub(crate) fn in_play<R>(waited: impl FnOnce() -> bool, f: impl FnOnce() -> R) -
         };
         counts.add(driver);
     }
-    made
 }
 
 /// Notes a creation for [`in_play`]: with its blob or compiled without one,

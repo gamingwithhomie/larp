@@ -92,8 +92,6 @@ fn a_program_that_does_not_translate_takes_its_replacement_only_with_an_interfac
             .unwrap_or_else(|| {
                 panic!("{DECAL_RESOLVE}: no interface without a translation, heap limit {limit}")
             });
-        // What the `.interface` file adds to the layout's: the group base at user-data dword
-        // 8, the stride table, and the immediate sampler s0 of the console's words.
         // The layout's: the two tables at user-data dwords 4 and 5.
         for (index, slot) in [(4, 0), (5, 1)] {
             let table = host.user_data.iter().find(|u| u.index == index);
@@ -103,6 +101,8 @@ fn a_program_that_does_not_translate_takes_its_replacement_only_with_an_interfac
                 "user-data dword {index}"
             );
         }
+        // What the `.interface` file adds to the layout's: the group base at user-data dword
+        // 8, the stride table, and the immediate sampler s0 of the console's words.
         let group_base = host
             .user_data
             .iter()

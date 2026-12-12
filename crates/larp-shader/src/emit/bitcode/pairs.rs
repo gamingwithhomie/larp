@@ -316,8 +316,17 @@ impl Module {
         // what the rewrite cannot carry
         let mut ballots: HashSet<u32> = HashSet::new();
         // per region (by its head): the instructions in it that read group memory, and that
-        // write it
+        // write it; an atomic whose old value nothing uses only writes (a byte or a half of a
+        // dword is written by two atomics on the lane's own dword)
         let mut region_access: HashMap<usize, (Vec<u32>, Vec<u32>)> = HashMap::new();
+        let mut used: HashSet<u32> = HashSet::new();
+        for inst in &self.insts {
+            for_each_operand(&inst.op, |v| {
+                if let V::Inst(x) = v {
+                    used.insert(x);
+                }
+            });
+        }
         for &b in &rpo {
             for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
                 let inst = &self.insts[i as usize];
@@ -332,7 +341,7 @@ impl Module {
                         && group
                     {
                         let (r, w) = region_access.entry(h).or_default();
-                        if reads {
+                        if reads && (matches!(inst.op, Op::Load(_)) || used.contains(&i)) {
                             r.push(i);
                         }
                         if writes {
@@ -391,6 +400,8 @@ impl Module {
                 }
             }
         }
+        // (writes alone are carried: the lowering guards each console instruction on its own,
+        // so a region's writes are one instruction's, which a lane makes at its own addresses)
         if region_access
             .values()
             .any(|(r, w)| r.iter().any(|x| w.iter().any(|y| y != x)))
@@ -1112,6 +1123,25 @@ mod tests {
             m.atomic(b, Rmw::Add, p, lane);
         });
         m.pair_lanes(None).expect("one atomic pairs");
+        // a byte of the lane's dword: two atomics whose old values nothing reads
+        let mut m = per_lane_branch(|m, b, lds, lane| {
+            let p = m.element(b, lds, lane);
+            let keep = m.i32(0xFFFF_FF00);
+            m.atomic(b, Rmw::And, p, keep);
+            m.atomic(b, Rmw::Or, p, lane);
+        });
+        m.pair_lanes(None)
+            .expect("a byte written by two atomics pairs");
+        // an atomic's old value written elsewhere reads and writes
+        let mut m = per_lane_branch(|m, b, lds, lane| {
+            let p = m.element(b, lds, lane);
+            let old = m.atomic(b, Rmw::Add, p, lane);
+            let k64 = m.i32(64);
+            let high = m.bin(b, Bin::Add, lane, k64);
+            let q = m.element(b, lds, high);
+            m.store(b, q, old);
+        });
+        assert_eq!(m.pair_lanes(None), Err(ORDER_IN_REGION));
     }
 
     /// Both lanes of a thread would write one variable of memory other than the group's (a

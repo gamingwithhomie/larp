@@ -318,6 +318,12 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Serializes the tests that drive the process-wide piece state (the identity
+/// matrix here and the deferred rectangle read in `crate::draw`), so they do
+/// not interleave whatever order the suite runs in.
+#[cfg(test)]
+pub(crate) static PIECES_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The host copy object of each slot (an own buffer's in each of its
 /// slots), read at every bind without the state's lock.
 static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
@@ -758,6 +764,33 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     Some(address)
 }
 
+/// A piece is made and inserted directly, without [`make`]'s upload: the
+/// read of its system copy happens at a submission, which may run before the
+/// piece's bytes go up, so a test of that read must place the piece itself.
+#[cfg(test)]
+pub(crate) fn place_piece(address: u64, id: u64, system: usize, len: usize) {
+    let mut g = state();
+    let s = g.get_or_insert_with(State::default);
+    s.pieces.insert(
+        address,
+        Piece {
+            id,
+            slot: slot_of(address),
+            offset: address % LARGE,
+            len: len as u64,
+            system,
+            used: len,
+            object: 0,
+            bind: 0,
+            kind: Kind::Other,
+            written: false,
+            span: None,
+            #[cfg(feature = "diagnostics")]
+            bound: false,
+        },
+    );
+}
+
 /// The piece made at `address` was not used after all (the title's
 /// creation failed after it): released at once.
 pub fn unmade(address: u64) {
@@ -973,6 +1006,17 @@ pub fn system(address: u64) -> Option<u64> {
     Some(p.system as u64 + (address - a))
 }
 
+/// Whether the piece at `address` is still the one of `id`: false if it is gone
+/// or a different piece holds the address now (reissued), so a read of it is
+/// zeros and counted gone, never the new owner's bytes.
+pub(crate) fn same_piece(address: u64, id: u64) -> bool {
+    let g = state();
+    let Some((_, p)) = g.as_ref().and_then(|s| s.at(address)) else {
+        return false;
+    };
+    p.id == id
+}
+
 /// Who reads at an address it was given ([`readable`]).
 #[derive(Clone, Copy)]
 pub(crate) enum Reader {
@@ -998,19 +1042,28 @@ const READERS: [&str; 6] = ["fills", "constant views", "rectangles", "vertex hea
 /// where a program was declared to write the piece: its bytes on the card
 /// are not the system copy's), else `at`.
 pub(crate) fn readable(at: u64, len: u64, reader: Reader) -> u64 {
+    readable_piece(at, len, reader).0
+}
+
+/// [`readable`], also answering the piece's id so a read recorded now can
+/// tell at its submission whether the piece is still the one it was
+/// ([`same_piece`]). The system address and the id come from one lookup of
+/// the pieces state, so the rectangle-read path takes that lock once. The id
+/// is None where no piece covers `at`.
+pub(crate) fn readable_piece(at: u64, len: u64, reader: Reader) -> (u64, Option<u64>) {
     if !holds(at, len) {
-        return at;
+        return (at, None);
     }
     let g = state();
     let Some((a, p)) = g.as_ref().and_then(|s| s.at(at)) else {
         add(READ_NO_PIECE, 1);
-        return at;
+        return (at, None);
     };
     add(READS + reader as usize, 1);
     if p.written {
         add(READS_WRITTEN + reader as usize, 1);
     }
-    p.system as u64 + (at - a)
+    (p.system as u64 + (at - a), Some(p.id))
 }
 
 /// [`readable`] for a piece no program was declared to write: None for
@@ -1548,5 +1601,40 @@ pub(crate) fn report(frames: f64) {
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_follows_the_piece_not_the_address() {
+        // A deferred host read revalidates the piece it recorded at submit
+        // time: the same piece still answers true, a reissued piece at the
+        // same address answers false (its id moved), and a gone piece answers
+        // false (no piece there at all). The read must never take the bytes
+        // of whatever owner came next.
+        //
+        // One test drives the whole matrix so the global piece state is
+        // touched by a single test, whatever order the suite runs in; the
+        // deferred rectangle read in `crate::draw` also drives it and takes
+        // the same lock, so the two are serialized.
+        let _lock = PIECES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const ADDRESS: u64 = LARGE - LARGE / 2 + 64;
+        // A piece is placed: its recorded id matches, and another id at the
+        // same address does not.
+        place_piece(ADDRESS, 1, 0x1000, 64);
+        assert!(same_piece(ADDRESS, 1));
+        assert!(!same_piece(ADDRESS, 2));
+        // The piece is reissued at the same address with a new id: the old id
+        // no longer matches, the new one does.
+        place_piece(ADDRESS, 7, 0x1000, 64);
+        assert!(!same_piece(ADDRESS, 1));
+        assert!(same_piece(ADDRESS, 7));
+        // The piece is gone: no recorded id matches.
+        state().as_mut().unwrap().pieces.remove(&ADDRESS);
+        assert!(!same_piece(ADDRESS, 1));
+        assert!(!same_piece(ADDRESS, 7));
     }
 }

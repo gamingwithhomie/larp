@@ -15236,6 +15236,19 @@ impl HostList {
             .push(Step::HostRead(src as usize, len, Box::new(work)));
     }
 
+    /// Runs the work of each [`Step::HostRead`] queued on this list (test
+    /// only): the read a submission would run, without the submission's
+    /// batch. A deferred rectangle read (`crate::draw`) is driven through it.
+    #[cfg(test)]
+    pub(crate) fn run_deferred_reads_for_test(&self) {
+        let deferred = self.deferred();
+        for step in deferred.copies.iter() {
+            if let Step::HostRead(_, _, work) = step {
+                work();
+            }
+        }
+    }
+
     /// Runs the list's submission-time steps; refreshes go into `batch`
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges).

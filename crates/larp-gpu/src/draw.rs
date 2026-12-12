@@ -7031,7 +7031,10 @@ impl State {
             // A piece's address is not memory: its system copy is read
             // (`crate::pieces`).
             let address = from;
-            let from = crate::pieces::readable(from, vertex_len, crate::pieces::Reader::Rects);
+            // The system address and the piece's id come from one lookup of
+            // the pieces state, so the rectangle-read path takes that lock
+            // once (hot-paths.md); the id is revalidated at submission below.
+            let (from, piece) = crate::pieces::readable_piece(from, vertex_len, crate::pieces::Reader::Rects);
             // No live piece behind a piece's address: nothing to read.
             if crate::pieces::holds(from, 1) {
                 once!(slot, "rectangles: vertices at a piece's address with no piece, not drawn");
@@ -7044,33 +7047,7 @@ impl State {
             let system_copy = from != address;
             let (from, to, stride) = (from as usize, to as usize, stride as usize);
             let n = rects as usize;
-            list.defer_host_read(from as *const u8, n * 3 * stride, move || {
-                // The vertices are read in place, at submission: no change
-                // of mapping under the read (see
-                // `crate::watch::title_memory_reading`).
-                let _mapped = crate::watch::title_memory_reading(from, n * 3 * stride);
-                // SAFETY: the scratch memory is the list's.
-                let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, n * 6 * stride) };
-                if system_copy {
-                    // A piece's system copy may be gone by now: copied with
-                    // a read that fails instead of faulting. Gone, the
-                    // vertices are zeros: every vertex the same, triangles
-                    // of no area, nothing drawn (but by a vertex shader
-                    // that places vertices by `SV_VertexID`).
-                    let mut src = vec![0u8; n * 3 * stride];
-                    if crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), src.len()) {
-                        crate::primitive::expand_rects(&src, dst, stride, &elements);
-                    } else {
-                        dst.fill(0);
-                        crate::pieces::rects_gone();
-                    }
-                    return;
-                }
-                // SAFETY: the vertices lie in a title buffer (checked when
-                // recorded).
-                let src = unsafe { std::slice::from_raw_parts(from as *const u8, n * 3 * stride) };
-                crate::primitive::expand_rects(src, dst, stride, &elements);
-            });
+            defer_rect_read(list, address, piece, system_copy, from, to, stride, n, elements);
             let view = D3D12_VERTEX_BUFFER_VIEW {
                 BufferLocation: gpu,
                 SizeInBytes: scratch_len as u32,
@@ -8337,6 +8314,74 @@ mod fixed_state_tests {
     }
 }
 
+/// Records the rectangle read [`State::rectangles`] runs when the list is
+/// submitted. The read runs after the piece may be gone or reissued and its
+/// arena page given back: the piece's recorded id is revalidated at
+/// submission, and its arena page is leased so a give-back rests it instead
+/// of handing the bytes out again or decommitting them under the read. The
+/// revalidation and the read are not one step: the piece can still be
+/// released between them, and the lease keeps its page resting then, so the
+/// bytes read are only ever that piece's own last bytes. A gone or reissued
+/// piece is zeros, counted gone, never the new owner's bytes.
+fn defer_rect_read(
+    list: &HostList,
+    address: u64,
+    piece: Option<u64>,
+    system_copy: bool,
+    from: usize,
+    to: usize,
+    stride: usize,
+    n: usize,
+    elements: Vec<(u32, u32)>,
+) {
+    let lease = if piece.is_some() { crate::pager::lease(from) } else { None };
+    list.defer_host_read(from as *const u8, n * 3 * stride, move || {
+        // The lease is owned by this step, stored until the list's reset in
+        // place of the separate hold it replaces: it keeps the read's arena
+        // page from being handed out again or decommitted under it. The borrow
+        // keeps it captured for the step's life.
+        let _lease = lease.as_ref();
+        // The vertices are read in place, at submission: no change of mapping
+        // under the read (see `crate::watch::title_memory_reading`).
+        let _mapped = crate::watch::title_memory_reading(from, n * 3 * stride);
+        // SAFETY: `to` names the caller's writable memory of `n * 6 * stride`
+        // bytes (the list's scratch memory in [`State::rectangles`]).
+        let dst = unsafe { std::slice::from_raw_parts_mut(to as *mut u8, n * 6 * stride) };
+        if system_copy {
+            // The piece may be gone or reissued by now: a gone or different
+            // piece is zeros, counted gone, never read (the lease kept its page
+            // from being handed out again, so the bytes read are never the new
+            // owner's). Gone, the vertices are zeros: every vertex the same,
+            // triangles of no area, nothing drawn (but by a vertex shader that
+            // places vertices by `SV_VertexID`).
+            let gone = match piece {
+                Some(id) => !crate::pieces::same_piece(address, id),
+                None => true,
+            };
+            if gone {
+                // The piece is gone or reissued: its bytes are never read, so
+                // nothing is copied into a source buffer that would be
+                // discarded (hot-paths.md, no allocation per call).
+                dst.fill(0);
+                crate::pieces::rects_gone();
+                return;
+            }
+            let mut src = vec![0u8; n * 3 * stride];
+            if crate::safecopy::copy_known(from as *const u8, src.as_mut_ptr(), src.len()) {
+                crate::primitive::expand_rects(&src, dst, stride, &elements);
+            } else {
+                dst.fill(0);
+                crate::pieces::rects_gone();
+            }
+            // Done here: the in-place read below is the no-system-copy path.
+            return;
+        }
+        // SAFETY: the vertices lie in a title buffer (checked when recorded).
+        let src = unsafe { std::slice::from_raw_parts(from as *const u8, n * 3 * stride) };
+        crate::primitive::expand_rects(src, dst, stride, &elements);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8428,6 +8473,111 @@ mod tests {
         );
         // A well-formed draw keeps passing: no behavior change in range.
         assert!(vertices_fit(100, 300, 16, 6400));
+    }
+
+    /// The deferred rectangle read revalidates the piece at submission, not at
+    /// record time: a piece released before the read runs is zero-filled and
+    /// counted gone, and a piece released and the same address reissued never
+    /// has its new owner's bytes consumed. The recorded read is driven through
+    /// the list's deferred steps, so a regression in the consumer itself fails
+    /// here, not only in the helper APIs.
+    ///
+    /// RED: removing the submit-time identity check (`same_piece`) leaves the
+    /// released and reissued cases reading the bytes at the address instead of
+    /// zeros.
+    #[test]
+    fn deferred_rect_read_never_consumes_a_gone_or_reissued_piece() {
+        // The piece state is process-wide: serialized with the identity test.
+        let _lock = crate::pieces::PIECES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // One rectangle: 3 source vertices, 6 destination vertices.
+        const STRIDE: usize = 16;
+        const N: usize = 1;
+        const SRC_LEN: usize = N * 3 * STRIDE;
+        const DST_LEN: usize = N * 6 * STRIDE;
+        // A piece address distinct from the identity test's.
+        const ADDRESS: u64 = 0x4000;
+
+        // The piece is alive: the read takes its vertices, expanded into `dst`
+        // (the first vertex is copied verbatim).
+        {
+            let (list, _log) = crate::host::pix_test_support::mock_host_list();
+            let src = vec![0x11u8; SRC_LEN];
+            let mut dst = vec![0xAAu8; DST_LEN];
+            crate::pieces::place_piece(ADDRESS, 1, src.as_ptr() as usize, SRC_LEN);
+            defer_rect_read(&list, ADDRESS, Some(1), true, src.as_ptr() as usize, dst.as_mut_ptr() as usize, STRIDE, N, vec![]);
+            list.run_deferred_reads_for_test();
+            assert_eq!(&dst[..STRIDE], &src[..STRIDE], "the live piece's vertices are read");
+        }
+
+        // Record -> release -> submit: the gone piece is zero-filled.
+        {
+            let (list, _log) = crate::host::pix_test_support::mock_host_list();
+            let src = vec![0x11u8; SRC_LEN];
+            let mut dst = vec![0xAAu8; DST_LEN];
+            crate::pieces::place_piece(ADDRESS, 1, src.as_ptr() as usize, SRC_LEN);
+            defer_rect_read(&list, ADDRESS, Some(1), true, src.as_ptr() as usize, dst.as_mut_ptr() as usize, STRIDE, N, vec![]);
+            crate::pieces::unmade(ADDRESS);
+            list.run_deferred_reads_for_test();
+            assert_eq!(dst, vec![0u8; DST_LEN], "a released piece is zero-filled, not read");
+        }
+
+        // Record -> release -> the same address reissued -> submit: the new
+        // owner's bytes are never consumed; the read is zero-filled.
+        {
+            let (list, _log) = crate::host::pix_test_support::mock_host_list();
+            let src = vec![0x22u8; SRC_LEN];
+            let mut dst = vec![0xAAu8; DST_LEN];
+            crate::pieces::place_piece(ADDRESS, 1, src.as_ptr() as usize, SRC_LEN);
+            defer_rect_read(&list, ADDRESS, Some(1), true, src.as_ptr() as usize, dst.as_mut_ptr() as usize, STRIDE, N, vec![]);
+            crate::pieces::unmade(ADDRESS);
+            crate::pieces::place_piece(ADDRESS, 2, src.as_ptr() as usize, SRC_LEN);
+            list.run_deferred_reads_for_test();
+            assert_eq!(dst, vec![0u8; DST_LEN], "the reissued piece's bytes are never consumed");
+            // The reissued piece is released again, so the address is left free
+            // for the next test under the lock.
+            crate::pieces::unmade(ADDRESS);
+        }
+    }
+
+    /// A live piece whose system copy cannot be read in place: the copy in
+    /// place fails (the source is unreadable), the vertices are zeros counted
+    /// gone, and the in-place read below the system-copy branch is never
+    /// reached. Falling through to it would read the unreadable source without
+    /// the copy's fault protection, which faults the process.
+    ///
+    /// RED: dropping the `return` that ends the system-copy branch lets the
+    /// in-place read run on the unreadable source; the test process faults.
+    #[test]
+    fn deferred_rect_read_stops_after_a_failed_system_copy() {
+        // The piece state is process-wide: serialized with the identity test.
+        let _lock = crate::pieces::PIECES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // One rectangle: 3 source vertices, 6 destination vertices.
+        const STRIDE: usize = 16;
+        const N: usize = 1;
+        const DST_LEN: usize = N * 6 * STRIDE;
+        // A piece address distinct from the other tests'.
+        const ADDRESS: u64 = 0x5000;
+
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        // The piece is alive; the source address is unreadable, so the copy in
+        // place fails and the read gives up on zeros.
+        let src = vec![0x33u8; N * 3 * STRIDE];
+        let mut dst = vec![0xAAu8; DST_LEN];
+        crate::pieces::place_piece(ADDRESS, 1, src.as_ptr() as usize, src.len());
+        defer_rect_read(
+            &list,
+            ADDRESS,
+            Some(1),
+            true,
+            std::ptr::null::<u8>() as usize,
+            dst.as_mut_ptr() as usize,
+            STRIDE,
+            N,
+            vec![],
+        );
+        list.run_deferred_reads_for_test();
+        assert_eq!(dst, vec![0u8; DST_LEN], "a failed system copy is zeros, never read in place");
+        crate::pieces::unmade(ADDRESS);
     }
 
     #[test]

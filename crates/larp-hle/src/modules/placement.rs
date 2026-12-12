@@ -13,15 +13,14 @@
 //! - `fast`, the default: the threads that run the title are bound to the
 //!   host's better cores ([`better`]), with the layer's threads that do a
 //!   frame's work beside them, and the title's masks are not passed on: the
-//!   host's scheduler spreads those threads over those cores. Every other
-//!   thread runs on all the processors the process was started with, so
-//!   that compiles and writes do not take processors from the title's
-//!   threads while the others idle: the layer's pipeline workers, its
-//!   writers and watchers, the emulated console units (storage, XMA), and
-//!   the host libraries' threads (the host D3D12's, the card driver's, the
-//!   host's thread pool). The process itself is not bound: a thread's mask
-//!   must lie inside its process's. A new thread starts with its process's
-//!   mask, not its creator's (on Windows; Wine's server does the same), so
+//!   host's scheduler spreads those threads over those cores. Other threads
+//!   normally keep the process mask, including writers, watchers, storage,
+//!   XMA and the host libraries' threads. During native NVIDIA startup,
+//!   background pipeline workers can temporarily use separate physical
+//!   cores on the other X3D cache domain if the whole pool fits.
+//!   The process itself is not bound: a thread's mask must lie inside its
+//!   process's. A new thread starts with its process's mask, not its
+//!   creator's (on Windows; Wine's server does the same), so
 //!   each thread is bound by itself, before it runs anything of its own:
 //!   - the title's main thread first thing (`spawn_main`'s start, [`title_thread`]);
 //!   - every thread a title image creates: the title's `CreateThread` is
@@ -213,28 +212,79 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64, one_domain: bool) -> u64
     masks.into_iter().fold(0, |all, mask| all | mask)
 }
 
-/// The host's better cores, as a mask of their processors: of its cores of
-/// the fastest class, those under the largest third-level cache where cache
-/// sizes differ (or, with `LARP_CORES=ccd`, one sufficiently large domain
-/// when equal-sized L3 caches span multiple CCDs); otherwise all of that class. `None` where the host
-/// does not describe its cores or has several processor groups.
-fn better() -> Option<u64> {
-    /// A cache's entry: its level at 8, its size at 12, its processors'
-    /// mask at 40 and their group at 48.
-    const ENTRY: usize = 56;
-    let cores = classed_cores().ok()?;
+struct Placement {
+    title: u64,
+    // One sibling per physical core in the domain the title does not use.
+    preload: u64,
+}
+
+fn select(cores: &[(u8, u64)], caches: &[(u64, u64)], mode: Mode) -> Option<Placement> {
+    if !matches!(mode, Mode::Fast | Mode::Ccd) {
+        return None;
+    }
     let fastest = cores.iter().map(|core| core.0).max()?;
     let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
-    // (size, the processors under it) of each third-level cache over them.
-    let caches: Vec<(u64, u64)> = described(CACHE)
-        .unwrap_or_default()
-        .iter()
-        .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
-        .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
-        .filter(|cache| cache.1 & fast != 0)
-        .collect();
-    let under = largest_cache_mask(&caches, fast, mode() == Mode::Ccd);
-    Some(if under & fast != 0 { under & fast } else { fast })
+    let under = largest_cache_mask(caches, fast, mode == Mode::Ccd);
+    let title = if under != 0 { under } else { fast };
+    let preload = spare_cores(cores, caches, title).unwrap_or_default();
+    Some(Placement { title, preload })
+}
+
+// Only the asymmetric X3D layout. Even if the fastest class covers just
+// part of a CCD, leave that entire cache domain to the title.
+fn spare_cores(cores: &[(u8, u64)], caches: &[(u64, u64)], title: u64) -> Option<u64> {
+    let &[(a, first), (b, second)] = caches else { return None };
+    if (a.min(b), a.max(b)) != (32 << 20, 96 << 20)
+        || first & second != 0
+        || first == 0
+        || second == 0
+    {
+        return None;
+    }
+    let spare = match (title & first != 0, title & second != 0) {
+        (true, false) => second,
+        (false, true) => first,
+        _ => return None,
+    };
+    let mut seen = 0;
+    let mut cpus = 0;
+    for &(_, core) in cores {
+        if core == 0 || core & seen != 0 || (core & spare != 0 && core & spare != core) {
+            return None;
+        }
+        seen |= core;
+        cpus |= (core & core.wrapping_neg()) & spare;
+    }
+    (seen == (first | second)).then_some(cpus)
+}
+
+/// Read the topology once for both the title and background compiles.
+/// Incomplete cache records still allow the title's class-based fallback.
+fn better(system: u64) -> Option<Placement> {
+    let cores = classed_cores().ok()?;
+    let entries = described(CACHE).unwrap_or_default();
+    let mut complete = true;
+    let mut caches = Vec::new();
+    for entry in entries {
+        // Level, size, type and group count precede the first GROUP_AFFINITY.
+        if entry.len() < 56 || entry[8] > 3 {
+            complete = false;
+            continue;
+        }
+        if entry[8] == 3 {
+            if word(&entry, 48, 2) != 0 {
+                complete = false;
+                continue;
+            }
+            complete &= word(&entry, 16, 4) == 0 && word(&entry, 38, 2) == 1;
+            caches.push((word(&entry, 12, 4), word(&entry, 40, 8)));
+        }
+    }
+    let mut placement = select(&cores, &caches, mode())?;
+    if !complete || cores.iter().fold(0, |all, core| all | core.1) != system {
+        placement.preload = 0;
+    }
+    Some(placement)
 }
 
 /// What `LARP_CORES` asks for (the module's text).
@@ -298,12 +348,12 @@ fn chosen() -> Option<usize> {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
         return None;
     }
-    let Some(better) = better() else {
+    let Some(placement) = better(system as u64) else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
         return None;
     };
     // (Inside what the process was started with.)
-    let wanted = better & allowed as u64;
+    let wanted = placement.title & allowed as u64;
     if wanted == 0 || wanted == allowed as u64 {
         tracing::info!(
             processors = listed(allowed as u64),
@@ -311,12 +361,15 @@ fn chosen() -> Option<usize> {
         );
         return None;
     }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if allowed == system && placement.preload != 0 {
+        larp_gpu::set_preload_cores(system, placement.preload as usize);
+    }
     tracing::info!(
         bound = listed(wanted),
         free = listed(allowed as u64),
         "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
-         as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
-         libraries' threads) runs on all of the process's processors"
+         as each starts; the process mask is unchanged"
     );
     Some(wanted as usize)
 }
@@ -639,6 +692,57 @@ mod tests {
             |_| panic!("a caller-suspended thread must stay suspended"),
             |_| panic!("a caller-suspended thread must stay open"),
         ));
+    }
+
+    #[test]
+    fn both_cache_orders_and_both_chiplet_layouts_use_one_sibling_per_core() {
+        let cores: Vec<_> = (0..16).rev().map(|i| (0, 3 << (2 * i))).collect();
+        for (big, small, spare) in [(FIRST, SECOND, 0x5555_0000), (SECOND, FIRST, 0x5555)] {
+            let a = (96 << 20, big);
+            let b = (32 << 20, small);
+            for caches in [[a, b], [b, a]] {
+                for mode in [parse_mode(None), Mode::Fast, Mode::Ccd] {
+                    let p = super::select(&cores, &caches, mode).unwrap();
+                    assert_eq!(p.title, big);
+                    assert_eq!(p.preload, spare);
+                }
+                for mode in [Mode::Title, Mode::Free] {
+                    assert!(super::select(&cores, &caches, mode).is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fastest_class_owns_its_whole_domain_even_on_the_smaller_cache() {
+        let caches = [(96 << 20, FIRST), (32 << 20, SECOND)];
+        let mut cores: Vec<_> = (0..8)
+            .flat_map(|i| [(0, 0x101 << i), (0, 0x101_0000 << i)])
+            .collect();
+        cores[1].0 = 1;
+        let p = super::select(&cores, &caches, Mode::Fast).unwrap();
+        assert_eq!(p.title, 0x101_0000);
+        assert_eq!(p.preload, 0xff);
+    }
+
+    #[test]
+    fn incomplete_overlapping_or_uniform_topology_has_no_spare_processors() {
+        let cores = [(0, FIRST), (0, SECOND)];
+        let a = (96 << 20, FIRST);
+        let b = (32 << 20, SECOND);
+        let spare = |cores: &[(u8, u64)], caches: &[(u64, u64)]| {
+            super::select(cores, caches, Mode::Fast).unwrap().preload
+        };
+        assert_eq!(spare(&cores, &[a, b]), 1 << 16);
+        for caches in [
+            &[a][..], &[a, b, b], &[a, (a.0, SECOND)], &[a, (0, SECOND)],
+            &[a, (b.0, SECOND | 1)], &[a, (b.0, SECOND & !(1 << 16))],
+        ] {
+            assert_eq!(spare(&cores, caches), 0);
+        }
+        assert_eq!(spare(&cores[..1], &[a, b]), 0);
+        assert_eq!(spare(&[(0, FIRST | SECOND)], &[a, b]), 0);
+        assert_eq!(spare(&[(0, FIRST), (0, SECOND), (0, 1)], &[a, b]), 0);
     }
 
     #[test]

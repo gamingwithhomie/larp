@@ -36,8 +36,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(all(windows, target_arch = "x86_64"))]
-#[path = "affinity.rs"]
-mod affinity;
+use crate::affinity;
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
@@ -2976,7 +2975,7 @@ fn workers() -> bool {
                 index,
                 steady,
                 #[cfg(all(windows, target_arch = "x86_64"))]
-                mask: plan.get(index).copied().flatten(),
+                mask: plan.get(index).copied(),
             }));
         }
         running

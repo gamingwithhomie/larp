@@ -3561,7 +3561,7 @@ impl State {
                 return false;
             };
             // An indexed draw needs its index buffer, so a copy with no bytes there drops the draw
-            // (a vertex slot, below, is left unbound).
+            // (a vertex slot, above, is left unbound).
             let Some(size) = index_view_size(v.size, shadow.left(v.address)) else {
                 once!(
                     "index buffer view: dropped the draw, its host copy has no bytes at the view's address"
@@ -8487,8 +8487,8 @@ mod tests {
     }
 
     /// What the root-view binders send the host list: an unresolved view of
-    /// either kind the buffer of zeros (the decoy the heap tables bind
-    /// instead is another buffer), a resolved one its address.
+    /// either kind the buffer of zeros (the heap tables bind their own,
+    /// `heap_table_zeros`), a resolved one its address.
     #[test]
     #[ignore = "requires D3D12; a real list, no title"]
     fn unresolved_root_views_and_heap_tables_bind_their_buffers_of_zeros() {
@@ -8505,7 +8505,10 @@ mod tests {
         let params = kinds.map(|kind| D3D12_ROOT_PARAMETER {
             ParameterType: kind,
             Anonymous: D3D12_ROOT_PARAMETER_0 {
-                Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 },
+                Descriptor: D3D12_ROOT_DESCRIPTOR {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         });
@@ -8518,9 +8521,13 @@ mod tests {
         // is dropped; the list is open and keeps the signature it is set.
         unsafe {
             let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
-            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)
+                .unwrap();
             let blob = blob.unwrap();
-            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            let bytes = std::slice::from_raw_parts(
+                blob.GetBufferPointer().cast::<u8>(),
+                blob.GetBufferSize(),
+            );
             let root: ID3D12RootSignature = host.device.CreateRootSignature(0, bytes).unwrap();
             list.list.SetGraphicsRootSignature(&root);
             list.keep(&root);

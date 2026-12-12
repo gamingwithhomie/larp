@@ -4710,7 +4710,7 @@ pub(crate) fn in_null_page(address: u64) -> bool {
     address < NULL_PAGE
 }
 
-/// A committed buffer of `bytes` zeros, named `what`: what nothing writes
+/// A committed buffer of `bytes` zeros in `pool`, named `what`: what nothing writes
 /// and a shader reads in place of a view the title did not give. Its GPU
 /// address and the buffer, or `None` if it could not be made.
 fn zeros_of(

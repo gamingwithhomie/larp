@@ -69,6 +69,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_INPUT_SCRIPT",
     "LARP_WARM_MANIFEST",
     "LARP_TITLE_TEXTURES_IN_HEAPS",
+    // Alias-pool sharing selects resource backing memory, independent of the PSO description.
+    "LARP_ALIAS_SHARE",
     "LARP_ANTILAG2",
     "LARP_SWAP_BUFFERS",
     "LARP_EVEN_PACING",
@@ -910,6 +912,8 @@ mod tests {
             ("LARP_OPT_RECORD_PRIORITY", "1"),
             ("LARP_OPT_RECORD_PRIORITY", "ab"),
             ("LARP_OPT_RECORD_PRIORITY", "0"),
+            ("LARP_ALIAS_SHARE", "0"),
+            ("LARP_ALIAS_SHARE", "1"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
@@ -1058,7 +1062,7 @@ mod tests {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
         }
-        for knob in RUNTIME_ONLY {
+        for &knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }
         for place in PLACES {

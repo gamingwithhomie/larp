@@ -3054,7 +3054,7 @@ mod failure_tests {
         // SAFETY: an array created above, held by this test and the status.
         unsafe { &*array }.state.entries[0].store(E_PENDING, Ordering::Release);
         let lane = lanes.lanes.get_mut(&1).unwrap();
-        lane.unsubmitted.push(Command::Read(r, None));
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(r), None));
         lane.unsubmitted.push(Command::Status(Status {
             array,
             index: 0,

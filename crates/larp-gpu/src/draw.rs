@@ -2230,13 +2230,14 @@ fn backed_view_size(size: u32, left: u64) -> u32 {
 }
 
 /// The size an index buffer view of `size` bytes is bound with ([`backed_view_size`]), or
-/// `None`: the copy has no bytes at its address, which no indexed draw can read. A view the
-/// title set to no bytes stays one.
+/// `None`: the copy has no bytes at its address (whatever size the title set: the address may
+/// lie past the copy's end), which no indexed draw can read. A view the title set to no bytes
+/// at an address inside the copy stays one.
 fn index_view_size(size: u32, left: u64) -> Option<u32> {
-    match backed_view_size(size, left) {
-        0 if size != 0 => None,
-        backed => Some(backed),
+    if left == 0 {
+        return None;
     }
+    Some(backed_view_size(size, left))
 }
 
 /// A kind of root argument a bind sends a host list ([`Sent`]).
@@ -8482,8 +8483,12 @@ mod tests {
         assert_eq!(index_view_size(64, 4096), Some(64));
         assert_eq!(index_view_size(64, 10), Some(10));
         assert_eq!(index_view_size(64, 0), None);
-        assert_eq!(index_view_size(0, 0), Some(0));
+        // No bytes of the copy at the address, whatever size the title set: an address past
+        // the copy's end makes `Shadow::owned_use` compute `start + len - address` below zero.
+        assert_eq!(index_view_size(0, 0), None);
+        assert_eq!(index_view_size(u32::MAX, 0), None);
         assert_eq!(index_view_size(0, 4096), Some(0));
+        assert_eq!(index_view_size(0, 1), Some(0));
     }
 
     /// What `root_at` and `bind_heap_table_zeros` send the host list: an unresolved view of
@@ -8552,15 +8557,17 @@ mod tests {
         assert_eq!(bound(&state, 1), (Arg::Cbv as u8, zeros));
         assert!(root_at(&mut state.sent, &list, Arg::Srv, None, 2, false));
         assert_eq!(bound(&state, 2), (Arg::Srv as u8, zeros));
+        // A resolved view: an address in a live buffer, on 256 bytes (inside the buffer of zeros).
+        let resolved = zeros + 256;
         assert!(root_at(
             &mut state.sent,
             &list,
             Arg::Cbv,
-            Some(0x1000_0100),
+            Some(resolved),
             3,
             false
         ));
-        assert_eq!(bound(&state, 3), (Arg::Cbv as u8, 0x1000_0100));
+        assert_eq!(bound(&state, 3), (Arg::Cbv as u8, resolved));
         assert!(state.bind_heap_table_zeros(&list, 4, false));
         assert_eq!(bound(&state, 4), (Arg::Srv as u8, tables));
     }

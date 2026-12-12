@@ -25,17 +25,6 @@ pub fn on(name: &str) -> bool {
     value_on(name, std::env::var_os(name).as_deref())
 }
 
-/// Parse a single on/off switch word (`1`/`on`/`true`/`yes` -> `Some(true)`,
-/// `""`/`0`/`off`/`false`/`no` -> `Some(false)`, anything else -> `None`),
-/// using the same trimmed, case-insensitive vocabulary as [`on`].
-pub fn parse_bool(raw: &str) -> Option<bool> {
-    match said(Some(OsStr::new(raw))) {
-        Said::On => Some(true),
-        Said::Off => Some(false),
-        Said::Unset | Said::Unknown(_) | Said::NonUtf8(_) => None,
-    }
-}
-
 /// Read a switch from a value already read, as [`on`] does; `name` is only
 /// for the warning.
 fn value_on(name: &str, value: Option<&OsStr>) -> bool {
@@ -458,19 +447,6 @@ mod tests {
         // `free` with a lone surrogate in it.
         let value = std::ffi::OsString::from_wide(&[0x66, 0x72, 0xD800, 0x65, 0x65]);
         assert_eq!(word_in("LARP_TEST", Some(&value), WORDS), None);
-    }
-
-    #[test]
-    fn parse_bool_matches_switch_vocabulary() {
-        for value in ["1", "on", "ON", "true", "TRUE", "yes", " 1 ", "yes\r"] {
-            assert_eq!(super::parse_bool(value), Some(true), "{value:?}");
-        }
-        for value in ["", " ", "0", "off", "OFF", "false", "No", " 0 ", "0\r"] {
-            assert_eq!(super::parse_bool(value), Some(false), "{value:?}");
-        }
-        for value in ["2", "120", "0.5", "offline", "garbage"] {
-            assert_eq!(super::parse_bool(value), None, "{value:?}");
-        }
     }
 
     #[test]

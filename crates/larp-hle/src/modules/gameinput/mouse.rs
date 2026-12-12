@@ -3771,14 +3771,18 @@ struct SteerState {
 static STEER: Mutex<SteerState> = Mutex::new(SteerState { raw: 0.0, last_us: 0 });
 
 /// Parses `smooth_steering` / `LARP_SMOOTH_STEERING`:
-/// switch words via `larp_core::switch::parse_bool` (`0`/`off`/`false`/`no`/empty -> `None`;
-/// `1`/`on`/`true`/`yes` -> default `120 ms`); any other finite number `> 0.0` -> clamped `30..=500 ms`.
+/// blank values explicitly disable (`None`), switch words reuse `larp_core::switch::on_off`
+/// (`0`/`off`/`false`/`no` -> `None`; `1`/`on`/`true`/`yes` -> default `120 ms`), and any
+/// other finite number `> 0.0` clamps to `30..=500 ms`. Quoted values are not unquoted.
 fn parse_smooth_steering_ms(raw: &str) -> Option<f32> {
-    match larp_core::switch::parse_bool(raw) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match larp_core::switch::on_off(trimmed) {
         Some(false) => None,
         Some(true) => Some(DEFAULT_STEERING_RAMP_MS),
-        None => raw
-            .trim()
+        None => trimmed
             .parse::<f32>()
             .ok()
             .filter(|v| v.is_finite() && *v > 0.0)
@@ -7168,11 +7172,20 @@ mod tests {
         let _ = load_profile(&mut String::new(), &mut entries);
         assert_eq!(infer_profile(&entries), Profile::Classic);
 
-        assert_eq!(parse_smooth_steering_ms(""), None);
+        // Blanks explicitly disable; quoted words stay unstripped (matching `switch::on_off`).
+        for blank in ["", "   ", "\t\r\n"] {
+            assert_eq!(parse_smooth_steering_ms(blank), None, "{blank:?}");
+        }
+        for quoted in ["\"1\"", "\"on\"", "\"0\"", "\"off\"", "\"160\"", "\"\""] {
+            assert_eq!(parse_smooth_steering_ms(quoted), None, "{quoted:?}");
+        }
         assert_eq!(parse_smooth_steering_ms(" 0 "), None);
+        assert_eq!(parse_smooth_steering_ms("0\r"), None);
         assert_eq!(parse_smooth_steering_ms("OFF"), None);
+        assert_eq!(parse_smooth_steering_ms("false"), None);
         assert_eq!(parse_smooth_steering_ms("no"), None);
         assert_eq!(parse_smooth_steering_ms(" 1 "), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("1\r"), Some(DEFAULT_STEERING_RAMP_MS));
         assert_eq!(parse_smooth_steering_ms("on"), Some(DEFAULT_STEERING_RAMP_MS));
         assert_eq!(parse_smooth_steering_ms("YES"), Some(DEFAULT_STEERING_RAMP_MS));
         assert_eq!(parse_smooth_steering_ms("true"), Some(DEFAULT_STEERING_RAMP_MS));

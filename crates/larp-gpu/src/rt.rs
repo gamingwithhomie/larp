@@ -98,7 +98,7 @@
 //! instance array).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -3631,11 +3631,15 @@ fn barrier_after_copies(copied: bool, wine: bool, nvidia: bool) -> bool {
 
 /// [`barrier_after_copies`] on this host; said once.
 fn barrier_here(copied: bool) -> bool {
-    static SAID: AtomicBool = AtomicBool::new(false);
     let HostFacts { wine, nvidia } = host_facts();
     let barrier = barrier_after_copies(copied, wine, nvidia);
-    if barrier && !SAID.swap(true, Ordering::Relaxed) {
-        tracing::info!("host ray tracing: builds wait for the position copies (NVIDIA under Wine)");
+    if barrier {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "host ray tracing: builds wait for the position copies (NVIDIA under Wine)"
+            );
+        });
     }
     barrier
 }
@@ -3714,11 +3718,15 @@ impl AsClone {
 
 /// [`kept_whole`] on this host; said once.
 fn keeps_whole(updatable: bool) -> bool {
-    static SAID: AtomicBool = AtomicBool::new(false);
     let HostFacts { wine, nvidia } = host_facts();
     let whole = kept_whole(updatable, wine, nvidia);
-    if whole && !SAID.swap(true, Ordering::Relaxed) {
-        tracing::info!("host ray tracing: NVIDIA under Wine, structures that take updates are not compacted (#2426)");
+    if whole {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                "host ray tracing: NVIDIA under Wine, structures that take updates are not compacted (#2426)"
+            );
+        });
     }
     whole
 }

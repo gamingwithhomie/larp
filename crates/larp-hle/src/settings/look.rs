@@ -543,6 +543,7 @@ struct View {
     notes: Vec<String>,
     foot_note: Option<String>,
     pad: bool,
+    azerty: bool,
     ask_reset: bool,
     see: u8,
     /// The text's own scale (letters and button prompts, not the layout).
@@ -935,6 +936,7 @@ fn view(s: &mut State) -> View {
         notes,
         foot_note,
         pad: s.menu.look.pad,
+        azerty: mouse::is_azerty(),
         ask_reset: s.menu.look.ask_reset,
         see: menu::see(s),
         text: text_size(s).2,
@@ -1471,9 +1473,39 @@ fn draw_control(
     }
 }
 
+fn tab_keys(pad: bool, azerty: bool) -> (&'static str, &'static str) {
+    if pad {
+        ("LB", "RB")
+    } else if azerty {
+        ("A", "E")
+    } else {
+        ("Q", "E")
+    }
+}
+
+fn tab_keys_hint(pad: bool, azerty: bool) -> &'static str {
+    if pad {
+        "LB / RB"
+    } else if azerty {
+        "A / E"
+    } else {
+        "Q / E"
+    }
+}
+
 /// A button's word and its key at the foot, ending at `right`. Where it begins.
 #[allow(clippy::too_many_arguments)]
-fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: char, pad: bool, px: u32) -> f32 {
+fn foot_button(
+    c: &mut Canvas,
+    geo: Geo,
+    right: f32,
+    mid: f32,
+    word: &str,
+    key: char,
+    pad: bool,
+    azerty: bool,
+    px: u32,
+) -> f32 {
     let r = geo.s(17.0) * geo.text;
     let gap = geo.s(14.0) * geo.text;
     let key_font = (HEAD_FACE, geo.px(19.0), 400);
@@ -1485,7 +1517,7 @@ fn foot_button(c: &mut Canvas, geo: Geo, right: f32, mid: f32, word: &str, key: 
         key_w
     };
     let key_w = if key == 'T' {
-        boxed(c, if pad { "LB / RB" } else { "Q / E" })
+        boxed(c, tab_keys_hint(pad, azerty))
     } else if pad {
         let cx = right - r;
         c.ring(cx, mid, r - geo.s(1.0), geo.s(2.2), WHITE);
@@ -1555,7 +1587,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     // is in sight. The keys that turn the tabs at both ends.
     let (ty0, ty1) = (geo.y(77.0), geo.y(112.0));
     let tmid = (ty0 + ty1) / 2.0;
-    let (key_l, key_r) = if v.pad { ("LB", "RB") } else { ("Q", "E") };
+    let (key_l, key_r) = tab_keys(v.pad, v.azerty);
     let (room0, room1) = (geo.x(76.0), geo.x(985.0));
     let (pad_x, gap, slant, fade) = (geo.s(15.0), geo.s(6.0), geo.s(6.0), geo.s(56.0));
     let widths: Vec<f32> = v.tabs.iter().map(|n| c.width(n, tab_font) + 2.0 * pad_x).collect();
@@ -1748,7 +1780,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     let foot_px = geo.px(30.0);
     let mut right = geo.x(1884.0);
     for (word, key) in v.words.buttons.iter().rev() {
-        right = foot_button(&mut c, geo, right, foot_mid, word, *key, v.pad, foot_px);
+        right = foot_button(&mut c, geo, right, foot_mid, word, *key, v.pad, v.azerty, foot_px);
         right -= geo.s(36.0);
     }
     if let Some(note) = &v.foot_note {
@@ -1776,9 +1808,9 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             ty += 39.0;
         }
         let mut right = geo.x(1884.0);
-        right = foot_button(&mut c, geo, right, foot_mid, &v.words.no, 'B', v.pad, foot_px);
+        right = foot_button(&mut c, geo, right, foot_mid, &v.words.no, 'B', v.pad, v.azerty, foot_px);
         right -= geo.s(36.0);
-        foot_button(&mut c, geo, right, foot_mid, &v.words.yes, 'A', v.pad, foot_px);
+        foot_button(&mut c, geo, right, foot_mid, &v.words.yes, 'A', v.pad, v.azerty, foot_px);
     }
     Some((w, h, c.finish()))
 }
@@ -1987,6 +2019,7 @@ pub(super) mod tests {
             notes: vec!["note\tplain".into()],
             foot_note: Some("pending".into()),
             pad: false,
+            azerty: false,
             ask_reset,
             see: 20,
             text: 1.0,
@@ -2062,6 +2095,18 @@ pub(super) mod tests {
         let (w, _, px) = paint(&v, 1920, 1080).expect("painted");
         // Inside the first tab, left of its name.
         assert_eq!(px[(80 * w + 84) as usize], [255; 4]);
+    }
+
+    #[test]
+    fn tab_key_labels_follow_pad_and_azerty_layout() {
+        assert_eq!(tab_keys(false, false), ("Q", "E"));
+        assert_eq!(tab_keys(false, true), ("A", "E"));
+        assert_eq!(tab_keys(true, false), ("LB", "RB"));
+        assert_eq!(tab_keys(true, true), ("LB", "RB"));
+        assert_eq!(tab_keys_hint(false, false), "Q / E");
+        assert_eq!(tab_keys_hint(false, true), "A / E");
+        assert_eq!(tab_keys_hint(true, false), "LB / RB");
+        assert_eq!(tab_keys_hint(true, true), "LB / RB");
     }
 
     /// A picture of the look in `LARP_MENU_SHOT` (a .ppm file), to compare with Darner's.

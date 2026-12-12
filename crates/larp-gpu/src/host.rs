@@ -11813,9 +11813,15 @@ impl Host {
     /// frame-generation pacer thread cannot race `IDXGISwapChain::Present`
     /// against concurrent `ExecuteCommandLists`/`Signal` on `queues[GRAPHICS]`.
     pub(crate) fn present_swap_chain(&self, swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
+        self.present_swap_chain_with(swap_chain, 0, present_flags())
+    }
+
+    pub(crate) fn present_swap_chain_with(
+        &self, swap_chain: &IDXGISwapChain3, interval: u32, flags: DXGI_PRESENT,
+    ) -> windows::core::HRESULT {
         with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
             // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
-            unsafe { swap_chain.Present(0, present_flags()) }
+            unsafe { swap_chain.Present(interval, flags) }
         })
     }
 
@@ -11827,6 +11833,11 @@ impl Host {
         })?;
         self.card_sent(crate::queues::GRAPHICS);
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn graphics_queue_for_test(&self) -> &ID3D12CommandQueue {
+        &self.queues[crate::queues::GRAPHICS]
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a

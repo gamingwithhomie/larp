@@ -46,6 +46,8 @@ type Why = &'static str;
 
 // `dx.op` codes.
 const BARRIER: i64 = 80;
+/// The bit of a barrier's mode that waits for the group's threads.
+const WAIT: i64 = 1;
 /// The address space of thread-group shared memory.
 const GROUP_SPACE: u32 = 3;
 const THREAD_ID: i64 = 93;
@@ -509,7 +511,7 @@ impl Module {
         };
         args.get(1)
             .and_then(|&m| self.int_value(m))
-            .is_none_or(|mode| mode & 1 != 0)
+            .is_none_or(|mode| mode & WAIT != 0)
     }
 
     /// The address space of pointer `ptr`.
@@ -1064,6 +1066,18 @@ mod tests {
             let mut m = per_lane_branch(|m, b, _, _| barrier(m, b, mode));
             assert_eq!(m.pair_lanes(None), Err(WAIT_IN_REGION), "mode {mode}");
         }
+        // a mode that is not a constant may wait
+        let mut m = per_lane_branch(|m, b, _, lane| {
+            let (i32t, void) = (m.int(32), m.void());
+            let f = m.dx_func("barrier", Attr::NoDuplicate, void, &[i32t]);
+            let code = m.i32(BARRIER as u32);
+            m.call(b, V::Func(f), vec![code, lane]);
+        });
+        assert_eq!(
+            m.pair_lanes(None),
+            Err(WAIT_IN_REGION),
+            "a mode not a constant"
+        );
         let mut m = per_lane_branch(|m, b, _, _| barrier(m, b, 8));
         m.pair_lanes(None)
             .expect("a fence in a per-lane branch pairs");

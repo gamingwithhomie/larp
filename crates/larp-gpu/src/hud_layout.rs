@@ -134,12 +134,18 @@ pub fn ask_scale(value: f64) {
     SCALE.store(value.to_bits(), Ordering::Relaxed);
 }
 
-/// Whether the virtual HUD is wanted for the run: on unless
-/// `LARP_EXPERIMENTAL_VIRTUAL_HUD` is an off word. It applies only once
-/// installed ([`active_virtual_size`]).
+const VIRTUAL_HUD: &str = "LARP_EXPERIMENTAL_VIRTUAL_HUD";
+
+/// Whether the virtual HUD is wanted for the run, read once: on unless
+/// `LARP_EXPERIMENTAL_VIRTUAL_HUD` is an off word. Every reader of the switch
+/// asks here, so all agree; it applies only once installed ([`active_virtual_size`]).
 pub fn virtual_hud() -> bool {
     static VIRTUAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *VIRTUAL.get_or_init(|| larp_core::switch::on_by_default("LARP_EXPERIMENTAL_VIRTUAL_HUD"))
+    *VIRTUAL.get_or_init(|| virtual_hud_said(std::env::var_os(VIRTUAL_HUD).as_deref()))
+}
+
+fn virtual_hud_said(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in(VIRTUAL_HUD, value).unwrap_or(true)
 }
 
 pub(crate) fn active() -> bool {
@@ -223,7 +229,21 @@ fn viewport_rect(
 
 #[cfg(test)]
 mod tests {
-    use super::{HudState, presented_state, viewport_rect, virtual_size};
+    use super::{HudState, presented_state, viewport_rect, virtual_hud_said, virtual_size};
+    use std::ffi::OsStr;
+
+    /// cmd keeps the space in `set LARP_EXPERIMENTAL_VIRTUAL_HUD=0 && larp ...`.
+    #[test]
+    fn the_virtual_hud_switch_ignores_surrounding_whitespace() {
+        let said = |value: &str| virtual_hud_said(Some(OsStr::new(value)));
+        for off in ["0", "0 ", " 0", "0\r\n", " off "] {
+            assert!(!said(off), "{off:?} turns it off");
+        }
+        for on in ["1", "1 ", "", " ", "10", "on"] {
+            assert!(said(on), "{on:?} leaves it on");
+        }
+        assert!(virtual_hud_said(None));
+    }
 
     #[test]
     fn recent_video_only_marks_startup_and_leaves_composed_loading_alone() {

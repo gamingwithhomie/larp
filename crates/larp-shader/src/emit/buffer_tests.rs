@@ -1866,6 +1866,33 @@ pub(super) mod gpu {
         assert_eq!(paired.lds_meetings, [0, 0]);
     }
 
+    /// Through `emit` on a host of 32-lane waves, lane pairs are taken only for the shape above:
+    /// a group of one console wave whose group memory accesses are in no loop each lane leaves
+    /// on its own keeps the form of two host waves, which meet at its group memory accesses.
+    #[test]
+    fn group_memory_outside_such_a_loop_keeps_two_host_waves() {
+        let straight = [
+            0xD765_0005,
+            126 | 128 << 9, // v_mbcnt_lo_u32_b32 v5, exec_lo, 0
+            0xD766_0005,
+            127 | 261 << 9, // v_mbcnt_hi_u32_b32 v5, exec_hi, v5
+            0x340C_0A82,    // v_lshlrev_b32 v6, 2, v5
+            0xD834_0000,
+            0x0000_0506, // ds_write_b32 v6, v5
+            0xD8D8_0000,
+            0x0900_0006, // ds_read_b32 v9, v6
+            0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        ];
+        let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+        let shader = build_cs_full(&straight, false, [64, 1, 1], true, true, None, 256, |_| {});
+        lower::TEST_HOST_WAVE32.set(was);
+        assert!(
+            shader.lds_meetings[0] > 0,
+            "meetings {:?}",
+            shader.lds_meetings
+        );
+    }
+
     /// A loop each lane leaves on its own whose test counts the lanes still going around below
     /// each lane (`v_mbcnt` of `exec`). The lowest of them leaves each round, so console lanes
     /// 0..31 are gone after 32 rounds and lanes 32..63 go around 32 more.
@@ -1984,26 +2011,25 @@ pub(super) mod gpu {
         let _one = super::super::host::GPU_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        for (label, warp) in [("hardware", false), ("warp", true)] {
-            let host = match device(warp) {
-                Ok(host) => host,
-                Err(e) => {
-                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
-                    continue;
-                }
-            };
-            if !takes_waves_of(&host, 32) {
-                eprintln!("the {label} device runs no waves of 32; skipped");
-                continue;
+        // (a device that runs no waves of 32 cannot take the paired form: skipped)
+        let open = |warp| {
+            let host = device(warp)?;
+            if takes_waves_of(&host, 32) {
+                Ok(host)
+            } else {
+                Err("it runs no waves of 32".to_owned())
             }
-            let got = run(&host, &paired, &[[64, 1000, 0, 0], [64, 2000, 0, 0]], None)
-                .unwrap_or_else(|e| panic!("{label}: {e}"));
+        };
+        run_on_capable_backends(open, |label, host| {
+            let got = run(host, &paired, &[[64, 1000, 0, 0], [64, 2000, 0, 0]], None)?;
             assert_eq!(
                 got,
                 [0, 0],
                 "{label}: lanes that did not read their peer's write"
             );
-        }
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
     }
 
     /// The peer is lane `n ^ 32`, in the other half of the wave. It runs on the same host thread

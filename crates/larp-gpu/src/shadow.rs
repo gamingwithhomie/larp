@@ -4647,14 +4647,13 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     found(address, len).map(Found::shared)
 }
 
-/// Returns true if `[address, address + len.max(1))` is covered by a
-/// streaming piece or a registered buffer in `BUFFERS`, without creating or
-/// touching any loose 4 MiB window.
-pub(crate) fn has_registered(address: u64, len: u64) -> bool {
+/// Keep the ordinary mirror path for any watch touching the pieces reservation
+/// or covered by a registered buffer. This does not resolve a view or open a window.
+pub(crate) fn keep_mirror(address: u64, len: u64) -> bool {
     let Some(end) = address.checked_add(len.max(1)) else {
         return false;
     };
-    if crate::pieces::holds(address, len) {
+    if crate::pieces::meets_reservation(address, end) {
         return true;
     }
     let map = buffers();
@@ -4666,9 +4665,12 @@ pub(crate) fn has_registered(address: u64, len: u64) -> bool {
 #[track_caller]
 pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     let end = address.checked_add(len.max(1))?;
-    // A piece's address (`crate::pieces`): its buffer's host copy object.
-    if crate::pieces::holds(address, len) {
-        return crate::pieces::answer(address).map(Found::Shared);
+    // Raw pages and rounded views can extend past a suballocation, but never
+    // past its backing buffer. Synthetic bytes cannot use a loose CPU window.
+    if crate::pieces::meets_reservation(address, end) {
+        return crate::pieces::answer(address)
+            .filter(|copy| copy.left(address) >= end - address)
+            .map(Found::Shared);
     }
     // An address of the streaming allocator's arena reaching the card with
     // no piece: answered as any title memory, and counted with its asker.

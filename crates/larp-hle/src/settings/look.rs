@@ -129,7 +129,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
             ("look.section.compat", &["+mfg_unlocker"]),
-            ("look.section.latency", &["reflex"]),
+            ("look.section.latency", &["reflex", "antilag2"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
     ),
@@ -1784,7 +1784,7 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -1799,7 +1799,7 @@ mod tests {
 
     // The input store initializes once per process. Run the named test again
     // with its own controls file and known environment defaults.
-    fn with_controls(ini: &[u8], check: impl FnOnce(&mut State, &std::path::Path)) {
+    pub(in crate::settings) fn with_controls(ini: &[u8], check: impl FnOnce(&mut State, &std::path::Path)) {
         const CHILD: &str = "LARP_TEST_F10_CONTROLS_CHILD";
         let thread = std::thread::current();
         let test = thread.name().expect("named test");

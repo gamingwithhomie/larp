@@ -26,7 +26,12 @@ PLAY = [
 START = "rem game-dir.txt is UTF-8"
 END = 'if not exist "%LARP_GAME_EXE%" ('
 GAME = "game_scarlett_master.exe"
-FOLDER = "game dir \u00e9"  # a space and a letter outside ASCII, which every ANSI code page has
+# A space and a letter outside ASCII. The dialog fixture keeps this name:
+# UTF-8 encodes it on every host. The hand-written fixture picks its own
+# letter (see CANDIDATES), because no one letter exists in every ANSI code
+# page (\u00e9 is absent from CP932, CP949, CP950, CP874 and CP1251).
+FOLDER = "game dir \u00e9"
+CANDIDATES = "\u00e9\u00fc\u00df\u00f8\u03b1\u044f\u0e01\u05d0"
 
 
 def read_block(launcher):
@@ -39,6 +44,14 @@ def read_block(launcher):
 
 def system_ansi():
     return ctypes.windll.kernel32.GetACP()
+
+
+def _encodes(letter, acp):
+    try:
+        letter.encode("cp%d" % acp)
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def resolves(block, root, data):
@@ -80,8 +93,20 @@ class GameDirEncoding(unittest.TestCase):
                 self.assertTrue(resolves(read_block(LAUNCHERS / name), self.root, data))
 
     def test_every_launcher_reads_a_hand_written_file(self):
-        text = str(self.root / FOLDER) + "\r\n"
-        data = text.encode("cp%d" % system_ansi())
+        acp = system_ansi()
+        if acp == 65001:
+            # The hand-written bytes are then the dialog bytes, so this case
+            # would pass on the first read alone; the dialog test above is
+            # the one that covers UTF-8 hosts.
+            raise unittest.SkipTest("ACP is UTF-8: legacy bytes are the dialog bytes")
+        letter = next((c for c in CANDIDATES if _encodes(c, acp)), None)
+        if letter is None:
+            raise unittest.SkipTest("no candidate letter encodes in the system ANSI code page")
+        folder = self.root / ("game dir " + letter)
+        folder.mkdir(exist_ok=True)
+        (folder / GAME).write_bytes(b"")
+        text = str(folder) + "\r\n"
+        data = text.encode("cp%d" % acp)
         for name in PLAY:
             with self.subTest(launcher=name):
                 self.assertTrue(resolves(read_block(LAUNCHERS / name), self.root, data))

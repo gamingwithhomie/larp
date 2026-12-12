@@ -16735,14 +16735,15 @@ enum StreamlineHudlessPlan {
     /// Single-plane `whole == false` (scaled, aspect-viewport, or exposure):
     /// blit the pre-composite copy into an output-size ring target with `planes::record`.
     BlitSinglePlane,
-    /// Multi-plane (`!over.is_empty()`): copy the clean base scene before `over`
-    /// blends and render `over` into a matching-size UI colour+alpha target.
+    /// Every active capture keeps a clean scene and matching-size UI colour+alpha target.
+    /// Empty title UI frames use a transparent target so recomposition never flaps.
     MultiPlane,
 }
 
 fn streamline_hudless_plan(
     streamline: bool,
     over_empty: bool,
+    overlay_shown: bool,
     whole: bool,
     has_single_copy: bool,
     capture_wanted: bool,
@@ -16750,7 +16751,9 @@ fn streamline_hudless_plan(
     if !streamline {
         return StreamlineHudlessPlan::None;
     }
-    if over_empty {
+    if capture_wanted {
+        StreamlineHudlessPlan::MultiPlane
+    } else if over_empty && !overlay_shown {
         if !has_single_copy {
             StreamlineHudlessPlan::None
         } else if whole {
@@ -16758,8 +16761,6 @@ fn streamline_hudless_plan(
         } else {
             StreamlineHudlessPlan::BlitSinglePlane
         }
-    } else if capture_wanted {
-        StreamlineHudlessPlan::MultiPlane
     } else {
         StreamlineHudlessPlan::None
     }
@@ -16786,30 +16787,52 @@ mod present_back_transitions_tests {
     #[test]
     fn streamline_hudless_plan_handles_scaled_single_plane_and_multi_plane() {
         // Off when Streamline is inactive.
-        assert_eq!(streamline_hudless_plan(false, true, true, true, true), StreamlineHudlessPlan::None);
-        assert_eq!(streamline_hudless_plan(false, false, true, false, true), StreamlineHudlessPlan::None);
+        assert_eq!(
+            streamline_hudless_plan(false, true, false, true, true, true),
+            StreamlineHudlessPlan::None
+        );
+        assert_eq!(
+            streamline_hudless_plan(false, false, false, true, false, true),
+            StreamlineHudlessPlan::None
+        );
         // Single-plane 1:1 present tags the pre-composite copy directly.
         assert_eq!(
-            streamline_hudless_plan(true, true, true, true, true),
+            streamline_hudless_plan(true, true, false, true, true, false),
             StreamlineHudlessPlan::DirectSinglePlane
         );
         // Single-plane scaled / aspect-viewport / exposure present blits the copy to output size.
         assert_eq!(
-            streamline_hudless_plan(true, true, false, true, true),
+            streamline_hudless_plan(true, true, false, false, true, false),
             StreamlineHudlessPlan::BlitSinglePlane
         );
         // Single-plane without a pre-composite copy tags nothing.
-        assert_eq!(streamline_hudless_plan(true, true, false, false, true), StreamlineHudlessPlan::None);
-        // Multi-plane captures base scene + over UI whenever HUD-less capture is wanted.
         assert_eq!(
-            streamline_hudless_plan(true, false, true, false, true),
+            streamline_hudless_plan(true, true, false, false, false, false),
+            StreamlineHudlessPlan::None
+        );
+        // Every active capture supplies a UI plane, even when the title has no UI layers this frame.
+        assert_eq!(
+            streamline_hudless_plan(true, false, false, true, false, true),
             StreamlineHudlessPlan::MultiPlane
         );
         assert_eq!(
-            streamline_hudless_plan(true, false, false, false, true),
+            streamline_hudless_plan(true, false, false, false, false, true),
             StreamlineHudlessPlan::MultiPlane
         );
-        assert_eq!(streamline_hudless_plan(true, false, true, false, false), StreamlineHudlessPlan::None);
+        assert_eq!(
+            streamline_hudless_plan(true, false, false, true, false, false),
+            StreamlineHudlessPlan::None
+        );
+        // A transparent UI plane is still required on single-plane frames.
+        assert_eq!(
+            streamline_hudless_plan(true, true, false, true, false, true),
+            StreamlineHudlessPlan::MultiPlane
+        );
+        // A visible layer panel is drawn into that same UI plane.
+        assert_eq!(
+            streamline_hudless_plan(true, true, true, true, false, true),
+            StreamlineHudlessPlan::MultiPlane
+        );
     }
 
     #[test]
@@ -18178,15 +18201,24 @@ impl Host {
         // (since `dlssfg::present` is bypassed) so `SHOWN` tracks presented
         // textures and `PRESENT_SEQ` advances. Single-plane presents tag the
         // copy directly when `whole` or blit it to `[width, height]` when
-        // scaled/exposure-adjusted; multi-plane presents copy the clean base
-        // plane and render `over` into a matching-size UI colour+alpha target.
-        let single_copy = if streamline { crate::hudless::presented(&shown.texture) } else { None };
+        // scaled/exposure-adjusted; active captures always copy the clean base
+        // plane and supply a transparent-or-composited UI colour+alpha target.
+        let overlay_shown = crate::overlay::shown();
+        let capture_wanted = crate::hudless::wanted();
+        let single_copy = if streamline && !capture_wanted && over.is_empty() && !overlay_shown
+        {
+            crate::hudless::presented(&shown.texture)
+        } else {
+            None
+        };
+
         let (hudless, single_blit, plane_hudless, plane_ui) = match streamline_hudless_plan(
             streamline && crate::hudless::supports_streamline_format(format),
             over.is_empty(),
+            overlay_shown,
             whole,
             single_copy.is_some(),
-            crate::hudless::wanted(),
+            capture_wanted,
         ) {
             StreamlineHudlessPlan::DirectSinglePlane => (single_copy, None, None, None),
             StreamlineHudlessPlan::BlitSinglePlane => {
@@ -18313,6 +18345,20 @@ impl Host {
                         crate::planes::record(self, list, &ui_tex.texture, [width, height], *ui_fmt, &plane.0.texture, plane.1, true);
                     }
                     list.ResourceBarrier(&[transition(&ui_tex.texture, D3D12_RESOURCE_STATE_RENDER_TARGET, crate::hudless::REST)]);
+                    if overlay_shown {
+                        list.ResourceBarrier(&[transition(&ui_tex.texture, crate::hudless::REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        if let Some(panel) = crate::overlay::record_ui(
+                            self,
+                            list,
+                            &ui_tex.texture,
+                            *ui_fmt,
+                            width,
+                            height,
+                        ) {
+                            copy.hold(Box::new(panel));
+                        }
+                        list.ResourceBarrier(&[transition(&ui_tex.texture, D3D12_RESOURCE_STATE_COPY_DEST, crate::hudless::REST)]);
+                    }
                     copy.keep(&ui_tex.texture);
                     copy.hold(Box::new(ui_tex.clone()));
                 }
@@ -18342,7 +18388,6 @@ impl Host {
                     }
                 })
                 .flatten();
-            let overlay_shown = crate::overlay::shown();
             let (to_overlay, to_present) = present_back_end_transitions(state, overlay_shown);
             if let Some((before, after)) = to_overlay {
                 debug_assert_eq!(before, state);

@@ -1781,6 +1781,8 @@ mod tests {
             out
         };
         let release_com = |obj: This| {
+            // SAFETY: obj is a live COM object created by this test; slot 2
+            // is IUnknown::Release and has this function signature.
             let rel: extern "system" fn(This) -> u32 =
                 unsafe { std::mem::transmute(*(*obj).table().add(2)) };
             rel(obj);
@@ -1906,6 +1908,8 @@ mod tests {
             q
         };
         let release_com = |obj: This| -> u32 {
+            // SAFETY: obj is a live COM object created by this test; slot 2
+            // is IUnknown::Release and has this function signature.
             let rel: extern "system" fn(This) -> u32 =
                 unsafe { std::mem::transmute(*(*obj).table().add(2)) };
             rel(obj)
@@ -1969,6 +1973,8 @@ mod tests {
             q
         };
         let release_com = |obj: This| -> u32 {
+            // SAFETY: obj is a live COM object created by this test; slot 2
+            // is IUnknown::Release and has this function signature.
             let rel: extern "system" fn(This) -> u32 =
                 unsafe { std::mem::transmute(*(*obj).table().add(2)) };
             rel(obj)
@@ -2043,7 +2049,10 @@ mod tests {
     fn suspend_returns_once_the_flights_in_the_air_have_landed() {
         use std::time::{Duration, Instant};
         const LANDING: Duration = Duration::from_millis(150);
-        crate::host::host().expect("a D3D12 device");
+        let Some(_host) = crate::host::host() else {
+            println!("skipping: no D3D12 device");
+            return;
+        };
         assert!(crate::host::late(), "flights are settled only with late submission (LARP_GPU_TIMING unset)");
         crate::host::set_line_landing(true);
         let landed = std::thread::spawn(|| {

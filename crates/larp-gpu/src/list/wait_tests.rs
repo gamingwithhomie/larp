@@ -29,8 +29,8 @@ struct GuestObject(This);
 
 impl GuestObject {
     fn slot(&self, index: usize) -> *const () {
-        // All object pointers are live, and the test names slots in the
-        // applicable guest interface table.
+        // SAFETY: this wrapper owns a live COM object; its vtable pointer is
+        // valid, and each caller supplies a slot in the interface table under test.
         unsafe { *(*self.0).table().add(index) }
     }
 
@@ -41,6 +41,8 @@ impl GuestObject {
 
 impl Drop for GuestObject {
     fn drop(&mut self) {
+        // SAFETY: this wrapper still owns a live COM object; slot 2 is
+        // IUnknown::Release in the interface table and has this signature.
         let release: extern "system" fn(This) -> u32 = unsafe { transmute(self.slot(2)) };
         release(self.0);
     }
@@ -132,8 +134,8 @@ fn list(kind: u32, newer: bool) -> GuestObject {
         new_list(kind, allocator.0, null(), &LIST_IIDS[0], &mut result),
         S_OK
     );
-    // Select the guest interface independently of the global title profile.
-    // The test owns the only reference and restores its count below.
+    // SAFETY: new_list returned a live List owned by this test; it selects
+    // the guest interface before the object is shared with any other caller.
     unsafe {
         (*result.cast_mut().cast::<List>()).object = Object::new(if newer {
             &NEWER_LIST_FUNCTIONS
@@ -148,6 +150,8 @@ fn list(kind: u32, newer: bool) -> GuestObject {
 
 fn submit(queue: &GuestObject, list: &GuestObject) {
     assert_eq!(close(list.0), S_OK);
+    // SAFETY: queue is a live command queue; slot 10 is ExecuteCommandLists
+    // in its vtable, and the function signature matches that method.
     let execute: extern "system" fn(This, u32, *const This) = unsafe { transmute(queue.slot(10)) };
     execute(queue.0, 1, &list.0);
 }
@@ -192,6 +196,8 @@ fn submit_wait32(
     mask: u32,
 ) {
     let list = list(kind, newer);
+    // SAFETY: list() installed the matching legacy/newer guest table; slot 71
+    // or 73 is its 32-bit memory-wait method with this signature.
     let wait: extern "system" fn(This, u64, u32, u32, u32, u32) =
         unsafe { transmute(list.slot(if newer { 73 } else { 71 })) };
     wait(list.0, words.address(), EQUAL, 1, mask, 0);
@@ -248,6 +254,8 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
         "cross-queue wait before the producer",
     );
 
+    // SAFETY: producer_list is a live command list; slot 69 is the guest
+    // Write32 method, whose signature matches this function pointer.
     let write: extern "system" fn(This, u64, u32, u32, u32) =
         unsafe { transmute(producer_list.slot(69)) };
     write(producer_list.0, WORDS.address(), 0x1234_0001, 0, 0);
@@ -296,7 +304,10 @@ fn check_gpu_producer(host: &Host, consumer: &GuestObject) {
 #[ignore = "requires a D3D12 adapter with enhanced barriers and two host queues"]
 fn wait32_mask_on_guest_queues() {
     let _guard = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
-    let host = host().expect("a D3D12 device with enhanced barriers");
+    let Some(host) = host() else {
+        println!("skipping: no D3D12 device with enhanced barriers");
+        return;
+    };
     println!("D3D12 adapter: {}", adapter_name(host));
     assert!(late(), "test requires deferred submissions");
     assert_eq!(
@@ -327,6 +338,8 @@ fn wait32_mask_on_guest_queues() {
 
     static WIDE: GuestWords = GuestWords::new(0x0000_0002_0000_0001);
     let wide_list = list(DIRECT, false);
+    // SAFETY: wide_list is a live legacy guest command list; slot 72 is its
+    // 64-bit memory-wait method, whose signature matches this function pointer.
     let wait: extern "system" fn(This, u64, u32, u64, u32) =
         unsafe { transmute(wide_list.slot(72)) };
     let reference = 0x0000_0001_0000_0001;

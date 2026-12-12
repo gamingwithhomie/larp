@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
 use std::time::Instant;
 
@@ -121,9 +121,7 @@ fn take_raw_motion() -> (i32, i32) {
 fn pending_motion() -> (i32, i32) {
     unpack_motion(RAW_MOTION.load(Ordering::Relaxed))
 }
-static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
-/// The poll after a wheel notch's press shows none ([`wheel_press`]).
-static WHEEL_GAP: AtomicBool = AtomicBool::new(false);
+static WHEEL: Mutex<Wheel> = Mutex::new(Wheel::EMPTY);
 /// The mouse buttons from the window's messages. The bits under
 /// [`PRESSED_SHIFT`] are the buttons held now; the same bits above it are the
 /// buttons that went down since the last poll, so a click whose up message
@@ -2400,8 +2398,7 @@ fn reset_look_filter() {
 
 pub(super) fn discard_motion() {
     RAW_MOTION.store(0, Ordering::Relaxed);
-    WHEEL_ACCUM.store(0, Ordering::Relaxed);
-    WHEEL_GAP.store(false, Ordering::Relaxed);
+    *wheel_queue() = Wheel::EMPTY;
     MOUSE_BUTTONS.fetch_and(HELD, Ordering::Relaxed);
     // F10 / other blocked input stops calling `mnk_pad`, which is what
     // otherwise clears this. Leave it set and the F10 Controls row (and
@@ -3343,7 +3340,7 @@ pub fn handle_window_message(
                 } else {
                     i32::from(delta)
                 };
-                WHEEL_ACCUM.fetch_add(signed, Ordering::Relaxed);
+                wheel_queue().push(signed);
             }
             false
         }
@@ -4012,27 +4009,58 @@ fn polled_mouse_buttons(captured: bool) -> u32 {
     }
 }
 
-/// One wheel notch (`WHEEL_DELTA`, 120) a press, and a poll with none
-/// between two, so quick notches stay presses of their own (`taps` keeps
-/// them for the title) instead of merging into one long press. At most
-/// [`WHEEL_BACKLOG`] notches wait. Up / away from the player is positive.
-fn wheel_press() -> i32 {
-    const NOTCH: i32 = 120;
-    if WHEEL_GAP.swap(false, Ordering::Relaxed) {
-        return 0;
-    }
-    let mut notch = 0;
-    let _ = WHEEL_ACCUM.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |acc| {
-        notch = acc.clamp(-NOTCH, NOTCH);
-        let most = WHEEL_BACKLOG * NOTCH;
-        Some((acc - notch).clamp(-most, most))
-    });
-    WHEEL_GAP.store(notch != 0, Ordering::Relaxed);
-    notch
+/// One immediate press and up to eight waiting. Keep the oldest on overflow.
+const WHEEL_BACKLOG: usize = 8;
+
+#[derive(Clone, Copy)]
+struct Wheel {
+    presses: [i32; 1 + WHEEL_BACKLOG],
+    len: usize,
+    gap: bool,
 }
 
-/// Wheel notches kept for later presses: a quick spin's, not a long scroll's.
-const WHEEL_BACKLOG: i32 = 8;
+impl Wheel {
+    const EMPTY: Self = Self { presses: [0; 1 + WHEEL_BACKLOG], len: 0, gap: false };
+
+    fn push(&mut self, mut delta: i32) {
+        const NOTCH: i32 = 120;
+        // Smooth scrolling can fill a partial notch. A reversal starts a new
+        // press instead of cancelling one the poll has not delivered yet.
+        if let Some(last) = self.presses[..self.len].last_mut()
+            && last.signum() == delta.signum()
+        {
+            let add = delta.saturating_abs().min(NOTCH - last.abs()) * delta.signum();
+            *last += add;
+            delta -= add;
+        }
+        while delta != 0 && self.len < self.presses.len() {
+            let press = delta.clamp(-NOTCH, NOTCH);
+            self.presses[self.len] = press;
+            self.len += 1;
+            delta -= press;
+        }
+    }
+
+    fn poll(&mut self) -> i32 {
+        // Leave a release poll between presses so taps sees separate edges.
+        if std::mem::take(&mut self.gap) || self.len == 0 {
+            return 0;
+        }
+        let press = self.presses[0];
+        self.presses.copy_within(1..self.len, 0);
+        self.len -= 1;
+        self.gap = true;
+        press
+    }
+}
+
+fn wheel_queue() -> std::sync::MutexGuard<'static, Wheel> {
+    WHEEL.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn wheel_press() -> i32 {
+    wheel_queue().poll()
+}
 
 /// Evaluates a trigger (`LT` or `RT`) from its configured bind and its hard
 /// mouse-button fallback (`MB_RIGHT` / `MB_LEFT`). Rebinding the trigger to a
@@ -5032,21 +5060,39 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         discard_motion();
         // Three notches up between two polls, then one down.
-        WHEEL_ACCUM.store(3 * 120, Ordering::Relaxed);
+        wheel_queue().push(3 * 120);
         let polls: Vec<i32> = (0..7).map(|_| wheel_press()).collect();
         assert_eq!(polls, [120, 0, 120, 0, 120, 0, 0]);
-        WHEEL_ACCUM.fetch_add(-120, Ordering::Relaxed);
+        wheel_queue().push(-120);
         assert_eq!(wheel_press(), -120);
         // A smooth-scrolling wheel's part notch is a press too.
         assert_eq!(wheel_press(), 0);
-        WHEEL_ACCUM.store(30, Ordering::Relaxed);
+        wheel_queue().push(30);
         assert_eq!(wheel_press(), 30);
         // Twenty quick notches: one now and the backlog's.
         discard_motion();
-        WHEEL_ACCUM.store(20 * 120, Ordering::Relaxed);
+        wheel_queue().push(20 * 120);
         let presses = (0..60).filter(|_| wheel_press() != 0).count();
-        assert_eq!(presses, 1 + WHEEL_BACKLOG as usize);
+        assert_eq!(presses, 1 + WHEEL_BACKLOG);
         discard_motion();
+    }
+
+    #[test]
+    fn wheel_reversal_keeps_the_notch_waiting_during_the_release_poll() {
+        let mut wheel = Wheel::EMPTY;
+        wheel.push(240);
+        assert_eq!(wheel.poll(), 120);
+        wheel.push(-120);
+        assert_eq!([(); 6].map(|_| wheel.poll()), [0, 120, 0, -120, 0, 0]);
+    }
+
+    #[test]
+    fn smooth_wheel_combines_only_adjacent_deltas_in_the_same_direction() {
+        let mut wheel = Wheel::EMPTY;
+        for delta in [30, 90, -60, 30] {
+            wheel.push(delta);
+        }
+        assert_eq!([(); 6].map(|_| wheel.poll()), [120, 0, -60, 0, 30, 0]);
     }
 
     /// A button's up message (the window thread) between two polls.
@@ -6105,7 +6151,7 @@ mod tests {
         mouse_buttons: u32,
         right_stick_mouse_active: bool,
         raw_motion: u64,
-        wheel_accum: i32,
+        wheel: Wheel,
     }
 
     #[cfg(windows)]
@@ -6135,7 +6181,7 @@ mod tests {
                 mouse_buttons: MOUSE_BUTTONS.load(Ordering::Relaxed),
                 right_stick_mouse_active: RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed),
                 raw_motion: RAW_MOTION.load(Ordering::Relaxed),
-                wheel_accum: WHEEL_ACCUM.load(Ordering::Relaxed),
+                wheel: *wheel_queue(),
             };
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
             REBIND_CAPTURING.store(false, Ordering::Relaxed);
@@ -6151,8 +6197,7 @@ mod tests {
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
             RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
             RAW_MOTION.store(0, Ordering::Relaxed);
-            WHEEL_ACCUM.store(0, Ordering::Relaxed);
-            WHEEL_GAP.store(false, Ordering::Relaxed);
+            *wheel_queue() = Wheel::EMPTY;
             saved
         }
     }
@@ -6178,7 +6223,7 @@ mod tests {
             MOUSE_BUTTONS.store(self.mouse_buttons, Ordering::Relaxed);
             RIGHT_STICK_MOUSE_ACTIVE.store(self.right_stick_mouse_active, Ordering::Relaxed);
             RAW_MOTION.store(self.raw_motion, Ordering::Relaxed);
-            WHEEL_ACCUM.store(self.wheel_accum, Ordering::Relaxed);
+            *wheel_queue() = self.wheel;
         }
     }
 

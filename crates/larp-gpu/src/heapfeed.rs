@@ -232,6 +232,54 @@ const MAX_SPAN_BYTES: u64 = 256 << 10;
 /// Maximum total gap bytes bridged across one flush batch.
 const MAX_BRIDGED_GAP_BYTES: u64 = 512 << 10;
 
+/// Wide-coalescing limits (`LARP_HEAP_COALESCE_WIDE=1`, opt-in, default OFF):
+/// captures cache write-backs up to 32 KiB inside `pending_small` while keeping
+/// large ~134 KiB transient-page releases single-copy on recording threads (pruning
+/// strictly covered pending writes atomically after staging allocation succeeds),
+/// and bridges up to 4096 B gaps strictly outside `cards_own`.
+const WIDE_SMALL_MAX: usize = 32 << 10;
+const WIDE_COALESCE_GAP: u64 = 4096;
+const WIDE_SCRATCH_CAP: usize = 16 << 20;
+const WIDE_MAX_PENDING_WRITES: usize = 16384;
+const WIDE_MAX_SPAN_BYTES: u64 = 1 << 20;
+const WIDE_MAX_BRIDGED_GAP_BYTES: u64 = 2 << 20;
+
+#[derive(Clone, Copy)]
+struct CoalesceLimits {
+    wide: bool,
+    small_max: usize,
+    coalesce_gap: u64,
+    scratch_cap: usize,
+    max_pending_writes: usize,
+    max_span_bytes: u64,
+    max_bridged_gap_bytes: u64,
+}
+
+#[inline]
+fn coalesce_limits() -> CoalesceLimits {
+    if crate::perf_flags::heap_coalesce_wide() {
+        CoalesceLimits {
+            wide: true,
+            small_max: WIDE_SMALL_MAX,
+            coalesce_gap: WIDE_COALESCE_GAP,
+            scratch_cap: WIDE_SCRATCH_CAP,
+            max_pending_writes: WIDE_MAX_PENDING_WRITES,
+            max_span_bytes: WIDE_MAX_SPAN_BYTES,
+            max_bridged_gap_bytes: WIDE_MAX_BRIDGED_GAP_BYTES,
+        }
+    } else {
+        CoalesceLimits {
+            wide: false,
+            small_max: SMALL_MAX,
+            coalesce_gap: COALESCE_GAP,
+            scratch_cap: SCRATCH_CAP,
+            max_pending_writes: MAX_PENDING_WRITES,
+            max_span_bytes: MAX_SPAN_BYTES,
+            max_bridged_gap_bytes: MAX_BRIDGED_GAP_BYTES,
+        }
+    }
+}
+
 fn coalesce_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -241,11 +289,21 @@ fn coalesce_on() -> bool {
     })
 }
 
-/// Whether a small write of `next` bytes must flush first: the buffered
-/// metadata (write count) or the snapshot scratch (payload bytes) would exceed
-/// its cap. Both are bounded independently of how small the writes are.
+/// Whether a small write of `next` bytes must flush first under default caps.
+#[cfg_attr(not(test), allow(dead_code))]
 fn pending_over_cap(pending: usize, scratch: usize, next: usize) -> bool {
-    pending >= MAX_PENDING_WRITES || scratch + next > SCRATCH_CAP
+    pending_over_cap_with(pending, scratch, next, MAX_PENDING_WRITES, SCRATCH_CAP)
+}
+
+#[inline]
+fn pending_over_cap_with(
+    pending: usize,
+    scratch: usize,
+    next: usize,
+    max_pending: usize,
+    scratch_cap: usize,
+) -> bool {
+    pending >= max_pending || scratch + next > scratch_cap
 }
 
 /// A snapshotted small fed-heap write buffered in `Feed::scratch`.
@@ -437,6 +495,21 @@ fn assemble_block(
     }
 }
 
+/// If the chronologically latest write in `group` completely covers `[span_start, span_end)`,
+/// returns `(scratch_start, len)` so the caller can stream that single write directly to
+/// upload memory without replaying overwritten earlier writes or reading bridged gaps.
+fn full_cover_latest(span_start: u64, span_end: u64, group: &[SmallWrite]) -> Option<(usize, usize)> {
+    let latest = group.iter().max_by_key(|w| w.scratch_off)?;
+    let w_end = latest.at + u64::from(latest.len);
+    if latest.at <= span_start && w_end >= span_end {
+        let trim = (span_start - latest.at) as usize;
+        let len = (span_end - span_start) as usize;
+        Some((latest.scratch_off as usize + trim, len))
+    } else {
+        None
+    }
+}
+
 /// Compacts `scratch` in-place to retain only the bytes referenced by `pending`,
 /// preserving chronological `scratch_off` ordering.
 fn compact_pending_writes(pending: &mut [SmallWrite], scratch: &mut Vec<u8>) {
@@ -475,6 +548,38 @@ fn pending_conflicts(
         return false;
     }
     pending.iter().any(|w| w.at < hi && w.at + u64::from(w.len) > lo)
+}
+
+/// Returns whether a direct write `[rel_from, rel_to)` conflicts with any
+/// buffered small write that is NOT strictly covered by `[rel_from, rel_to)`
+/// (strictly covered writes can be dropped atomically once the direct write's
+/// upload staging succeeds, avoiding flushing overwritten bytes).
+fn pending_non_covered_conflicts(
+    pending: &[SmallWrite],
+    min_at: u64,
+    max_end: u64,
+    rel_from: u64,
+    rel_to: u64,
+    pad: u64,
+) -> bool {
+    let lo = rel_from.saturating_sub(pad);
+    let hi = rel_to.saturating_add(pad);
+    if lo >= max_end || hi <= min_at {
+        return false;
+    }
+    pending.iter().any(|w| {
+        let w_end = w.at + u64::from(w.len);
+        let covered = w.at >= rel_from && w_end <= rel_to;
+        !covered && w.at < hi && w_end > lo
+    })
+}
+
+/// Drops buffered small writes strictly covered by `[rel_from, rel_to)`.
+/// Returns the number of dropped writes.
+fn prune_covered_pending(pending: &mut Vec<SmallWrite>, rel_from: u64, rel_to: u64) -> usize {
+    let before = pending.len();
+    pending.retain(|w| !(w.at >= rel_from && w.at + u64::from(w.len) <= rel_to));
+    before - pending.len()
 }
 
 /// Keeps only the un-flushed tail of `writes` starting at `first_unflushed`.
@@ -648,6 +753,25 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     }
 }
 
+/// Appends `len` bytes copied from title memory `src` onto `dst` without
+/// pre-zeroing the reserved tail on the normal non-faulting path.
+fn take_append(src: usize, dst: &mut Vec<u8>, len: usize) {
+    dst.reserve(len);
+    let start = dst.len();
+    // SAFETY: `dst.reserve(len)` guarantees `start + len <= dst.capacity()`,
+    // and `copy_known` initializes all `len` bytes when it returns `true`.
+    let ptr = unsafe { dst.as_mut_ptr().add(start) };
+    if crate::safecopy::copy_known(src as *const u8, ptr, len) {
+        unsafe { dst.set_len(start + len) };
+        return;
+    }
+    count(FAULTED, 1);
+    dst.resize(start + len, 0);
+    if !crate::host::read_title(src as *const u8, &mut dst[start..start + len]) {
+        dst[start..start + len].fill(0);
+    }
+}
+
 /// Whether a consecutive queued copy `(arena, offset, at, len)` from the same
 /// staging arena buffer can be coalesced into the previous entry `(prev_arena,
 /// prev_offset, prev_at, prev_len, prev_pieces)` without introducing any gap.
@@ -713,10 +837,11 @@ impl Feed {
                 false
             }
         };
+        let limits = coalesce_limits();
         // Keep gap bridging disabled while `cards_own` is empty (before the first
         // frame-heap flip registers GPU-written heaps 4 & 5) or when LARP_HEAP_CHECK=1
         // is active, so CPU-side gap reads can never overwrite GPU-owned ranges.
-        let max_gap = if self.cards_own.is_empty() || check_active { 0 } else { COALESCE_GAP };
+        let max_gap = if self.cards_own.is_empty() || check_active { 0 } else { limits.coalesce_gap };
         let mut writes = std::mem::take(&mut self.pending_small);
         let mut blocks = std::mem::take(&mut self.coalesced_blocks);
         coalesce_spans_into(
@@ -724,8 +849,8 @@ impl Feed {
             heap_start,
             &self.cards_own,
             max_gap,
-            MAX_SPAN_BYTES,
-            MAX_BRIDGED_GAP_BYTES,
+            limits.max_span_bytes,
+            limits.max_bridged_gap_bytes,
             &mut blocks,
         );
         for block in &blocks {
@@ -765,6 +890,15 @@ impl Feed {
                     }
                     cursor = w.at + u64::from(w.len);
                 }
+            } else if limits.wide
+                && let Some((src_off, len)) = full_cover_latest(block.start, block.end, group)
+            {
+                // The chronologically latest write covers the entire block: stream it
+                // directly into write-combined upload memory in one burst.
+                // SAFETY: `src_off + len <= self.scratch.len()` and `len == block_len`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(self.scratch.as_ptr().add(src_off), data, len);
+                }
             } else {
                 assemble_block(block.start, block.end, group, &self.scratch, &mut self.block_buf, |gap_at, dst| {
                     take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
@@ -789,10 +923,10 @@ impl Feed {
         }
         self.coalesced_blocks = blocks;
         self.scratch.clear();
-        if self.scratch.capacity() > SCRATCH_CAP {
-            self.scratch.shrink_to(SCRATCH_CAP / 2);
+        if self.scratch.capacity() > limits.scratch_cap {
+            self.scratch.shrink_to(limits.scratch_cap / 2);
         }
-        if self.block_buf.capacity() > MAX_SPAN_BYTES as usize {
+        if self.block_buf.capacity() > limits.max_span_bytes as usize {
             self.block_buf.clear();
             self.block_buf.shrink_to(65536);
         }
@@ -829,14 +963,25 @@ impl Feed {
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
-        if coalesce_on() && byte_len <= SMALL_MAX {
-            if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
+        let limits = coalesce_limits();
+        if coalesce_on() && byte_len <= limits.small_max {
+            if pending_over_cap_with(
+                self.pending_small.len(),
+                self.scratch.len(),
+                byte_len,
+                limits.max_pending_writes,
+                limits.scratch_cap,
+            ) {
                 self.flush_pending(made)?;
             }
             let scratch_off = self.scratch.len();
-            self.scratch.resize(scratch_off + byte_len, 0);
-            // SAFETY: `scratch` is normal cached RAM of length `scratch_off + byte_len`.
-            take(from, unsafe { self.scratch.as_mut_ptr().add(scratch_off) }, byte_len);
+            if limits.wide {
+                take_append(from, &mut self.scratch, byte_len);
+            } else {
+                self.scratch.resize(scratch_off + byte_len, 0);
+                // SAFETY: `scratch` is normal cached RAM of length `scratch_off + byte_len`.
+                take(from, unsafe { self.scratch.as_mut_ptr().add(scratch_off) }, byte_len);
+            }
             #[cfg(feature = "diagnostics")]
             if let Some(model) = &mut self.model {
                 model[from - start..to - start].copy_from_slice(&self.scratch[scratch_off..scratch_off + byte_len]);
@@ -856,23 +1001,51 @@ impl Feed {
         }
         // Preserve strict chronological ordering only when the direct large
         // write overlaps or lies within a bridgeable gap of buffered writes.
+        // Under wide coalescing, buffered writes strictly covered by this direct
+        // write do not force a flush and are pruned atomically only after upload
+        // staging succeeds so `Err(want)` retries never lose earlier writes.
         let rel_from = (from - start) as u64;
         let rel_to = (to - start) as u64;
-        let pad = if self.cards_own.is_empty() { 0 } else { COALESCE_GAP };
-        if !self.pending_small.is_empty()
-            && pending_conflicts(
-                &self.pending_small,
-                self.pending_min_at,
-                self.pending_max_end,
-                rel_from,
-                rel_to,
-                pad,
-            )
-        {
-            self.flush_pending(made)?;
+        let pad = if self.cards_own.is_empty() { 0 } else { limits.coalesce_gap };
+        if !self.pending_small.is_empty() {
+            let conflict = if limits.wide {
+                pending_non_covered_conflicts(
+                    &self.pending_small,
+                    self.pending_min_at,
+                    self.pending_max_end,
+                    rel_from,
+                    rel_to,
+                    pad,
+                )
+            } else {
+                pending_conflicts(
+                    &self.pending_small,
+                    self.pending_min_at,
+                    self.pending_max_end,
+                    rel_from,
+                    rel_to,
+                    pad,
+                )
+            };
+            if conflict {
+                self.flush_pending(made)?;
+            }
         }
         let len = byte_len as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
+        if limits.wide
+            && !self.pending_small.is_empty()
+            && rel_from < self.pending_max_end
+            && rel_to > self.pending_min_at
+            && prune_covered_pending(&mut self.pending_small, rel_from, rel_to) > 0
+        {
+            if self.pending_small.is_empty() {
+                self.reset_pending_bounds();
+                self.scratch.clear();
+            } else {
+                self.recompute_pending_bounds();
+            }
+        }
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
@@ -3014,6 +3187,101 @@ mod tests {
         );
         assert!(!feed.flag.load(Ordering::Acquire));
         assert_eq!(drained_pieces.load(Ordering::Relaxed), PRODUCERS * ITEMS_PER_PRODUCER);
+    }
+
+    #[test]
+    fn full_cover_latest_matches_assemble_block_and_respects_order() {
+        let mut scratch = Vec::new();
+        // Earlier small writes at offsets 10..20 and 50..80, then a full-cover release at 0..128.
+        let w1_off = scratch.len() as u32;
+        scratch.extend_from_slice(&[0xAAu8; 10]);
+        let w2_off = scratch.len() as u32;
+        scratch.extend_from_slice(&[0xBBu8; 30]);
+        let w3_off = scratch.len() as u32;
+        let cover: Vec<u8> = (0u8..128u8).collect();
+        scratch.extend_from_slice(&cover);
+
+        let mut group = vec![
+            SmallWrite { at: 0, scratch_off: w3_off, len: 128 },
+            SmallWrite { at: 10, scratch_off: w1_off, len: 10 },
+            SmallWrite { at: 50, scratch_off: w2_off, len: 30 },
+        ];
+        // Whole block and sub-window (split-chain slice) both hit the fast path.
+        assert_eq!(full_cover_latest(0, 128, &group), Some((w3_off as usize, 128)));
+        assert_eq!(full_cover_latest(32, 96, &group), Some((w3_off as usize + 32, 64)));
+        let mut assembled = Vec::new();
+        assemble_block(32, 96, &mut group, &scratch, &mut assembled, |_, dst| dst.fill(0xEE));
+        let (off, len) = full_cover_latest(32, 96, &group).unwrap();
+        assert_eq!(&scratch[off..off + len], assembled.as_slice());
+
+        // A newer partial write AFTER the full cover must disable the fast path.
+        let w4_off = scratch.len() as u32;
+        scratch.extend_from_slice(&[0xCCu8; 8]);
+        group.push(SmallWrite { at: 40, scratch_off: w4_off, len: 8 });
+        assert_eq!(full_cover_latest(0, 128, &group), None);
+        // On a sub-window completely inside the newer write, fast path still works!
+        assert_eq!(full_cover_latest(40, 48, &group), Some((w4_off as usize, 8)));
+    }
+
+    #[test]
+    fn wide_coalesce_merges_4k_gaps_and_respects_cards_own() {
+        let heap_start = 0x10_0000usize;
+        let cards_own = [(heap_start + 0x5000, heap_start + 0x6000)];
+        let mut writes = vec![
+            SmallWrite { at: 0x1000, scratch_off: 0, len: 256 },
+            // 3840 B gap (<= 4096 B), outside cards_own -> bridges.
+            SmallWrite { at: 0x2000, scratch_off: 256, len: 512 },
+            // Overlaps earlier write + extends to 0x4800.
+            SmallWrite { at: 0x1000, scratch_off: 768, len: 0x3800 },
+            // 0x4800..0x6400 crosses cards_own [0x5000, 0x6000) -> MUST NOT bridge.
+            SmallWrite { at: 0x6400, scratch_off: 0x3800 + 768, len: 256 },
+        ];
+        let mut blocks = Vec::new();
+        coalesce_spans_into(
+            &mut writes,
+            heap_start,
+            &cards_own,
+            WIDE_COALESCE_GAP,
+            WIDE_MAX_SPAN_BYTES,
+            WIDE_MAX_BRIDGED_GAP_BYTES,
+            &mut blocks,
+        );
+        assert_eq!(blocks.len(), 2);
+        assert_eq!((blocks[0].start, blocks[0].end, blocks[0].has_overlap), (0x1000, 0x4800, true));
+        assert_eq!((blocks[1].start, blocks[1].end, blocks[1].has_overlap), (0x6400, 0x6500, false));
+    }
+
+    #[test]
+    fn covered_pending_pruning_skips_flush_for_strictly_covered_writes() {
+        let mut pending = vec![
+            SmallWrite { at: 0x1000, scratch_off: 0, len: 512 },
+            SmallWrite { at: 0x1800, scratch_off: 512, len: 1024 },
+            SmallWrite { at: 0x20000, scratch_off: 1536, len: 256 },
+        ];
+        let min_at = 0x1000;
+        let max_end = 0x20100;
+        // Direct write [0x1000, 0x11000) strictly covers the first two writes and is far from 0x20000.
+        assert!(!pending_non_covered_conflicts(&pending, min_at, max_end, 0x1000, 0x11000, WIDE_COALESCE_GAP));
+        assert_eq!(prune_covered_pending(&mut pending, 0x1000, 0x11000), 2);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].at, 0x20000);
+
+        // A partially overlapping write MUST still report a conflict so ordering is preserved.
+        pending.push(SmallWrite { at: 0x0E00, scratch_off: 1792, len: 1024 }); // 0x0E00..0x1200
+        assert!(pending_non_covered_conflicts(&pending, 0x0E00, max_end, 0x1000, 0x11000, WIDE_COALESCE_GAP));
+        // A write within `pad` (4096 B) outside the direct write MUST also report a conflict.
+        pending.pop();
+        pending.push(SmallWrite { at: 0x11800, scratch_off: 1792, len: 256 });
+        assert!(pending_non_covered_conflicts(&pending, 0x11800, max_end, 0x1000, 0x11000, WIDE_COALESCE_GAP));
+    }
+
+    #[test]
+    fn take_append_copies_valid_title_memory_without_zero_fill() {
+        let src: Vec<u8> = (0u8..=255u8).collect();
+        let mut dst = vec![0xDE, 0xAD];
+        take_append(src.as_ptr() as usize, &mut dst, src.len());
+        assert_eq!(&dst[..2], &[0xDE, 0xAD]);
+        assert_eq!(&dst[2..], src.as_slice());
     }
 
     #[test]

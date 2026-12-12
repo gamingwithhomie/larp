@@ -136,9 +136,46 @@ fn record_priority_mode(value: Option<&std::ffi::OsStr>) -> u8 {
     }
 }
 
+/// Whether an opt-in flag (default OFF) is enabled: `1`, `on`, `true`, or `yes`.
+fn flag_opt_in(value: Option<&std::ffi::OsStr>) -> bool {
+    value
+        .and_then(|v| v.to_str())
+        .map(str::trim)
+        .is_some_and(|v| {
+            v == "1"
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("yes")
+        })
+}
+
+#[inline]
+pub(crate) fn env_bool_opt_in(cell: &OnceLock<bool>, var: &str, label: &str) -> bool {
+    *cell.get_or_init(|| {
+        let on = flag_opt_in(std::env::var_os(var).as_deref());
+        if on {
+            tracing::info!(on, "perf: {label} ({var})");
+        }
+        on
+    })
+}
+
+/// Opt-in (default OFF): widen `heapfeed` coalescing (`32 KiB` small cap, `4096 B` gap
+/// outside `cards_own`, `16 MiB` scratch), skip redundant scratch zero-fills, prune strictly
+/// covered pending writes atomically on large direct uploads, and fast-path full-cover overwrites.
+#[inline]
+pub(crate) fn heap_coalesce_wide() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool_opt_in(
+        &ON,
+        "LARP_HEAP_COALESCE_WIDE",
+        "wide fed-heap copy coalescing & zero-fill avoidance",
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
+    use super::{flag_on, flag_opt_in};
     use std::ffi::OsStr;
 
     #[test]
@@ -175,6 +212,22 @@ mod tests {
             (Some("AB\r\n"), 2),
         ] {
             assert_eq!(record_priority_mode(v.map(std::ffi::OsStr::new)), mode, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn opt_in_flags_default_off_and_accept_truthy_values() {
+        for v in [None, Some(""), Some("0"), Some("off"), Some("false"), Some("no"), Some("2")] {
+            assert!(
+                !flag_opt_in(v.map(OsStr::new)),
+                "{v:?} should leave opt-in flag off"
+            );
+        }
+        for v in ["1", "on", "ON", "true", "True", "yes", " 1 ", "\ton\r\n"] {
+            assert!(
+                flag_opt_in(Some(OsStr::new(v))),
+                "{v:?} should turn opt-in flag on"
+            );
         }
     }
 }

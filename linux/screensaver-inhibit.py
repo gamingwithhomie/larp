@@ -48,7 +48,16 @@ def main():
         signal.signal(s, stop)
     child = None
     try:
-        child = subprocess.Popen(command)
+        # Held back while the child starts, so a signal in between is taken
+        # once `child` is known and the cleanup below can end it; the child
+        # itself starts with them unblocked.
+        signal.pthread_sigmask(signal.SIG_BLOCK, SIGNALS)
+        try:
+            child = subprocess.Popen(
+                command,
+                preexec_fn=lambda: signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGNALS))
+        finally:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, SIGNALS)
         return child.wait()
     finally:
         # Another signal must not cut the cleanup short.

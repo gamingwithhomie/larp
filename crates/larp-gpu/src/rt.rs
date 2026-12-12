@@ -3729,7 +3729,7 @@ fn keeps_whole(updatable: bool) -> bool {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::info!(
-                "host ray tracing: NVIDIA under Wine, structures that take updates are not compacted (#2426)"
+                "host ray tracing: NVIDIA under Wine, structures that take updates are not compacted"
             );
         });
     }

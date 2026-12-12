@@ -352,6 +352,12 @@ fn maps_keys() -> bool {
     ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
 }
 
+/// Whether keyboard/mouse drives now (no pad press in the last 300 ms in
+/// `auto`, always in `mnk`): the window thread's read of who owns input.
+pub(crate) fn keyboard_driving() -> bool {
+    maps_keys()
+}
+
 #[cfg(test)]
 #[test]
 fn a_late_pad_sample_cannot_shorten_an_active_burst() {

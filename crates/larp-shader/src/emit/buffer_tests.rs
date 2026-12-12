@@ -317,7 +317,7 @@ pub(super) mod gpu {
         build_cs_full(
             body,
             heap,
-            [1, 1, 1],
+            test_cs_io([1, 1, 1]),
             false,
             false,
             None,
@@ -337,7 +337,7 @@ pub(super) mod gpu {
         build_cs_full(
             body,
             heap,
-            [1, 1, 1],
+            test_cs_io([1, 1, 1]),
             false,
             false,
             None,
@@ -376,7 +376,7 @@ pub(super) mod gpu {
         build_cs_full(
             body,
             heap,
-            threads,
+            test_cs_io(threads),
             wave64,
             emitted,
             None,
@@ -394,7 +394,7 @@ pub(super) mod gpu {
         build_cs_full(
             body,
             heap,
-            [1, 1, 1],
+            test_cs_io([1, 1, 1]),
             false,
             false,
             extra_view,
@@ -403,12 +403,18 @@ pub(super) mod gpu {
         )
     }
 
+    // A barrier can order global memory without using LDS. Only fixtures
+    // accessing shared memory should request it in COMPUTE_PGM_RSRC2.
+    fn test_cs_io(threads: [u32; 3]) -> ComputeIo {
+        ComputeIo { rsrc2: 5 << 1, threads } // user SGPRs s0..s4
+    }
+
     /// The console program [`build_cs_full`] translates: user data in `s0..s4`, `body`, then
     /// every lane stores `v0`. `lds_bytes` of group memory.
     fn cs_native(
         body: &[u32],
         heap: bool,
-        threads: [u32; 3],
+        compute: ComputeIo,
         wave64: bool,
         extra_view: Option<(u32, ResourceType)>,
         lds_bytes: u32,
@@ -455,8 +461,8 @@ pub(super) mod gpu {
                 slot: 1,
             }],
             io: StageIo::Cs(ComputeIo {
-                rsrc2: 5 << 1 | lds, // 5 user SGPRs: s0..s4
-                threads,
+                rsrc2: compute.rsrc2 | lds,
+                ..compute
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
@@ -473,8 +479,8 @@ pub(super) mod gpu {
                 slot: 2,
             });
             native.io = StageIo::Cs(ComputeIo {
-                rsrc2: 8 << 1 | lds, // 8 user SGPRs: s0..s7
-                threads,
+                rsrc2: (compute.rsrc2 & !(0x1f << 1)) | (8 << 1) | lds, // user SGPRs s0..s7
+                ..compute
             });
         }
         native
@@ -495,7 +501,7 @@ pub(super) mod gpu {
     fn build_cs_full(
         body: &[u32],
         heap: bool,
-        threads: [u32; 3],
+        compute: ComputeIo,
         wave64: bool,
         emitted: bool,
         extra_view: Option<(u32, ResourceType)>,
@@ -506,7 +512,7 @@ pub(super) mod gpu {
         ),
     ) -> HostShader {
         let _limit = VIEW_LIMIT_LOCK.read().unwrap_or_else(|e| e.into_inner());
-        let native = cs_native(body, heap, threads, wave64, extra_view, lds_bytes);
+        let native = cs_native(body, heap, compute, wave64, extra_view, lds_bytes);
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
         let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
@@ -1313,7 +1319,7 @@ pub(super) mod gpu {
             let shader = build_cs_full(
                 &body,
                 true,
-                [1, 1, 1],
+                test_cs_io([1, 1, 1]),
                 false,
                 true,
                 None,
@@ -1847,6 +1853,121 @@ pub(super) mod gpu {
         0x8000_0000 | 0x11 << 23 | EXEC_LO << 16 | s << 8 | EXEC_LO
     }
 
+    #[test]
+    fn entry_barrier_then_scalar_join_is_not_a_loop() {
+        // The first EXECZ guards only a barrier. Its appended meeting block jumps
+        // back in storage order, not in control flow. The second guards an SGPR.
+        let words = [v_cmp_eq_v0(0), s_and_saveexec_vcc64(20), s_cbranch_execz(1),
+            S_BARRIER, s_or_exec64(20), s_mov_b32(16, 129), v_cmp_eq_v0(32),
+            s_and_saveexec_vcc64(20), s_cbranch_execz(1), s_mov_b32(16, 130),
+            s_or_exec64(20), vop1(1, 0, 16)];
+        let code = words.iter().copied().chain([S_ENDPGM]).flat_map(u32::to_le_bytes).collect::<Vec<_>>();
+        let p = ir::build(&code, true, 8).unwrap();
+        let mut rewritten = ir::reconverge_entry_barrier(&p).unwrap();
+        let st = structure::structure(&rewritten).unwrap();
+        let wide = lower::escaping_execz_branches(&rewritten, &st);
+        assert_eq!(wide.len(), 1);
+        assert!(!lower::unsafe_scalar_widening(&rewritten, &wide));
+        // A real back edge to the entry must still fail closed.
+        let end = rewritten.blocks.iter_mut().find(|b| b.exit == ir::Exit::End).unwrap();
+        end.exit = ir::Exit::Jump(0);
+        assert!(lower::unsafe_scalar_widening(&rewritten, &wide));
+        for wave32 in [true, false] {
+            let was = lower::TEST_HOST_WAVE32.replace(Some(wave32));
+            build_cs_with(&words, false, [128, 1, 1], true, true);
+            lower::TEST_HOST_WAVE32.set(was);
+        }
+    }
+
+    #[test]
+    fn non_entry_scalar_join_cannot_widen_over_a_group_barrier() {
+        // The first (scalar) branch puts the EXECZ in a non-entry block. The
+        // scalar is live at the join; only the fallthrough arm has the barrier.
+        let words = [s_mov_b32(16, 129), 0xbf06_8000, 0xbf84_0001, vop1(1, 2, 128),
+            v_cmp_eq_v0(0), s_and_saveexec_vcc64(20), s_cbranch_execz(2),
+            s_mov_b32(16, 130), S_BARRIER, s_or_exec64(20), vop1(1, 5, 16), S_ENDPGM];
+        let native = NativeProgram { stage: HwStage::Cs, wave64: true, vgprs: 8, layout: vec![], used: vec![],
+            io: StageIo::Cs(ComputeIo { threads: [128, 1, 1], rsrc2: 1 << 15 }),
+            code: words.into_iter().flat_map(u32::to_le_bytes).collect() };
+        let p = ir::build(&native.code, true, 8).unwrap();
+        assert!(ir::reconverge_entry_barrier(&p).is_none());
+        let st = structure::structure(&p).unwrap();
+        let wide = lower::escaping_execz_branches(&p, &st);
+        assert_eq!(wide.len(), 1);
+        assert!(!wide.contains(&0));
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let io = io::raise(&p, &native).unwrap();
+        let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+        for host_wave32 in [true, false] {
+            let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
+            let result = super::super::emit(&c, &native, &p, &st, &io, &res);
+            lower::TEST_HOST_WAVE32.set(was);
+            assert!(matches!(result, Err(crate::ShaderError::Unsupported { what: "a wave-wide EXECZ branch can bypass a group barrier", .. })), "host_wave32={host_wave32}: {:?}", result.err());
+        }
+    }
+
+    #[test]
+    fn single_guard_scalar_and_barrier_preserve_both_wave_decisions() {
+        let body = [
+            s_mov_b32(16, 129), v_cmp_eq_v0(32), s_and_saveexec_vcc64(20), s_cbranch_execz(2),
+            s_mov_b32(16, 130), S_BARRIER, s_or_exec64(20), vop1(1, 0, 16),
+        ];
+        // Both the original guard and the retest after the unconditional
+        // meeting must be wide. Neither is an independent scalar join now.
+        for host_wave32 in [true, false] {
+            let (_, widened) = translated(&body, 128, true, host_wave32);
+            assert_eq!(widened, 2, "host_wave32={host_wave32}");
+        }
+    }
+
+    #[test]
+    fn execz_scalar_and_group_barrier_readback() {
+        let _lock = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for width in [32, 64] {
+            let hosts = wave_hosts(width);
+            if hosts.is_empty() {
+                eprintln!("EXECZ readback skipped: no D3D12 adapter supporting wave{width}");
+                continue;
+            }
+            let previous = lower::TEST_HOST_WAVE32.replace(Some(width == 32));
+            for (adapter, host) in hosts {
+                for (selected, barrier) in [0, 32, 64, 255].into_iter().flat_map(|lane| [(lane, false), (lane, true)]) {
+                    let compare = if selected == 255 { 0x7d84_00c1 } else { v_cmp_eq_v0(selected) };
+                    let mut words = vec![s_mov_b32(16, 129), compare, s_and_saveexec_vcc64(20), s_cbranch_execz(1 + u32::from(barrier)), s_mov_b32(16, 130)];
+                    if barrier { words.push(S_BARRIER); }
+                    words.extend([s_or_exec64(20), vop1(1, 5, 16), 0x340c_0082]);
+                    let mut store = mubuf(0x1c, 5, 6, 8, false, 4);
+                    store[0] |= 1 << 12;
+                    words.extend(store);
+                    let shader = build_cs_with(&words, false, [128, 1, 1], true, true);
+                    let result = run_words(&host, &shader, [0; 4], 129).unwrap();
+                    for lane in 0..128 { assert_eq!(result[lane+1], if lane as u32 / 64 == selected / 64 {2} else {1}, "{adapter} {width} selected {selected} barrier {barrier} lane {lane}"); }
+                }
+                let mut body = vec![0x340c_0082, 0x3a0e_00c0, 0x340e_0e82, 0xd834_0000, 0x0000_0006, 0x360a_0081, 0x7d84_0a80,
+                    s_and_saveexec_vcc64(20), s_cbranch_execz(1), S_BARRIER, s_or_exec64(20), 0xd8d8_0000, 0x0500_0007, 0xbf8c_c07f];
+                let mut store = mubuf(0x1c, 5, 6, 8, false, 4);
+                store[0] |= 1 << 12;
+                body.extend(store);
+                let mut compute = test_cs_io([128, 1, 1]);
+                compute.rsrc2 |= 1 << 15; // 128 LDS dwords for the cross-wave exchange
+                let shader =
+                    build_cs_full(&body, false, compute, true, true, None, 0, (|_| {}, |_| {}));
+                let result = run_words(&host, &shader, [0; 4], 129).unwrap();
+                for lane in 0..128 {
+                    assert_eq!(
+                        result[lane + 1],
+                        (lane ^ 64) as u32,
+                        "{adapter} {width} lane {lane}"
+                    );
+                }
+                eprintln!(
+                    "EXECZ scalar and group barrier readbacks passed: {adapter}, wave{width} target"
+                );
+            }
+            lower::TEST_HOST_WAVE32.set(previous);
+        }
+    }
+
     /// The heap handles (`(sampler, nonuniform)`) that translating `body` (a wave64 program
     /// with `wave64`) in a group of `threads` as `emit` does makes, and how many branches it
     /// took wave-wide. `host_wave32`: on a host whose widest wave is 32 lanes.
@@ -2021,7 +2142,7 @@ pub(super) mod gpu {
         build_cs_full(
             &body,
             false,
-            [64, 1, 1],
+            test_cs_io([64, 1, 1]),
             true,
             emitted,
             None,
@@ -2068,7 +2189,7 @@ pub(super) mod gpu {
         let shader = build_cs_full(
             &straight,
             false,
-            [64, 1, 1],
+            test_cs_io([64, 1, 1]),
             true,
             true,
             None,
@@ -2118,7 +2239,7 @@ pub(super) mod gpu {
         build_cs_full(
             &body,
             false,
-            threads,
+            test_cs_io(threads),
             true,
             false,
             None,
@@ -2126,9 +2247,18 @@ pub(super) mod gpu {
             (|_| {}, |l| assert_eq!(l.wave_size, Some(32))),
         );
         let kept = lower::take_loop_barriers();
-        let emitted = build_cs_full(&body, false, threads, true, true, None, 0, (|_| {}, |_| {}));
+        let emitted = build_cs_full(
+            &body,
+            false,
+            test_cs_io(threads),
+            true,
+            true,
+            None,
+            0,
+            (|_| {}, |_| {}),
+        );
         lower::TEST_HOST_WAVE32.set(was);
-        let native = cs_native(&body, false, threads, true, None, 0);
+        let native = cs_native(&body, false, test_cs_io(threads), true, None, 0);
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let (paired, wave) = super::super::lane_pairs(
             &no_container(),
@@ -2166,7 +2296,7 @@ pub(super) mod gpu {
         let split = build_cs_full(
             &body,
             false,
-            threads,
+            test_cs_io(threads),
             true,
             false,
             None,
@@ -2176,7 +2306,7 @@ pub(super) mod gpu {
         let kept = lower::take_loop_barriers();
         lower::TEST_HOST_WAVE32.set(was);
         assert!(kept, "the split form keeps a group barrier in the loop");
-        let native = cs_native(&body, false, threads, true, None, 0);
+        let native = cs_native(&body, false, test_cs_io(threads), true, None, 0);
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let paired = super::super::lane_pairs(
             &no_container(),
@@ -2277,9 +2407,18 @@ pub(super) mod gpu {
         ]);
         let threads = [64, 1, 1];
         let was = lower::TEST_HOST_WAVE32.replace(Some(true));
-        let emitted = build_cs_full(&body, false, threads, true, true, None, 0, (|_| {}, |_| {}));
+        let emitted = build_cs_full(
+            &body,
+            false,
+            test_cs_io(threads),
+            true,
+            true,
+            None,
+            0,
+            (|_| {}, |_| {}),
+        );
         lower::TEST_HOST_WAVE32.set(was);
-        let native = cs_native(&body, false, threads, true, None, 0);
+        let native = cs_native(&body, false, test_cs_io(threads), true, None, 0);
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let (paired, wave) = super::super::lane_pairs(
             &no_container(),
@@ -2349,7 +2488,7 @@ pub(super) mod gpu {
     /// first one left in group memory counts too.
     fn exchange_on_waves_of_32(peer: &[u32]) {
         let body = peer_exchange(peer);
-        let native = cs_native(&body, false, [64, 1, 1], true, None, 256);
+        let native = cs_native(&body, false, test_cs_io([64, 1, 1]), true, None, 256);
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let (paired, wave) = super::super::lane_pairs(
             &no_container(),
@@ -5268,7 +5407,7 @@ pub(super) mod gpu {
                 build_cs_full(
                     &body,
                     false,
-                    [1, 1, 1],
+                    test_cs_io([1, 1, 1]),
                     wave64,
                     false,
                     None,

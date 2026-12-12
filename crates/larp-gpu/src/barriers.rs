@@ -1128,14 +1128,12 @@ pub(crate) enum Wait {
     /// After a buffer-only copy on the card (`crate::list` `copy_owned` and
     /// `crate::passrec` constant copies).
     BufferCopyAfter,
-    /// Before a texture-involved copy on the card (`crate::list` `read_back`
-    /// `CopyTextureRegion`): always keeps full `SYNC_ALL` because the source
-    /// texture may have just been written by `RENDER_TARGET`/`DEPTH_STENCIL`.
-    TextureCopyBefore,
-    /// After a texture-involved copy on the card (`crate::list` `read_back`
-    /// `CopyTextureRegion`): always keeps full `SYNC_ALL` to guard both buffer
-    /// consumers and subsequent RT/DS writes to the source texture (WAR).
-    TextureCopyAfter,
+    /// Before a general copy. A source texture may have just been written
+    /// by a render target or depth/stencil stage, so keep full SYNC_ALL.
+    CopyBefore,
+    /// After a general copy. Order subsequent writes to the source texture
+    /// as well as reads of the destination.
+    CopyAfter,
     /// Before a copy of a ray-tracing structure (`crate::rt` `copied`, a
     /// compaction or a clone).
     StructureCopyBefore,
@@ -1207,7 +1205,7 @@ impl Wait {
                 sync: [buffer_sync(), SYNC_COPY],
                 access: [buffer_access(), ACCESS_COPY_SOURCE | ACCESS_COPY_DEST],
             },
-            Wait::BufferCopyBefore | Wait::TextureCopyBefore => {
+            Wait::BufferCopyBefore | Wait::CopyBefore => {
                 Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] }
             }
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
@@ -1215,7 +1213,7 @@ impl Wait {
                 sync: [SYNC_COPY, buffer_sync()],
                 access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, buffer_access()],
             },
-            Wait::BufferCopyAfter | Wait::TextureCopyAfter => {
+            Wait::BufferCopyAfter | Wait::CopyAfter => {
                 Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] }
             }
             Wait::StructureCopyBefore => Global {
@@ -1257,8 +1255,12 @@ impl Wait {
     /// D3D12 refuses another (the list does not close; vkd3d-proton takes
     /// it), so such a wait names what follows by its sync.
     fn global(self) -> Global {
-        let scoped = scoped_copy_barriers();
-        self.global_for(scoped, scoped && crate::rt::active())
+        self.global_with(scoped_copy_barriers, crate::rt::active)
+    }
+
+    fn global_with(self, scoped: impl FnOnce() -> bool, raytracing: impl FnOnce() -> bool) -> Global {
+        let scoped = matches!(self, Self::BufferCopyBefore | Self::BufferCopyAfter) && scoped();
+        self.global_for(scoped, scoped && raytracing())
     }
 
     #[cfg(feature = "diagnostics")]
@@ -1268,8 +1270,8 @@ impl Wait {
             Wait::BufferCopyBefore => "before a buffer copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::BufferCopyAfter => "after a buffer copy on the card",
-            Wait::TextureCopyBefore => "before a texture copy on the card",
-            Wait::TextureCopyAfter => "after a texture copy on the card",
+            Wait::CopyBefore => "before a copy on the card",
+            Wait::CopyAfter => "after a copy on the card",
             Wait::StructureCopyBefore => "before a copy of a ray-tracing structure",
             Wait::StructureCopyAfter => "after a copy of a ray-tracing structure",
             Wait::Dump => "before the dump's copies of the draw above",
@@ -1280,9 +1282,9 @@ impl Wait {
     fn site(self) -> usize {
         match self {
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
-            Wait::BufferCopyBefore | Wait::TextureCopyBefore => stats::SITE_COPY_BEFORE,
+            Wait::BufferCopyBefore | Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
-            Wait::BufferCopyAfter | Wait::TextureCopyAfter => stats::SITE_COPY_AFTER,
+            Wait::BufferCopyAfter | Wait::CopyAfter => stats::SITE_COPY_AFTER,
             Wait::StructureCopyBefore => stats::SITE_STRUCTURE_COPY_BEFORE,
             Wait::StructureCopyAfter => stats::SITE_STRUCTURE_COPY_AFTER,
             Wait::Dump => stats::SITE_DUMP,
@@ -1294,9 +1296,10 @@ impl Wait {
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
     list.noted_barrier();
+    let global = wait.global();
     #[cfg(feature = "diagnostics")]
     {
-        let line = || format!("wait (ours, {}): global {}", wait.name(), wait.global().text());
+        let line = || format!("wait (ours, {}): global {}", wait.name(), global.text());
         if wait == Wait::Dump {
             // (Not the dump's draw's number for what follows.)
             crate::capture::keep_last_op(|| list.note_op(line));
@@ -1307,7 +1310,7 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    record(&list.list7, &[wait.global()], &[]);
+    record(&list.list7, &[global], &[]);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -2862,6 +2865,42 @@ mod tests {
     }
 
     #[test]
+    fn scoped_copy_queries_are_lazy() {
+        let queries = |wait: Wait, enabled| {
+            let mut asked_scope = false;
+            let mut asked_rt = false;
+            let global = wait.global_with(
+                || {
+                    asked_scope = true;
+                    enabled
+                },
+                || {
+                    asked_rt = true;
+                    true
+                },
+            );
+            assert_eq!(global, wait.global_for(enabled, true));
+            (asked_scope, asked_rt)
+        };
+        for wait in [
+            Wait::ClampAfter,
+            Wait::CopyBefore,
+            Wait::CopyBetween,
+            Wait::CopyAfter,
+            Wait::StructureCopyBefore,
+            Wait::StructureCopyAfter,
+            #[cfg(feature = "diagnostics")]
+            Wait::Dump,
+        ] {
+            assert_eq!(queries(wait, true), (false, false));
+        }
+        for wait in [Wait::BufferCopyBefore, Wait::BufferCopyAfter] {
+            assert_eq!(queries(wait, false), (true, false));
+            assert_eq!(queries(wait, true), (true, true));
+        }
+    }
+
+    #[test]
     fn scoped_buffer_copy_barriers_exclude_rt_and_ds_while_texture_copy_stays_full() {
         use windows::Win32::Graphics::Direct3D12::*;
         let forbidden_sync = (D3D12_BARRIER_SYNC_ALL.0
@@ -2923,8 +2962,8 @@ mod tests {
                 for wait in [Wait::StructureCopyBefore, Wait::StructureCopyAfter] {
                     assert_eq!(wait.global_for(scoped, raytracing), wait.global_for(false, false));
                 }
-                let tex_before = Wait::TextureCopyBefore.global_for(scoped, raytracing);
-                let tex_after = Wait::TextureCopyAfter.global_for(scoped, raytracing);
+                let tex_before = Wait::CopyBefore.global_for(scoped, raytracing);
+                let tex_after = Wait::CopyAfter.global_for(scoped, raytracing);
                 assert_eq!(tex_before.sync, [SYNC_ALL, SYNC_COPY]);
                 assert_eq!(tex_before.access, [ACCESS_COMMON, ACCESS_COMMON]);
                 assert_eq!(tex_after.sync, [SYNC_COPY, SYNC_ALL]);

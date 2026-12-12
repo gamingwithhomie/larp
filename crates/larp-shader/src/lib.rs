@@ -146,6 +146,16 @@ pub fn aux_sources() -> &'static [&'static str] {
     ]
 }
 
+/// The synthetic rectangle-list geometry shader's source (`emit/rect.rs`):
+/// pipeline creation adds it to a pipeline drawing rectangles, so the warm
+/// manifest keys only those pipelines by it (`larp-gpu`
+/// `pipeline::manifest::entry_scope`). The translator's other inputs reach
+/// the warm manifest through [`sources`] and, per program,
+/// [`emit::rules_for`].
+pub fn rect_source() -> &'static str {
+    RECT_SOURCE
+}
+
 /// Sources that can alter a warm pipeline: all translator sources and rule
 /// data, plus the synthetic geometry shader used by pipeline creation.
 pub fn manifest_sources() -> &'static [&'static str] {

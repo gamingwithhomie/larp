@@ -390,15 +390,7 @@ fn drain_held(presenting: Option<usize>) {
     drain_held_with(presenting, emit_pix_op);
 }
 
-fn drain_held_with(presenting: Option<usize>, on_pix: impl FnMut(&Queue, PixOp)) {
-    drain_held_with_value(presenting, on_pix, value_met);
-}
-
-fn drain_held_with_value(
-    presenting: Option<usize>,
-    mut on_pix: impl FnMut(&Queue, PixOp),
-    mut check_value: impl FnMut(&crate::list::ValueWait) -> Option<[u64; 2]>,
-) {
+fn drain_held_with(presenting: Option<usize>, mut on_pix: impl FnMut(&Queue, PixOp)) {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
@@ -421,7 +413,7 @@ fn drain_held_with_value(
                     {
                         break;
                     }
-                    Some(Held::Value(wait)) => match check_value(wait) {
+                    Some(Held::Value(wait)) => match value_met(wait) {
                         None if !force => {
                             at_value = true;
                             break;
@@ -2027,6 +2019,10 @@ mod tests {
             // synchronous release path so this assertion observes a
             // completed drain, not a race with the background watcher.
             release_held(Releaser::Fence);
+            // The watcher's pass may still be finishing with `RELEASING`
+            // held; taking the guard here waits for it so the global word is
+            // stable before it is read.
+            let _sync = releasing(Releaser::Fence);
             let after_publication = crate::fence::value(other_done);
             assert_eq!(after_publication, 7, "{case}");
             assert!(!lock(&WAITING).contains(&(other as usize)));

@@ -78,28 +78,43 @@ fn fence() -> GuestObject {
 }
 
 fn completed(fence: &GuestObject) -> u64 {
+    // SAFETY: `fence` is a live fence object built by this module; slot 8 is
+    // GetCompletedValue in the vtable layout under test, and the transmuted
+    // signature matches that method.
     let get_completed_value: extern "system" fn(This) -> u64 = unsafe { transmute(fence.slot(8)) };
     get_completed_value(fence.0)
 }
 
 fn queue_wait(queue: &GuestObject, fence: &GuestObject, value: u64) {
+    // SAFETY: `queue` is a live queue object built by this module; slot 15 is
+    // QueueWait in the vtable layout under test, and the transmuted signature
+    // matches that method.
     let wait: extern "system" fn(This, This, u64) -> i32 =
         unsafe { transmute(queue.queue_slot(15)) };
     assert_eq!(wait(queue.0, fence.0, value), S_OK);
 }
 
 fn queue_signal(queue: &GuestObject, fence: &GuestObject, value: u64) {
+    // SAFETY: `queue` is a live queue object built by this module; slot 14 is
+    // QueueSignal in the vtable layout under test, and the transmuted
+    // signature matches that method.
     let signal: extern "system" fn(This, This, u64) -> i32 =
         unsafe { transmute(queue.queue_slot(14)) };
     assert_eq!(signal(queue.0, fence.0, value), S_OK);
 }
 
 fn fence_signal(fence: &GuestObject, value: u64) {
+    // SAFETY: `fence` is a live fence object built by this module; slot 10 is
+    // Signal in the vtable layout under test, and the transmuted signature
+    // matches that method.
     let signal: extern "system" fn(This, u64) -> i32 = unsafe { transmute(fence.slot(10)) };
     assert_eq!(signal(fence.0, value), S_OK);
 }
 
 fn present_x(queue: &GuestObject) {
+    // SAFETY: `queue` is a live queue object built by this module; slot 30 is
+    // PresentX in the vtable layout under test, and the transmuted signature
+    // matches that method.
     let present: extern "system" fn(This, u32, *const Plane, *const u8) -> i32 =
         unsafe { transmute(queue.queue_slot(30)) };
     assert_eq!(present(queue.0, 0, null(), null()), S_OK);
@@ -446,7 +461,10 @@ fn present_x_late_pass_runs_ready_producer_first() {
 #[ignore = "requires a D3D12 adapter with enhanced barriers"]
 fn present_x_keeps_other_address_wait() {
     let _guard = QUEUE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
-    let host = host().expect("a D3D12 device with enhanced barriers");
+    let Some(host) = host() else {
+        println!("skipping: no D3D12 device with enhanced barriers");
+        return;
+    };
     println!("D3D12 adapter: {}", adapter_name(host));
     static WORDS: GuestWords = GuestWords::new(0);
     let progress = fence();

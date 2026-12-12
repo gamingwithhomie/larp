@@ -8473,62 +8473,6 @@ mod tests {
     }
 
     #[test]
-    fn rebuilding_records_pending_work_by_slot_and_counts_each_entry() {
-        let mut built = Built { words: vec![0; 131], entries: vec![130, 64, 1, 1], ..Default::default() };
-        let mut walked_slots = Vec::new();
-        built
-            .rebuild_entries(|_, i, entry| {
-                // Carried entries bypass the walk. They still count, including
-                // when their slot is also named by an entry that was walked.
-                if matches!(i, 0 | 2) {
-                    return Some(entry | OWED);
-                }
-                walked_slots.push(entry);
-                Some(walked(entry, &Entry { word: 0, owed: i == 3, lasts: Lasts::List, own: Own::None }))
-            })
-            .unwrap();
-        assert_eq!(walked_slots, [64, 1]);
-        let list = (Lasts::List as u32) << LASTS_SHIFT;
-        assert_eq!(built.entries, [130 | OWED, 64 | list, 1 | OWED, 1 | list | OWED]);
-        assert_eq!(built.owed, 3);
-        assert_eq!(built.owing, [2, 0, 4]);
-
-        // A later error leaves the table invalid. Retry using an entry that
-        // owes nothing to check that the partial accounting was reset.
-        assert!(built.rebuild_entries(|_, i, entry| (i == 0).then_some(entry | OWED)).is_none());
-        assert!(!built.made);
-        built.rebuild_entries(|_, _, entry| Some(entry & crate::tablefill::INDEX)).unwrap();
-        assert_eq!(built.owed, 0);
-        assert_eq!(built.owing, [0, 0, 0]);
-        built.words.truncate(2);
-        built.entries.clear();
-        built.entries.push(1);
-        built.rebuild_entries(|_, _, entry| Some(entry)).unwrap();
-        assert_eq!(built.owed, 0);
-        assert_eq!(built.owing, [0]);
-    }
-
-    #[test]
-    fn forgetting_a_heap_drops_only_that_heaps_picks() {
-        let (gone, kept) = (usize::MAX - 1, usize::MAX - 2);
-        {
-            let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
-            let picks = guard.get_or_insert_with(Default::default);
-            picks.insert(gone, Picks::default());
-            picks.insert(kept, Picks::default());
-        }
-
-        forget_heap_at(gone);
-
-        let guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
-        let picks = guard.as_ref().expect("the cache is made");
-        assert!(!picks.contains_key(&gone), "the destroyed heap's picks must go");
-        assert!(picks.contains_key(&kept), "another heap's picks must stay");
-        drop(guard);
-        forget_heap_at(kept);
-    }
-
-    #[test]
     fn keep_batch_state_tracking_dedups_and_resets_cleanly() {
         use super::State;
 
@@ -8705,6 +8649,62 @@ mod tests {
             opt_dt.as_secs_f64() * 1e6 / ROUNDS as f64,
             opt_dt.as_secs_f64() * 1e9 / (ROUNDS * SWITCHES) as f64,
         );
+    }
+
+    #[test]
+    fn rebuilding_records_pending_work_by_slot_and_counts_each_entry() {
+        let mut built = Built { words: vec![0; 131], entries: vec![130, 64, 1, 1], ..Default::default() };
+        let mut walked_slots = Vec::new();
+        built
+            .rebuild_entries(|_, i, entry| {
+                // Carried entries bypass the walk. They still count, including
+                // when their slot is also named by an entry that was walked.
+                if matches!(i, 0 | 2) {
+                    return Some(entry | OWED);
+                }
+                walked_slots.push(entry);
+                Some(walked(entry, &Entry { word: 0, owed: i == 3, lasts: Lasts::List, own: Own::None }))
+            })
+            .unwrap();
+        assert_eq!(walked_slots, [64, 1]);
+        let list = (Lasts::List as u32) << LASTS_SHIFT;
+        assert_eq!(built.entries, [130 | OWED, 64 | list, 1 | OWED, 1 | list | OWED]);
+        assert_eq!(built.owed, 3);
+        assert_eq!(built.owing, [2, 0, 4]);
+
+        // A later error leaves the table invalid. Retry using an entry that
+        // owes nothing to check that the partial accounting was reset.
+        assert!(built.rebuild_entries(|_, i, entry| (i == 0).then_some(entry | OWED)).is_none());
+        assert!(!built.made);
+        built.rebuild_entries(|_, _, entry| Some(entry & crate::tablefill::INDEX)).unwrap();
+        assert_eq!(built.owed, 0);
+        assert_eq!(built.owing, [0, 0, 0]);
+        built.words.truncate(2);
+        built.entries.clear();
+        built.entries.push(1);
+        built.rebuild_entries(|_, _, entry| Some(entry)).unwrap();
+        assert_eq!(built.owed, 0);
+        assert_eq!(built.owing, [0]);
+    }
+
+    #[test]
+    fn forgetting_a_heap_drops_only_that_heaps_picks() {
+        let (gone, kept) = (usize::MAX - 1, usize::MAX - 2);
+        {
+            let mut guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+            let picks = guard.get_or_insert_with(Default::default);
+            picks.insert(gone, Picks::default());
+            picks.insert(kept, Picks::default());
+        }
+
+        forget_heap_at(gone);
+
+        let guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+        let picks = guard.as_ref().expect("the cache is made");
+        assert!(!picks.contains_key(&gone), "the destroyed heap's picks must go");
+        assert!(picks.contains_key(&kept), "another heap's picks must stay");
+        drop(guard);
+        forget_heap_at(kept);
     }
 
     #[test]

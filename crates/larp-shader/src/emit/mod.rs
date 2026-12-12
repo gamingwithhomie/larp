@@ -840,10 +840,11 @@ fn emit_forms(
 /// [`ShaderError::Unsupported`] naming the program (`hash`, [`by_hash::hash`]) and both
 /// causes: the chosen form's two host waves pass those barriers a different number of times,
 /// and can wait for each other for good. A paired form that asks for 64-lane waves counts as a
-/// refusal: it is no single 32-lane host wave. Only where the host itself runs waves of 32
-/// (`host_wave32`, [`lower::host_max_wave_is_32`]): on a host of 64-lane waves, which retries a
-/// program that fails at 64 lanes with the forms for 32, the chosen form is kept whatever the
-/// pairing gave, as before lane pairs were tried here.
+/// refusal: it is no single 32-lane host wave. Where the host itself runs waves of 32
+/// (`host_wave32`, [`lower::host_max_wave_is_32`]) that is the whole rule. On a host of 64-lane
+/// waves, which retries a program that fails at 64 lanes with the forms for 32, a pairing that
+/// succeeds still gives the paired form, and a refusal falls back to the chosen form, as before
+/// lane pairs were tried here, rather than failing the retry.
 fn paired_or_refused(
     chosen: Result<HostShader, ShaderError>,
     paired: Option<Result<(HostShader, Option<u32>), ShaderError>>,
@@ -852,9 +853,9 @@ fn paired_or_refused(
 ) -> Result<HostShader, ShaderError> {
     let why = match paired {
         None => return chosen,
-        // (a 64-lane host's retry with the forms for 32 lanes: left as main has it)
-        Some(_) if !host_wave32 => return chosen,
         Some(Ok((shader, wave))) if wave != Some(64) => return Ok(shader),
+        // (a 64-lane host's retry with the forms for 32 lanes: a refusal is main's fallback)
+        Some(_) if !host_wave32 => return chosen,
         Some(Ok(_)) => "the paired form asks for 64-lane waves".to_owned(),
         Some(Err(ShaderError::Unsupported { what, .. })) => what.to_owned(),
         Some(Err(e)) => e.to_string(),

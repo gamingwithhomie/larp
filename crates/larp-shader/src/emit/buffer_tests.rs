@@ -2054,8 +2054,9 @@ pub(super) mod gpu {
     /// `bitcode/pairs.rs`), given here as the lowering returns it: the lowering writes no such
     /// memory, so no console program gets it. The controls: the same form with the pairing
     /// that succeeds gives the paired form, a paired form of 64-lane waves is refused too, and
-    /// without a pairing (no loop barriers kept) the chosen form is kept, and on a 64-lane host's
-    /// retry with the forms for 32 lanes it is kept whatever the pairing gave.
+    /// without a pairing (no loop barriers kept) the chosen form is kept. On a 64-lane host's
+    /// retry with the forms for 32 lanes, a pairing that succeeds gives the paired form, and one
+    /// that is refused, or asks for 64-lane waves, gives the chosen form.
     /// No console program is known whose lane pairs are refused after such a form, so the test
     /// gives the forms to [`super::super::paired_or_refused`] rather than going through `emit`.
     #[test]
@@ -2108,7 +2109,7 @@ pub(super) mod gpu {
         let paired = Some(Ok((pairs.clone(), wave)));
         let got = super::super::paired_or_refused(Ok(split.clone()), paired, hash, true);
         assert_eq!(got.map(|s| s.dxil), Ok(pairs.dxil.clone()));
-        let wide = Some(Ok((pairs, Some(64))));
+        let wide = Some(Ok((pairs.clone(), Some(64))));
         let got = super::super::paired_or_refused(Ok(split.clone()), wide, hash, true);
         assert!(
             matches!(&got, Err(ShaderError::Unsupported { what, .. }) if what.contains("64-lane waves")),
@@ -2118,13 +2119,20 @@ pub(super) mod gpu {
         let kept_form = super::super::paired_or_refused(Ok(split.clone()), None, hash, true);
         assert_eq!(kept_form, Ok(split.clone()));
 
-        // A 64-lane host's retry with the forms for 32 lanes keeps the chosen form, as main
-        // does, whatever the pairing gave; the 32-lane host's refusals above are its own.
+        // A 64-lane host's retry with the forms for 32 lanes keeps a pairing that succeeded
+        // (#4326's own behaviour), and falls back to the chosen form, as main does, where the
+        // pairing is refused or asks for 64-lane waves; the 32-lane host's refusals above are
+        // its own.
         let retry = |paired| super::super::paired_or_refused(Ok(split.clone()), Some(paired), hash, false);
         let refused = ShaderError::Unsupported {
             offset: 0,
             what: OTHER_MEMORY,
         };
+        assert_eq!(
+            retry(Ok((pairs.clone(), Some(32)))).map(|s| s.dxil),
+            Ok(pairs.dxil.clone()),
+            "a successful pairing gives the paired form"
+        );
         assert_eq!(retry(Err(refused)), Ok(split.clone()), "a refused pairing");
         let wide = (split.clone(), Some(64));
         assert_eq!(retry(Ok(wide)), Ok(split.clone()), "a pairing of 64-lane waves");

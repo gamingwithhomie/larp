@@ -20,8 +20,14 @@ section 4 first; this guide covers the review after it.
 ## Reporting findings
 
 - Label each finding **blocker** (wrong behaviour, data loss, a crash, a
-  broken invariant or hard rule), **should** (a rule broken or a real risk,
-  fix before merge) or **nit** (style or wording; optional).
+  broken invariant or hard rule), **should** (a rule broken, or a risk that a
+  current input or a plausible next change reaches; fix before merge),
+  **latent** (a risk no current input reaches: a shape no program has, an
+  edge combination of settings, a short window whose effect undoes itself;
+  name what would trigger it) or **nit** (style or wording; optional).
+- Weigh a latent finding by what it would cost when it happens and what the
+  fix costs now: suggest a fix that is small, but a latent finding is a
+  follow-up note, never a reason to hold the PR.
 - Tie each finding to a concrete failure (the input or state, then the wrong
   result) or to a rule by name (from AGENTS.md or `docs/agents/`). A finding
   with neither is a nit at most.
@@ -33,14 +39,23 @@ section 4 first; this guide covers the review after it.
   a separate list, labelled pre-existing.
 - End with what you did not check (a platform, a path, hardware runs).
 - Verdict (AGENTS.md section 4): any blocker or should is `REQUEST-CHANGES`;
-  only nits is `APPROVE`, or `COMMENT` while a needed runtime or hardware
-  check hasn't run. Pre-existing problems alone never block.
+  only latent findings and nits is `APPROVE`, or `COMMENT` while a needed
+  runtime or hardware check hasn't run. Pre-existing problems alone never
+  block.
 
 Accepted: "should: `batch.rs:114` clears `buf`, then line 120 reads
 `buf.len()`, so an empty batch reports the previous batch's size. Read the
 length before the clear."
 
 Rejected: "This might cause issues on some systems; consider more testing."
+
+Accepted: "latent: `helper.py:51` a TERM landing between `Popen` and the
+assignment leaves the child running; the child is a watchdog that exits with
+the launcher, so it heals itself. Trigger: a signal in that window. Blocking
+the signals across the spawn would close it." (with an `APPROVE`)
+
+Rejected: `REQUEST-CHANGES` for a fallback path that no program in the title
+reaches, without naming an input that would reach it.
 
 ## Checklist
 

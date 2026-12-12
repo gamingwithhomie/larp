@@ -166,7 +166,7 @@ extern "system" fn take_screenshot(_: This, _user: *const c_void, result: *mut c
             out.add(FORMATS).cast::<u32>().write_unaligned(SDR);
         }
     }
-    tracing::info!(n, folder = %folder.display(), "screenshot: taken, saved as a photo");
+    tracing::info!(n, folder = %folder.display(), "screenshot: photo request accepted");
     S_OK
 }
 

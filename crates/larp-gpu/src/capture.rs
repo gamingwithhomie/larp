@@ -524,6 +524,25 @@ fn photo_stamp() -> String {
     )
 }
 
+fn write_photo(
+    _writing: PhotoWriting<'_>,
+    path: &std::path::Path,
+    width: u32,
+    height: u32,
+    raw: &[u8],
+) -> std::io::Result<()> {
+    use std::io::Write;
+
+    // Check the final filename, including any existing links, before
+    // creating anything. The guard releases the slot on every exit.
+    larp_core::ensure_outside_repo(path).map_err(std::io::Error::other)?;
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let bytes = png(width, height, raw);
+    std::fs::File::create_new(path)?.write_all(&bytes)
+}
+
 /// Saves the photo [`photo`] asked for from rows read back, in `folder`,
 /// the request's own: whole, in a thread of its own. `writing` is held
 /// until the file is written or given up, and only then is another photo
@@ -554,10 +573,8 @@ fn save_photo(
     let write = move || {
         // Dropped at the end of the write, or with the closure if no
         // thread could be started.
-        let _writing = writing;
         let path = folder.join(format!("photo_{}.png", photo_stamp()));
-        let written = std::fs::create_dir_all(&folder)
-            .and_then(|()| std::fs::write(&path, png(width, height, &raw)));
+        let written = write_photo(writing, &path, width, height, &raw);
         match written {
             Ok(()) => tracing::info!(path = %path.display(), width, height, "photo: saved"),
             Err(e) => tracing::warn!(error = %e, path = %path.display(), "photo: not saved"),
@@ -1998,6 +2015,32 @@ mod photo_capture_tests {
     use super::{PHOTO_WAIT, PhotoSlot, PhotoState, Texel, photo_rows, png};
     use std::path::PathBuf;
     use windows::Win32::Graphics::Dxgi::Common::*;
+
+    #[test]
+    fn photo_policy_refuses_checkout_and_releases_slot_for_external_save() {
+        let slot = PhotoSlot::new();
+        let name = format!("larp-photo-test-{}-{}", std::process::id(), super::photo_stamp());
+        let local = PathBuf::from(&name);
+        let external = std::env::temp_dir().join(&name);
+        let save = |folder: &PathBuf| {
+            assert!(slot.request(12, folder.clone()));
+            let (folder, writing) = slot.claim(12).unwrap();
+            super::write_photo(writing, &folder.join("test.png"), 1, 1, &[0, 1, 2, 3])
+        };
+        let err = save(&local).unwrap_err();
+        assert!(matches!(
+            err.get_ref().and_then(|e| e.downcast_ref::<larp_core::PolicyError>()),
+            Some(larp_core::PolicyError::InsideRepo { .. })
+        ));
+        assert!(!local.exists());
+        save(&external).unwrap();
+        assert_eq!(save(&external).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(*slot.state(), PhotoState::Idle);
+        let path = external.join("test.png");
+        assert_eq!(std::fs::read(&path).unwrap(), png(1, 1, &[0, 1, 2, 3]));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(external).unwrap();
+    }
 
     #[test]
     fn a_second_photo_before_the_first_is_read_back_is_refused() {

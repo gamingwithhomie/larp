@@ -114,7 +114,10 @@ jobs:
                 documented = Buffer.from(data.content, 'base64').toString('utf8');
               } catch (_) {}
               const docPatch = (files.find(f => f.filename === 'docs/environment-variables.md') || {}).patch || '';
-              const missing = [...added].filter(v => !documented.includes(v) && !docPatch.includes(v)).sort();
+              // By the whole name: `LARP_STACKS_AT_KILL` does not document `LARP_STACKS`.
+              const names = text => new Set(text.match(/LARP_[A-Z0-9_]+/g) || []);
+              const known = new Set([...names(documented), ...names(docPatch)]);
+              const missing = [...added].filter(v => !known.has(v)).sort();
               if (missing.length) {
                 const shown = missing.slice(0, 12).map(v => `\`${v}\``).join(', ') + (missing.length > 12 ? `, and ${missing.length - 12} more` : '');
                 notes.push(`- **Settings:** reads ${missing.length} \`LARP_\` setting(s) not in \`docs/environment-variables.md\`: ${shown}. Document each one, or drop the ones only needed while developing.`);

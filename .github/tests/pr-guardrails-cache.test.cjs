@@ -107,3 +107,34 @@ test('an incomplete file list requires both admin reviews for unreported paths',
   assert.match(summary, /\*\*Review gate:\*\*.*admin review.*pipeline\/blobs/);
   assert.match(summary, /\*\*Security gate:\*\*.*admin review.*\.github\//);
 });
+
+test('a setting is documented only by its whole name', async () => {
+  const run = async (doc, docPatch) => {
+    const context = {
+      repo: { owner: 'owner', repo: 'repo' },
+      payload: { workflow_run: { pull_requests: [{ number: 1 }] } },
+    };
+    const files = [{ filename: 'crates/larp-loader/src/stacks.rs', patch: '+    std::env::var("LARP_STACKS")' }];
+    if (docPatch) files.push({ filename: 'docs/environment-variables.md', patch: docPatch });
+    const pr = { number: 1, base: { ref: 'main' }, changed_files: files.length };
+    const pulls = { get: async () => ({ data: pr }), listFiles() {} };
+    let summary = '';
+    const issues = {
+      listComments() {},
+      addLabels: async () => {},
+      removeLabel: async () => {},
+      createComment: async ({ body }) => { summary = body; },
+    };
+    const repos = { getContent: async () => ({ data: { content: Buffer.from(doc).toString('base64') } }) };
+    await runGuardrails(context, {
+      rest: { pulls, issues, repos },
+      paginate: async endpoint => endpoint === pulls.listFiles ? files : [],
+    });
+    return summary;
+  };
+  const longer = '| `LARP_STACKS_AT_KILL` | `0`, `1` |';
+  assert.match(await run(longer), /\*\*Settings:\*\*.*`LARP_STACKS`/);
+  assert.match(await run(longer, '+| `LARP_STACKS_AT_KILL` | `1` |'), /\*\*Settings:\*\*.*`LARP_STACKS`/);
+  assert.doesNotMatch(await run(longer + '\n| `LARP_STACKS` | list |'), /\*\*Settings:\*\*/);
+  assert.doesNotMatch(await run(longer, '+| `LARP_STACKS` | list |'), /\*\*Settings:\*\*/);
+});

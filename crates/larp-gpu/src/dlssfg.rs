@@ -1728,13 +1728,16 @@ fn midframe_on(host: &Host) -> bool {
     *ON.get_or_init(|| {
         let queues = host.graphics_queues();
         let asked = larp_core::switch::asked("LARP_FG_MIDFRAME");
-        let on = midframe_decide(asked, queues.ok());
+        let on = midframe_decide(asked, queues.ok().map(|q| q.count));
         let state = if on { "on" } else { "off" };
         let why = if asked.is_some() { "set by LARP_FG_MIDFRAME" } else { "the default" };
         match queues {
-            Ok(n) => tracing::info!(
-                graphics_queues = n,
-                "frame generation: midframe pacing {state} ({why}; Vulkan graphics queues: {n})"
+            Ok(q) => tracing::info!(
+                graphics_queues = q.count,
+                source = q.from.name(),
+                "frame generation: midframe pacing {state} ({why}; Vulkan graphics queues: {}, from {})",
+                q.count,
+                q.from.name()
             ),
             // Under Wine the device is vkd3d-proton's, so the count is expected.
             Err(e) if crate::host::on_wine() => tracing::warn!(

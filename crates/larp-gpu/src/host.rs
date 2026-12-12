@@ -131,9 +131,9 @@ pub(crate) struct Host {
     uma: bool,
     /// Whether the UMA adapter supports cache-coherent CPU/GPU access.
     cache_coherent_uma: bool,
-    /// The driver's queue count in the Vulkan queue family behind
-    /// `queues[GRAPHICS]`, or why it is not known ([`Host::graphics_queues`]).
-    graphics_queues: Result<u32, String>,
+    /// The Vulkan queues in the family behind `queues[GRAPHICS]`, or why
+    /// the count is not known ([`Host::graphics_queues`]).
+    graphics_queues: Result<crate::vkqueue::GraphicsQueues, String>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -3570,7 +3570,7 @@ fn create() -> windows::core::Result<Host> {
             Type: crate::queues::COMPUTE_TYPE,
             ..Default::default()
         })?;
-        let graphics_queues = crate::vkqueue::family_queue_count(&device, &queue);
+        let graphics_queues = crate::vkqueue::graphics_queues(&device, &queue);
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let copy_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
@@ -19235,11 +19235,11 @@ impl Host {
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
-    /// How many queues the driver offers in the Vulkan queue family the
-    /// graphics queue runs on, read once when the device was made
-    /// ([`crate::vkqueue::family_queue_count`]); an error says why it is not
+    /// How many Vulkan queues vkd3d-proton has in the family the graphics
+    /// queue runs on, and from where, read once when the device was made
+    /// ([`crate::vkqueue::graphics_queues`]); an error says why it is not
     /// known (always on a native D3D12 driver).
-    pub(crate) fn graphics_queues(&self) -> Result<u32, &str> {
+    pub(crate) fn graphics_queues(&self) -> Result<crate::vkqueue::GraphicsQueues, &str> {
         self.graphics_queues
             .as_ref()
             .copied()

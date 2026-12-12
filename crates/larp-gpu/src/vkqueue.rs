@@ -7,6 +7,10 @@
 //! `vkGetPhysicalDeviceQueueFamilyProperties`, called through the Vulkan
 //! module vkd3d-proton made the instance with. A native D3D12 driver has no
 //! such interface, so there the count is not known.
+//!
+//! With the `single_queue` option in `VKD3D_CONFIG`, vkd3d-proton makes one
+//! queue per family whatever the driver offers (`libs/vkd3d/device.c`,
+//! `vkd3d_select_queues`), so the count in use is 1.
 
 use std::ffi::c_void;
 
@@ -90,14 +94,74 @@ impl Drop for Interop {
     }
 }
 
+/// Where a graphics queue count comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CountFrom {
+    /// The driver's `queueCount` for the queue family.
+    Driver,
+    /// vkd3d-proton's `single_queue` option, which makes one queue.
+    SingleQueue,
+}
+
+impl CountFrom {
+    /// The source as a log line names it.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Driver => "the Vulkan driver",
+            Self::SingleQueue => "VKD3D_CONFIG single_queue",
+        }
+    }
+}
+
+/// How many Vulkan queues vkd3d-proton has in the family behind a D3D12
+/// graphics queue, and where that count comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GraphicsQueues {
+    pub(crate) count: u32,
+    pub(crate) from: CountFrom,
+}
+
+/// The Vulkan queues vkd3d-proton has in the family it runs `queue` (one
+/// of `device`'s) on: the driver's count, or 1 under `single_queue` in
+/// `VKD3D_CONFIG`, read now (vkd3d-proton read it when it made the first
+/// device). An error says why it is not known: the device is not
+/// vkd3d-proton's (a native D3D12 driver), or a step of the reading failed.
+pub(crate) fn graphics_queues(
+    device: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+) -> Result<GraphicsQueues, String> {
+    let driver = family_queue_count(device, queue)?;
+    let config = std::env::var("VKD3D_CONFIG").unwrap_or_default();
+    Ok(queues_in_use(driver, &config))
+}
+
+/// The count in use from the driver's count and `VKD3D_CONFIG`'s text.
+fn queues_in_use(driver: u32, vkd3d_config: &str) -> GraphicsQueues {
+    if has_option(vkd3d_config, "single_queue") {
+        GraphicsQueues {
+            count: 1,
+            from: CountFrom::SingleQueue,
+        }
+    } else {
+        GraphicsQueues {
+            count: driver,
+            from: CountFrom::Driver,
+        }
+    }
+}
+
+/// Whether `option` is one of `config`'s options, as vkd3d-proton matches
+/// them (`vkd3d_debug_list_has_member`): the whole text between `,` or `;`
+/// separators, spaces included.
+fn has_option(config: &str, option: &str) -> bool {
+    config.split([',', ';']).any(|o| o == option)
+}
+
 /// The number of queues the driver offers in the Vulkan queue family that
 /// vkd3d-proton runs `queue` (one of `device`'s) on: its `queueCount`.
 /// An error says why it is not known: the device is not vkd3d-proton's
 /// (a native D3D12 driver), or a step of the reading failed.
-pub(crate) fn family_queue_count(
-    device: &ID3D12Device,
-    queue: &ID3D12CommandQueue,
-) -> Result<u32, String> {
+fn family_queue_count(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> Result<u32, String> {
     let mut raw = std::ptr::null_mut();
     // SAFETY: a live device; `raw` receives a referenced interface on success.
     unsafe { device.query(&IID_DXVK_INTEROP_DEVICE, &mut raw) }
@@ -189,4 +253,50 @@ fn instance_proc_addr() -> Result<GetInstanceProcAddr, String> {
         });
     }
     Err("neither winevulkan.dll nor vulkan-1.dll is loaded with vkGetInstanceProcAddr".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CountFrom, GraphicsQueues, queues_in_use};
+
+    const DRIVER_16: GraphicsQueues = GraphicsQueues {
+        count: 16,
+        from: CountFrom::Driver,
+    };
+    const SINGLE: GraphicsQueues = GraphicsQueues {
+        count: 1,
+        from: CountFrom::SingleQueue,
+    };
+
+    // vkd3d-proton's option list: names separated by `,` or `;`, each
+    // matched whole (`vkd3d_debug_list_has_member`).
+    #[test]
+    fn single_queue_makes_the_count_one() {
+        for config in [
+            "single_queue",
+            "fault,single_queue",
+            "single_queue;breadcrumbs",
+            "a,single_queue;b",
+        ] {
+            assert_eq!(queues_in_use(16, config), SINGLE, "VKD3D_CONFIG={config:?}");
+        }
+    }
+
+    #[test]
+    fn other_options_keep_the_driver_count() {
+        for config in [
+            "",
+            "fault",
+            "single_queue_x",
+            "no_single_queue",
+            " single_queue",
+            "single_queue ",
+        ] {
+            assert_eq!(
+                queues_in_use(16, config),
+                DRIVER_16,
+                "VKD3D_CONFIG={config:?}"
+            );
+        }
+    }
 }

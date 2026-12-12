@@ -199,8 +199,13 @@ static QUEUE: OnceLock<Option<PresentQueue>> = OnceLock::new();
 /// `fallback`) always, unset (or empty) with an NVIDIA card alone. The
 /// pacing was measured against `0` on NVIDIA cards only (Windows, and Wine
 /// with vkd3d-proton); on AMD and other cards it stays as before until it
-/// is measured there.
-fn wanted(value: Option<&str>, nvidia: bool) -> bool {
+/// is measured there. Never with midframe pacing on (`LARP_FG_MIDFRAME`,
+/// `crate::dlssfg::midframe_on`): that pacer times frame generation's
+/// pictures on the single graphics queue, with the swap chain on it.
+fn wanted(value: Option<&str>, nvidia: bool, midframe: bool) -> bool {
+    if midframe {
+        return false;
+    }
     match value.map(str::trim) {
         None | Some("") => nvidia,
         Some("0") => false,
@@ -212,16 +217,20 @@ fn wanted(value: Option<&str>, nvidia: bool) -> bool {
 #[test]
 fn the_present_queue_is_on_by_default_with_nvidia_alone() {
     // Unset: with NVIDIA alone.
-    assert!(wanted(None, true));
-    assert!(!wanted(None, false));
-    assert!(!wanted(Some(""), false));
+    assert!(wanted(None, true, false));
+    assert!(!wanted(None, false, false));
+    assert!(!wanted(Some(""), false, false));
     // `0`: never.
-    assert!(!wanted(Some("0"), true));
-    assert!(!wanted(Some(" 0 "), true));
+    assert!(!wanted(Some("0"), true, false));
+    assert!(!wanted(Some(" 0 "), true, false));
     // `1` and `fallback`: with any card.
     for value in ["1", "fallback"] {
-        assert!(wanted(Some(value), true), "{value}");
-        assert!(wanted(Some(value), false), "{value}");
+        assert!(wanted(Some(value), true, false), "{value}");
+        assert!(wanted(Some(value), false, false), "{value}");
+    }
+    // Midframe pacing on: never, whatever is asked.
+    for value in [None, Some("1"), Some("fallback")] {
+        assert!(!wanted(value, true, true), "{value:?}");
     }
 }
 
@@ -236,12 +245,14 @@ pub(crate) fn fallback_forced() -> bool {
 /// The present queue, made the first time (`None`: not wanted, or the host
 /// refused it; the swap chain is then made on the graphics queue). `nvidia`:
 /// the host's card is an NVIDIA one ([`wanted`]).
-pub(crate) fn make(device: &ID3D12Device, nvidia: bool) -> Option<&'static PresentQueue> {
+pub(crate) fn make(device: &ID3D12Device, nvidia: bool, midframe: bool) -> Option<&'static PresentQueue> {
     QUEUE
         .get_or_init(|| {
             let value = std::env::var("LARP_PRESENT_QUEUE").ok();
-            if !wanted(value.as_deref(), nvidia) {
-                if value.as_deref().map(str::trim) == Some("0") {
+            if !wanted(value.as_deref(), nvidia, midframe) {
+                if midframe {
+                    tracing::info!("presents: on the graphics queue (midframe pacing is on; LARP_FG_MIDFRAME=0 lets LARP_PRESENT_QUEUE put them on a queue of their own)");
+                } else if value.as_deref().map(str::trim) == Some("0") {
                     tracing::info!("presents: on the graphics queue (LARP_PRESENT_QUEUE=0)");
                 } else {
                     tracing::info!("presents: on the graphics queue (not an NVIDIA card; LARP_PRESENT_QUEUE=1 puts them on a queue of their own)");

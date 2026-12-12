@@ -1782,6 +1782,100 @@ impl Owed {
         }
         !self.0
     }
+
+    /// Signals the next value behind a list of the pool just sent, with
+    /// `signal`: [`Tried::Sent`] with that value, which `sent` is then; or,
+    /// where the signal failed, [`Tried::Unsignalled`], and one is owed
+    /// from then on.
+    fn signal_behind(&mut self, sent: &mut u64, signal: impl FnOnce(u64) -> windows::core::Result<()>) -> Tried {
+        match signal(*sent + 1) {
+            Ok(()) => {
+                *sent += 1;
+                Tried::Sent(*sent)
+            }
+            Err(e) => {
+                self.0 = true;
+                tracing::warn!(error = %e, "frame generation: no signal behind a list of ours; no other is sent on its queue until it has one");
+                Tried::Unsignalled
+            }
+        }
+    }
+}
+
+/// Lets go of what lists of a pool name, each kept until the pool's fence
+/// passes its value, where the fence reads `finished`.
+fn let_go_finished(retiring: &mut Vec<(u64, Box<dyn std::any::Any + Send>)>, finished: u64) {
+    retiring.retain(|(value, _)| *value > finished);
+}
+
+/// What a show list on the present queue reads, `things` and a picture of
+/// `set`, is kept until the value of the present side's fence behind it
+/// ([`Owed::behind`]), and `set` is written again on the graphics queue
+/// only after that value ([`OnPresentQueue::read`]). Also where its
+/// signal failed and it was not counted as sent (`sent` false): it may
+/// run all the same, and the value behind it is then the one the owed
+/// signal sends, never the one before.
+fn kept_for_show(
+    sent: bool,
+    (last, owed): (u64, Owed),
+    set: usize,
+    read: &mut [u64; 2],
+    retiring: &mut Vec<(u64, Box<dyn std::any::Any + Send>)>,
+    things: impl IntoIterator<Item = Box<dyn std::any::Any + Send>>,
+) {
+    let behind = owed.behind(last);
+    retiring.extend(things.into_iter().map(|thing| (behind, thing)));
+    if sent || owed.0 {
+        read[set] = behind;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_show_list_whose_signal_fails_keeps_what_it_reads_and_its_set_past_the_fence_before() {
+    use windows::Win32::Foundation::E_FAIL;
+    // The present side's fence: 7 sent and reached; set 0 last read at 3.
+    let (mut sent, mut owed, mut read) = (7, Owed::default(), [3, 7]);
+    let mut retiring: Vec<(u64, Box<dyn std::any::Any + Send>)> = Vec::new();
+    // A show list for set 0 is sent; the signal behind it fails.
+    let tried = owed.signal_behind(&mut sent, |value| {
+        assert_eq!(value, 8);
+        Err(E_FAIL.into())
+    });
+    assert_eq!(tried, Tried::Unsignalled);
+    assert_eq!(sent, 7);
+    kept_for_show(
+        matches!(tried, Tried::Sent(_)),
+        (sent, owed),
+        0,
+        &mut read,
+        &mut retiring,
+        [Box::new("picture") as Box<dyn std::any::Any + Send>, Box::new("panel")],
+    );
+    // The fence is at the value before (7): what the list reads is not let
+    // go, and its set is written only after a value not yet sent.
+    let_go_finished(&mut retiring, 7);
+    assert_eq!(retiring.len(), 2);
+    assert_eq!(read, [8, 7]);
+    assert!(!has_run(7, sent, owed));
+    // Nor is anything written into the set while the signal is owed: the
+    // frame steps aside where it still cannot be sent.
+    assert!(!owed.settle(&mut sent, |_| Err(E_FAIL.into())));
+    // Once it is sent, it is the value the set waits for and what the list
+    // reads goes with.
+    assert!(owed.settle(&mut sent, |value| {
+        assert_eq!(value, 8);
+        Ok(())
+    }));
+    assert_eq!(read[0], sent);
+    let_go_finished(&mut retiring, 7);
+    assert_eq!(retiring.len(), 2);
+    let_go_finished(&mut retiring, 8);
+    assert!(retiring.is_empty());
+    // A show list that was never sent leaves the set as it was.
+    let mut read = [3, 7];
+    kept_for_show(false, (sent, Owed::default()), 0, &mut read, &mut Vec::new(), []);
+    assert_eq!(read, [3, 7]);
 }
 
 #[cfg(test)]
@@ -1928,7 +2022,7 @@ static MIDFRAME_TARGET: AtomicUsize = AtomicUsize::new(0);
 /// Whether single-queue GPU-work-midpoint pacing is enabled for 2x FG
 /// ([`midframe_decide`] of `LARP_FG_MIDFRAME` and the driver's graphics
 /// queue count, [`Host::graphics_queues`]). Decided once, and said once.
-fn midframe_on(host: &Host) -> bool {
+pub(crate) fn midframe_on(host: &Host) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let queues = host.graphics_queues();
@@ -2289,7 +2383,7 @@ impl Presenting {
         }
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
-        self.retiring.retain(|(value, _)| *value > finished);
+        let_go_finished(&mut self.retiring, finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
         let Some(index) = free_list(host, &mut self.lists, finished) else { return false };
@@ -2339,7 +2433,7 @@ impl Presenting {
         }
         // SAFETY: our fence.
         let finished = unsafe { side.fence.GetCompletedValue() };
-        side.retiring.retain(|(value, _)| *value > finished);
+        let_go_finished(&mut side.retiring, finished);
         let Some(index) = free_list(host, &mut side.lists, finished) else { return false };
         let own = &mut side.lists[index];
         let queue = present.queue();
@@ -2358,23 +2452,10 @@ impl Presenting {
         };
         let tried = match recorded {
             Ok(closed) => {
-                // SAFETY: a closed list, on our queue, with our fence's
-                // next value signalled behind it.
-                let signalled = unsafe {
-                    queue.ExecuteCommandLists(&[Some(closed)]);
-                    queue.Signal(&side.fence, side.sent + 1)
-                };
-                match signalled {
-                    Ok(()) => {
-                        side.sent += 1;
-                        Tried::Sent(side.sent)
-                    }
-                    Err(e) => {
-                        side.owed = Owed(true);
-                        tracing::warn!(error = %e, "frame generation: no signal behind a list of ours on the present queue; no other is sent until it has one");
-                        Tried::Unsignalled
-                    }
-                }
+                // SAFETY: a closed list, on our queue.
+                unsafe { queue.ExecuteCommandLists(&[Some(closed)]) };
+                // SAFETY: our fence's next value, on our queue, behind it.
+                side.owed.signal_behind(&mut side.sent, |value| unsafe { queue.Signal(&side.fence, value) })
             }
             Err(e) => {
                 tracing::warn!(error = %e, "frame generation: a list of ours did not run on the present queue; it is dropped");
@@ -2480,15 +2561,11 @@ impl Presenting {
         match (on_queue, self.on_queue.as_mut()) {
             (Some((_, set)), Some(side)) => {
                 // Until that list has run (or at once, if it was not sent).
-                let behind = side.owed.behind(side.sent);
-                if let Some(panel) = panel {
-                    side.retiring.push((behind, Box::new(panel)));
-                }
-                side.retiring.push((behind, Box::new(pictures.clone())));
-                // (Owed its signal, it may read the set all the same.)
-                if ran || side.owed.0 {
-                    side.read[set] = behind;
-                }
+                let things = panel
+                    .map(|panel| Box::new(panel) as Box<dyn std::any::Any + Send>)
+                    .into_iter()
+                    .chain([Box::new(pictures.clone()) as Box<dyn std::any::Any + Send>]);
+                kept_for_show(ran, (side.sent, side.owed), set, &mut side.read, &mut side.retiring, things);
                 if ran {
                     side.last_sent = Some(Instant::now());
                 }
@@ -3681,7 +3758,7 @@ pub(crate) fn present(
                 of: 0,
             });
             drop(presenting);
-            WAITING.notify_one();
+            wake_pacer();
             return true;
         }
         p.show(host, Shown::Kept);
@@ -3710,7 +3787,7 @@ pub(crate) fn present(
             });
         }
         drop(presenting);
-        WAITING.notify_one();
+        wake_pacer();
         return true;
     }
     // The first generated frame now; the others and the title's own at
@@ -4122,8 +4199,8 @@ fn pacer() {
                 }
                 Next::Made(value, frame) => {
                     let fence = p.fence.clone();
-                    // No fence event in this pacer: looked at every half millisecond,
-                    // and woken at once by a new picture.
+                    // Looked at every half millisecond, and woken at once by a
+                    // new picture ([`wake_pacer`]).
                     presenting = WAITING
                         .wait_timeout(presenting, Duration::from_micros(500))
                         .unwrap_or_else(|e| e.into_inner())

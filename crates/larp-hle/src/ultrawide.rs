@@ -4,84 +4,19 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use larp_gpu::hud_layout::{self, HudState};
 use larp_loader::callhook::{self, Regs};
-use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 use crate::mapmouse::ptr_ok;
+use crate::uistate::{
+    self, Component, HUD_PAUSE_MENU, HUD_QUICK_SELECT, HUD_SHOP_MENU, HudTable, LOCAL_PLAYER, MENU_PAUSE,
+    UI_FRONTEND_ACTIVE, USER_PAUSE,
+};
 
-const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
-const USER_PAUSE: usize = 0x0abb_e2e0;
-const MENU_PAUSE: usize = 0x0abb_e2e1;
 const EXTRA_PAUSE: usize = 0x0745_3ed0;
 const LOADING_VIEWPORT_CALL: usize = 0x0404_21ab;
 const SET_MOVIE_VIEWPORT: usize = 0x013c_ba40;
 const MAP_MARKER_UPDATE: (usize, usize) = (0x0107_7596, 0x009e_eca0);
 static LOADING_VIEWPORT: LoadingViewport = LoadingViewport(AtomicU8::new(LoadingViewport::UNSET));
 const UI_MODAL_MGR: usize = 0x09e2_4df8;
-const LOCAL_PLAYER: usize = 0x0ab5_6e38;
-const UI_HUD_MGR: usize = 0x0999_abd8;
-const HUD_STD_STATE_VFN: usize = 0x04df_8430;
-const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c;
-const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2;
-const HUD_SHOP_MENU: u32 = 0x4ce0_2008;
-
-fn read<const N: usize>(base: usize, offset: usize) -> Option<[u8; N]> {
-    let at = base.checked_add(offset)?;
-    let mut bytes = [0; N];
-    // SAFETY: Windows checks the source mapping and copies at most N bytes.
-    let ok = unsafe {
-        ReadProcessMemory(
-            GetCurrentProcess(),
-            at as *const _,
-            bytes.as_mut_ptr().cast(),
-            N,
-            std::ptr::null_mut(),
-        )
-    };
-    (ok != 0).then_some(bytes)
-}
-
-fn pointer(base: usize, offset: usize) -> Option<usize> {
-    let address = usize::from_le_bytes(read(base, offset)?);
-    ptr_ok(address as u64).then_some(address)
-}
-
-fn active_component(base: usize, hash: u32, transitions: bool) -> Option<bool> {
-    let manager = pointer(base, UI_HUD_MGR)?;
-    let entries = pointer(manager, 0x20)?;
-    let count = usize::from(u16::from_le_bytes(read(manager, 0x28)?));
-    if !(1..=4096).contains(&count) {
-        return None;
-    }
-    let mut lo = 0;
-    let mut hi = count;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let entry = entries.checked_add(mid * 16)?;
-        match u32::from_le_bytes(read(entry, 0)?).cmp(&hash) {
-            std::cmp::Ordering::Less => lo = mid + 1,
-            std::cmp::Ordering::Greater => hi = mid,
-            std::cmp::Ordering::Equal => {
-                let component = pointer(entry, 8)?;
-                let vtable = pointer(component, 0)?;
-                if pointer(vtable, 0x28)? != base + HUD_STD_STATE_VFN {
-                    return Some(false);
-                }
-                let [state] = read(component, 0x3a)?;
-                if transitions {
-                    return Some(matches!(state, 2 | 3));
-                }
-                let flags = u32::from_le_bytes(read(component, 0x34)?);
-                return Some(
-                    state == 2
-                        && read(component, 0x38)? == [0, 0]
-                        && (flags & 2 != 0 || flags & 1 == 0),
-                );
-            }
-        }
-    }
-    Some(false)
-}
 
 fn title_hud_state() -> HudState {
     let Some(base) = crate::runtime::main_image() else {
@@ -90,30 +25,36 @@ fn title_hud_state() -> HudState {
     if loading_ui_active(base) {
         return HudState::Loading;
     }
-    if read(base, LOCAL_PLAYER) == Some([0; 8]) {
+    // SAFETY (each read below): `base` is the verified retail image; every
+    // address is in its `.data` or in an object one of its pointers leads to.
+    if unsafe { uistate::read::<u64>(base + LOCAL_PLAYER) } == Some(0) {
         return HudState::Startup;
     }
     if crate::mapmouse::is_map_active() {
         return HudState::Map;
     }
-    if read(base, UI_FRONTEND_ACTIVE) != Some([0]) {
+    if unsafe { uistate::read::<u8>(base + UI_FRONTEND_ACTIVE) } != Some(0) {
         return HudState::OtherMenu;
     }
-    if active_component(base, HUD_PAUSE_MENU, true) == Some(true) {
+    let table = unsafe { HudTable::of(base) };
+    let component = |hash| table.and_then(|table| table.component(hash));
+    if component(HUD_PAUSE_MENU).is_some_and(|pause| matches!(pause.state, 2 | 3)) {
         return HudState::Pause;
     }
-    if active_component(base, HUD_SHOP_MENU, false) == Some(true) {
+    if component(HUD_SHOP_MENU).is_some_and(Component::shown) {
         return HudState::OtherMenu;
     }
-    if active_component(base, HUD_QUICK_SELECT, false) == Some(true) {
+    if component(HUD_QUICK_SELECT).is_some_and(Component::shown) {
         return HudState::Gameplay;
     }
-    if read(base, EXTRA_PAUSE) != Some([0; 4])
-        || pointer(base, UI_MODAL_MGR).is_some_and(|modal| read(modal, 0x14) != Some([0; 4]))
+    let modal = || unsafe { uistate::pointer(base + UI_MODAL_MGR) };
+    if unsafe { uistate::read::<u32>(base + EXTRA_PAUSE) } != Some(0)
+        || modal().is_some_and(|modal| unsafe { uistate::read::<u32>(modal + 0x14) } != Some(0))
     {
         return HudState::OtherMenu;
     }
-    if read(base, USER_PAUSE) == Some([0]) && read(base, MENU_PAUSE) == Some([0]) {
+    let paused = |rva| unsafe { uistate::read::<u8>(base + rva) } != Some(0);
+    if !paused(USER_PAUSE) && !paused(MENU_PAUSE) {
         HudState::Gameplay
     } else {
         HudState::Pause
@@ -121,8 +62,8 @@ fn title_hud_state() -> HudState {
 }
 
 fn loading_ui_active(base: usize) -> bool {
-    read(base, EXTRA_PAUSE)
-        .map(u32::from_le_bytes)
+    // SAFETY: the phase is in the verified retail image's `.data`.
+    unsafe { uistate::read::<u32>(base + EXTRA_PAUSE) }
         .is_some_and(|phase| LOADING_VIEWPORT.active(phase))
 }
 

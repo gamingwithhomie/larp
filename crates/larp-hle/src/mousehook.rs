@@ -26,24 +26,16 @@ use std::time::Instant;
 use larp_loader::callhook::{self, Regs};
 
 use crate::modules::gameinput::mouse;
+use crate::uistate::{
+    HUD_PAUSE_MENU, HUD_QUICK_SELECT, HUD_SHOP_MENU, HudTable, LOCAL_PLAYER, MENU_PAUSE, SYS_PAUSE,
+    UI_FRONTEND_ACTIVE, USER_PAUSE,
+};
 
 const PREFERRED: usize = 0x1_4000_0000;
 const LOOK_PULL: usize = 0x00e4_e3d0;
 const LOOK_PULL_PROLOGUE: [u8; 8] = [0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
 
 const ENGINE_TIME_MS: usize = 0x0abb_ef40;
-const UI_FRONTEND_ACTIVE: usize = 0x0984_8c01;
-const USER_PAUSE: usize = 0x0abb_e2e0;
-const MENU_PAUSE: usize = 0x0abb_e2e1;
-const SYS_PAUSE: usize = 0x0744_6278;
-const LOCAL_PLAYER: usize = 0x0ab5_6e38;
-const UI_HUD_MGR: usize = 0x0999_abd8;
-const HUD_STD_STATE_VFN: usize = 0x04df_8430;
-
-/// The weapon / equipment / radio wheel.
-const HUD_QUICK_SELECT: u32 = crate::namehash::joaat("hud_quick_select");
-const HUD_PAUSE_MENU: u32 = crate::namehash::joaat("pause_menu");
-const HUD_SHOP_MENU: u32 = crate::namehash::joaat("shop_menu");
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
@@ -253,61 +245,6 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     });
 }
 
-/// Whether the HUD component `hash` is shown, from the HUD manager's sorted
-/// table (`count` entries at `entries`).
-unsafe fn hud_comp_visible(base: usize, entries: u64, count: usize, hash: u32) -> bool {
-    let (mut lo, mut hi) = (0usize, count);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let entry = entries + (mid * 16) as u64;
-        // SAFETY: the caller checked `entries` points at a table of `count` entries.
-        let entry_hash = unsafe { (entry as *const u32).read_unaligned() };
-        match entry_hash.cmp(&hash) {
-            std::cmp::Ordering::Less => lo = mid + 1,
-            std::cmp::Ordering::Greater => hi = mid,
-            std::cmp::Ordering::Equal => {
-                // SAFETY: each pointer is checked before it is read through.
-                unsafe {
-                    let comp = ((entry + 8) as *const u64).read_unaligned();
-                    if !ptr_ok(comp) {
-                        return false;
-                    }
-                    let vtbl = (comp as *const u64).read_unaligned();
-                    if !ptr_ok(vtbl)
-                        || ((vtbl + 0x28) as *const u64).read_unaligned()
-                            != (base + HUD_STD_STATE_VFN) as u64
-                    {
-                        return false;
-                    }
-                    if ((comp + 0x3a) as *const u8).read() != 2
-                        || ((comp + 0x38) as *const u16).read_unaligned() != 0
-                    {
-                        return false;
-                    }
-                    let vis = ((comp + 0x34) as *const u32).read_unaligned();
-                    return (vis & 2) != 0 || (vis & 1) == 0;
-                }
-            }
-        }
-    }
-    false
-}
-
-/// The HUD table, when it is there: `(entries, count)`.
-unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
-    // SAFETY: `base + UI_HUD_MGR` lies in the known build's `.data`; the
-    // manager is checked before it is read through.
-    unsafe {
-        let mgr = ((base + UI_HUD_MGR) as *const u64).read_unaligned();
-        if !ptr_ok(mgr) {
-            return None;
-        }
-        let entries = ((mgr + 0x20) as *const u64).read_unaligned();
-        let count = ((mgr + 0x28) as *const u16).read_unaligned() as usize;
-        ((1..=4096).contains(&count) && ptr_ok(entries)).then_some((entries, count))
-    }
-}
-
 /// Whether the title shows its weapon / equipment / radio wheel
 /// (`hud_quick_select`), and no pause or shop menu.
 pub fn is_radial_wheel_active() -> bool {
@@ -325,13 +262,9 @@ pub fn is_radial_wheel_active() -> bool {
         {
             return false;
         }
-        if let Some((entries, count)) = hud_table(base) {
-            if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
-                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
-            {
-                return false;
-            }
-            return hud_comp_visible(base, entries, count, HUD_QUICK_SELECT);
+        if let Some(table) = HudTable::of(base) {
+            let shown = |hash| table.component(hash).is_some_and(crate::uistate::Component::shown);
+            return !shown(HUD_PAUSE_MENU) && !shown(HUD_SHOP_MENU) && shown(HUD_QUICK_SELECT);
         }
     }
     false
@@ -380,14 +313,6 @@ pub unsafe fn install(base: usize) {
 #[cfg(test)]
 mod tests {
     use super::parse_direct_camera;
-
-    /// The HUD names hash to the values the title's HUD manager keys by.
-    #[test]
-    fn hud_names_hash_to_the_titles_keys() {
-        assert_eq!(super::HUD_QUICK_SELECT, 0x2c79_0e9c);
-        assert_eq!(super::HUD_PAUSE_MENU, 0x01c4_6ad2);
-        assert_eq!(super::HUD_SHOP_MENU, 0x4ce0_2008);
-    }
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {

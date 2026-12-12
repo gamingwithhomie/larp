@@ -452,7 +452,7 @@ thread_local! {
 fn slot_of(heap: &ID3D12Heap) -> u32 {
     let mut f = FOLLOWED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(i) = f.iter().position(|e| e.as_ref().is_some_and(|e| e.heap.as_raw() == heap.as_raw())) {
-        LAST_USED[i].store(crate::frame::current(), Relaxed);
+        touch_at(&LAST_USED[i], crate::frame::current());
         return i as u32;
     }
     let i = match f.iter().position(Option::is_none) {
@@ -460,7 +460,7 @@ fn slot_of(heap: &ID3D12Heap) -> u32 {
         None if f.len() < SLOTS => { f.push(None); f.len() - 1 }
         None => return NO_SLOT,
     };
-    LAST_USED[i].store(crate::frame::current(), Relaxed);
+    touch_at(&LAST_USED[i], crate::frame::current());
     f[i] = Some(Followed { heap: heap.clone(), lowered: false });
     i as u32
 }
@@ -484,8 +484,13 @@ pub(crate) fn touch(slot: u32) {
     }
 }
 
+/// Monotonically advances `last` to at least `frame`, skipping the atomic RMW
+/// when already at or past `frame` so same-frame binds share the cache line.
+#[inline]
 fn touch_at(last: &AtomicU64, frame: u64) {
-    if last.load(Relaxed) != frame { last.store(frame, Relaxed); }
+    if last.load(Relaxed) < frame {
+        last.fetch_max(frame, Relaxed);
+    }
 }
 
 #[inline]
@@ -766,8 +771,9 @@ mod tests {
 
 #[cfg(test)]
 mod heat_tests {
-    use super::{LAST_USED, NO_SLOT, TOUCHED, touch, touch_at};
+    use super::{COLD_FRAMES, LAST_USED, NO_SLOT, TOUCHED, touch, touch_at};
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::{Arc, Barrier};
 
     #[test]
     fn touch_updates_once_per_frame_and_tracks_slot_for_kept_views() {
@@ -783,6 +789,44 @@ mod heat_tests {
         let slot = (LAST_USED.len() - 1) as u32;
         touch(slot);
         assert_eq!(TOUCHED.replace(NO_SLOT), slot);
-        assert_eq!(LAST_USED[slot as usize].load(Relaxed), crate::frame::current());
+        assert!(LAST_USED[slot as usize].load(Relaxed) >= crate::frame::current());
+    }
+
+    #[test]
+    fn touch_at_is_monotonic_under_out_of_order_and_concurrent_updates() {
+        // Out-of-order stale frame must not regress the timestamp or expose the heap as cold.
+        let last = AtomicU64::new(1_000);
+        touch_at(&last, 1_000 - COLD_FRAMES);
+        assert_eq!(last.load(Relaxed), 1_000);
+        let (lower, _) = crate::pressure::victims(&[(last.load(Relaxed), false)], 1_000, COLD_FRAMES, 8);
+        assert!(lower.is_empty(), "recently used heap must not be demoted after a stale touch");
+
+        // Concurrent stale and advancing writers must never move the timestamp backwards and
+        // must preserve the highest frame written.
+        const THREADS: usize = 8;
+        const PEAK: u64 = 4_000;
+        let shared = Arc::new(AtomicU64::new(0));
+        let start = Arc::new(Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+        for tid in 0..THREADS {
+            let shared = Arc::clone(&shared);
+            let start = Arc::clone(&start);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                let mut seen = 0u64;
+                for i in 1..=PEAK {
+                    let frame = if tid % 2 == 0 { i } else { (i % 500) + 1 };
+                    touch_at(&shared, frame);
+                    let now = shared.load(Relaxed);
+                    assert!(now >= frame, "timestamp {now} regressed below written frame {frame}");
+                    assert!(now >= seen, "timestamp {now} moved backwards from {seen}");
+                    seen = now;
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+        assert_eq!(shared.load(Relaxed), PEAK);
     }
 }

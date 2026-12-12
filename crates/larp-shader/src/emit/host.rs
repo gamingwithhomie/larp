@@ -118,7 +118,10 @@ pub fn adapters() -> Vec<adapter::Adapter<IDXGIAdapter1>> {
                     break;
                 };
                 if let Ok(desc) = handle.GetDesc1() {
-                    ranks.push(desc.AdapterLuid);
+                    ranks.push((
+                        rank,
+                        adapter::luid(desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart),
+                    ));
                 }
             }
         }
@@ -133,10 +136,10 @@ pub fn adapters() -> Vec<adapter::Adapter<IDXGIAdapter1>> {
                 .unwrap_or(desc.Description.len());
             result.push(adapter::Adapter {
                 index,
-                rank: ranks
-                    .iter()
-                    .position(|&luid| luid == desc.AdapterLuid)
-                    .map(|rank| rank as u32),
+                rank: adapter::preference_rank(
+                    adapter::luid(desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart),
+                    &ranks,
+                ),
                 luid: adapter::luid(desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart),
                 name: String::from_utf16_lossy(&desc.Description[..end]),
                 vendor: desc.VendorId,

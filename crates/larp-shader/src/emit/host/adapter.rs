@@ -91,6 +91,14 @@ pub fn luid(low: u32, high: i32) -> u64 {
     (u64::from(high as u32) << 32) | u64::from(low)
 }
 
+/// The original high-performance enumeration index for an adapter LUID.
+/// Missing descriptors leave gaps in `ranks`; do not compress those indices.
+pub fn preference_rank(luid: u64, ranks: &[(u32, u64)]) -> Option<u32> {
+    ranks
+        .iter()
+        .find_map(|&(rank, listed)| (listed == luid).then_some(rank))
+}
+
 /// What became of the LUID request, for diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asked {
@@ -238,6 +246,14 @@ mod tests {
 
     fn on(luid: u64) -> Pick<u64> {
         Pick::Adapter { luid, device: luid }
+    }
+
+    #[test]
+    fn preference_rank_preserves_gaps_when_a_descriptor_cannot_be_read() {
+        let ranks = [(0, IGPU), (2, DGPU)];
+        assert_eq!(preference_rank(IGPU, &ranks), Some(0));
+        assert_eq!(preference_rank(DGPU, &ranks), Some(2));
+        assert_eq!(preference_rank(WARP, &ranks), None);
     }
 
     #[test]

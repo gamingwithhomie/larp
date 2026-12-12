@@ -923,7 +923,7 @@ impl Shader {
         let mut passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             if super::host_uses_wave32() && super::w32_barrier_opt() {
-                passes |= super::bitcode::opt::BARRIERS;
+                passes |= super::bitcode::opt::W34_BARRIERS;
             }
             self.m.optimise(passes);
             let used = self.m.usage();
@@ -1641,7 +1641,7 @@ mod tests {
             let b = s.entry;
             let mode9 = s.m.i32(9);
             let voidt = s.t.void;
-            // Consecutive TGSM barriers before ret: BARRIERS eliminates them on Wave32,
+            // Consecutive TGSM barriers before ret: W34_BARRIERS eliminates them on Wave32,
             // while Wave64 must leave the emitted DXIL bit-identical to opt_on=false.
             s.op(b, "barrier", Attr::NoUnwind, voidt, 80, &[mode9]);
             s.op(b, "barrier", Attr::NoUnwind, voidt, 80, &[mode9]);
@@ -1661,7 +1661,7 @@ mod tests {
         assert_eq!(w32_off, w64_off);
         assert!(
             w32_on.len() < w32_off.len(),
-            "LARP_W32_BARRIER_OPT=1 should still run BARRIERS on Wave32 hosts"
+            "LARP_W32_BARRIER_OPT=1 should still run W34_BARRIERS on Wave32 hosts"
         );
     }
 }

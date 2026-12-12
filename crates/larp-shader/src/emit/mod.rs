@@ -212,7 +212,7 @@ thread_local! {
 /// `LARP_W32_BARRIER_OPT` (opt-in, default off / `0`; `1`/`on`/`true`/`yes` enables):
 /// compiler-level Wave32 dead `barrier(9)` and redundant LDS synchronization
 /// elimination (intra-block covered/RAR/dead-tail TGSM barriers in
-/// `bitcode::opt::BARRIERS`, same-constant full-word `ds_write` and identical
+/// `bitcode::opt::W34_BARRIERS`, same-constant full-word `ds_write` and identical
 /// returnless commutative atomic run coalescing in `lds_left_out`, and
 /// uniform `v_readfirstlane_b32` elision).
 /// Gated on [`host_uses_wave32`]: always returns `false` on Wave64 / non-Wave32
@@ -311,8 +311,11 @@ fn loop_report_enabled(value: Option<&std::ffi::OsStr>) -> bool {
 ///   128 a heap handle of a uniform index, and what its index is made
 ///   from, made once in a block above the loops and branches that use it
 ///   (opt-in; `255` enables it with every established pass).
+///   256 loop-invariant instructions computed once, before their loop
+///   (opt-in; default `127` keeps it off, `383` enables it with the
+///   established passes).
 ///   512 backward guarded-demand simplification (opt-in; default `127`
-///   keeps it off, `639` enables it with the established passes, `767`
+///   keeps it off, `639` enables it with the established passes, `1023`
 ///   enables all passes).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s

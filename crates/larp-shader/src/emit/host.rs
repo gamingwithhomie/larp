@@ -10,6 +10,7 @@ use windows::core::{Interface, PCSTR};
 
 use super::HostShader;
 use super::container::SigElement;
+use crate::adapter::{self, Adapter, Asked, Choice, Pick};
 use crate::dxbc::{Container, FourCC};
 
 pub struct Host {
@@ -66,6 +67,146 @@ fn err(e: windows::core::Error) -> String {
     e.message().to_string()
 }
 
+/// Whether `desc` is a software adapter (Microsoft's Basic Render Driver or
+/// WARP), which is no hardware device.
+fn software(desc: &DXGI_ADAPTER_DESC1) -> bool {
+    adapter::is_software(desc.Flags, desc.VendorId, desc.DeviceId)
+}
+
+fn adapter_desc(device: &ID3D12Device) -> windows::core::Result<DXGI_ADAPTER_DESC1> {
+    // SAFETY: plain adapter queries for a live device.
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
+        factory
+            .EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid())?
+            .GetDesc1()
+    }
+}
+
+/// Whether `device` has D3D12 enhanced barriers through `ID3D12Device10`,
+/// which the runtime's device must have (`larp-gpu` host): the adapter
+/// choice here is the runtime's, so the checks run on the game's card.
+fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+    // SAFETY: writes `options` of the given size.
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS12,
+            (&raw mut options).cast(),
+            size_of_val(&options) as u32,
+        )?;
+    }
+    if !options.EnhancedBarriersSupported.as_bool() {
+        return Err(windows::core::Error::new(DXGI_ERROR_UNSUPPORTED, "no D3D12 enhanced barriers"));
+    }
+    device.cast::<ID3D12Device10>().map(drop)
+}
+
+/// The adapters DXGI lists (`EnumAdapters1`), each with its place in the
+/// high-performance order (`EnumAdapterByGpuPreference`) where there is one:
+/// what [`adapter::choose`] chooses among.
+pub fn adapters() -> Vec<Adapter<IDXGIAdapter1>> {
+    // SAFETY: plain adapter queries.
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) else {
+            return Vec::new();
+        };
+        let mut ranks = Vec::new();
+        if let Ok(factory) = factory.cast::<IDXGIFactory6>() {
+            for rank in 0..64 {
+                let Ok(adapter) = factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                    rank,
+                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                ) else {
+                    break;
+                };
+                if let Ok(desc) = adapter.GetDesc1() {
+                    ranks.push(desc.AdapterLuid);
+                }
+            }
+        }
+        let mut adapters = Vec::new();
+        for index in 0..64 {
+            let Ok(handle) = factory.EnumAdapters1(index) else {
+                break;
+            };
+            let Ok(desc) = handle.GetDesc1() else {
+                continue;
+            };
+            let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            adapters.push(Adapter {
+                index,
+                rank: ranks.iter().position(|&luid| luid == desc.AdapterLuid).map(|rank| rank as u32),
+                luid: adapter::luid(desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart),
+                name: String::from_utf16_lossy(&desc.Description[..end]),
+                vendor: desc.VendorId,
+                vram_mb: (desc.DedicatedVideoMemory >> 20) as u64,
+                software: software(&desc),
+                handle,
+            });
+        }
+        adapters
+    }
+}
+
+/// A device on `adapter` (feature level 12.0) with enhanced barriers, as the
+/// runtime's device must be: the probe of [`choose_device`].
+pub fn adapter_device(adapter: &IDXGIAdapter1) -> windows::core::Result<ID3D12Device> {
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: device creation on a live adapter.
+    unsafe { D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device)? };
+    let device = device.ok_or_else(windows::core::Error::empty)?;
+    enhanced_barriers(&device)?;
+    Ok(device)
+}
+
+/// The adapter `LARP_D3D12_ADAPTER` and #852 choose ([`adapter::choose`] on
+/// [`adapters`], probed with [`adapter_device`]): the one choice the runtime
+/// (`larp-gpu` host) and the checks here make, so both land on the same
+/// LUID. `probed` hears each adapter probed, with the device it made or
+/// why it made none. [`Pick::Default`] comes without a device: the caller
+/// makes DXGI's default.
+pub fn choose_device(
+    mut probed: impl FnMut(&Adapter<IDXGIAdapter1>, Result<&ID3D12Device, &windows::core::Error>),
+) -> Choice<ID3D12Device> {
+    let value = std::env::var(adapter::VAR).unwrap_or_default();
+    adapter::choose(adapter::Request::parse(&value), &adapters(), |a| {
+        let made = adapter_device(&a.handle);
+        probed(a, made.as_ref());
+        made.ok()
+    })
+}
+
+/// Create the device used by the layer's pipeline checks: the runtime's
+/// adapter ([`choose_device`]), else DXGI's default. `Host::new` then
+/// refuses a software device or one below SM 6.6.
+pub fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
+    let value = std::env::var(adapter::VAR).unwrap_or_default();
+    let choice = choose_device(|_, _| ());
+    match choice.asked {
+        Asked::Unmatched => eprintln!(
+            "{}={}: names no hardware adapter, chosen as without it",
+            adapter::VAR,
+            value.trim()
+        ),
+        Asked::Refused { index } => eprintln!(
+            "{}={}: adapter {index} made no device with enhanced barriers, chosen as without it",
+            adapter::VAR,
+            value.trim()
+        ),
+        Asked::Auto | Asked::Default | Asked::Taken => {}
+    }
+    match choice.pick {
+        Pick::Adapter { device, .. } => Ok(device),
+        Pick::Default => {
+            let mut device = None;
+            // SAFETY: device creation on DXGI's default adapter.
+            unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)? };
+            device.ok_or_else(windows::core::Error::empty)
+        }
+    }
+}
+
 impl Host {
     /// The default adapter, or WARP with `LARP_WARP=1`.
     pub fn new() -> Result<Self, String> {
@@ -89,20 +230,14 @@ impl Host {
                 let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
             } else {
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                let hardware = create_preferred_device().map_err(err)?;
                 // A machine without a graphics card gives the software
                 // adapter as its default device: that is no hardware
                 // device, and is refused as where there is none.
-                if let Some(made) = &device {
-                    let factory: IDXGIFactory4 =
-                        CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
-                    if let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
-                        && let Ok(desc) = adapter.GetDesc1()
-                        && (desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
-                    {
-                        return Err("the default device is the software adapter".to_owned());
-                    }
+                if adapter_desc(&hardware).is_ok_and(|desc| software(&desc)) {
+                    return Err("the default device is the software adapter".to_owned());
                 }
+                device = Some(hardware);
             }
             let device = device.ok_or("no device")?;
             let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {

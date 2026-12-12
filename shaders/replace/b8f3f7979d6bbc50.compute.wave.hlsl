@@ -23,15 +23,15 @@
 // (mbcnt, 0xf6c, 0xf7c); a barrier (0xfbc); thread 0, if live, makes the counts of each class exclusive sums
 // over the 16 waves (0xfe8-0x1024) and puts the group's first element of class c, the dword at element s6,
 // byte 4 c of table 1 +0x40, into dword 800 + c (0x1028-0x1048); a barrier (0x105c); then each live thread,
-// per class c of its mask, stores (y << 8) | x | (word << 16) in the four components of table 0 +0x780's
+// per class c of its mask, stores (y << 8) | x | (word << 16) as one packed word in table 0 +0x780's
 // typed buffer at element (dword c of table 1 +0x20) + dword 800 + c + dword c * 32 + w + its count below
 // (0x1060-0x110c). The program writes memory there alone.
 //
 // The interface is the translation's: user data b0 space0, 8 dwords (4: table 0, root parameter 0; 5: table 1,
-// root parameter 1; 6: Other(260)); t252, t253 space1; views from the heap typed as the translation's handles
-// (table 0 +0x780 RWBuffer<float4>, read .x and written whole; table 1 +0x0 a raw SRV; +0x20 and +0x40 raw
+// root parameter 1; 6: Other(260)); t252, t253 space1. Table 0 +0x780 is the R32_UINT tile list,
+// read and written as one uint per element. Table 1 +0x0 is a raw SRV; +0x20 and +0x40 are raw
 // UAVs, read only, their strides 8 and 100 the translation's, from the container's resource entries; +0x60 a
-// constant view read as raw bytes, README "Descriptors"). [numthreads(1024, 1, 1)], wave-size parameterized via
+// constant view read as raw bytes (README "Descriptors"). [numthreads(1024, 1, 1)], wave-size parameterized via
 // WaveGetLaneCount() (no [WaveSize(32)] attribute).
 //
 // What the translation had and this file does not (inherited from `main`'s listing breakdown):
@@ -103,8 +103,6 @@
 //   32-bit integer division path explicitly forces `live = false` when `width == 0u` to avoid divide-by-zero
 //   UB; for all valid screen resolutions (`width = ceil(screen_w / 16) > 0`), the 32-bit unsigned division is
 //   bit-exact with the console's quotient and remainder.
-// - The typed buffer is read and written as the translation types it, `RWBuffer<float4>`, the word as the bits
-//   of `.x`: that the bits reach the texel unchanged rests on the format of the host's view.
 // - The strides of table 1 +0x40 and +0x20 (100, 8) are the translation's, not read in the listing (they are
 //   the console descriptors').
 // - The bounds kept above, for want of a bound in the listing.
@@ -189,7 +187,7 @@ void main(uint3 group_id : SV_GroupID, uint gidx : SV_GroupIndex)
     uint count = k.y;
     uint width = k.z;
 
-    RWBuffer<float4> words = ResourceDescriptorHeap[min(list_word(table0, 1920u), NULL_SLOT)];
+    RWBuffer<uint> words = ResourceDescriptorHeap[min(list_word(table0, 1920u), NULL_SLOT)];
 
     // Exact 32-bit tile coordinates (avoids uint64_t / Int64ShaderOps requirement).
     uint x = 0u, y = 0u;
@@ -210,7 +208,7 @@ void main(uint3 group_id : SV_GroupID, uint gidx : SV_GroupIndex)
     bool live = (width != 0u) && (edge.x > float(x << 4u)) && (edge.y > float(y << 4u)) && (gid < count);
     uint word = 0u;
     if (live)
-        word = asuint(words[min((count << 1u) + gid, MAX_ELEMENT)].x);
+        word = words[min((count << 1u) + gid, MAX_ELEMENT)];
 
     // Classify into compact indices k0 in 0..13 (classes 0..6, 9..15) and optional k1 in 14..17 (18..21).
     // Inactive threads hold sentinel 255u so wave ballot/prefix ops stay in straight-line uniform CFG
@@ -310,9 +308,8 @@ void main(uint3 group_id : SV_GroupID, uint gidx : SV_GroupIndex)
     if (has_c0)
     {
         uint value = (y << 8u) | x | (word << 16u);
-        float4 vf  = asfloat(uint4(value, value, value, value));
-        words[min(xch[k0][host_wave] + below0, MAX_ELEMENT)] = vf;
+        words[min(xch[k0][host_wave] + below0, MAX_ELEMENT)] = value;
         if (k1 != 255u)
-            words[min(xch[k1][host_wave] + below1, MAX_ELEMENT)] = vf;
+            words[min(xch[k1][host_wave] + below1, MAX_ELEMENT)] = value;
     }
 }

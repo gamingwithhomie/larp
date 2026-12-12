@@ -4,6 +4,13 @@ const { test } = require('node:test');
 
 const workflow = '.github/workflows/issue-triage.yml';
 const workflowText = readFileSync(workflow, 'utf8');
+const bugReportForm = readFileSync('.github/ISSUE_TEMPLATE/bug_report.yml', 'utf8');
+const formLogsLabels = bugReportForm
+  .split(/\r?\n/)
+  .map(line => line.trim())
+  .filter(line => line.startsWith('label: Logs ('));
+assert.equal(formLogsLabels.length, 1, 'bug report form has exactly one Logs label');
+const generatedLogsHeading = `### ${formLogsLabels[0].slice('label: '.length)}`;
 const triageStart = workflowText.indexOf('  issue-triage:');
 const scriptMarker = workflowText.indexOf('          script: |', triageStart);
 assert.notEqual(scriptMarker, -1, 'issue-triage script block exists');
@@ -39,7 +46,7 @@ function formBody(logs) {
     '### Larp Version & Build Commit', '', 'v1.3.0', '',
     '### Hardware, Driver & OS', '', 'RTX 3070 Ti 8 GB', '',
     '### What Happened & Steps to Reproduce', '', 'It crashed in the menu.', '',
-    '### Logs (`bin\\larp.exe zip-logs` or `play.log`)', '', logs, '',
+    generatedLogsHeading, '', logs, '',
     '### Pre-Submission Checklist', '', '- [X] I searched open issues and confirmed this is not a duplicate.',
   ].join('\n');
 }
@@ -65,7 +72,7 @@ test('a form report with a log is not asked for one', async () => {
 
 
 test('only the exact generated Logs heading is ignored', async () => {
-  const generated = '### Logs (`bin\\larp.exe zip-logs` or `play.log`)';
+  const generated = generatedLogsHeading;
   const customHeading = formBody('none').replace(
     generated,
     '### Logs from a custom run\n\n[play.log](https://example.invalid/play.log)',
@@ -89,7 +96,7 @@ test('generated heading matching handles CRLF bodies and attached archives', asy
 
 
 test('generated Logs heading matching tolerates trailing whitespace', async () => {
-  const generated = '### Logs (`bin\\larp.exe zip-logs` or `play.log`)';
+  const generated = generatedLogsHeading;
   const body = formBody('none').replace(generated, generated + '   ');
   const { labels, comments } = await triage('[Bug]: crash', body);
   assert.ok(labels.includes('needs-logs'));

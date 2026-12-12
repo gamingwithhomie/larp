@@ -22,13 +22,13 @@
 //
 // Improvements over the translated DXIL:
 //   1. Replaces the translator's 5 conservative device-scoped barriers
-//      (`AllMemoryBarrierWithGroupSync`, DXIL barrier mode=11) with 4 TGSM-only
+//      (`AllMemoryBarrierWithGroupSync`, DXIL barrier mode=11) with 3 TGSM-only
 //      `GroupMemoryBarrierWithGroupSync` barriers (mode=9).
 //   2. Hoists `bufIn` and `bufOut` descriptor-heap handles once outside both histogram and scatter
 //      loops (the translation reloaded table_lists + createHandleFromHeap 3x per element).
 //   3. Replaces the original 32-lane intra-wave scan + serial 7-iteration thread-0 sum with
-//      a 100% wave-size-independent 16x16 two-level TGSM exclusive prefix sum (zero `Wave*` ops,
-//      zero `SV_GroupIndex` wave-mapping assumptions) and removes the artificial 4096 loop cap.
+//      a single wave scanning blocks of eight bins. No fixed wave width or mapping from
+//      SV_GroupIndex to lane is required. There is no artificial 4096 loop cap.
 //   4. Uniform early return when `group != 0u` or `count == 0u` (0 barriers, 0 TGSM traffic, and
 //      no overlapping writes from any non-zero workgroup).
 //   5. Preserves `MAX_ELEMENT` (134,217,727) clamping and uses `view_heap_layout.hlsli` (NULL_SLOT)
@@ -45,8 +45,10 @@ ByteAddressBuffer table_lists : register(t252, space1);
 
 static const uint MAX_ELEMENT = 134217727u;
 
-groupshared uint hist[256];
-groupshared uint block_sum[16];
+static const uint BUCKETS = 256u;
+static const uint BLOCK_SIZE = 8u;
+static const uint BLOCKS = BUCKETS / BLOCK_SIZE;
+groupshared uint hist[BUCKETS];
 
 uint table_slot(uint table_base, uint byte_off)
 {
@@ -87,29 +89,43 @@ void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
     }
     GroupMemoryBarrierWithGroupSync(); // Barrier #2 (TGSM)
 
-    // Step 3: Wave-independent 16x16 two-level TGSM exclusive prefix sum.
-    if (tid < 16u)
+    // Only the wave containing thread zero scans. Rank its active lanes rather than
+    // assuming that consecutive group indices belong to the same wave. Each lane
+    // reads and rewrites only its own eight bins; only register sums cross lanes.
+    if (WaveActiveAnyTrue(tid == 0u))
     {
-        uint base = tid << 4u;
-        uint sum  = 0u;
-        [unroll]
-        for (uint j = 0u; j < 16u; ++j)
+        uint rank = WavePrefixCountBits(true);
+        uint width = WaveActiveCountBits(true);
+        uint carry = 0u;
+        [loop]
+        for (uint first = 0u; first < BLOCKS; first += width)
         {
-            uint c = hist[base + j];
-            hist[base + j] = sum;
-            sum += c;
+            uint block = first + rank;
+            uint base = block * BLOCK_SIZE;
+            uint sum = 0u;
+            uint prefix[BLOCK_SIZE];
+            if (block < BLOCKS)
+            {
+                [unroll]
+                for (uint j = 0u; j < BLOCK_SIZE; ++j)
+                {
+                    prefix[j] = sum;
+                    sum += hist[base + j];
+                }
+            }
+            uint offset = carry + WavePrefixSum(sum);
+            if (block < BLOCKS)
+            {
+                [unroll]
+                for (uint j = 0u; j < BLOCK_SIZE; ++j)
+                    hist[base + j] = offset + prefix[j];
+            }
+            // Only waves with fewer than 32 active lanes need another batch.
+            if (first + width < BLOCKS)
+                carry += WaveActiveSum(sum);
         }
-        block_sum[tid] = sum;
     }
-    GroupMemoryBarrierWithGroupSync(); // Barrier #3 (TGSM)
-
-    uint blk = tid >> 4u;
-    uint blk_prefix = 0u;
-    [loop]
-    for (uint b = 0u; b < blk; ++b)
-        blk_prefix += block_sum[b];
-    hist[tid] += blk_prefix;
-    GroupMemoryBarrierWithGroupSync(); // Barrier #4 (TGSM)
+    GroupMemoryBarrierWithGroupSync(); // Publish all bucket offsets before scatter.
 
     // Step 4: Scatter elements into sorted 8-bit MSB buckets.
     for (uint i = tid; i < count; i += 256u)

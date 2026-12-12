@@ -1691,6 +1691,18 @@ struct Picks {
     spans: crate::host::FastMap<usize, Span>,
     /// The slots whose view reads a copy.
     views: u32,
+    /// `LARP_HEAP_PASS_FAST`: the keys of `by_watch` in order by their start, and the longest of them, so that
+    /// the watches a change meets are found by a range of the index instead of a scan of all the watches.
+    watch_index: std::collections::BTreeSet<(u64, u64)>,
+    /// The longest watch in `watch_index`, at most: it can only be too long (a watch that left was the longest),
+    /// which costs a wider range and no wrong answer. `longest_stale` says the longest one left, and the pass
+    /// works it out again before it uses it.
+    watch_longest: u64,
+    longest_stale: bool,
+    /// `LARP_HEAP_PASS_FAST`: counts the changes of the set of spans (a copy that gains or loses its first view,
+    /// or whose lowest beginning or highest end moves), and the list of spans kept for the epoch it was made at.
+    spans_epoch: u64,
+    spans_kept: Option<(u64, std::sync::Arc<Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>)>,
 }
 
 /// The views of [`Picks`]' slots that read one host copy: where they begin
@@ -1711,6 +1723,7 @@ impl Picks {
         if let Some((shadow, from, to)) = &was.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
+                let ends_before = (span.from.keys().next().copied(), span.to.keys().next_back().copied());
                 for (ends, at) in [(&mut span.from, from), (&mut span.to, to)] {
                     if let Some(n) = ends.get_mut(at) {
                         *n -= 1;
@@ -1718,6 +1731,10 @@ impl Picks {
                             ends.remove(at);
                         }
                     }
+                }
+                let ends_after = (span.from.keys().next().copied(), span.to.keys().next_back().copied());
+                if ends_before != ends_after {
+                    self.spans_epoch += 1;
                 }
                 if span.from.is_empty() {
                     self.spans.remove(&key);
@@ -1729,6 +1746,10 @@ impl Picks {
             at.remove(&slot);
             if at.is_empty() {
                 self.by_watch.remove(&was.watch);
+                self.watch_index.remove(&was.watch);
+                if was.watch.1.saturating_sub(was.watch.0) >= self.watch_longest {
+                    self.longest_stale = true;
+                }
             }
         }
         Some(was)
@@ -1739,16 +1760,25 @@ impl Picks {
             self.by_entry.insert((entry, slot));
         }
         if let Some((shadow, from, to)) = &picked.copy {
-            let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| Span {
-                shadow: shadow.clone(),
-                from: Default::default(),
-                to: Default::default(),
+            let mut moved = false;
+            let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| {
+                moved = true;
+                Span { shadow: shadow.clone(), from: Default::default(), to: Default::default() }
             });
+            let ends_before = (span.from.keys().next().copied(), span.to.keys().next_back().copied());
             *span.from.entry(*from).or_default() += 1;
             *span.to.entry(*to).or_default() += 1;
+            if moved || ends_before != (span.from.keys().next().copied(), span.to.keys().next_back().copied()) {
+                self.spans_epoch += 1;
+            }
             self.views += 1;
         }
-        self.by_watch.entry(picked.watch).or_default().insert(slot);
+        let at = self.by_watch.entry(picked.watch).or_default();
+        if at.is_empty() {
+            self.watch_index.insert(picked.watch);
+            self.watch_longest = self.watch_longest.max(picked.watch.1.saturating_sub(picked.watch.0));
+        }
+        at.insert(slot);
         self.slots.insert(slot, picked);
     }
 
@@ -3579,9 +3609,31 @@ impl State {
                 let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
+                    if crate::perf_flags::heap_pass_fast() {
+                        if picks.longest_stale {
+                            picks.watch_longest = picks.watch_index.iter().map(|w| w.1.saturating_sub(w.0)).max().unwrap_or(0);
+                            picks.longest_stale = false;
+                        }
+                        // The watches that meet a change `[c0, c1)` begin before `c1` and, being at most
+                        // `watch_longest` long, no earlier than `c0 - watch_longest`. A watch that meets
+                        // several changes is taken once.
+                        let mut met: Vec<(u64, u64)> = Vec::new();
+                        for &(c0, c1) in &changes {
+                            let low = (c0.saturating_sub(picks.watch_longest), 0);
+                            met.extend(picks.watch_index.range(low..(c1, 0)).filter(|&&(_, w1)| w1 > c0));
+                        }
+                        met.sort_unstable();
+                        met.dedup();
+                        for watch in met {
+                            if let Some(at) = picks.by_watch.get(&watch) {
+                                slots.extend(at.iter().copied());
+                            }
+                        }
+                    } else {
+                        for (watch, at) in &picks.by_watch {
+                            if meets(&changes, *watch) {
+                                slots.extend(at.iter().copied());
+                            }
                         }
                     }
                 }
@@ -3726,11 +3778,19 @@ impl State {
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
-        let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
-            .spans
-            .values()
-            .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
-            .collect();
+        let fast = crate::perf_flags::heap_pass_fast();
+        // `LARP_HEAP_PASS_FAST`: the list of spans is kept while no copy gains or loses its first view or moves
+        // its lowest beginning or highest end.
+        let span_of = |span: &Span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?));
+        let spans: std::sync::Arc<Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>> = if fast {
+            let epoch = picks.spans_epoch;
+            if picks.spans_kept.as_ref().is_none_or(|(at, _)| *at != epoch) {
+                picks.spans_kept = Some((epoch, std::sync::Arc::new(picks.spans.values().filter_map(span_of).collect())));
+            }
+            picks.spans_kept.as_ref().map(|(_, list)| list.clone()).unwrap_or_default()
+        } else {
+            std::sync::Arc::new(picks.spans.values().filter_map(span_of).collect())
+        };
         drop(kept);
         let bytes: u64 = spans.iter().map(|s| s.2 - s.1).sum();
         // Memory that is not write-watched is copied whole by every refresh.
@@ -3743,7 +3803,7 @@ impl State {
         static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
         let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
         let whole = whole.get_or_insert_with(Default::default);
-        for (shadow, from, to) in &spans {
+        for (shadow, from, to) in spans.iter() {
             if shadow.unwatched() {
                 // By the copy's number: a copy made where one let go was
                 // (`shadow::let_go_idle`) has never been refreshed.

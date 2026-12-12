@@ -4322,7 +4322,7 @@ fn create() -> windows::core::Result<Host> {
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen;
         // `LARP_HOST_FLOAT` only acts there too.
-        let nvidia = adapter
+        let vendor = adapter
             .as_ref()
             .and_then(|a| a.GetDesc1().ok())
             .map(|d| d.VendorId);

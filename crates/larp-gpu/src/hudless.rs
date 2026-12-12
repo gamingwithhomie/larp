@@ -744,7 +744,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod switch_tests {
     #[test]
     fn hudless_off_words_are_case_insensitive() {
         for value in [

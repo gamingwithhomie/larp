@@ -190,7 +190,7 @@ pub fn run(
     // `LARP_RT=0`: translate as for a host without inline ray queries (below DXR tier 1.1, as the
     // runtime does on such a card): programs keep their walks, which miss, and replacements with
     // ray queries give way to their `no-rt/` builds.
-    if larp_core::switch::off("LARP_RT") {
+    if larp_core::switch::asked("LARP_RT") == Some(false) {
         larp_shader::emit::set_host_inline_rt(false);
         println!("ray queries  off (LARP_RT): translated as for a host below DXR tier 1.1");
     }

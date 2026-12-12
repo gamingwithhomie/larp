@@ -6936,15 +6936,11 @@ impl State {
         // A stencil quad begins the radar background group. Identify its
         // geometry as well as its shader, since menus use the same shader.
         if pipeline.stages.iter().any(|s| s.shader.hash == "2372f66e8b65736f") {
-            self.hud_radar_group = (|| {
-                let Root::Table(table) = self.roots_ref(false).first()? else { return None };
-                let View::Constant(address, 768) = crate::descriptor::view(*table)? else { return None };
-                let mut bytes = [0u8; 16];
-                if !crate::host::read_into(address as *const u8, &mut bytes) { return None; }
-                let x = f32::from_le_bytes(bytes[..4].try_into().ok()?);
-                let translation = f32::from_le_bytes(bytes[12..].try_into().ok()?);
-                Some((x - 0.3229167).abs() < 0.0001 && (translation + 0.97083336).abs() < 0.0001)
-            })().is_some_and(|matched| matched) as u8;
+            self.hud_radar_group = self.ui_constant::<16>(0, 768, 0).is_some_and(|bytes| {
+                let x = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                let translation = f32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+                (x - 0.3229167).abs() < 0.0001 && (translation + 0.97083336).abs() < 0.0001
+            }) as u8;
         }
         let minimap = (|| {
             if !pipeline.stages.iter().any(|s| s.shader.hash == "67e814f3c3be6dac")
@@ -7540,7 +7536,7 @@ fn fit_pause_header(
     viewport: D3D12_VIEWPORT,
     [xx, xy, _, x, yx, yy, _, y]: [f32; 8],
 ) -> Option<D3D12_VIEWPORT> {
-    let authored_width = viewport.Height * 16.0 / 9.0;
+    let authored_width = crate::hud_layout::authored_width(viewport.Height);
     let scale = viewport.Width / authored_width;
     // Both backplate passes use a 16:9-wide stage centered at the top edge.
     let authored_xx = 2.0 / 65520.0;
@@ -7583,7 +7579,7 @@ fn fit_dialog_content(
         return None;
     }
     Some(D3D12_VIEWPORT {
-        Width: viewport.Height * 16.0 / 9.0,
+        Width: crate::hud_layout::authored_width(viewport.Height),
         ..viewport
     })
 }

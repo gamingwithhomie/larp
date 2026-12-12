@@ -175,6 +175,17 @@ pub(crate) fn virtual_size(output: (u32, u32), edges: bool, scale: f32) -> Optio
     Some((base_width.round() as u32, base_height.round() as u32))
 }
 
+/// The width of the 16:9 area the title authors its interface for, at `height`.
+pub fn authored_width(height: f32) -> f32 {
+    height * 16.0 / 9.0
+}
+
+/// The width on each side of the centred 16:9 area of a `width` x `height`
+/// stage; 0 when the stage is no wider.
+pub fn side_gutter(width: f32, height: f32) -> f32 {
+    ((width - authored_width(height)) * 0.5).max(0.0)
+}
+
 /// Whether the screen-edge layout was selected for this run.
 pub fn selected_edges() -> bool {
     EDGES.load(Ordering::Relaxed)
@@ -229,7 +240,7 @@ fn viewport_rect(
 
 #[cfg(test)]
 mod tests {
-    use super::{HudState, presented_state, viewport_rect, virtual_hud_said, virtual_size};
+    use super::{HudState, presented_state, side_gutter, viewport_rect, virtual_hud_said, virtual_size};
     use std::ffi::OsStr;
 
     /// cmd keeps the space in `set LARP_EXPERIMENTAL_VIRTUAL_HUD=0 && larp ...`.
@@ -243,6 +254,15 @@ mod tests {
             assert!(said(on), "{on:?} leaves it on");
         }
         assert!(virtual_hud_said(None));
+    }
+
+    #[test]
+    fn the_side_gutter_tracks_the_stage_at_each_hud_scale() {
+        assert_eq!(side_gutter(3840.0, 2160.0), 0.0);
+        assert_eq!(side_gutter(2560.0, 1600.0), 0.0, "narrower than 16:9");
+        assert_eq!(side_gutter(5160.0, 2160.0), 660.0);
+        assert_eq!(side_gutter(6880.0, 2880.0), 880.0);
+        assert_eq!(side_gutter(7680.0, 2160.0), 1920.0);
     }
 
     #[test]

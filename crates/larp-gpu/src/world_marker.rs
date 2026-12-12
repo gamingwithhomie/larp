@@ -103,7 +103,7 @@ pub(crate) fn transform_constant(pixel: &str) -> Option<(u64, u32)> {
 
 fn scale() -> f32 {
     larp_core::NATIVE_OUTPUT.get().map_or(1.0, |&(w, h)| {
-        (16.0 * h as f32 / (9.0 * w as f32)).min(1.0)
+        (crate::hud_layout::authored_width(h as f32) / w as f32).min(1.0)
     })
 }
 
@@ -252,7 +252,7 @@ fn fit_sprite_for_display(
     canvas_width: i32,
     display_scale: f32,
 ) -> Option<D3D12_VIEWPORT> {
-    let canvas_scale = canvas_width as f32 / (viewport.Height * 16.0 / 9.0);
+    let canvas_scale = canvas_width as f32 / crate::hud_layout::authored_width(viewport.Height);
     fit_at(viewport, anchor, (display_scale * canvas_scale).min(1.0))
 }
 
@@ -261,7 +261,7 @@ pub(crate) fn fit_startup_prompt(
     origin: [f32; 2],
 ) -> Option<D3D12_VIEWPORT> {
     // The title's button groups are anchored near the bottom-right in clip space.
-    let authored_width = viewport.Height * 16.0 / 9.0;
+    let authored_width = crate::hud_layout::authored_width(viewport.Height);
     if viewport.Width <= authored_width
         || !(0.5..=1.0).contains(&origin[0])
         || !(-1.0..=-0.75).contains(&origin[1])

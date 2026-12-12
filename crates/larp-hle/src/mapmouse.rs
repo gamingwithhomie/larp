@@ -245,8 +245,8 @@ pub(crate) fn ptr_ok(at: u64) -> bool {
 /// wider stage.
 fn map_stage_to_canvas(point: [f32; 2], stage: (u32, u32)) -> [f32; 2] {
     let (sw, sh) = (stage.0 as f32, stage.1 as f32);
-    let scale = sw.min(sh * 16.0 / 9.0) / 3840.0;
-    let ox = ((sw - sh * 16.0 / 9.0) * 0.5).max(0.0);
+    let scale = sw.min(larp_gpu::hud_layout::authored_width(sh)) / 3840.0;
+    let ox = larp_gpu::hud_layout::side_gutter(sw, sh);
     let oy = ((sh - sw * 9.0 / 16.0) * 0.5).max(0.0);
     [(point[0] - ox) / scale, (point[1] - oy) / scale]
 }

@@ -1,5 +1,5 @@
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_UINT, DXGI_FORMAT_UNKNOWN};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
 use windows::core::{Interface, s};
 
 use crate::hud_layout::{Frame, HudState};
@@ -86,7 +86,7 @@ fn placement(
     if h == 0 || w * 9 <= h * 16 {
         return None;
     }
-    let band_width = (h * 16 + 4) / 9;
+    let band_width = crate::hud_layout::authored_width(h as f32).round() as u64;
     let left = (w - band_width) / 2;
     let band = [
         left as f32 / w as f32,
@@ -146,42 +146,8 @@ impl Split {
         };
         let cover = pipeline(s!("cover_seams"))?;
         let pick = pipeline(s!("pick_cuts"))?;
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            CreationNodeMask: 1,
-            VisibleNodeMask: 1,
-            ..Default::default()
-        };
-        let resource = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: u64::from(CUT_WORDS) * 4,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_UNKNOWN,
-            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        };
-        let mut cuts: Option<ID3D12Resource> = None;
-        // SAFETY: the descriptions outlive the call.
-        unsafe {
-            device.CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &resource,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &mut cuts,
-            )?;
-        }
-        let cuts = cuts.ok_or_else(windows::core::Error::empty)?;
-        crate::hostmem::committed(crate::hostmem::Pool::HudLayers, &heap, &cuts);
-        crate::residency::set_resource(device, &cuts, crate::residency::Priority::Elevated);
+        let cuts = crate::host::uav_buffer_on(device, crate::hostmem::Pool::HudLayers, u64::from(CUT_WORDS) * 4)
+            .ok_or_else(windows::core::Error::empty)?;
         Ok(Self {
             compute_root,
             cover,
@@ -377,29 +343,7 @@ impl Readback {
         };
         let buffer = match spare {
             Some(buffer) => buffer,
-            None => {
-                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
-                let desc = D3D12_RESOURCE_DESC {
-                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                    Width: 12,
-                    Height: 1,
-                    DepthOrArraySize: 1,
-                    MipLevels: 1,
-                    SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-                    ..Default::default()
-                };
-                let mut made: Option<ID3D12Resource> = None;
-                // SAFETY: a valid description and out pointer.
-                unsafe {
-                    device
-                        .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut made)
-                        .ok()?;
-                }
-                let buffer = made?;
-                crate::hostmem::committed(crate::hostmem::Pool::HudLayers, &heap, &buffer);
-                buffer
-            }
+            None => crate::host::read_back_buffer_on(device, crate::hostmem::Pool::HudLayers, 12)?,
         };
         let order = RECORDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         Some(Self { buffer, device: on, list: list.as_raw() as usize, order, width, band })

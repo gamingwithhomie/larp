@@ -494,7 +494,7 @@ fn interface_area_for(client: [u32; 2], output: (u32, u32), stage: (u32, u32), s
     }
     // The 16:9 interface's width over the output's: under 1 on ultrawide
     // (bars beside it), over 1 on 16:10 (bars above and below).
-    let share = output.1 as f32 * 16.0 / 9.0 / output.0 as f32;
+    let share = crate::hud_layout::authored_width(output.1 as f32) / output.0 as f32;
     if share < 1.0 {
         area[0] += area[2] * (1.0 - share) * 0.5;
         area[2] *= share;
@@ -528,7 +528,7 @@ fn interface_u_scale(size: [u32; 2], plane: [u64; 2]) -> f32 {
     if u64::from(size[0]) * 9 == u64::from(size[1]) * 16 {
         return 0.0;
     }
-    size[0] as f32 / (size[1] as f32 * 16.0 / 9.0)
+    size[0] as f32 / crate::hud_layout::authored_width(size[1] as f32)
 }
 
 /// Whether the interface plane is mapped with [`interface_u_scale`]: a

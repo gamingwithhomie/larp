@@ -97,16 +97,12 @@ impl LoadingViewport {
 
 fn loading_viewport(stage: (u32, u32), surface: [f32; 2], absolute: bool) -> Option<(f32, f32)> {
     let (width, height) = (stage.0 as f32, stage.1 as f32);
-    let author_width = height * 16.0 / 9.0;
+    let author_width = hud_layout::authored_width(height);
     if surface != [width, height] || width <= author_width {
         return None;
     }
     let units = if absolute { 1.0 } else { width };
-    Some(((width - author_width) * 0.5 / units, author_width / units))
-}
-
-fn map_gutter((width, height): (u32, u32)) -> f32 {
-    ((width as f32 - height as f32 * 16.0 / 9.0) * 0.5).max(0.0)
+    Some((hud_layout::side_gutter(width, height) / units, author_width / units))
 }
 
 fn map_marker_viewport(
@@ -116,7 +112,7 @@ fn map_marker_viewport(
 ) -> Option<(f32, f32)> {
     let [width, height] = [stage.0 as f32, stage.1 as f32];
     let [left, top, size, view_height] = viewport;
-    let gutter = map_gutter(stage);
+    let gutter = hud_layout::side_gutter(width, height);
     (surface == [width, height]
         && gutter > 0.0
         && top == 0.0
@@ -212,14 +208,6 @@ mod tests {
             map_marker_viewport((3840, 2160), [3840.0, 2160.0], [0.0, 0.0, 3840.0, 2160.0]),
             None,
         );
-    }
-
-    #[test]
-    fn map_cursor_gutter_tracks_the_active_hud_scale() {
-        assert_eq!(map_gutter((3840, 2160)), 0.0);
-        assert_eq!(map_gutter((5160, 2160)), 660.0);
-        assert_eq!(map_gutter((6880, 2880)), 880.0);
-        assert_eq!(map_gutter((7680, 2160)), 1920.0);
     }
 
     #[test]

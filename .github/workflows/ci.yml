@@ -109,6 +109,12 @@ jobs:
         if: steps.filter.outputs.code_changed == 'true'
         uses: Swatinem/rust-cache@v2
 
+      # crates/larp-gpu/build.rs never downloads; this gives it the FidelityFX SDK files.
+      - name: Fetch FidelityFX SDK sources
+        if: steps.filter.outputs.code_changed == 'true'
+        shell: pwsh
+        run: ./tools/fetch-ffx.ps1
+
       - name: Run workspace unit tests
         if: steps.filter.outputs.code_changed == 'true'
         run: cargo test --workspace

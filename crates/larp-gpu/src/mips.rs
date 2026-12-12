@@ -1084,7 +1084,18 @@ pub fn landed(into: Destination, ok: bool) {
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
-            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), true);
+            let d = detile(
+                &shape,
+                &hosted,
+                new,
+                b.offset,
+                bytes,
+                cpu,
+                image.as_ref(),
+                DETILED_BYTES,
+                kept_check(),
+                gpu_detile_on(),
+            );
             (id, d, shape, new, origin)
         }
     };
@@ -1930,6 +1941,12 @@ fn concurrent_mip_submissions_recheck_under_the_store_lock() {
 
     assert_eq!(checks.load(Relaxed), 1);
     assert_eq!(trimmed.load(Relaxed), 2);
+}
+
+// Keep the GPU compute path opt-in until matched gameplay runs show no frame-time regression.
+fn gpu_detile_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::exact_on("LARP_GPU_MIP_DETILE", "1"))
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change

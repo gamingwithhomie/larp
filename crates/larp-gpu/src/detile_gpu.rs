@@ -445,19 +445,30 @@ mod tests {
             DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC7_UNORM, DXGI_SAMPLE_DESC,
         };
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
-        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+        use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
         // SAFETY: the device, queue, buffers and list live until the fence completes.
         unsafe {
-            let mut debug = None;
-            D3D12GetDebugInterface(&mut debug).expect("D3D12 debug layer");
-            let debug: ID3D12Debug = debug.expect("D3D12 debug layer");
+            let mut debug: Option<ID3D12Debug> = None;
+            if let Err(error) = D3D12GetDebugInterface(&mut debug) {
+                eprintln!("skipping D3D12 detile validation: debug layer unavailable ({error})");
+                return;
+            }
+            let Some(debug) = debug else {
+                eprintln!("skipping D3D12 detile validation: debug layer unavailable");
+                return;
+            };
             debug.EnableDebugLayer();
-            let mut device = None;
+            let mut device: Option<ID3D12Device> = None;
             let adapter = adapter.map(|a| a.cast::<IUnknown>().expect("adapter"));
-            D3D12CreateDevice(adapter.as_ref(), D3D_FEATURE_LEVEL_12_0, &mut device)
-                .expect("D3D12 device");
-            let device: ID3D12Device = device.expect("D3D12 device");
+            if let Err(error) = D3D12CreateDevice(adapter.as_ref(), D3D_FEATURE_LEVEL_12_0, &mut device) {
+                eprintln!("skipping D3D12 detile validation: device unavailable ({error})");
+                return;
+            }
+            let Some(device) = device else {
+                eprintln!("skipping D3D12 detile validation: device unavailable");
+                return;
+            };
             let factory = CreateDXGIFactory1::<IDXGIFactory4>().expect("DXGI factory");
             let active: IDXGIAdapter = factory.EnumAdapterByLuid(device.GetAdapterLuid()).expect("device adapter");
             let desc = active.GetDesc().expect("adapter description");
@@ -630,8 +641,16 @@ mod tests {
                     drop(probe);
                 }
                 fence.SetEventOnCompletion(1, event).expect("fence event");
-                assert_eq!(WaitForSingleObject(event, INFINITE), WAIT_OBJECT_0);
+                let waited = WaitForSingleObject(event, 30_000);
                 let _ = CloseHandle(event);
+                if waited != WAIT_OBJECT_0 {
+                    eprintln!("D3D12 detile verification fence wait failed after 30 s: {:#x}", waited.0);
+                }
+                assert_eq!(
+                    waited,
+                    WAIT_OBJECT_0,
+                    "D3D12 detile verification fence wait failed after 30 s"
+                );
                 for check in checks {
                     let Check { layout, tiled, prepared, texture: _texture, readback, width, height, bpe,
                         swizzle, row_bytes, row_pitch, output_bytes } = check;
@@ -660,7 +679,7 @@ mod tests {
                 }
                 let mut errors = Vec::new();
                 for i in 0..messages.GetNumStoredMessages() {
-                    let mut size = 0;
+                    let mut size: usize = 0;
                     if messages.GetMessage(i, None, &mut size).is_err() || size == 0 { continue; }
                     let mut storage = vec![0u64; size.div_ceil(8)];
                     let message = storage.as_mut_ptr().cast::<D3D12_MESSAGE>();

@@ -914,7 +914,17 @@ impl Shader {
         self.finish_with_exits(None).0
     }
 
-    fn finish_with_exits(mut self, exits: Option<(bool, bool)>) -> (Vec<u8>, usize) {
+    fn finish_with_exits(self, exits: Option<(bool, bool)>) -> (Vec<u8>, usize) {
+        self.finish_observing(exits, |_| {})
+    }
+
+    /// As `finish`, observing the cleaned module before exits are joined.
+    #[cfg(test)]
+    pub(super) fn finish_with(self, inspect: impl FnOnce(&Self)) -> Vec<u8> {
+        self.finish_observing(None, inspect).0
+    }
+
+    fn finish_observing(mut self, exits: Option<(bool, bool)>, inspect: impl FnOnce(&Self)) -> (Vec<u8>, usize) {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -937,6 +947,7 @@ impl Shader {
                 }
             }
         }
+        inspect(&self);
         #[cfg(test)]
         LISTING.with(|l| l.replace(self.m.listing()));
         let pixel = self.program_kind().1 == 0;

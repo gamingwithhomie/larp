@@ -294,14 +294,16 @@ fn fixtures() -> Vec<(&'static str, u32, NativeProgram, Vec<u8>)> {
 
 #[test]
 fn wave32_and_wave64_dxil_parity() {
+    // The compute fixtures share a single entry-block byte offset for the root table.
+    // The pixel fixtures have no table and retain their original DXIL.
     const EXPECTED: &[(&str, usize, &str)] = &[
-        ("cs_w32_loop", 2448, "1079d43d3af897b349176d0246edad4408e5841ea4878320296aeb87580c8278"),
-        ("cs_w32_skip_join", 2692, "3153dc37ecbe9654c653e5d25a47db3f0ade69a043192881ffa637e7663df36b"),
-        ("cs_w64_skip_join_h32", 2668, "56742bcc9feb6ab3dbd6eb5e3cf812db8b436a981a8228efd8902b75df686863"),
-        ("cs_w64_skip_join_h64", 2684, "4a9e172ab5104d33ab528ebf243aeafbe1661c2fb5bb8914502418bda4fd137d"),
-        ("cs_w64_early_out_h32", 2644, "33149e78cf7142aa5ab7bf8961321d87123560681d966618eb02675e3ae5aa39"),
-        ("cs_w32_large", 4752, "6677ed8828430997ca45a68c662c7a79cb5d93d21b1c8e4661b3542468e83bff"),
-        ("cs_w64_large_h32", 3528, "6058178501c058a24a2899316386285d14c13273503990b5e88f2b8856dd624a"),
+        ("cs_w32_loop", 2448, "68a027fd6212f8f6211117c71484620b29078fa8fcd280a13b5c0191021be7ab"),
+        ("cs_w32_skip_join", 2680, "4927fd5855d41848235f412c63cf0ce72b53d83356f8351c937436de649da08c"),
+        ("cs_w64_skip_join_h32", 2660, "fc40f39fc75cf19f780db159bb6128b175e23458a55f33a8fcfe6d755cc860f3"),
+        ("cs_w64_skip_join_h64", 2676, "a2ac84a2a0bb9d0e718b9cbf01aca0145c64943cb63d75d186104a0419e26695"),
+        ("cs_w64_early_out_h32", 2644, "34b279b3047100ac1cde0a2145253903c2d36e419feca2c84a4df59c05ea984a"),
+        ("cs_w32_large", 4652, "44455967b63df93f695766972f21e7a72453c56d6234c708661320d27decbbd6"),
+        ("cs_w64_large_h32", 3468, "fea839f80a18e1834c538977e766465a2a479e0f08b7709606020ef55731c2a5"),
         ("ps_w32_lane", 1490, "cf05ef3807229852d1c12e720467ebf4c373add6c2691b7430f4629733faf84d"),
         ("ps_w64_lane", 1498, "b150d01cc63218a0db163038fd252741129f49c991ec751ff7f482e2f9f6064b"),
     ];

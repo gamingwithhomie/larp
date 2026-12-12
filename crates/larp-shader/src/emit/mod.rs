@@ -822,9 +822,7 @@ fn emit_forms(
     // no such loop.
     let kept = matches!(&chosen, Ok(shader)
         if LOOP_BARRIER_FORMS.with_borrow(|forms| forms[mark..].contains(&shader.dxil)));
-    let one_wave = matches!(native.io,
-        crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64);
-    let paired = (kept && one_wave).then(|| lane_pairs(c, native, p));
+    let paired = (kept && one_console_wave(native)).then(|| lane_pairs(c, native, p));
     LOOP_BARRIER_FORMS.with_borrow_mut(|forms| forms.truncate(mark));
     if let Some(Ok((shader, wave))) = paired
         && wave != Some(64)
@@ -832,6 +830,16 @@ fn emit_forms(
         return Ok(shader);
     }
     chosen
+}
+
+/// Whether `native` is a compute program whose thread group is one console wave of 64 lanes:
+/// what [`emit_forms`] may take as lane pairs once it has lowered the program. Its translation
+/// then depends on `bitcode/pairs.rs` too, which [`by_hash::rules_for`] keys for such a program
+/// with a loop.
+pub(super) fn one_console_wave(native: &NativeProgram) -> bool {
+    native.wave64
+        && matches!(native.io,
+            crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64)
 }
 
 thread_local! {

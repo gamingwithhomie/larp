@@ -1395,7 +1395,7 @@ fn corner_index_mask() -> u32 {
 /// a group then share nothing; each is a host wave of the group's `threads / 2` host
 /// threads), or a group of one console wave that does: it is the one host wave, so each
 /// lane of a pair reads and writes its own addresses of the group memory in the console's
-/// order, and a group barrier is left as the fence of memory it was.
+/// order, and a group barrier, which all its threads reach together, is kept.
 fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
     let per_lane = structure::structure(p)?;
     let wide: std::collections::HashSet<usize> =

@@ -3635,9 +3635,7 @@ thread_local! {
 /// reaches.
 ///
 /// CS_Emit_Dynamic_Model_Skinned (ae0deeafe219c15c) has such a loop at 0x1c00-0x1c5c. Each lane
-/// takes a slot of a ring in LDS, and it walks back to the slot before when that one is full. Three
-/// runs on an RTX 4080 under Proton lost the card (Xid 109). The two that reported their
-/// submissions had this program in the oldest one still running. In
+/// takes a slot of a ring in LDS, and it walks back to the slot before when that one is full. In
 /// CS_UpdateProjDecalTrailMeshIndices (f38f83439083b9ef), the halves exchange a lane mask in the
 /// test of such a loop.
 ///

@@ -24,6 +24,8 @@ mod run;
 mod shader;
 mod startup_report;
 mod subrender;
+#[cfg(windows)]
+mod tdr_cmd;
 mod translate;
 mod ziplogs;
 
@@ -181,12 +183,29 @@ enum Command {
         apply: bool,
     },
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
-    ZipLogs,
+    ZipLogs {
+        /// The active play log when the launcher writes it outside the package.
+        #[arg(long)]
+        play_log: Option<PathBuf>,
+    },
     /// Report startup timings from the latest play.log without starting the game.
     StartupReport {
         /// Use a specific log instead of looking in the usual logs folders.
         #[arg(long, value_name = "FILE")]
         log: Option<PathBuf>,
+    },
+    /// Show or set Windows' GPU timeout (`TdrDelay`, `TdrDdiDelay`) so slow
+    /// frames are not reset as a hung GPU. Setting needs Administrator and a
+    /// restart of Windows.
+    #[cfg(windows)]
+    Tdr {
+        /// Seconds the GPU may take before Windows resets it (5 to 60). Only
+        /// raises: a value already at or above it is kept.
+        #[arg(long, value_name = "SECONDS")]
+        delay: Option<u32>,
+        /// Delete both values, back to Windows' defaults.
+        #[arg(long, conflicts_with = "delay")]
+        reset: bool,
     },
     /// Inspect or configure NVIDIA's driver profile for larp: shader heap
     /// (`0x001ABC0F`), isolated DXCache directory (`0x00199FFF`), and shader
@@ -346,8 +365,10 @@ fn main() -> Result<()> {
             recommend::run(exe.as_deref(), apply, heap)
         }
         Command::Config => show_config(),
-        Command::ZipLogs => ziplogs::run(),
+        Command::ZipLogs { play_log } => ziplogs::run(play_log.as_deref()),
         Command::StartupReport { log } => startup_report::run(log),
+        #[cfg(windows)]
+        Command::Tdr { delay, reset } => tdr_cmd::command(delay, reset),
         #[cfg(windows)]
         Command::NvProfile {
             mb,

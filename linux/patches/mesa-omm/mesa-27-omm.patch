@@ -1,0 +1,2338 @@
+diff --git a/src/amd/vulkan/bvh/bvh_defines.h b/src/amd/vulkan/bvh/bvh_defines.h
+index 889b3e1..c5d21f4 100644
+--- a/src/amd/vulkan/bvh/bvh_defines.h
++++ b/src/amd/vulkan/bvh/bvh_defines.h
+@@ -21,6 +21,17 @@
+ #define RADV_INSTANCE_NO_FORCE_NOT_OPAQUE          (1u << 30)
+ #define RADV_INSTANCE_TRIANGLE_FACING_CULL_DISABLE (1u << 29)
+ #define RADV_INSTANCE_TRIANGLE_FLIP_FACING         (1u << 28)
++#define RADV_INSTANCE_DISABLE_MICROMAPS            (1u << 27)
++#define RADV_INSTANCE_FORCE_2_STATE_MICROMAPS      (1u << 26)
++
++#define RADV_GFX12_INSTANCE_DISABLE_MICROMAPS       (1ul << 52)
++#define RADV_GFX12_INSTANCE_FORCE_2_STATE_MICROMAPS (1ul << 53)
++
++/* [ special_index:2, subdivision_level:4, special_index_enable:1, addr:57 ] */
++#define RADV_MICROMAP_ADDR_SPECIAL_INDEX_ENABLE    (0x1ul << 57)
++#define RADV_MICROMAP_ADDR_SUBDIVISION_LEVEL_SHIFT 58
++#define RADV_MICROMAP_ADDR_SPECIAL_INDEX_SHIFT     62
++#define RADV_MICROMAP_ADDR_ADDR_MASK               (~(0x7ful << 57))
+ 
+ #define RADV_BLAS_POINTER_FORCE_OPAQUE     (1ul << 54)
+ #define RADV_BLAS_POINTER_FORCE_NON_OPAQUE (1ul << 55)
+@@ -46,19 +57,48 @@
+ typedef uint16_t float16_t;
+ typedef struct radv_aabb16 radv_aabb16;
+ typedef struct radv_accel_struct_header radv_accel_struct_header;
++typedef struct radv_accel_struct_serialization_header_base radv_accel_struct_serialization_header_base;
++typedef struct radv_micromap_addr radv_micromap_addr;
+ #endif
+ 
+-struct radv_accel_struct_serialization_header {
++struct radv_accel_struct_serialization_header_base {
+    uint8_t driver_uuid[VK_UUID_SIZE];
+    uint8_t accel_struct_compat[VK_UUID_SIZE];
+    uint64_t serialization_size;
+    uint64_t compacted_size;
++};
++
++struct radv_tlas_serialization_header {
++   radv_accel_struct_serialization_header_base base;
+    uint64_t instance_count;
+ #ifndef VULKAN
+    uint64_t instances[];
+ #endif
+ };
+ 
++struct radv_blas_serialization_block {
++   uint32_t type;
++   uint32_t reserved;
++   uint64_t buffer_count;
++#ifndef VULKAN
++   uint64_t buffers[];
++#endif
++};
++
++struct radv_blas_serialization_header {
++   radv_accel_struct_serialization_header_base base;
++   uint64_t block_count;
++#ifndef VULKAN
++   struct radv_blas_serialization_block blocks[];
++#endif
++};
++
++struct radv_micromap_addr {
++   uint32_t offset;
++   uint32_t addr_lo;
++   uint32_t addr_hi;
++};
++
+ struct radv_accel_struct_geometry_info {
+    uint32_t primitive_count;
+    uint32_t flags;
+@@ -67,7 +107,7 @@ struct radv_accel_struct_geometry_info {
+ 
+ struct radv_bvh_triangle_node {
+    float coords[3][3];
+-   uint32_t reserved[3];
++   radv_micromap_addr micromap_addr;
+    uint32_t triangle_id;
+    /* flags in upper 4 bits */
+    uint32_t geometry_id_and_flags;
+@@ -188,6 +228,9 @@ struct radv_gfx12_instance_node_user_data {
+ /* Size of a primitive pair description in bits. */
+ #define RADV_GFX12_PRIMITIVE_NODE_PAIR_DESC_SIZE 29
+ 
++/* 24 dwords is enought space for two triangles and leaves space for the pair desc. */
++#define RADV_GFX12_PRIMITIVE_NODE_MICROMAP_OFFSET 24 * 4
++
+ struct radv_gfx12_primitive_node {
+    uint32_t dwords[32];
+ };
+@@ -222,7 +265,7 @@ struct radv_accel_struct_header {
+    /* Padd the struct to a multiple of 8 bytes so member offsets match between C and GLSL if radv_accel_struct_header is
+     * nested.
+     */
+-   uint32_t padding2;
++   uint32_t has_micromaps;
+ };
+ 
+ struct radv_accel_struct_header_gfx12 {
+@@ -233,10 +276,24 @@ struct radv_accel_struct_header_gfx12 {
+    radv_gfx12_box_child instance_children[4];
+ };
+ 
++struct radv_micromap_prefix_sum_partition {
++   uint32_t start;
++   uint32_t local_sum;
++};
++
++struct radv_micromap_triangle_header {
++   uint32_t offset;
++   uint32_t level;
++};
++
+ #ifdef VULKAN
+-TYPE(radv_accel_struct_serialization_header, 8);
++TYPE(radv_accel_struct_serialization_header_base, 8);
++TYPE(radv_blas_serialization_block, 8);
++TYPE(radv_blas_serialization_header, 8);
++TYPE(radv_tlas_serialization_header, 8);
+ TYPE(radv_accel_struct_header, 8);
+ TYPE(radv_accel_struct_header_gfx12, 8);
++TYPE(radv_micromap_addr, 4);
+ TYPE(radv_bvh_triangle_node, 4);
+ TYPE(radv_bvh_aabb_node, 4);
+ TYPE(radv_bvh_instance_node, 8);
+@@ -247,6 +304,8 @@ TYPE(radv_gfx12_instance_node, 8);
+ TYPE(radv_gfx12_instance_node_user_data, 4);
+ TYPE(radv_gfx12_primitive_node, 4);
+ TYPE(radv_triangle_encode_task, 4);
++TYPE(radv_micromap_prefix_sum_partition, 4);
++TYPE(radv_micromap_triangle_header, 4);
+ #endif
+ 
+ struct radv_header_init_data {
+@@ -260,6 +319,7 @@ struct radv_header_init_data {
+    uint32_t geometry_count;
+    uint32_t leaf_node_offsets_offset;
+    uint32_t build_flags;
++   uint32_t has_micromaps;
+ };
+ 
+ #ifdef VULKAN
+@@ -279,7 +339,7 @@ struct copy_args {
+ };
+ 
+ #define RADV_ENCODE_BUILD_FLAGS                                                                                        \
+-   (VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | VK_BUILD_FLAG_HAS_QUADS | RADV_BUILD_FLAG_USE_BOX16 | RADV_BUILD_FLAG_NO_INFS)
++   (VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | VK_BUILD_FLAG_HAS_QUADS | VK_BUILD_FLAG_HAS_MICROMAPS | RADV_BUILD_FLAG_USE_BOX16 | RADV_BUILD_FLAG_NO_INFS)
+ 
+ struct encode_args {
+    VOID_REF intermediate_bvh;
+@@ -291,7 +351,7 @@ struct encode_args {
+ };
+ 
+ #define RADV_ENCODE_GFX12_BUILD_FLAGS                                                                                  \
+-   (VK_BUILD_FLAG_HAS_QUADS | RADV_BUILD_FLAG_PAIR_COMPRESS_TRIANGLES | RADV_BUILD_FLAG_BATCH_COMPRESS_TRIANGLES |     \
++   (VK_BUILD_FLAG_HAS_QUADS | VK_BUILD_FLAG_HAS_MICROMAPS | RADV_BUILD_FLAG_PAIR_COMPRESS_TRIANGLES | RADV_BUILD_FLAG_BATCH_COMPRESS_TRIANGLES |     \
+     RADV_BUILD_FLAG_WRITE_LEAF_NODE_OFFSETS)
+ 
+ struct encode_gfx12_args {
+@@ -321,7 +381,8 @@ struct header_args {
+    REF(radv_header_init_data) headers;
+ };
+ 
+-#define RADV_UPDATE_BUILD_FLAGS (VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | RADV_BUILD_FLAG_UPDATE_IN_PLACE)
++#define RADV_UPDATE_BUILD_FLAGS                                                                                        \
++   (VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | VK_BUILD_FLAG_HAS_MICROMAPS | RADV_BUILD_FLAG_UPDATE_IN_PLACE)
+ 
+ struct update_args {
+    REF(radv_accel_struct_header) src;
+@@ -333,7 +394,8 @@ struct update_args {
+ };
+ 
+ #define RADV_UPDATE_GFX12_BUILD_FLAGS                                                                                  \
+-   (VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | RADV_BUILD_FLAG_UPDATE_SINGLE_GEOMETRY | RADV_BUILD_FLAG_UPDATE_IN_PLACE)
++   (VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | VK_BUILD_FLAG_HAS_MICROMAPS | RADV_BUILD_FLAG_UPDATE_SINGLE_GEOMETRY |        \
++    RADV_BUILD_FLAG_UPDATE_IN_PLACE)
+ 
+ struct update_gfx12_args {
+    REF(radv_accel_struct_header_gfx12) src;
+@@ -346,6 +408,30 @@ struct update_gfx12_args {
+    vk_bvh_geometry_data geom_data0;
+ };
+ 
++struct micromap_prefix_sum_args {
++   VOID_REF triangles;
++   REF(radv_micromap_prefix_sum_partition) partitions;
++   REF(uint32_t) local_offsets;
++   uint32_t partition_count;
++   uint32_t stride;
++};
++
++struct micromap_copy_args {
++   VOID_REF src_addr;
++   VOID_REF dst_addr;
++};
++
++struct micromap_transcode_args {
++   VOID_REF triangles;
++   VOID_REF data;
++   VOID_REF dst;
++   REF(radv_micromap_prefix_sum_partition) partitions;
++   REF(uint32_t) local_offsets;
++   uint32_t triangle_count;
++   uint32_t data_offset;
++   uint32_t stride;
++};
++
+ #define RADV_IR_HEADER_ENCODE_TRIANGLES_INVOCATIONS_X       0
+ #define RADV_IR_HEADER_ENCODE_TRIANGLES_INVOCATIONS_Y       1
+ #define RADV_IR_HEADER_ENCODE_TRIANGLES_INVOCATIONS_Z       2
+diff --git a/src/amd/vulkan/bvh/bvh_helpers.h b/src/amd/vulkan/bvh/bvh_helpers.h
+index 8b5d848..7c40aa9 100644
+--- a/src/amd/vulkan/bvh/bvh_helpers.h
++++ b/src/amd/vulkan/bvh/bvh_helpers.h
+@@ -73,6 +73,10 @@ radv_encode_sbt_offset_and_flags(uint32_t src)
+       ret |= RADV_INSTANCE_TRIANGLE_FACING_CULL_DISABLE;
+    if ((flags & VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR) != 0)
+       ret |= RADV_INSTANCE_TRIANGLE_FLIP_FACING;
++   if ((flags & VK_GEOMETRY_INSTANCE_DISABLE_OPACITY_MICROMAPS_BIT_KHR) != 0)
++      ret |= RADV_INSTANCE_DISABLE_MICROMAPS;
++   if ((flags & VK_GEOMETRY_INSTANCE_FORCE_OPACITY_MICROMAP_2_STATE_BIT_KHR) != 0)
++      ret |= RADV_INSTANCE_FORCE_2_STATE_MICROMAPS;
+    return ret;
+ }
+ 
+@@ -138,4 +142,10 @@ spirv_instruction(set = "MesaInternal", id = SpvOpFConvertRDMesa) float16_t radv
+ #define RADV_TEST_BUILD_FLAG_USE_BOX16 ((BUILD_FLAGS & RADV_BUILD_FLAG_USE_BOX16) != 0)
+ #endif
+ 
++uint64_t
++radv_micromap_addr_get_addr(radv_micromap_addr addr)
++{
++   return packUint2x32(uvec2(addr.addr_lo, addr.addr_hi));
++}
++
+ #endif /* BUILD_HELPERS_H */
+diff --git a/src/amd/vulkan/bvh/copy.comp b/src/amd/vulkan/bvh/copy.comp
+index 9f04e8d..2a8bbf5 100644
+--- a/src/amd/vulkan/bvh/copy.comp
++++ b/src/amd/vulkan/bvh/copy.comp
+@@ -27,25 +27,23 @@ main(void)
+    uint64_t copy_dst_addr = args.dst_addr;
+ 
+    if (args.mode == RADV_COPY_MODE_DESERIALIZE) {
+-      copy_src_addr += SIZEOF(radv_accel_struct_serialization_header) +
+-                       DEREF(REF(radv_accel_struct_serialization_header)(args.src_addr)).instance_count * SIZEOF(uint64_t);
+-
++      radv_accel_struct_serialization_header_base serialization_header =
++         DEREF(REF(radv_accel_struct_serialization_header_base)(args.src_addr));
++      copy_src_addr += serialization_header.serialization_size - serialization_header.compacted_size;
+    }
+ 
+    REF(radv_accel_struct_header) header = REF(radv_accel_struct_header)(copy_src_addr);
+    uint64_t size = DEREF(header).compacted_size;
+ 
+    if (args.mode == RADV_COPY_MODE_SERIALIZE) {
+-      uint64_t instance_count = DEREF(header).instance_count;
+-
+-      copy_dst_addr += SIZEOF(radv_accel_struct_serialization_header) + instance_count * SIZEOF(uint64_t);
++      uint64_t serialization_size = DEREF(header).serialization_size;
++      copy_dst_addr += serialization_size - size;
+ 
+       if (global_id == 0) {
+-         REF(radv_accel_struct_serialization_header) ser_header =
+-            REF(radv_accel_struct_serialization_header)(args.dst_addr);
+-         DEREF(ser_header).serialization_size = DEREF(header).serialization_size;
++         REF(radv_accel_struct_serialization_header_base) ser_header =
++            REF(radv_accel_struct_serialization_header_base)(args.dst_addr);
++         DEREF(ser_header).serialization_size = serialization_size;
+          DEREF(ser_header).compacted_size = size;
+-         DEREF(ser_header).instance_count = instance_count;
+       }
+    }
+ 
+diff --git a/src/amd/vulkan/bvh/copy_addrs.comp b/src/amd/vulkan/bvh/copy_addrs.comp
+index 5a8d019..5e0dbc7 100644
+--- a/src/amd/vulkan/bvh/copy_addrs.comp
++++ b/src/amd/vulkan/bvh/copy_addrs.comp
+@@ -26,42 +26,106 @@ main(void)
+    uint64_t accel_struct_addr = args.mode == RADV_COPY_MODE_SERIALIZE ? args.src_addr : args.dst_addr;
+    uint64_t serialized_addr = args.mode == RADV_COPY_MODE_SERIALIZE ? args.dst_addr : args.src_addr;
+ 
+-   uint64_t blas_addrs = serialized_addr + SIZEOF(radv_accel_struct_serialization_header);
++   radv_accel_struct_header header = DEREF(REF(radv_accel_struct_header)(accel_struct_addr));
+ 
+-   radv_accel_struct_serialization_header serialization_header =
+-      DEREF(REF(radv_accel_struct_serialization_header)(serialized_addr));
++   if (header.type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR) {
++      uint64_t blas_addrs = serialized_addr + SIZEOF(radv_tlas_serialization_header);
+ 
+-   radv_accel_struct_header header = DEREF(REF(radv_accel_struct_header)(accel_struct_addr));
++      if (global_id == 0) {
++         REF(radv_tlas_serialization_header) serialization_header =
++            REF(radv_tlas_serialization_header)(serialized_addr);
++         DEREF(serialization_header).instance_count = header.primitive_count;
++      }
++
++      for (uint32_t i = global_id; i < header.primitive_count; i += total_invocations) {
++         if (RADV_TEST_BUILD_FLAG_BVH8) {
++            uint64_t instance_offset_addr = accel_struct_addr + (header.leaf_node_offsets_offset + i * 4);
++            uint64_t instance_addr =
++               accel_struct_addr + (header.bvh_offset + DEREF(REF(uint32_t)(instance_offset_addr)));
++            REF(radv_gfx12_instance_node) instance_node = REF(radv_gfx12_instance_node)(instance_addr);
++            REF(radv_gfx12_instance_node_user_data) instance_data =
++               REF(radv_gfx12_instance_node_user_data)(instance_addr + SIZEOF(radv_gfx12_instance_node));
++
++            if (args.mode == RADV_COPY_MODE_SERIALIZE) {
++               DEREF(INDEX(uint64_t, blas_addrs, i)) =
++                  node_to_addr(DEREF(instance_node).pointer_flags_bvh_addr) - DEREF(instance_data).bvh_offset;
++            } else {
++               uint32_t bvh_offset = DEREF(instance_data).bvh_offset;
++
++               /* Replace the address while keeping the pointer flags. */
++               uint64_t pointer_flags_bvh_addr = DEREF(instance_node).pointer_flags_bvh_addr;
++               uint64_t blas_addr = DEREF(INDEX(uint64_t, blas_addrs, i));
++               DEREF(instance_node).pointer_flags_bvh_addr =
++                  (pointer_flags_bvh_addr & 0xFFC0000000000000ul) | addr_to_node(blas_addr + bvh_offset);
++            }
++         } else {
++            REF(radv_bvh_instance_node) instance_node =
++               INDEX(radv_bvh_instance_node, accel_struct_addr + header.leaf_nodes_offset, i);
++
++            uint32_t bvh_offset = DEREF(instance_node).bvh_offset;
++            if (args.mode == RADV_COPY_MODE_SERIALIZE)
++               DEREF(INDEX(uint64_t, blas_addrs, i)) = node_to_addr(DEREF(instance_node).bvh_ptr) - bvh_offset;
++            else
++               DEREF(instance_node).bvh_ptr = addr_to_node(DEREF(INDEX(uint64_t, blas_addrs, i)) + bvh_offset);
++         }
++      }
++   } else if (header.type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR) {
++      REF(radv_blas_serialization_block) block =
++         REF(radv_blas_serialization_block)(serialized_addr + SIZEOF(radv_blas_serialization_header));
+ 
+-   for (uint32_t i = global_id; i < serialization_header.instance_count; i += total_invocations) {
+-      if (RADV_TEST_BUILD_FLAG_BVH8) {
+-         uint64_t instance_offset_addr = accel_struct_addr + (header.leaf_node_offsets_offset + i * 4);
+-         uint64_t instance_addr = accel_struct_addr + (header.bvh_offset + DEREF(REF(uint32_t)(instance_offset_addr)));
+-         REF(radv_gfx12_instance_node) instance_node = REF(radv_gfx12_instance_node)(instance_addr);
+-         REF(radv_gfx12_instance_node_user_data) instance_data =
+-            REF(radv_gfx12_instance_node_user_data)(instance_addr + SIZEOF(radv_gfx12_instance_node));
++      bool has_micromaps = header.has_micromaps != 0;
++
++      if (global_id == 0) {
++         REF(radv_blas_serialization_header) serialization_header =
++            REF(radv_blas_serialization_header)(serialized_addr);
++         DEREF(serialization_header).block_count = 0xFFFFFFFF00000000ul + (has_micromaps ? 1ul : 0ul);
++
++         if (has_micromaps) {
++            DEREF(block).type = VK_ACCELERATION_STRUCTURE_SERIALIZED_BLOCK_TYPE_OPACITY_MICROMAP_KHR;
++            DEREF(block).buffer_count = header.primitive_count;
++         }
++      }
++
++      if (!has_micromaps)
++         return;
++
++      uint64_t serialized_addrs =
++         serialized_addr + SIZEOF(radv_blas_serialization_header) + SIZEOF(radv_blas_serialization_block);
++
++      for (uint32_t i = global_id; i < header.primitive_count; i += total_invocations) {
++         radv_micromap_addr micromap_addr;
++         if (RADV_TEST_BUILD_FLAG_BVH8) {
++            VOID_REF triangle_node = accel_struct_addr + header.leaf_nodes_offset + SIZEOF(radv_gfx12_primitive_node);
++            micromap_addr = DEREF(REF(radv_micromap_addr)(triangle_node + RADV_GFX12_PRIMITIVE_NODE_MICROMAP_OFFSET));
++         } else {
++            REF(radv_bvh_triangle_node) triangle_node =
++               INDEX(radv_bvh_triangle_node, accel_struct_addr + header.leaf_nodes_offset, i);
++            micromap_addr = DEREF(triangle_node).micromap_addr;
++         }
+ 
++         uint64_t micromap_addr64 = radv_micromap_addr_get_addr(micromap_addr);
+          if (args.mode == RADV_COPY_MODE_SERIALIZE) {
+-            DEREF(INDEX(uint64_t, blas_addrs, i)) =
+-               node_to_addr(DEREF(instance_node).pointer_flags_bvh_addr) - DEREF(instance_data).bvh_offset;
++            DEREF(INDEX(uint64_t, serialized_addrs, i)) =
++               (micromap_addr64 | 0xffff000000000000ul) - micromap_addr.offset;
+          } else {
+-            uint32_t bvh_offset = DEREF(instance_data).bvh_offset;
++            uint64_t loaded_addr = DEREF(INDEX(uint64_t, serialized_addrs, i));
++            micromap_addr64 = (micromap_addr64 & (~RADV_MICROMAP_ADDR_ADDR_MASK)) |
++                              ((loaded_addr + micromap_addr.offset) & RADV_MICROMAP_ADDR_ADDR_MASK);
+ 
+-            /* Replace the address while keeping the pointer flags. */
+-            uint64_t pointer_flags_bvh_addr = DEREF(instance_node).pointer_flags_bvh_addr;
+-            uint64_t blas_addr = DEREF(INDEX(uint64_t, blas_addrs, i));
+-            DEREF(instance_node).pointer_flags_bvh_addr =
+-               (pointer_flags_bvh_addr & 0xFFC0000000000000ul) | addr_to_node(blas_addr + bvh_offset);
++            if (RADV_TEST_BUILD_FLAG_BVH8) {
++               VOID_REF triangle_node =
++                  accel_struct_addr + header.leaf_nodes_offset + SIZEOF(radv_gfx12_primitive_node);
++               REF(radv_micromap_addr) dst_micromap_addr =
++                  REF(radv_micromap_addr)(triangle_node + RADV_GFX12_PRIMITIVE_NODE_MICROMAP_OFFSET);
++               DEREF(dst_micromap_addr).addr_lo = uint32_t(micromap_addr64 & 0xffffffff);
++               DEREF(dst_micromap_addr).addr_hi = uint32_t(micromap_addr64 >> 32);
++            } else {
++               REF(radv_bvh_triangle_node) triangle_node =
++                  INDEX(radv_bvh_triangle_node, accel_struct_addr + header.leaf_nodes_offset, i);
++               DEREF(triangle_node).micromap_addr.addr_lo = uint32_t(micromap_addr64 & 0xffffffff);
++               DEREF(triangle_node).micromap_addr.addr_hi = uint32_t(micromap_addr64 >> 32);
++            }
+          }
+-      } else {
+-         REF(radv_bvh_instance_node) instance_node =
+-            INDEX(radv_bvh_instance_node, accel_struct_addr + header.leaf_nodes_offset, i);
+-
+-         uint32_t bvh_offset = DEREF(instance_node).bvh_offset;
+-         if (args.mode == RADV_COPY_MODE_SERIALIZE)
+-            DEREF(INDEX(uint64_t, blas_addrs, i)) = node_to_addr(DEREF(instance_node).bvh_ptr) - bvh_offset;
+-         else
+-            DEREF(instance_node).bvh_ptr = addr_to_node(DEREF(INDEX(uint64_t, blas_addrs, i)) + bvh_offset);
+       }
+    }
+ }
+diff --git a/src/amd/vulkan/bvh/encode.comp b/src/amd/vulkan/bvh/encode.comp
+index b3b68fa..d716abd 100644
+--- a/src/amd/vulkan/bvh/encode.comp
++++ b/src/amd/vulkan/bvh/encode.comp
+@@ -63,11 +63,11 @@ main()
+       case VK_GEOMETRY_TYPE_TRIANGLES_KHR: {
+          output_leaf_node_size = SIZEOF(radv_bvh_triangle_node);
+ 
+-         vk_ir_triangle_node src_node =
+-            DEREF(REF(vk_ir_triangle_node)(OFFSET(args.intermediate_bvh, gl_GlobalInvocationID.x * ir_leaf_node_size)));
++         REF(vk_ir_triangle_node) src_node =
++            REF(vk_ir_triangle_node)(OFFSET(args.intermediate_bvh, gl_GlobalInvocationID.x * ir_leaf_node_size));
+          VOID_REF dst_node = OFFSET(args.output_bvh, dst_leaf_offset + gl_GlobalInvocationID.x * output_leaf_node_size);
+ 
+-         radv_encode_triangle_gfx10_3(dst_node, src_node);
++         radv_encode_triangle_gfx10_3(dst_node, DEREF(src_node), vk_ir_triangle_node_get_micromap(src_node));
+ 
+          break;
+       }
+diff --git a/src/amd/vulkan/bvh/encode.h b/src/amd/vulkan/bvh/encode.h
+index b1f1943..c1172bf 100644
+--- a/src/amd/vulkan/bvh/encode.h
++++ b/src/amd/vulkan/bvh/encode.h
+@@ -13,6 +13,36 @@
+ #include "bvh_helpers.h"
+ #include "invocation_cluster.h"
+ 
++radv_micromap_addr
++radv_encode_micromap_addr(vk_ir_triangle_node_micromap src)
++{
++   bool use_special_index = src.opacity_index < 0;
++
++   uint64_t opacity_addr = packUint2x32(uvec2(src.opacity_addr_lo, src.opacity_addr_hi));
++
++   radv_micromap_triangle_header micromap_header;
++   micromap_header.offset = 0;
++   micromap_header.level = 0;
++   if (!use_special_index) {
++      micromap_header = DEREF(
++         INDEX(radv_micromap_triangle_header, opacity_addr + SIZEOF(radv_accel_struct_header), src.opacity_index));
++   }
++
++   uint64_t micromap_addr = OFFSET(opacity_addr, micromap_header.offset) & RADV_MICROMAP_ADDR_ADDR_MASK;
++   if (use_special_index) {
++      micromap_addr = (uint64_t((-src.opacity_index) - 1) << RADV_MICROMAP_ADDR_SPECIAL_INDEX_SHIFT) |
++                      RADV_MICROMAP_ADDR_SPECIAL_INDEX_ENABLE;
++   } else {
++      micromap_addr |= uint64_t(micromap_header.level) << RADV_MICROMAP_ADDR_SUBDIVISION_LEVEL_SHIFT;
++   }
++
++   radv_micromap_addr result;
++   result.offset = micromap_header.offset;
++   result.addr_lo = uint32_t(micromap_addr & 0xffffffff);
++   result.addr_hi = uint32_t(micromap_addr >> 32);
++   return result;
++}
++
+ void
+ radv_encode_aabb_gfx10_3(VOID_REF dst_addr, vk_ir_aabb_node src)
+ {
+@@ -47,8 +77,9 @@ radv_encode_instance_gfx10_3(VOID_REF dst_addr, vk_ir_instance_node src)
+    DEREF(dst).instance_id = src.instance_id;
+ }
+ 
++#if ((VK_USED_BUILD_FLAGS & VK_BUILD_FLAG_HAS_MICROMAPS) != 0)
+ void
+-radv_encode_triangle_gfx10_3(VOID_REF dst_addr, vk_ir_triangle_node src)
++radv_encode_triangle_gfx10_3(VOID_REF dst_addr, vk_ir_triangle_node src, vk_ir_triangle_node_micromap micromap)
+ {
+    REF(radv_bvh_triangle_node) dst = REF(radv_bvh_triangle_node)(dst_addr);
+ 
+@@ -58,12 +89,16 @@ radv_encode_triangle_gfx10_3(VOID_REF dst_addr, vk_ir_triangle_node src)
+       barycentrics_control |= (opaque ? 128 : 0);
+    }
+ 
++   if (VK_TEST_BUILD_FLAG_HAS_MICROMAPS)
++      DEREF(dst).micromap_addr = radv_encode_micromap_addr(micromap);
++
+    DEREF(dst).coords = src.coords;
+    DEREF(dst).triangle_id = src.triangle_id;
+    DEREF(dst).geometry_id_and_flags = src.geometry_id_and_flags;
+    DEREF(dst).id = barycentrics_control;
+ }
+ #endif
++#endif
+ 
+ struct bit_writer {
+    uint64_t addr;
+@@ -204,8 +239,9 @@ radv_gfx12_box_node_encoder_get_child(radv_gfx12_box_node_encoder encoder, vk_aa
+ #define RADV_GFX12_UPDATABLE_PRIMITIVE_NODE_INDICES_MIDPOINT_OFFSET                                                    \
+    (align(RADV_GFX12_PRIMITIVE_NODE_HEADER_SIZE, 32) / 8 + 9 * 2 * 4 + 2 * 4)
+ 
++#if ((VK_USED_BUILD_FLAGS & VK_BUILD_FLAG_HAS_MICROMAPS) != 0)
+ void
+-radv_encode_triangle_gfx12(VOID_REF dst, vk_ir_triangle_node src)
++radv_encode_triangle_gfx12(VOID_REF dst, vk_ir_triangle_node src, vk_ir_triangle_node_micromap micromap)
+ {
+    bit_writer child_writer;
+    bit_writer_init(child_writer, dst);
+@@ -237,6 +273,16 @@ radv_encode_triangle_gfx12(VOID_REF dst, vk_ir_triangle_node src)
+    bit_writer_write(child_writer, src.geometry_id_and_flags & 0xfffffff, 28);
+    bit_writer_write(child_writer, src.triangle_id, 28);
+ 
++   if (VK_TEST_BUILD_FLAG_HAS_MICROMAPS) {
++      radv_micromap_addr micromap_addr = radv_encode_micromap_addr(micromap);
++
++      bit_writer_skip_to(child_writer, RADV_GFX12_PRIMITIVE_NODE_MICROMAP_OFFSET * 8);
++
++      bit_writer_write(child_writer, micromap_addr.offset, 32);
++      bit_writer_write(child_writer, micromap_addr.addr_lo, 32);
++      bit_writer_write(child_writer, micromap_addr.addr_hi, 32);
++   }
++
+    bit_writer_skip_to(child_writer, 32 * 32 - RADV_GFX12_PRIMITIVE_NODE_PAIR_DESC_SIZE);
+ 
+    uint32_t opaque = (src.geometry_id_and_flags & VK_GEOMETRY_OPAQUE) != 0 ? 1 : 0;
+@@ -257,7 +303,8 @@ radv_encode_triangle_gfx12(VOID_REF dst, vk_ir_triangle_node src)
+ }
+ 
+ void
+-radv_encode_triangle_gfx12(VOID_REF dst, vk_ir_triangle_node src0, vk_ir_triangle_node src1)
++radv_encode_triangle_gfx12(VOID_REF dst, vk_ir_triangle_node src0, vk_ir_triangle_node src1,
++                           vk_ir_triangle_node_micromap micromap0, vk_ir_triangle_node_micromap micromap1)
+ {
+    bit_writer child_writer;
+    bit_writer_init(child_writer, dst);
+@@ -302,6 +349,21 @@ radv_encode_triangle_gfx12(VOID_REF dst, vk_ir_triangle_node src0, vk_ir_triangl
+    bit_writer_write(child_writer, src0.triangle_id, 28);
+    bit_writer_write(child_writer, src1.triangle_id, 28);
+ 
++   if (VK_TEST_BUILD_FLAG_HAS_MICROMAPS) {
++      radv_micromap_addr micromap_addr0 = radv_encode_micromap_addr(micromap0);
++      radv_micromap_addr micromap_addr1 = radv_encode_micromap_addr(micromap1);
++
++      bit_writer_skip_to(child_writer, RADV_GFX12_PRIMITIVE_NODE_MICROMAP_OFFSET * 8);
++
++      bit_writer_write(child_writer, micromap_addr0.offset, 32);
++      bit_writer_write(child_writer, micromap_addr0.addr_lo, 32);
++      bit_writer_write(child_writer, micromap_addr0.addr_hi, 32);
++
++      bit_writer_write(child_writer, micromap_addr1.offset, 32);
++      bit_writer_write(child_writer, micromap_addr1.addr_lo, 32);
++      bit_writer_write(child_writer, micromap_addr1.addr_hi, 32);
++   }
++
+    bit_writer_skip_to(child_writer, 32 * 32 - RADV_GFX12_PRIMITIVE_NODE_PAIR_DESC_SIZE);
+ 
+    uint32_t opaque0 = (src0.geometry_id_and_flags & VK_GEOMETRY_OPAQUE) != 0 ? 1 : 0;
+@@ -321,6 +383,7 @@ radv_encode_triangle_gfx12(VOID_REF dst, vk_ir_triangle_node src0, vk_ir_triangl
+ 
+    bit_writer_finish(child_writer);
+ }
++#endif
+ 
+ void
+ radv_encode_aabb_gfx12(VOID_REF dst, vk_ir_aabb_node src)
+@@ -410,8 +473,13 @@ radv_encode_instance_gfx12(VOID_REF dst_addr, vk_ir_instance_node src, uint32_t
+ 
+    uint64_t bvh_addr = addr_to_node(src.base_ptr + blas_header.base.bvh_offset);
+    bvh_addr |= radv_encode_blas_pointer_flags(flags, blas_header.base.geometry_type);
+-   DEREF(dst).pointer_flags_bvh_addr = bvh_addr;
+ 
++   if ((flags & VK_GEOMETRY_INSTANCE_FORCE_OPACITY_MICROMAP_2_STATE_BIT_KHR) != 0)
++      bvh_addr |= RADV_GFX12_INSTANCE_FORCE_2_STATE_MICROMAPS;
++   if ((flags & VK_GEOMETRY_INSTANCE_DISABLE_OPACITY_MICROMAPS_BIT_KHR) != 0)
++      bvh_addr |= RADV_GFX12_INSTANCE_DISABLE_MICROMAPS;
++
++   DEREF(dst).pointer_flags_bvh_addr = bvh_addr;
+    DEREF(dst).parent_id = parent_id;
+    DEREF(dst).cull_mask_user_data = (src.sbt_offset_and_flags & 0xffffff) | (src.custom_instance_and_mask & 0xff000000);
+ 
+diff --git a/src/amd/vulkan/bvh/encode_gfx12.comp b/src/amd/vulkan/bvh/encode_gfx12.comp
+index 342311c..61d65b7 100644
+--- a/src/amd/vulkan/bvh/encode_gfx12.comp
++++ b/src/amd/vulkan/bvh/encode_gfx12.comp
+@@ -285,21 +285,25 @@ encode_gfx12(uint32_t ir_leaf_node_size, REF(vk_ir_box_node) intermediate_intern
+ 
+             switch (args.geometry_type) {
+             case VK_GEOMETRY_TYPE_TRIANGLES_KHR: {
+-               vk_ir_triangle_node src_node0 = DEREF(REF(vk_ir_triangle_node)(OFFSET(args.intermediate_bvh, offset)));
++               REF(vk_ir_triangle_node) src_node0_ref = REF(vk_ir_triangle_node)(OFFSET(args.intermediate_bvh, offset));
++               vk_ir_triangle_node src_node0 = DEREF(src_node0_ref);
++               vk_ir_triangle_node_micromap micromap0 = vk_ir_triangle_node_get_micromap(src_node0_ref);
+ 
+                bool opaque = (src_node0.geometry_id_and_flags & VK_GEOMETRY_OPAQUE) != 0;
+                cull_flags = opaque ? VK_BVH_BOX_FLAG_ONLY_OPAQUE : VK_BVH_BOX_FLAG_NO_OPAQUE;
+ 
+                if (RADV_TEST_BUILD_FLAG_PAIR_COMPRESS_TRIANGLES && second_child != RADV_BVH_INVALID_NODE) {
+-                  vk_ir_triangle_node src_node1 =
+-                     DEREF(REF(vk_ir_triangle_node)(OFFSET(args.intermediate_bvh, ir_id_to_offset(second_child))));
++                  REF(vk_ir_triangle_node) src_node1_ref =
++                     REF(vk_ir_triangle_node)(OFFSET(args.intermediate_bvh, ir_id_to_offset(second_child)));
++                  vk_ir_triangle_node src_node1 = DEREF(src_node1_ref);
++                  vk_ir_triangle_node_micromap micromap1 = vk_ir_triangle_node_get_micromap(src_node1_ref);
+ 
+                   opaque = (src_node1.geometry_id_and_flags & VK_GEOMETRY_OPAQUE) != 0;
+                   cull_flags &= opaque ? VK_BVH_BOX_FLAG_ONLY_OPAQUE : VK_BVH_BOX_FLAG_NO_OPAQUE;
+ 
+-                  radv_encode_triangle_gfx12(dst_child_addr, src_node0, src_node1);
++                  radv_encode_triangle_gfx12(dst_child_addr, src_node0, src_node1, micromap0, micromap1);
+                } else {
+-                  radv_encode_triangle_gfx12(dst_child_addr, src_node0);
++                  radv_encode_triangle_gfx12(dst_child_addr, src_node0, micromap0);
+                }
+                break;
+             }
+diff --git a/src/amd/vulkan/bvh/header.comp b/src/amd/vulkan/bvh/header.comp
+index 6c6d53f..1e36ed2 100644
+--- a/src/amd/vulkan/bvh/header.comp
++++ b/src/amd/vulkan/bvh/header.comp
+@@ -32,14 +32,18 @@ main(void)
+ 
+    uint32_t compacted_size = data.bvh_offset + DEREF(data.src).dst_node_offset;
+ 
+-   uint32_t blas_addrs_size = 0;
++   uint32_t serialization_metadata_size = 0;
+    if (data.type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR)
+-      blas_addrs_size = data.primitive_count * SIZEOF(uint64_t);
++      serialization_metadata_size = SIZEOF(radv_tlas_serialization_header) + SIZEOF(uint64_t) * data.primitive_count;
++   else {
++      serialization_metadata_size = SIZEOF(radv_blas_serialization_header);
++      if (data.has_micromaps != 0)
++         serialization_metadata_size += SIZEOF(radv_blas_serialization_block) + SIZEOF(uint64_t) * data.primitive_count;
++   }
+ 
+-   uint32_t serialization_size =
+-      compacted_size + align(SIZEOF(radv_accel_struct_serialization_header) + blas_addrs_size, 128);
++   uint32_t serialization_size = compacted_size + align(serialization_metadata_size, 128);
+ 
+-   uint32_t size = serialization_size - SIZEOF(radv_accel_struct_serialization_header) - blas_addrs_size;
++   uint32_t size = serialization_size - serialization_metadata_size;
+ 
+    DEREF(data.dst).compacted_size = compacted_size;
+    DEREF(data.dst).serialization_size = serialization_size;
+@@ -55,5 +59,6 @@ main(void)
+       (data.type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR ? data.primitive_count : 0);
+    DEREF(data.dst).leaf_node_offsets_offset = data.leaf_node_offsets_offset;
+    DEREF(data.dst).build_flags = data.build_flags;
++   DEREF(data.dst).has_micromaps = data.has_micromaps;
+    DEREF(data.dst).type = data.type;
+ }
+diff --git a/src/amd/vulkan/bvh/meson.build b/src/amd/vulkan/bvh/meson.build
+index e69c48f..dba6898 100644
+--- a/src/amd/vulkan/bvh/meson.build
++++ b/src/amd/vulkan/bvh/meson.build
+@@ -26,6 +26,18 @@ bvh_shaders = [
+     'header.comp',
+     'header',
+   ],
++  [
++    'micromap_global_prefix_sum.comp',
++    'micromap_global_prefix_sum',
++  ],
++  [
++    'micromap_local_prefix_sum.comp',
++    'micromap_local_prefix_sum',
++  ],
++  [
++    'micromap_transcode.comp',
++    'micromap_transcode',
++  ],
+   [
+     'update.comp',
+     'update',
+diff --git a/src/amd/vulkan/bvh/micromap_global_prefix_sum.comp b/src/amd/vulkan/bvh/micromap_global_prefix_sum.comp
+new file mode 100644
+index 0000000..7f2899f
+--- /dev/null
++++ b/src/amd/vulkan/bvh/micromap_global_prefix_sum.comp
+@@ -0,0 +1,81 @@
++/*
++ * Copyright © 2025 Valve Corporation
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#version 460
++
++#extension GL_GOOGLE_include_directive : require
++
++#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_scalar_block_layout : require
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_buffer_reference2 : require
++#extension GL_KHR_memory_scope_semantics : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++#extension GL_KHR_shader_subgroup_ballot : require
++#extension GL_KHR_shader_subgroup_basic : require
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++#define VK_USED_BUILD_FLAGS (0)
++#include "bvh_helpers.h"
++
++layout(push_constant) uniform CONSTS
++{
++   micromap_prefix_sum_args args;
++};
++
++struct VkMicromapTriangleKHR {
++   uint32_t dataOffset;
++   uint16_t subdivisionLevel;
++   uint16_t format;
++};
++
++TYPE(VkMicromapTriangleKHR, 4);
++
++void
++main(void)
++{
++   uint32_t global_id = gl_GlobalInvocationID.x;
++
++   REF(radv_micromap_prefix_sum_partition) current_partition =
++      INDEX(radv_micromap_prefix_sum_partition, args.partitions, global_id);
++
++   uint32_t partition_size = 0;
++   if (global_id < args.partition_count)
++      partition_size = DEREF(current_partition).local_sum;
++
++   uint32_t prefix_sum = subgroupExclusiveAdd(partition_size);
++
++   for (int32_t lookback_index = int32_t(global_id) - int32_t(gl_SubgroupSize); lookback_index >= 0;
++        lookback_index -= int32_t(gl_SubgroupSize)) {
++      REF(radv_micromap_prefix_sum_partition) previous_partition =
++         INDEX(radv_micromap_prefix_sum_partition, args.partitions, lookback_index);
++
++      uint32_t previous_partition_size = DEREF(previous_partition).local_sum;
++      prefix_sum += subgroupAdd(previous_partition_size);
++
++      uint32_t start = 0;
++      if (gl_SubgroupInvocationID == 0) {
++         start = atomicLoad(DEREF(previous_partition).start, gl_ScopeDevice, gl_StorageSemanticsBuffer,
++                            gl_SemanticsAcquire | gl_SemanticsMakeVisible);
++      }
++      start = subgroupBroadcast(start, 0);
++
++      if (start != 0) {
++         prefix_sum += start;
++         break;
++      }
++   }
++
++   if (global_id < args.partition_count) {
++      atomicStore(DEREF(current_partition).start, prefix_sum, gl_ScopeDevice, gl_StorageSemanticsBuffer,
++                  gl_SemanticsRelease | gl_SemanticsMakeAvailable);
++   }
++}
+\ No newline at end of file
+diff --git a/src/amd/vulkan/bvh/micromap_local_prefix_sum.comp b/src/amd/vulkan/bvh/micromap_local_prefix_sum.comp
+new file mode 100644
+index 0000000..747bde2
+--- /dev/null
++++ b/src/amd/vulkan/bvh/micromap_local_prefix_sum.comp
+@@ -0,0 +1,58 @@
++/*
++ * Copyright © 2025 Valve Corporation
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#version 460
++
++#extension GL_GOOGLE_include_directive : require
++
++#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_scalar_block_layout : require
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_buffer_reference2 : require
++#extension GL_KHR_shader_subgroup_arithmetic : require
++#extension GL_KHR_shader_subgroup_ballot : require
++#extension GL_KHR_shader_subgroup_basic : require
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++#define VK_USED_BUILD_FLAGS (0)
++#include "bvh_helpers.h"
++
++layout(push_constant) uniform CONSTS
++{
++   micromap_prefix_sum_args args;
++};
++
++struct VkMicromapTriangleKHR {
++   uint32_t dataOffset;
++   uint16_t subdivisionLevel;
++   uint16_t format;
++};
++
++TYPE(VkMicromapTriangleKHR, 4);
++
++void
++main(void)
++{
++   uint32_t global_id = gl_GlobalInvocationID.x;
++
++   VkMicromapTriangleKHR triangle = DEREF(REF(VkMicromapTriangleKHR)(args.triangles + global_id * args.stride));
++
++   uint32_t data_count = 1u << (triangle.subdivisionLevel * 2);
++   uint32_t dword_count = max(data_count * 2 / 32, 1);
++
++   uint32_t prefix_sum = subgroupExclusiveAdd(dword_count);
++   DEREF(INDEX(uint32_t, args.local_offsets, global_id)) = prefix_sum;
++
++   if (gl_SubgroupInvocationID == subgroupBallotFindMSB(subgroupBallot(true))) {
++      DEREF(INDEX(radv_micromap_prefix_sum_partition, args.partitions, global_id / gl_SubgroupSize)).local_sum =
++         prefix_sum + dword_count;
++   }
++}
+\ No newline at end of file
+diff --git a/src/amd/vulkan/bvh/micromap_transcode.comp b/src/amd/vulkan/bvh/micromap_transcode.comp
+new file mode 100644
+index 0000000..b767f43
+--- /dev/null
++++ b/src/amd/vulkan/bvh/micromap_transcode.comp
+@@ -0,0 +1,155 @@
++/*
++ * Copyright © 2025 Valve Corporation
++ *
++ * SPDX-License-Identifier: MIT
++ */
++
++#version 460
++
++#extension GL_GOOGLE_include_directive : require
++
++#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
++#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
++#extension GL_EXT_scalar_block_layout : require
++#extension GL_EXT_buffer_reference : require
++#extension GL_EXT_buffer_reference2 : require
++
++layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
++
++#define VK_USED_BUILD_FLAGS (0)
++#include "bvh_helpers.h"
++
++layout(push_constant) uniform CONSTS
++{
++   micromap_transcode_args args;
++};
++
++#define VK_OPACITY_MICROMAP_FORMAT_2_STATE_EXT 1
++#define VK_OPACITY_MICROMAP_FORMAT_4_STATE_EXT 2
++
++struct VkMicromapTriangleKHR {
++   uint32_t dataOffset;
++   uint16_t subdivisionLevel;
++   uint16_t format;
++};
++
++TYPE(VkMicromapTriangleKHR, 4);
++
++void
++main(void)
++{
++   uint32_t global_id = gl_GlobalInvocationID.x;
++
++   uint32_t search_index = DIV_ROUND_UP(args.triangle_count, 64) / 2;
++   uint32_t search_step = search_index / 2;
++   radv_micromap_prefix_sum_partition current_partition;
++   while (true) {
++      current_partition = DEREF(INDEX(radv_micromap_prefix_sum_partition, args.partitions, search_index));
++      if (global_id >= current_partition.start && global_id < current_partition.start + current_partition.local_sum) {
++         break;
++      } else if (global_id < current_partition.start) {
++         search_index -= search_step;
++      } else {
++         search_index += search_step;
++      }
++      search_step /= 2;
++   }
++
++   VkMicromapTriangleKHR triangle;
++
++   uint32_t data_count;
++   uint32_t dword_count;
++   int32_t dword_index;
++
++   search_index = min(search_index * 64 + 32, args.triangle_count - 1);
++   search_step = 16;
++   uint32_t local_prefix_sum = 0;
++   for (uint32_t i = 0; i < 6; i++) {
++      local_prefix_sum = DEREF(INDEX(uint32_t, args.local_offsets, search_index));
++
++      triangle = DEREF(REF(VkMicromapTriangleKHR)(args.triangles + search_index * args.stride));
++
++      data_count = 1u << (triangle.subdivisionLevel * 2);
++      dword_count = max(data_count * 2 / 32, 1);
++      dword_index = int32_t(global_id) - int32_t(current_partition.start) - int32_t(local_prefix_sum);
++
++      if (dword_index < 0) {
++         search_index -= min(search_step, search_index);
++         search_step /= 2;
++      } else if (search_index == args.triangle_count - 1 || dword_index < dword_count) {
++         break;
++      } else {
++         search_index = min(search_index + search_step, args.triangle_count - 1);
++         search_step /= 2;
++      }
++   }
++
++   if (dword_index >= dword_count)
++      return;
++
++   uint64_t data = args.data + triangle.dataOffset;
++
++   uint32_t src_bits = 2;
++   if (triangle.format == VK_OPACITY_MICROMAP_FORMAT_2_STATE_EXT)
++      src_bits = 1;
++
++   uint32_t dst = 0;
++
++   /* Reorder the triangles to optimize the index calculation during traversal. */
++   for (uint32_t j = 0; j < 16; j++) {
++      uint32_t dst_index = dword_index * 16 + j;
++
++      /* Floating point sqrt seems to have enough precision. */
++      uint32_t iv_reversed = uint32_t(sqrt(float(dst_index)));
++      uint32_t iu = dst_index - iv_reversed * iv_reversed;
++      uint32_t iv = (1u << triangle.subdivisionLevel) - 1 - iv_reversed;
++
++      /* Convert the u/v index into the index of the triangle:
++       * https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_opacity_micromap.html#_reference_code
++       */
++      uint32_t other_triangle = iu & 1;
++      iu /= 2;
++      uint32_t iw = (~(iu + iv)) - other_triangle;
++
++      uint32_t b0 = ~(iu ^ iw);
++      b0 &= ((1u << triangle.subdivisionLevel) - 1u);
++      uint32_t t = (iu ^ iv) & b0;
++
++      uint32_t f = t;
++      f ^= f >> 1u;
++      f ^= f >> 2u;
++      f ^= f >> 4u;
++      f ^= f >> 8u;
++      uint32_t b1 = ((f ^ iu) & ~b0) | t;
++
++      b0 = (b0 | (b0 << 8u)) & 0x00ff00ffu;
++      b0 = (b0 | (b0 << 4u)) & 0x0f0f0f0fu;
++      b0 = (b0 | (b0 << 2u)) & 0x33333333u;
++      b0 = (b0 | (b0 << 1u)) & 0x55555555u;
++      b1 = (b1 | (b1 << 8u)) & 0x00ff00ffu;
++      b1 = (b1 | (b1 << 4u)) & 0x0f0f0f0fu;
++      b1 = (b1 | (b1 << 2u)) & 0x33333333u;
++      b1 = (b1 | (b1 << 1u)) & 0x55555555u;
++
++      uint32_t src_index = (b0 | (b1 << 1u)) & (data_count - 1);
++
++      uint32_t src = DEREF(REF(uint32_t)(data + (src_index * src_bits / 32) * 4));
++      src = (src >> ((src_index * src_bits) & 0x1f)) & ((1 << src_bits) - 1);
++
++      dst = dst | (src << (j * 2));
++   }
++
++   uint32_t dst_offset = args.data_offset + global_id * SIZEOF(uint32_t);
++   DEREF(REF(uint32_t)(args.dst + dst_offset)) = dst;
++
++   if (dword_index == 0) {
++      uint32_t header_offset = SIZEOF(radv_accel_struct_header) + search_index * SIZEOF(radv_micromap_triangle_header);
++      radv_micromap_triangle_header header;
++      header.offset = dst_offset;
++      header.level = triangle.subdivisionLevel;
++      DEREF(REF(radv_micromap_triangle_header)(args.dst + header_offset)) = header;
++   }
++}
+\ No newline at end of file
+diff --git a/src/amd/vulkan/bvh/update.h b/src/amd/vulkan/bvh/update.h
+index 5de0a6b..8748f13 100644
+--- a/src/amd/vulkan/bvh/update.h
++++ b/src/amd/vulkan/bvh/update.h
+@@ -51,10 +51,17 @@ radv_build_triangle(inout vk_aabb bounds, VOID_REF dst_ptr, vk_bvh_geometry_data
+    vk_ir_triangle_node node;
+    radv_get_triangle(bounds, node, geom_data, global_id);
+ 
++   vk_ir_triangle_node_micromap micromap;
++   if (VK_TEST_BUILD_FLAG_HAS_MICROMAPS) {
++      micromap.opacity_addr_lo = unpackUint2x32(geom_data.micromap_addr).x;
++      micromap.opacity_addr_hi = unpackUint2x32(geom_data.micromap_addr).y;
++      micromap.opacity_index = vk_load_micromap_index(geom_data, global_id);
++   }
++
+    if (gfx12)
+-      radv_encode_triangle_gfx12(dst_ptr, node);
++      radv_encode_triangle_gfx12(dst_ptr, node, micromap);
+    else
+-      radv_encode_triangle_gfx10_3(dst_ptr, node);
++      radv_encode_triangle_gfx10_3(dst_ptr, node, micromap);
+ }
+ 
+ void
+@@ -70,7 +77,16 @@ radv_build_triangle(inout vk_aabb bounds, VOID_REF dst_ptr, vk_bvh_geometry_data
+    vk_ir_triangle_node second_node;
+    radv_get_triangle(bounds, second_node, second_geom_data, second_primitive_index);
+ 
+-   radv_encode_triangle_gfx12(dst_ptr, node, second_node);
++   vk_ir_triangle_node_micromap m0, m1;
++   if (VK_TEST_BUILD_FLAG_HAS_MICROMAPS) {
++      m0.opacity_addr_lo = unpackUint2x32(geom_data.micromap_addr).x;
++      m0.opacity_addr_hi = unpackUint2x32(geom_data.micromap_addr).y;
++      m0.opacity_index = vk_load_micromap_index(geom_data, primitive_index);
++      m1.opacity_addr_lo = unpackUint2x32(second_geom_data.micromap_addr).x;
++      m1.opacity_addr_hi = unpackUint2x32(second_geom_data.micromap_addr).y;
++      m1.opacity_index = vk_load_micromap_index(second_geom_data, second_primitive_index);
++   }
++   radv_encode_triangle_gfx12(dst_ptr, node, second_node, m0, m1);
+ }
+ 
+ void
+diff --git a/src/amd/vulkan/meta/radv_meta.h b/src/amd/vulkan/meta/radv_meta.h
+index 73be48d..ef19a69 100644
+--- a/src/amd/vulkan/meta/radv_meta.h
++++ b/src/amd/vulkan/meta/radv_meta.h
+@@ -134,6 +134,10 @@ enum radv_meta_object_key_type {
+    RADV_META_OBJECT_KEY_BVH_ENCODE_TRIANGLES_GFX12,
+    RADV_META_OBJECT_KEY_BVH_UPDATE,
+    RADV_META_OBJECT_KEY_BVH_HEADER,
++   RADV_META_OBJECT_KEY_MICROMAP_COPY,
++   RADV_META_OBJECT_KEY_MICROMAP_LOCAL_PREFIX_SUM,
++   RADV_META_OBJECT_KEY_MICROMAP_GLOBAL_PREFIX_SUM,
++   RADV_META_OBJECT_KEY_MICROMAP_TRANSCODE,
+    RADV_META_OBJECT_KEY_UPDATE_MEMORY_BATCH,
+ };
+ 
+diff --git a/src/amd/vulkan/nir/radv_nir_lower_ray_queries.c b/src/amd/vulkan/nir/radv_nir_lower_ray_queries.c
+index c6687fa..4777810 100644
+--- a/src/amd/vulkan/nir/radv_nir_lower_ray_queries.c
++++ b/src/amd/vulkan/nir/radv_nir_lower_ray_queries.c
+@@ -571,6 +571,7 @@ lower_rq_proceed(nir_builder *b, nir_intrinsic_instr *instr, struct ray_query_va
+       .stack_entries = vars->stack_entries,
+       .ignore_cull_mask = ignore_cull_mask,
+       .tmin_zero = tmin_zero,
++      .has_opacity_micromap = b->shader->info.ray_query_has_opacity_micromap,
+       .stack_store_cb = store_stack_entry,
+       .stack_load_cb = load_stack_entry,
+       .aabb_cb = handle_candidate_aabb,
+diff --git a/src/amd/vulkan/nir/radv_nir_rt_common.c b/src/amd/vulkan/nir/radv_nir_rt_common.c
+index 6bebb4a..d3f51df 100644
+--- a/src/amd/vulkan/nir/radv_nir_rt_common.c
++++ b/src/amd/vulkan/nir/radv_nir_rt_common.c
+@@ -13,6 +13,7 @@
+ 
+ #include "radv_device.h"
+ #include "radv_physical_device.h"
++#include "radv_shader.h"
+ 
+ static nir_def *build_node_to_addr(const struct radv_compiler_info *compiler_info, nir_builder *b, nir_def *node,
+                                    bool skip_type_and);
+@@ -566,15 +567,112 @@ radv_build_accel_struct_token(nir_builder *b, const struct radv_compiler_info *c
+  * is assumed to be an actual hit. */
+ static nir_def *
+ hit_is_opaque(nir_builder *b, nir_def *sbt_offset_and_flags, const struct radv_ray_flags *ray_flags,
+-              nir_def *geometry_id_and_flags)
++              nir_def *geometry_id_and_flags, nir_def *opacity)
+ {
+-   nir_def *opaque = nir_uge_imm(b, nir_ior(b, geometry_id_and_flags, sbt_offset_and_flags),
+-                                 RADV_INSTANCE_FORCE_OPAQUE | RADV_INSTANCE_NO_FORCE_NOT_OPAQUE);
++   nir_def *opaque;
++   nir_def *combined_flags = nir_ior(b, geometry_id_and_flags, sbt_offset_and_flags);
++   if (opacity) {
++      opaque = nir_ieq_imm(b, opacity, VK_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_OPAQUE_KHR);
++      opaque = nir_bcsel(b, nir_test_mask(b, sbt_offset_and_flags, RADV_INSTANCE_FORCE_OPAQUE), nir_imm_bool(b, true),
++                         opaque);
++      opaque = nir_bcsel(b, nir_ieq_imm(b, nir_iand_imm(b, sbt_offset_and_flags, RADV_INSTANCE_NO_FORCE_NOT_OPAQUE), 0),
++                         nir_imm_bool(b, false), opaque);
++   } else {
++      opaque =
++         nir_uge(b, combined_flags, nir_imm_int(b, RADV_INSTANCE_FORCE_OPAQUE | RADV_INSTANCE_NO_FORCE_NOT_OPAQUE));
++   }
++
+    opaque = nir_bcsel(b, ray_flags->force_opaque, nir_imm_true(b), opaque);
+    opaque = nir_bcsel(b, ray_flags->force_not_opaque, nir_imm_false(b), opaque);
+    return opaque;
+ }
+ 
++static nir_def *
++load_opacity(nir_builder *b, nir_def *addr, nir_def *level, nir_def *barycentrics)
++{
++   nir_def *triangle_count = nir_ishl(b, nir_imm_int(b, 1), level);
++   nir_def *max_triangle_index_v = nir_iadd_imm(b, triangle_count, -1);
++   nir_def *triangle_count_f = nir_i2f32(b, triangle_count);
++
++   nir_def *fu = nir_fmul(b, nir_channel(b, barycentrics, 0), triangle_count_f);
++   nir_def *fv = nir_fmul(b, nir_channel(b, barycentrics, 1), triangle_count_f);
++
++   nir_def *iu = nir_imul_imm(b, nir_f2i32(b, fu), 2);
++   nir_def *iv = nir_f2i32(b, fv);
++
++   nir_def *fu_fract = nir_ffract(b, fu);
++   nir_def *fv_fract = nir_ffract(b, fv);
++
++   /* if The sum is >1, we are inside the second triangle of a triangle pair with some iu,iv integer coordinates. */
++   nir_def *other_triangle = nir_fgt_imm(b, nir_fadd(b, fu_fract, fv_fract), 1.0);
++   iu = nir_bcsel(b, other_triangle, nir_iadd_imm(b, iu, 1), iu);
++
++   /* iv counting from v2. */
++   nir_def *iv_reversed = nir_isub(b, max_triangle_index_v, iv);
++
++   /* Reduce iu if the index would be out of bounds otherwise. */
++   nir_def *overflow = nir_ige(b, iu, nir_imul_imm(b, iv_reversed, 2));
++   iu = nir_bcsel(b, overflow, nir_imul_imm(b, iv_reversed, 2), iu);
++
++   /* The micro triangles are arranged in rows, which allows us to index them using a multiplication instead of
++    * performing many bitwise operations to compute the space filling curve of the spec.
++    */
++   nir_def *num_row_triangles_reversed = nir_imul(b, iv_reversed, iv_reversed);
++
++   nir_def *index = nir_iadd(b, num_row_triangles_reversed, iu);
++
++   nir_def *load_addr = nir_iadd(b, addr, nir_u2u64(b, nir_udiv_imm(b, index, 4)));
++
++   nir_def *data = nir_u2u32(b, nir_load_global(b, 1, 8, load_addr));
++   nir_def *bit_offset = nir_imul_imm(b, nir_umod(b, index, nir_imm_int(b, 4)), 2);
++
++   return nir_isub_imm(b, -1, nir_iand_imm(b, nir_ishr(b, data, bit_offset), 0b11));
++}
++
++static nir_def *
++get_opacity(nir_builder *b, const struct radv_compiler_info *compiler_info, const struct radv_ray_traversal_args *args,
++            nir_def *addr, nir_def *barycentrics, nir_def *force_2_state, nir_def *disable)
++{
++   nir_def *addr_hi = nir_channel(b, addr, 1);
++   nir_def *use_special_index = nir_test_mask(b, addr_hi, RADV_MICROMAP_ADDR_SPECIAL_INDEX_ENABLE >> 32);
++
++   nir_def *ignored, *non_ignored, *special_index, *loaded;
++   nir_push_if(b, disable);
++   {
++      ignored = nir_imm_int(b, VK_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_UNKNOWN_OPAQUE_KHR);
++   }
++   nir_push_else(b, NULL);
++   {
++      nir_push_if(b, use_special_index);
++      {
++         special_index = nir_isub_imm(b, -1, nir_ushr_imm(b, addr_hi, RADV_MICROMAP_ADDR_SPECIAL_INDEX_SHIFT - 32));
++      }
++      nir_push_else(b, NULL);
++      {
++         nir_def *level = nir_ubitfield_extract_imm(b, addr_hi, RADV_MICROMAP_ADDR_SUBDIVISION_LEVEL_SHIFT - 32, 4);
++
++         if (compiler_info->ac->gfx_level >= GFX9)
++            addr_hi = nir_ior_imm(b, addr_hi, 0xffff0000);
++         else
++            addr_hi = nir_iand_imm(b, addr_hi, 0xffff);
++
++         loaded = load_opacity(b, nir_pack_64_2x32_split(b, nir_channel(b, addr, 0), addr_hi), level, barycentrics);
++      }
++      nir_pop_if(b, NULL);
++      non_ignored = nir_if_phi(b, special_index, loaded);
++
++      force_2_state =
++         nir_ior(b, force_2_state, nir_test_mask(b, args->flags, SpvRayFlagsForceOpacityMicromap2StateKHRMask));
++
++      nir_def *is_4_state = nir_ilt(b, non_ignored, nir_imm_int(b, VK_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_OPAQUE_KHR));
++
++      non_ignored = nir_bcsel(b, nir_iand(b, force_2_state, is_4_state), nir_iadd_imm(b, non_ignored, 2), non_ignored);
++   }
++   nir_pop_if(b, NULL);
++
++   return nir_if_phi(b, ignored, non_ignored);
++}
++
+ static nir_def *
+ create_bvh_descriptor(nir_builder *b, const struct radv_compiler_info *compiler_info, struct radv_ray_flags *ray_flags,
+                       nir_def **midpoint_sort_disabled)
+@@ -634,7 +732,7 @@ insert_traversal_triangle_case(const struct radv_compiler_info *compiler_info, n
+    if (!args->triangle_cb)
+       return;
+ 
+-   struct radv_triangle_intersection intersection;
++   struct radv_triangle_intersection intersection = {0};
+    intersection.t = nir_channel(b, result, 0);
+    nir_def *div = nir_channel(b, result, 1);
+    intersection.t = nir_fdiv(b, intersection.t, div);
+@@ -669,19 +767,48 @@ insert_traversal_triangle_case(const struct radv_compiler_info *compiler_info, n
+       nir_push_if(b, not_cull);
+       {
+          intersection.base.node_addr = build_node_to_addr(compiler_info, b, bvh_node, false);
+-         nir_def *triangle_info = nir_load_global(
+-            b, 2, 32,
+-            nir_iadd_imm(b, intersection.base.node_addr, offsetof(struct radv_bvh_triangle_node, triangle_id)));
+-         intersection.base.primitive_id = nir_channel(b, triangle_info, 0);
+-         intersection.base.geometry_id_and_flags = nir_channel(b, triangle_info, 1);
++
++         nir_def *divs[2] = {div, div};
++
++         nir_def *opacity = NULL;
++         if (args->has_opacity_micromap) {
++            nir_def *triangle_info =
++               nir_load_global(b, 4, 32,
++                               nir_iadd_imm(b, intersection.base.node_addr,
++                                            offsetof(struct radv_bvh_triangle_node, micromap_addr.addr_lo)));
++            nir_def *micromap_addr = nir_channels(b, triangle_info, 0x3);
++            intersection.base.primitive_id = nir_channel(b, triangle_info, 2);
++            intersection.base.geometry_id_and_flags = nir_channel(b, triangle_info, 3);
++
++            intersection.barycentrics = nir_fdiv(b, nir_channels(b, result, 0xc), nir_vec(b, divs, 2));
++
++            nir_def *instance_flags = nir_load_deref(b, args->vars.sbt_offset_and_flags);
++            nir_def *force_2_state = nir_test_mask(b, instance_flags, RADV_INSTANCE_FORCE_2_STATE_MICROMAPS);
++            nir_def *disable_micromap = nir_test_mask(b, instance_flags, RADV_INSTANCE_DISABLE_MICROMAPS);
++            opacity = get_opacity(b, compiler_info, args, micromap_addr, intersection.barycentrics, force_2_state,
++                                  disable_micromap);
++         } else {
++            nir_def *triangle_info = nir_load_global(
++               b, 2, 32,
++               nir_iadd_imm(b, intersection.base.node_addr, offsetof(struct radv_bvh_triangle_node, triangle_id)));
++            intersection.base.primitive_id = nir_channel(b, triangle_info, 0);
++            intersection.base.geometry_id_and_flags = nir_channel(b, triangle_info, 1);
++         }
++
+          intersection.base.opaque = hit_is_opaque(b, nir_load_deref(b, args->vars.sbt_offset_and_flags), ray_flags,
+-                                                  intersection.base.geometry_id_and_flags);
++                                                  intersection.base.geometry_id_and_flags, opacity);
+ 
+          not_cull = nir_bcsel(b, intersection.base.opaque, ray_flags->no_cull_opaque, ray_flags->no_cull_no_opaque);
++
++         if (opacity) {
++            not_cull =
++               nir_iand(b, not_cull, nir_ine_imm(b, opacity, VK_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_TRANSPARENT_KHR));
++         }
++
+          nir_push_if(b, not_cull);
+          {
+-            nir_def *divs[2] = {div, div};
+-            intersection.barycentrics = nir_fdiv(b, nir_channels(b, result, 0xc), nir_vec(b, divs, 2));
++            if (!intersection.barycentrics)
++               intersection.barycentrics = nir_fdiv(b, nir_channels(b, result, 0xc), nir_vec(b, divs, 2));
+ 
+             args->triangle_cb(b, &intersection, args, ray_flags);
+          }
+@@ -746,7 +873,41 @@ insert_traversal_triangle_case_gfx12(const struct radv_compiler_info *compiler_i
+       intersection.base.opaque = nir_inot(b, nir_test_mask(b, dword2, 1u << 31));
+       intersection.barycentrics = nir_fabs(b, nir_vec2(b, dword1, dword2));
+ 
+-      nir_push_if(b, nir_bcsel(b, intersection.base.opaque, ray_flags->no_cull_opaque, ray_flags->no_cull_no_opaque));
++      nir_def *opacity = NULL;
++      if (args->has_opacity_micromap) {
++         nir_def *addr_offset = nir_imul_imm(b, nir_iand_imm(b, bvh_node, 0xf), sizeof(struct radv_micromap_addr));
++         addr_offset = nir_iadd_imm(
++            b, addr_offset, RADV_GFX12_PRIMITIVE_NODE_MICROMAP_OFFSET + offsetof(struct radv_micromap_addr, addr_lo));
++         nir_def *micromap_addr =
++            nir_build_load_global(b, 2, 32, nir_iadd(b, intersection.base.node_addr, nir_u2u64(b, addr_offset)));
++
++         nir_def *base_ptr = nir_load_deref(b, args->vars.bvh_base);
++         base_ptr = nir_unpack_64_2x32_split_y(b, base_ptr);
++         nir_def *force_2_state = nir_test_mask(b, base_ptr, RADV_GFX12_INSTANCE_FORCE_2_STATE_MICROMAPS >> 32);
++         nir_def *disable_micromap = nir_test_mask(b, base_ptr, RADV_GFX12_INSTANCE_DISABLE_MICROMAPS >> 32);
++         opacity = get_opacity(b, compiler_info, args, micromap_addr, intersection.barycentrics, force_2_state,
++                               disable_micromap);
++
++         intersection.base.primitive_id = nir_iand_imm(b, intersection.base.primitive_id, 0xfffffff);
++         intersection.base.geometry_id_and_flags = nir_iand_imm(b, intersection.base.geometry_id_and_flags, 0xffffff);
++
++         intersection.base.opaque = nir_ieq_imm(b, opacity, VK_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_OPAQUE_KHR);
++
++         intersection.base.opaque =
++            nir_bcsel(b, nir_test_mask(b, base_ptr, 1u << (54 - 32)), nir_imm_bool(b, true), intersection.base.opaque);
++         intersection.base.opaque =
++            nir_bcsel(b, nir_test_mask(b, base_ptr, 2u << (54 - 32)), nir_imm_bool(b, false), intersection.base.opaque);
++      }
++
++      nir_def *not_cull =
++         nir_bcsel(b, intersection.base.opaque, ray_flags->no_cull_opaque, ray_flags->no_cull_no_opaque);
++
++      if (args->has_opacity_micromap) {
++         not_cull =
++            nir_iand(b, not_cull, nir_ine_imm(b, opacity, VK_OPACITY_MICROMAP_SPECIAL_INDEX_FULLY_TRANSPARENT_KHR));
++      }
++
++      nir_push_if(b, not_cull);
+       {
+          args->triangle_cb(b, &intersection, args, ray_flags);
+       }
+@@ -772,7 +933,7 @@ insert_traversal_aabb_case(const struct radv_compiler_info *compiler_info, nir_b
+       intersection.primitive_id = nir_channel(b, triangle_info, 0);
+       intersection.geometry_id_and_flags = nir_channel(b, triangle_info, 1);
+       intersection.opaque = hit_is_opaque(b, nir_load_deref(b, args->vars.sbt_offset_and_flags), ray_flags,
+-                                          intersection.geometry_id_and_flags);
++                                          intersection.geometry_id_and_flags, NULL);
+ 
+       nir_push_if(b, nir_bcsel(b, intersection.opaque, ray_flags->no_cull_opaque, ray_flags->no_cull_no_opaque));
+       {
+@@ -896,8 +1057,10 @@ radv_build_ray_traversal(const struct radv_compiler_info *compiler_info, nir_bui
+       .no_skip_aabbs = radv_test_flag(b, args, SpvRayFlagsSkipAABBsKHRMask, false),
+    };
+ 
+-   nir_def *ptr_flags =
+-      nir_iand_imm(b, args->flags, ~(SpvRayFlagsTerminateOnFirstHitKHRMask | SpvRayFlagsSkipClosestHitShaderKHRMask));
++   uint32_t cleared_ptr_flags = SpvRayFlagsTerminateOnFirstHitKHRMask | SpvRayFlagsSkipClosestHitShaderKHRMask;
++   if (args->has_opacity_micromap)
++      cleared_ptr_flags |= (SpvRayFlagsCullOpaqueKHRMask | SpvRayFlagsCullNoOpaqueKHRMask);
++   nir_def *ptr_flags = nir_iand_imm(b, args->flags, ~cleared_ptr_flags);
+ 
+    nir_def *midpoint_sort_disabled = nir_imm_true(b);
+    nir_def *desc = create_bvh_descriptor(b, compiler_info, &ray_flags, &midpoint_sort_disabled);
+@@ -1350,10 +1513,20 @@ radv_build_ray_traversal_gfx12(const struct radv_compiler_info *compiler_info, n
+ 
+       nir_def *global_bvh_node = nir_iadd(b, nir_load_deref(b, args->vars.bvh_base), nir_u2u64(b, bvh_node));
+ 
+-      nir_def *result =
+-         nir_bvh8_intersect_ray_amd(b, 32, desc, nir_unpack_64_2x32(b, nir_load_deref(b, args->vars.bvh_base)),
+-                                    nir_ishr_imm(b, args->cull_mask, 24), nir_load_var(b, test_tmax),
+-                                    nir_load_deref(b, args->vars.origin), nir_load_deref(b, args->vars.dir), bvh_node);
++      nir_def *bvh_base = nir_unpack_64_2x32(b, nir_load_deref(b, args->vars.bvh_base));
++      if (args->has_opacity_micromap) {
++         nir_def *bvh_base_hi = nir_channel(b, bvh_base, 1);
++         bvh_base_hi =
++            nir_iand_imm(b, bvh_base_hi,
++                         ~((RADV_GFX12_INSTANCE_DISABLE_MICROMAPS | RADV_GFX12_INSTANCE_FORCE_2_STATE_MICROMAPS |
++                            ((uint64_t)(SpvRayFlagsCullOpaqueKHRMask | SpvRayFlagsCullNoOpaqueKHRMask) << 54)) >>
++                           32));
++         bvh_base = nir_vector_insert_imm(b, bvh_base, bvh_base_hi, 1);
++      }
++
++      nir_def *result = nir_bvh8_intersect_ray_amd(b, 32, desc, bvh_base, nir_ishr_imm(b, args->cull_mask, 24),
++                                                   nir_load_var(b, test_tmax), nir_load_deref(b, args->vars.origin),
++                                                   nir_load_deref(b, args->vars.dir), bvh_node);
+       nir_store_var(b, intrinsic_result, nir_channels(b, result, 0xff), 0xff);
+       nir_store_deref(b, args->vars.origin, nir_channels(b, result, 0x7 << 10), 0x7);
+       nir_store_deref(b, args->vars.dir, nir_channels(b, result, 0x7 << 13), 0x7);
+@@ -1389,7 +1562,16 @@ radv_build_ray_traversal_gfx12(const struct radv_compiler_info *compiler_info, n
+                nir_store_deref(b, args->vars.sbt_offset_and_flags, nir_channel(b, result, 6), 1);
+ 
+                nir_store_deref(b, args->vars.top_stack, nir_load_deref(b, args->vars.stack), 1);
+-               nir_def *new_bvh_base = nir_pack_64_2x32(b, nir_channels(b, result, 0x3 << 2));
++
++               nir_def *new_bvh_base = nir_channels(b, result, 0x3 << 2);
++               if (!args->has_opacity_micromap) {
++                  nir_def *new_bvh_base_hi = nir_channel(b, bvh_base, 1);
++                  new_bvh_base_hi = nir_iand_imm(
++                     b, new_bvh_base_hi,
++                     ~(RADV_GFX12_INSTANCE_DISABLE_MICROMAPS | RADV_GFX12_INSTANCE_FORCE_2_STATE_MICROMAPS));
++                  new_bvh_base = nir_vector_insert_imm(b, new_bvh_base, new_bvh_base_hi, 1);
++               }
++               new_bvh_base = nir_pack_64_2x32(b, new_bvh_base);
+                nir_store_deref(b, args->vars.bvh_base, new_bvh_base, 1);
+                if (args->write_ray_history)
+                   radv_build_accel_struct_token(b, compiler_info, new_bvh_base);
+diff --git a/src/amd/vulkan/nir/radv_nir_rt_common.h b/src/amd/vulkan/nir/radv_nir_rt_common.h
+index a85e4d9..89402f6 100644
+--- a/src/amd/vulkan/nir/radv_nir_rt_common.h
++++ b/src/amd/vulkan/nir/radv_nir_rt_common.h
+@@ -154,6 +154,9 @@ struct radv_ray_traversal_args {
+    bool write_ray_history;
+ 
+    bool use_bvh_stack_rtn;
++
++   bool has_opacity_micromap;
++
+    radv_rt_stack_store_cb stack_store_cb;
+    radv_rt_stack_load_cb stack_load_cb;
+ 
+diff --git a/src/amd/vulkan/nir/radv_nir_rt_traversal_shader.c b/src/amd/vulkan/nir/radv_nir_rt_traversal_shader.c
+index f82b254..81bbbfa 100644
+--- a/src/amd/vulkan/nir/radv_nir_rt_traversal_shader.c
++++ b/src/amd/vulkan/nir/radv_nir_rt_traversal_shader.c
+@@ -1324,6 +1324,8 @@ radv_build_traversal(const struct radv_compiler_info *compiler_info, struct radv
+       .ignore_cull_mask = params->ignore_cull_mask,
+       .tmin_zero = params->tmin_zero,
+       .write_ray_history = !!compiler_info->rra_trace->ray_history_addr,
++      .has_opacity_micromap =
++         !!(pipeline->base.base.create_flags & VK_PIPELINE_CREATE_2_RAY_TRACING_OPACITY_MICROMAP_BIT_KHR),
+       .set_flags = info ? info->set_flags : 0,
+       .unset_flags = info ? info->unset_flags : 0,
+       .stack_store_cb = store_stack_entry,
+diff --git a/src/amd/vulkan/radv_acceleration_structure.c b/src/amd/vulkan/radv_acceleration_structure.c
+index 1908d8c..2823878 100644
+--- a/src/amd/vulkan/radv_acceleration_structure.c
++++ b/src/amd/vulkan/radv_acceleration_structure.c
+@@ -54,6 +54,78 @@ static const uint32_t leaf_spv[] = {
+ #include "bvh/radv_leaf.spv.h"
+ };
+ 
++static const uint32_t micromap_global_prefix_sum_spv[] = {
++#include "bvh/micromap_global_prefix_sum.spv.h"
++};
++
++static const uint32_t micromap_local_prefix_sum_spv[] = {
++#include "bvh/micromap_local_prefix_sum.spv.h"
++};
++
++static const uint32_t micromap_transcode_spv[] = {
++#include "bvh/micromap_transcode.spv.h"
++};
++
++struct micromap_layout {
++   uint32_t triangle_count;
++
++   uint32_t data_offset;
++   uint32_t data_size;
++
++   uint32_t size;
++
++   /* scratch */
++   uint32_t prefix_sum_partition_count;
++   uint32_t prefix_sum_partitions_offset;
++   uint32_t local_prefix_sum_offset;
++   uint32_t scratch_size;
++};
++
++static struct micromap_layout
++get_micromap_layout(const VkAccelerationStructureBuildGeometryInfoKHR *build_info)
++{
++   struct micromap_layout layout = {0};
++
++   layout.data_offset = sizeof(struct radv_accel_struct_header);
++
++   for (uint32_t i = 0; i < build_info->geometryCount; i++) {
++      const VkAccelerationStructureGeometryKHR *geometry =
++         build_info->pGeometries ? &build_info->pGeometries[i] : build_info->ppGeometries[i];
++      const VkAccelerationStructureGeometryMicromapDataKHR *micromap_data =
++         vk_find_struct_const(geometry->pNext, ACCELERATION_STRUCTURE_GEOMETRY_MICROMAP_DATA_KHR);
++      for (uint32_t j = 0; j < micromap_data->usageCountsCount; j++) {
++         const VkMicromapUsageKHR *usage;
++         if (micromap_data->pUsageCounts)
++            usage = micromap_data->pUsageCounts + j;
++         else
++            usage = micromap_data->ppUsageCounts[j];
++
++         layout.triangle_count += usage->count;
++         layout.data_offset += usage->count * sizeof(struct radv_micromap_triangle_header);
++
++         uint32_t subtriangle_count = 1u << (usage->subdivisionLevel * 2);
++         /* Always use 4-state opacity to avoid divergence during traversal. */
++         layout.data_size += usage->count * MAX2(DIV_ROUND_UP(subtriangle_count * 2, 8), sizeof(uint32_t));
++      }
++   }
++
++   layout.size = align(layout.data_offset + layout.data_size, 16);
++
++   layout.prefix_sum_partition_count = DIV_ROUND_UP(layout.triangle_count, 64);
++
++   uint32_t offset = 0;
++
++   layout.prefix_sum_partitions_offset = offset;
++   offset += sizeof(struct radv_micromap_prefix_sum_partition) * layout.prefix_sum_partition_count;
++
++   layout.local_prefix_sum_offset = offset;
++   offset += sizeof(uint32_t) * layout.triangle_count;
++
++   layout.scratch_size = offset;
++
++   return layout;
++}
++
+ struct acceleration_structure_layout {
+    uint32_t geometry_info_offset;
+    uint32_t leaf_node_offsets_offset;
+@@ -217,8 +289,15 @@ radv_GetAccelerationStructureBuildSizesKHR(VkDevice _device, VkAccelerationStruc
+    STATIC_ASSERT(sizeof(struct radv_gfx12_instance_node) == RADV_GFX12_BVH_NODE_SIZE);
+    STATIC_ASSERT(sizeof(struct radv_gfx12_instance_node_user_data) == RADV_GFX12_BVH_NODE_SIZE);
+ 
+-   vk_get_as_build_sizes(_device, buildType, pBuildInfo, pMaxPrimitiveCounts, pSizeInfo,
+-                         &device->meta_state.accel_struct_build.build_args);
++   if (pBuildInfo->type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR) {
++      struct micromap_layout layout = get_micromap_layout(pBuildInfo);
++      pSizeInfo->accelerationStructureSize = layout.size;
++      pSizeInfo->buildScratchSize = layout.scratch_size;
++      pSizeInfo->updateScratchSize = 0;
++   } else {
++      vk_get_as_build_sizes(_device, buildType, pBuildInfo, pMaxPrimitiveCounts, pSizeInfo,
++                            &device->meta_state.accel_struct_build.build_args);
++   }
+ }
+ 
+ static VkDeviceSize
+@@ -304,7 +383,7 @@ radv_get_build_config(VkDevice _device, struct vk_acceleration_structure_build_s
+          state->config.build_flags |= RADV_BUILD_FLAG_WRITE_LEAF_NODE_OFFSETS;
+ 
+       if (!(state->build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_DATA_ACCESS_BIT_KHR) &&
+-          geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR) {
++          geometry_type == VK_GEOMETRY_TYPE_TRIANGLES_KHR && !state->has_micromap) {
+          if (state->build_info->flags & VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR)
+             state->config.build_flags |= RADV_BUILD_FLAG_PAIR_COMPRESS_TRIANGLES;
+          else
+@@ -1067,6 +1146,7 @@ radv_init_header(VkCommandBuffer commandBuffer, struct vk_device *vk_device, str
+          .geometry_count = state->build_info->geometryCount,
+          .leaf_node_offsets_offset = layout.leaf_node_offsets_offset,
+          .build_flags = state->build_info->flags,
++         .has_micromaps = !!(state->config.build_flags & VK_BUILD_FLAG_HAS_MICROMAPS),
+       };
+       invocation_count++;
+    }
+@@ -1235,6 +1315,217 @@ pack_geometry_id_and_flags(uint32_t geometry_id, uint32_t flags)
+    return geometry_id_and_flags;
+ }
+ 
++static void
++radv_build_micromaps(VkCommandBuffer commandBuffer, uint32_t build_count,
++                     const VkAccelerationStructureBuildGeometryInfoKHR *build_infos)
++{
++   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
++   struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
++
++   const struct vk_acceleration_structure_build_args *build_args = &device->meta_state.accel_struct_build.build_args;
++
++   STACK_ARRAY(struct micromap_layout, layouts, build_count);
++
++   bool has_micromap = false;
++   for (uint32_t i = 0; i < build_count; i++) {
++      if (build_infos[i].type != VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR)
++         continue;
++
++      has_micromap = true;
++
++      layouts[i] = get_micromap_layout(build_infos + i);
++
++      uint64_t scratch_addr = build_infos[i].scratchData.deviceAddress;
++
++      radv_fill_memory(cmd_buffer, scratch_addr + layouts[i].prefix_sum_partitions_offset,
++                       layouts[i].prefix_sum_partition_count * sizeof(struct radv_micromap_prefix_sum_partition), 0,
++                       VK_ADDRESS_COPY_DEVICE_LOCAL_BIT_KHR, false);
++   }
++
++   if (!has_micromap)
++      return;
++
++   /* Wait for update scratch initialization to finish. */
++   cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_CS |
++                                   radv_src_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++                                                         VK_ACCESS_2_SHADER_WRITE_BIT, 0, NULL, NULL) |
++                                   radv_dst_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++                                                         VK_ACCESS_2_SHADER_READ_BIT, 0, NULL, NULL);
++
++   if (build_args->emit_markers) {
++      vk_accel_struct_cmd_begin_debug_marker_formatted(commandBuffer, "micromap_local_prefix_sum");
++      radv_utrace_begin_micromap_local_prefix_sum(cmd_buffer);
++   }
++
++   radv_bvh_build_bind_pipeline(commandBuffer, RADV_META_OBJECT_KEY_MICROMAP_LOCAL_PREFIX_SUM,
++                                micromap_local_prefix_sum_spv, sizeof(micromap_local_prefix_sum_spv),
++                                sizeof(struct micromap_prefix_sum_args), 0);
++
++   for (uint32_t i = 0; i < build_count; i++) {
++      const VkAccelerationStructureBuildGeometryInfoKHR *build_info = build_infos + i;
++      if (build_info->type != VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR)
++         continue;
++
++      for (uint32_t j = 0; j < build_info->geometryCount; j++) {
++         const VkAccelerationStructureGeometryKHR *geometry =
++            build_info->pGeometries ? &build_info->pGeometries[j] : build_info->ppGeometries[j];
++         const VkAccelerationStructureGeometryMicromapDataKHR *micromap_data =
++            vk_find_struct_const(geometry->pNext, ACCELERATION_STRUCTURE_GEOMETRY_MICROMAP_DATA_KHR);
++
++         uint64_t scratch_addr = build_info->scratchData.deviceAddress;
++
++         struct micromap_prefix_sum_args args = {
++            .triangles = micromap_data->triangleArray,
++            .partitions = scratch_addr + layouts[i].prefix_sum_partitions_offset,
++            .local_offsets = scratch_addr + layouts[i].local_prefix_sum_offset,
++            .partition_count = layouts[i].prefix_sum_partition_count,
++            .stride = micromap_data->triangleArrayStride,
++         };
++
++         radv_bvh_build_set_args(commandBuffer, &args, sizeof(args));
++
++         radv_unaligned_dispatch(cmd_buffer, layouts[i].triangle_count, 1, 1);
++      }
++   }
++
++   /* Wait for the local pass to finish. */
++   cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_CS |
++                                   radv_src_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++                                                         VK_ACCESS_2_SHADER_WRITE_BIT, 0, NULL, NULL) |
++                                   radv_dst_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++                                                         VK_ACCESS_2_SHADER_READ_BIT, 0, NULL, NULL);
++   if (build_args->emit_markers) {
++      vk_accel_struct_cmd_end_debug_marker(commandBuffer, NULL);
++      radv_utrace_end_micromap_local_prefix_sum(cmd_buffer);
++      vk_accel_struct_cmd_begin_debug_marker_formatted(commandBuffer, "micromap_global_prefix_sum");
++      radv_utrace_begin_micromap_global_prefix_sum(cmd_buffer);
++   }
++
++   radv_bvh_build_bind_pipeline(commandBuffer, RADV_META_OBJECT_KEY_MICROMAP_GLOBAL_PREFIX_SUM,
++                                micromap_global_prefix_sum_spv, sizeof(micromap_global_prefix_sum_spv),
++                                sizeof(struct micromap_prefix_sum_args), 0);
++
++   for (uint32_t i = 0; i < build_count; i++) {
++      const VkAccelerationStructureBuildGeometryInfoKHR *build_info = build_infos + i;
++      if (build_info->type != VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR)
++         continue;
++
++      for (uint32_t j = 0; j < build_info->geometryCount; j++) {
++         const VkAccelerationStructureGeometryKHR *geometry =
++            build_info->pGeometries ? &build_info->pGeometries[j] : build_info->ppGeometries[j];
++         const VkAccelerationStructureGeometryMicromapDataKHR *micromap_data =
++            vk_find_struct_const(geometry->pNext, ACCELERATION_STRUCTURE_GEOMETRY_MICROMAP_DATA_KHR);
++
++         uint64_t scratch_addr = build_info->scratchData.deviceAddress;
++
++         struct micromap_prefix_sum_args args = {
++            .triangles = micromap_data->triangleArray,
++            .partitions = scratch_addr + layouts[i].prefix_sum_partitions_offset,
++            .local_offsets = scratch_addr + layouts[i].local_prefix_sum_offset,
++            .partition_count = layouts[i].prefix_sum_partition_count,
++            .stride = micromap_data->triangleArrayStride,
++         };
++
++         radv_bvh_build_set_args(commandBuffer, &args, sizeof(args));
++
++         radv_CmdDispatchBase(commandBuffer, 0, 0, 0, DIV_ROUND_UP(layouts[i].prefix_sum_partition_count, 64), 1, 1);
++      }
++   }
++
++   /* Wait for the global pass to finish. */
++   cmd_buffer->state.flush_bits |= AC_BARRIER_SYNC_CS |
++                                   radv_src_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++                                                         VK_ACCESS_2_SHADER_WRITE_BIT, 0, NULL, NULL) |
++                                   radv_dst_access_flush(cmd_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++                                                         VK_ACCESS_2_SHADER_READ_BIT, 0, NULL, NULL);
++
++   if (build_args->emit_markers) {
++      vk_accel_struct_cmd_end_debug_marker(commandBuffer, NULL);
++      radv_utrace_end_micromap_global_prefix_sum(cmd_buffer);
++      vk_accel_struct_cmd_begin_debug_marker_formatted(commandBuffer, "micromap_transcode");
++      radv_utrace_begin_micromap_transcode(cmd_buffer);
++   }
++
++   radv_bvh_build_bind_pipeline(commandBuffer, RADV_META_OBJECT_KEY_MICROMAP_TRANSCODE, micromap_transcode_spv,
++                                sizeof(micromap_transcode_spv), sizeof(struct micromap_transcode_args), 0);
++
++   for (uint32_t i = 0; i < build_count; i++) {
++      const VkAccelerationStructureBuildGeometryInfoKHR *build_info = build_infos + i;
++      if (build_info->type != VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR)
++         continue;
++
++      VK_FROM_HANDLE(vk_acceleration_structure, micromap, build_info->dstAccelerationStructure);
++
++      for (uint32_t j = 0; j < build_info->geometryCount; j++) {
++         const VkAccelerationStructureGeometryKHR *geometry =
++            build_info->pGeometries ? &build_info->pGeometries[j] : build_info->ppGeometries[j];
++         const VkAccelerationStructureGeometryMicromapDataKHR *micromap_data =
++            vk_find_struct_const(geometry->pNext, ACCELERATION_STRUCTURE_GEOMETRY_MICROMAP_DATA_KHR);
++
++         uint64_t scratch_addr = build_info->scratchData.deviceAddress;
++
++         struct micromap_transcode_args args = {
++            .triangles = micromap_data->triangleArray,
++            .data = micromap_data->data,
++            .dst = vk_acceleration_structure_get_va(micromap),
++            .partitions = scratch_addr + layouts[i].prefix_sum_partitions_offset,
++            .local_offsets = scratch_addr + layouts[i].local_prefix_sum_offset,
++            .triangle_count = layouts[i].triangle_count,
++            .data_offset = layouts[i].data_offset,
++            .stride = micromap_data->triangleArrayStride,
++         };
++
++         radv_bvh_build_set_args(commandBuffer, &args, sizeof(args));
++
++         radv_unaligned_dispatch(cmd_buffer, layouts[i].data_size / sizeof(uint32_t), 1, 1);
++
++         struct radv_accel_struct_header header = {};
++
++         header.compacted_size = layouts[i].size;
++
++         header.copy_dispatch_size[0] = DIV_ROUND_UP(header.compacted_size, 16 * 64);
++         header.copy_dispatch_size[1] = 1;
++         header.copy_dispatch_size[2] = 1;
++
++         header.serialization_size = header.compacted_size + sizeof(struct radv_accel_struct_serialization_header_base);
++
++         header.size = header.compacted_size;
++
++         header.type = VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR;
++
++         radv_update_memory_cp(cmd_buffer, vk_acceleration_structure_get_va(micromap), &header, sizeof(header));
++      }
++   }
++
++   if (radv_device_physical(device)->info.cp_sdma_ge_use_system_memory_scope)
++      cmd_buffer->state.flush_bits |= AC_BARRIER_INV_L2;
++
++   if (build_args->emit_markers) {
++      vk_accel_struct_cmd_end_debug_marker(commandBuffer, NULL);
++      radv_utrace_end_micromap_transcode(cmd_buffer);
++   }
++
++   STACK_ARRAY_FINISH(layouts);
++}
++
++static void
++radv_write_buffer_cp(VkCommandBuffer commandBuffer, VkDeviceAddress addr, void *data, uint32_t size)
++{
++   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
++   radv_update_memory_cp(cmd_buffer, addr, data, size);
++}
++
++static void
++radv_flush_buffer_write_cp(VkCommandBuffer commandBuffer)
++{
++   VK_FROM_HANDLE(radv_cmd_buffer, cmd_buffer, commandBuffer);
++   const struct radv_device *device = radv_cmd_buffer_device(cmd_buffer);
++   const struct radv_physical_device *pdev = radv_device_physical(device);
++
++   if (pdev->info.cp_sdma_ge_use_system_memory_scope)
++      cmd_buffer->state.flush_bits |= AC_BARRIER_INV_L2;
++}
++
+ static void
+ radv_cmd_dispatch_unaligned(VkCommandBuffer commandBuffer, uint32_t x, uint32_t y, uint32_t z)
+ {
+@@ -1356,6 +1647,7 @@ radv_device_init_accel_struct_build_state(struct radv_device *device)
+    build_args->subgroup_size = 64;
+    build_args->bvh_bounds_offset = offsetof(struct radv_accel_struct_header, aabb);
+    build_args->root_flags_offset = offsetof(struct radv_accel_struct_header, root_flags);
++   build_args->has_micromaps_offset = offsetof(struct radv_accel_struct_header, has_micromaps);
+    build_args->propagate_cull_flags = pdev->info.gfx_level >= GFX11;
+    build_args->emit_markers = device->sqtt.bo || device->utrace.context;
+    build_args->has_update = true;
+@@ -1381,6 +1673,8 @@ radv_CmdBuildAccelerationStructuresKHR(VkCommandBuffer commandBuffer, uint32_t i
+    vk_cmd_build_acceleration_structures(commandBuffer, &device->vk, &device->meta_state.device, infoCount, pInfos,
+                                         ppBuildRangeInfos, &device->meta_state.accel_struct_build.build_args);
+ 
++   radv_build_micromaps(commandBuffer, infoCount, pInfos);
++
+    radv_meta_end(cmd_buffer);
+ 
+    radv_resume_conditional_rendering(cmd_buffer);
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+index 3f91cde..10d8ba7 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -8180,7 +8180,8 @@ radv_src_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
+    if (src_flags & VK_ACCESS_2_COMMAND_PREPROCESS_WRITE_BIT_EXT)
+       flush_bits |= AC_BARRIER_INV_L2;
+ 
+-   if (src_flags & (VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR)) {
++   if (src_flags & (VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
++                    VK_ACCESS_2_MICROMAP_WRITE_BIT_EXT)) {
+       /* since the STORAGE bit isn't set we know that this is a meta operation.
+        * on the dst flush side we skip CB/DB flushes without the STORAGE bit, so
+        * set it here. */
+@@ -8345,9 +8346,10 @@ radv_dst_access_flush(struct radv_cmd_buffer *cmd_buffer, VkPipelineStageFlags2
+       flush_bits |= AC_BARRIER_INV_SMEM;
+ 
+    if (dst_flags & (VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR |
+-                    VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT)) {
++                    VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_MICROMAP_READ_BIT_EXT |
++                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT)) {
+       if (dst_flags & (VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_BINDING_TABLE_READ_BIT_KHR |
+-                       VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR)) {
++                       VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_MICROMAP_READ_BIT_EXT)) {
+          /* Unlike LLVM, ACO uses SMEM for SSBOs and we have to
+           * invalidate the scalar cache. */
+          if (!pdev->use_llvm && !image)
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+index ebd9535..2efa6e8 100644
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -911,6 +911,7 @@ radv_physical_device_get_supported_extensions(const struct radv_physical_device
+       .EXT_mutable_descriptor_type = true, /* Trivial promotion from VALVE. */
+       .EXT_nested_command_buffer = true,
+       .EXT_non_seamless_cube_map = true,
++      .KHR_opacity_micromap = radv_enable_rt(pdev),
+       .EXT_pci_bus_info = true,
+ #ifndef _WIN32
+       .EXT_physical_device_drm = true,
+@@ -1721,6 +1722,8 @@ radv_physical_device_get_features(const struct radv_physical_device *pdev, struc
+ 
+       /* VK_EXT_shader_early_and_late_fragment_tests */
+       .shaderEarlyAndLateFragmentTests = true,
++      /* VK_KHR_opacity_micromap */
++      .micromap = true,
+    };
+ }
+ 
+@@ -2444,6 +2447,10 @@ radv_get_physical_device_properties(struct radv_physical_device *pdev)
+ 
+       /* VK_KHR_maintenance12 */
+       .maxInputAttachmentIndex = ~0,
++      /* VK_KHR_opacity_micromap */
++      .maxOpacity2StateSubdivisionLevel = 12,
++      .maxOpacity4StateSubdivisionLevel = 12,
++      .maxOpacityLossy4StateSubdivisionLevel = 12,
+    };
+ 
+    struct vk_properties *p = &pdev->vk.properties;
+diff --git a/src/amd/vulkan/radv_tracepoints.py b/src/amd/vulkan/radv_tracepoints.py
+index 265b020..f57c943 100644
+--- a/src/amd/vulkan/radv_tracepoints.py
++++ b/src/amd/vulkan/radv_tracepoints.py
+@@ -119,6 +119,9 @@ begin_end_tp('encode_triangles_retry', toggle_name='internal', tp_args=[
+ begin_end_tp('init_header', toggle_name='internal', tp_args=[
+     Arg(type='uint32_t', var='build_flags', c_format=r'0x%x', fuzzy_hash=''),
+ ])
++begin_end_tp('micromap_local_prefix_sum', toggle_name='internal')
++begin_end_tp('micromap_global_prefix_sum', toggle_name='internal')
++begin_end_tp('micromap_transcode', toggle_name='internal')
+ 
+ class ArgInfo:
+     def __init__(self, type, c_format, name, expr=None):
+diff --git a/src/compiler/shader_info.h b/src/compiler/shader_info.h
+index cb61193..ccf87e1 100644
+--- a/src/compiler/shader_info.h
++++ b/src/compiler/shader_info.h
+@@ -389,6 +389,9 @@ typedef struct shader_info {
+     */
+    enum shader_info_hash_type hash_type;
+ 
++   /* Whether ray queries need to handle opacity micromaps. */
++   bool ray_query_has_opacity_micromap:1;
++
+    union {
+       struct {
+          /* Which inputs are doubles */
+diff --git a/src/compiler/spirv/spirv_to_nir.c b/src/compiler/spirv/spirv_to_nir.c
+index 94e031a..760e7d1 100644
+--- a/src/compiler/spirv/spirv_to_nir.c
++++ b/src/compiler/spirv/spirv_to_nir.c
+@@ -146,6 +146,8 @@ static const struct spirv_capabilities implemented_capabilities = {
+    .RayQueryKHR = true,
+    .RayQueryPositionFetchKHR = true,
+    .RayTracingKHR = true,
++   .RayTracingOpacityMicromapKHR = true,
++   .RayTracingOpacityMicromapExecutionModeKHR = true,
+    .RayTracingPositionFetchKHR = true,
+    .RayTraversalPrimitiveCullingKHR = true,
+    .ReplicatedCompositesEXT = true,
+@@ -5547,6 +5549,7 @@ vtn_handle_execution_mode(struct vtn_builder *b, struct vtn_value *entry_point,
+    case SpvExecutionModeStaticNumWorkgroupsAMDX:
+    case SpvExecutionModeMaxNumWorkgroupsAMDX:
+    case SpvExecutionModeShaderIndexAMDX:
++   case SpvExecutionModeOpacityMicromapIdKHR:
+       /* Handled later by vtn_handle_execution_mode_id(). */
+       break;
+ 
+@@ -5718,6 +5721,10 @@ vtn_handle_execution_mode_id(struct vtn_builder *b, struct vtn_value *entry_poin
+       b->shader->info.cs.shader_index = vtn_constant_uint(b, mode->operands[0]);
+       break;
+ 
++   case SpvExecutionModeOpacityMicromapIdKHR:
++      b->shader->info.ray_query_has_opacity_micromap = vtn_constant_bool(b, mode->operands[0]);
++      break;
++
+    default:
+       /* Nothing to do.  Literal execution modes already handled by
+        * vtn_handle_execution_mode(). */
+diff --git a/src/compiler/spirv/vtn_private.h b/src/compiler/spirv/vtn_private.h
+index 62725bf..6a2c1e9 100644
+--- a/src/compiler/spirv/vtn_private.h
++++ b/src/compiler/spirv/vtn_private.h
+@@ -881,6 +881,18 @@ vtn_constant_int(struct vtn_builder *b, uint32_t value_id)
+    }
+ }
+ 
++static inline bool
++vtn_constant_bool(struct vtn_builder *b, uint32_t value_id)
++{
++   struct vtn_value *val = vtn_value(b, value_id, vtn_value_type_constant);
++
++   vtn_fail_if(val->type->base_type != vtn_base_type_scalar ||
++               !glsl_type_is_boolean(val->type->type),
++               "Expected id %u to be a boolean constant", value_id);
++
++   return val->constant->values[0].b;
++}
++
+ static inline struct vtn_type *
+ vtn_get_value_type(struct vtn_builder *b, uint32_t value_id)
+ {
+diff --git a/src/freedreno/vulkan/tu_acceleration_structure.cc b/src/freedreno/vulkan/tu_acceleration_structure.cc
+index b139384..52fb52f 100644
+--- a/src/freedreno/vulkan/tu_acceleration_structure.cc
++++ b/src/freedreno/vulkan/tu_acceleration_structure.cc
+@@ -364,6 +364,7 @@ tu_CmdBuildAccelerationStructuresKHR(VkCommandBuffer commandBuffer, uint32_t inf
+       .bvh_bounds_offset = offsetof(tu_accel_struct_header, aabb),
+       .morton_sort_workgroup_size = 512,
+       .morton_sort_kvs_per_thread = 2,
++      .has_micromaps_offset = UINT32_MAX,
+       .emit_markers = false,
+    };
+ 
+diff --git a/src/gallium/frontends/lavapipe/lvp_acceleration_structure.c b/src/gallium/frontends/lavapipe/lvp_acceleration_structure.c
+index 1933c1f..c12b89d 100644
+--- a/src/gallium/frontends/lavapipe/lvp_acceleration_structure.c
++++ b/src/gallium/frontends/lavapipe/lvp_acceleration_structure.c
+@@ -598,6 +598,7 @@ lvp_device_init_accel_struct_state(struct lvp_device *device)
+    device->accel_struct_args.subgroup_size = lp_native_vector_width / 32;
+    device->accel_struct_args.morton_sort_workgroup_size = 512;
+    device->accel_struct_args.morton_sort_kvs_per_thread = 2;
++   device->accel_struct_args.has_micromaps_offset = UINT32_MAX;
+ 
+    device->vk.as_build_ops = &accel_struct_ops;
+    device->vk.cmd_dispatch_unaligned = lvp_cmd_dispatch_unaligned;
+diff --git a/src/intel/vulkan/genX_acceleration_structure.c b/src/intel/vulkan/genX_acceleration_structure.c
+index ed556f2..4664095 100644
+--- a/src/intel/vulkan/genX_acceleration_structure.c
++++ b/src/intel/vulkan/genX_acceleration_structure.c
+@@ -978,6 +978,7 @@ anv_device_init_accel_struct_build_state(struct anv_device *device)
+           */
+          .bvh_bounds_offset = 0,
+          .root_flags_offset = offsetof(struct anv_accel_struct_header, root_flags),
++         .has_micromaps_offset = UINT32_MAX,
+    };
+ 
+ exit:
+diff --git a/src/vulkan/runtime/bvh/leaf.h b/src/vulkan/runtime/bvh/leaf.h
+index 5d39f55..6d71672 100644
+--- a/src/vulkan/runtime/bvh/leaf.h
++++ b/src/vulkan/runtime/bvh/leaf.h
+@@ -90,6 +90,13 @@ build_triangle(inout vk_aabb bounds, VOID_REF dst_ptr, vk_bvh_geometry_data geom
+       DEREF(quad).triangle_id = VK_QUAD_TRIANGLE_ID_UNUSED;
+    }
+ 
++   if (VK_TEST_BUILD_FLAG_HAS_MICROMAPS) {
++      REF(vk_ir_triangle_node_micromap) micromap = vk_ir_triangle_node_get_micromap_ref(node);
++      DEREF(micromap).opacity_addr_lo = unpackUint2x32(geom_data.micromap_addr).x;
++      DEREF(micromap).opacity_addr_hi = unpackUint2x32(geom_data.micromap_addr).y;
++      DEREF(micromap).opacity_index = vk_load_micromap_index(geom_data, global_id);
++   }
++
+    return is_valid;
+ }
+ 
+@@ -193,9 +200,14 @@ build_instance(inout vk_aabb bounds, VOID_REF src_ptr, VOID_REF dst_ptr, uint32_
+    if (any(isnan(bounds.min)) || any(isnan(bounds.max)))
+       return false;
+ 
++   uint32_t sbt_offset_and_flags = instance.sbt_offset_and_flags;
++   /* Explicitly disable micromaps if the BLAS does not use micromaps. */
++   if (HAS_MICROMAPS_OFFSET >= 0 && DEREF(REF(uint32_t)(instance.accelerationStructureReference + HAS_MICROMAPS_OFFSET)) == 0)
++      sbt_offset_and_flags |= (VK_GEOMETRY_INSTANCE_DISABLE_OPACITY_MICROMAPS_BIT_KHR << 24);
++
+    DEREF(node).base.aabb = bounds;
+    DEREF(node).custom_instance_and_mask = instance.custom_instance_and_mask;
+-   DEREF(node).sbt_offset_and_flags = instance.sbt_offset_and_flags;
++   DEREF(node).sbt_offset_and_flags = sbt_offset_and_flags;
+    DEREF(node).instance_id = global_id;
+ 
+    if (!VK_TEST_BUILD_FLAG_PROPAGATE_CULL_FLAGS)
+diff --git a/src/vulkan/runtime/bvh/vk_bvh_defines.h b/src/vulkan/runtime/bvh/vk_bvh_defines.h
+index de6d804..6ac9b94 100644
+--- a/src/vulkan/runtime/bvh/vk_bvh_defines.h
++++ b/src/vulkan/runtime/bvh/vk_bvh_defines.h
+@@ -153,6 +153,12 @@ struct vk_ir_triangle_node_quad {
+    float coords[3];
+ };
+ 
++struct vk_ir_triangle_node_micromap {
++   uint32_t opacity_addr_lo;
++   uint32_t opacity_addr_hi;
++   int32_t opacity_index;
++};
++
+ struct vk_ir_instance_node {
+    vk_ir_node base;
+    /* See radv_bvh_instance_node */
+@@ -175,6 +181,8 @@ struct vk_bvh_geometry_data {
+    uint64_t data;
+    uint64_t indices;
+    uint64_t transform;
++   uint64_t micromap_indices;
++   uint64_t micromap_addr;
+ 
+    uint32_t geometry_id;
+    uint32_t geometry_type;
+@@ -182,6 +190,9 @@ struct vk_bvh_geometry_data {
+    uint32_t stride;
+    uint32_t vertex_format;
+    uint32_t index_format;
++   uint32_t micromap_index_stride;
++   uint32_t micromap_index_type;
++   uint32_t micromap_base_index;
+ };
+ 
+ struct key32_id_pair {
+@@ -341,11 +352,16 @@ struct morton_ready_count {
+ 
+ #define VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR 0
+ #define VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR 1
++#define VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR 1000623000
++
++#define VK_ACCELERATION_STRUCTURE_SERIALIZED_BLOCK_TYPE_OPACITY_MICROMAP_KHR 0
+ 
+ #define VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR 1
+ #define VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR         2
+ #define VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR                 4
+ #define VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR              8
++#define VK_GEOMETRY_INSTANCE_FORCE_OPACITY_MICROMAP_2_STATE_BIT_KHR 16
++#define VK_GEOMETRY_INSTANCE_DISABLE_OPACITY_MICROMAPS_BIT_KHR    32
+ 
+ #define TYPE(type, align)                                                                                              \
+    layout(buffer_reference, buffer_reference_align = align, scalar) buffer type##_ref                                  \
+@@ -400,6 +416,7 @@ TYPE(vk_ir_node, 4);
+ TYPE(vk_ir_box_node, 4);
+ TYPE(vk_ir_triangle_node, 4);
+ TYPE(vk_ir_triangle_node_quad, 4);
++TYPE(vk_ir_triangle_node_micromap, 4);
+ TYPE(vk_ir_aabb_node, 4);
+ TYPE(vk_ir_instance_node, 8);
+ 
+@@ -431,15 +448,17 @@ TYPE(vk_prefix_scan_partition, 4);
+ #define ROOT_FLAGS_OFFSET_ID 3
+ #define MORTON_SORT_WORKGROUP_SIZE_ID 4
+ #define MORTON_SORT_KVS_PER_THREAD_ID 5
++#define HAS_MICROMAPS_OFFSET_ID 6
+ 
+ #define VK_BUILD_FLAG_ALWAYS_ACTIVE (1 << 0)
+ #define VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS (1 << 1)
+ #define VK_BUILD_FLAG_64BIT_KEYS (1 << 2)
+ #define VK_BUILD_FLAG_HAS_QUADS (1 << 3)
+-#define VK_BUILD_FLAG_COUNT 4
++#define VK_BUILD_FLAG_HAS_MICROMAPS (1 << 4)
++#define VK_BUILD_FLAG_COUNT 5
+ 
+ #define VK_LEAF_BUILD_FLAGS (VK_BUILD_FLAG_ALWAYS_ACTIVE | VK_BUILD_FLAG_PROPAGATE_CULL_FLAGS | \
+-                             VK_BUILD_FLAG_HAS_QUADS)
++                             VK_BUILD_FLAG_HAS_QUADS | VK_BUILD_FLAG_HAS_MICROMAPS)
+ 
+ struct leaf_args {
+    VOID_REF bvh;
+diff --git a/src/vulkan/runtime/bvh/vk_bvh_helpers.h b/src/vulkan/runtime/bvh/vk_bvh_helpers.h
+index e710949..1b4bdd6 100644
+--- a/src/vulkan/runtime/bvh/vk_bvh_helpers.h
++++ b/src/vulkan/runtime/bvh/vk_bvh_helpers.h
+@@ -36,6 +36,7 @@ layout (constant_id = BUILD_FLAGS_ID) const int BUILD_FLAGS = 0;
+ layout (constant_id = ROOT_FLAGS_OFFSET_ID) const int ROOT_FLAGS_OFFSET = -1;
+ layout (constant_id = MORTON_SORT_WORKGROUP_SIZE_ID) const int MORTON_SORT_WORKGROUP_SIZE = 512;
+ layout (constant_id = MORTON_SORT_KVS_PER_THREAD_ID) const int MORTON_SORT_KVS_PER_THREAD = 2;
++layout (constant_id = HAS_MICROMAPS_OFFSET_ID) const int HAS_MICROMAPS_OFFSET = -1;
+ 
+ /* copied from u_math.h */
+ uint32_t
+@@ -234,6 +235,41 @@ uint32_t fetch_child_flags(VOID_REF bvh, uint32_t node_ptr)
+    }
+ }
+ 
++int32_t
++vk_load_micromap_index(vk_bvh_geometry_data geom_data, uint32_t global_id)
++{
++   int32_t opacity_index = 0;
++   if (geom_data.micromap_indices != 0) {
++      uint64_t index_addr = geom_data.micromap_indices + global_id * geom_data.micromap_index_stride;
++      switch (geom_data.micromap_index_type) {
++      case VK_INDEX_TYPE_UINT16: {
++         opacity_index = DEREF(REF(int16_t)(index_addr));
++         break;
++      }
++      case VK_INDEX_TYPE_UINT32: {
++         opacity_index = DEREF(REF(int32_t)(index_addr));
++         break;
++      }
++      case VK_INDEX_TYPE_NONE_KHR: {
++         opacity_index = int32_t(global_id);
++         break;
++      }
++      case VK_INDEX_TYPE_UINT8_EXT: {
++         opacity_index = DEREF(REF(int8_t)(index_addr));
++         break;
++      }
++      }
++   }
++
++   if (opacity_index >= 0) {
++      opacity_index += int32_t(geom_data.micromap_base_index);
++      if (geom_data.micromap_addr == 0)
++         opacity_index = -4;
++   }
++
++   return opacity_index;
++}
++
+ /** Compute ceiling of integer quotient of A divided by B.
+     From macros.h */
+ #define DIV_ROUND_UP(A, B) (((A) + (B)-1) / (B))
+@@ -474,7 +510,29 @@ vk_ir_triangle_node_get_quad(REF(vk_ir_triangle_node) node)
+       quad = DEREF(vk_ir_triangle_node_get_quad_ref(node));
+    return quad;
+ }
++#endif
++
++REF(vk_ir_triangle_node_micromap)
++vk_ir_triangle_node_get_micromap_ref(REF(vk_ir_triangle_node) node)
++{
++   return REF(vk_ir_triangle_node_micromap)(uint64_t(node) + SIZEOF(vk_ir_triangle_node));
++}
+ 
++#if ((VK_USED_BUILD_FLAGS & VK_BUILD_FLAG_HAS_MICROMAPS) != 0)
++#define VK_TEST_BUILD_FLAG_HAS_MICROMAPS ((BUILD_FLAGS & VK_BUILD_FLAG_HAS_MICROMAPS) != 0)
++
++vk_ir_triangle_node_micromap
++vk_ir_triangle_node_get_micromap(REF(vk_ir_triangle_node) node)
++{
++   vk_ir_triangle_node_micromap micromap;
++   if (VK_TEST_BUILD_FLAG_HAS_MICROMAPS)
++      micromap = DEREF(vk_ir_triangle_node_get_micromap_ref(node));
++   return micromap;
++}
++#endif
++
++#if ((VK_USED_BUILD_FLAGS & VK_BUILD_FLAG_HAS_MICROMAPS) != 0)
++#if ((VK_USED_BUILD_FLAGS & VK_BUILD_FLAG_HAS_QUADS) != 0)
+ uint32_t
+ vk_ir_node_size(uint32_t geometry_type)
+ {
+@@ -483,6 +541,8 @@ vk_ir_node_size(uint32_t geometry_type)
+       size = SIZEOF(vk_ir_triangle_node);
+       if (VK_TEST_BUILD_FLAG_HAS_QUADS)
+          size += SIZEOF(vk_ir_triangle_node_quad);
++      if (VK_TEST_BUILD_FLAG_HAS_MICROMAPS)
++         size += SIZEOF(vk_ir_triangle_node_micromap);
+    } else if (geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR) {
+       size = SIZEOF(vk_ir_aabb_node);
+    } else {
+@@ -491,5 +551,6 @@ vk_ir_node_size(uint32_t geometry_type)
+    return size;
+ }
+ #endif
++#endif
+ 
+ #endif
+diff --git a/src/vulkan/runtime/vk_acceleration_structure.c b/src/vulkan/runtime/vk_acceleration_structure.c
+index e3f1af7..5353527 100644
+--- a/src/vulkan/runtime/vk_acceleration_structure.c
++++ b/src/vulkan/runtime/vk_acceleration_structure.c
+@@ -242,6 +242,15 @@ vk_acceleration_structure_build_state_init(struct vk_acceleration_structure_buil
+        build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR && args->has_update)
+       state->config.updateable = true;
+ 
++   state->has_micromap = false;
++   for (uint32_t j = 0; j < build_info->geometryCount; ++j) {
++      const VkAccelerationStructureGeometryKHR *geometry =
++         build_info->pGeometries ? &build_info->pGeometries[j] : build_info->ppGeometries[j];
++      const VkAccelerationStructureTrianglesOpacityMicromapKHR *micromap_info = vk_find_struct_const(
++         geometry->geometry.triangles.pNext, ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_KHR);
++      state->has_micromap |= !!micromap_info;
++   }
++
+    if (device->as_build_ops->get_build_config)
+       device->as_build_ops->get_build_config(vk_device_to_handle(device), state);
+ 
+@@ -253,6 +262,8 @@ vk_acceleration_structure_build_state_init(struct vk_acceleration_structure_buil
+       state->config.build_flags |= VK_BUILD_FLAG_64BIT_KEYS;
+    if (state->config.late_pair_compression)
+       state->config.build_flags |= VK_BUILD_FLAG_HAS_QUADS;
++   if (state->has_micromap)
++      state->config.build_flags |= VK_BUILD_FLAG_HAS_MICROMAPS;
+ 
+    uint32_t keyval_size = state->config.u64_keys ? sizeof(struct key64_id_pair) : sizeof(struct key32_id_pair);
+    uint32_t morton_keyvals_per_workgroup = args->morton_sort_workgroup_size * args->morton_sort_kvs_per_thread;
+@@ -395,7 +406,7 @@ vk_get_bvh_build_pipeline_spv(struct vk_device *device, struct vk_meta_device *m
+       .pCode = spv,
+    };
+ 
+-   VkSpecializationMapEntry spec_map[6] = {
++   VkSpecializationMapEntry spec_map[7] = {
+       {
+          .constantID = SUBGROUP_SIZE_ID,
+          .offset = 0,
+@@ -427,16 +438,22 @@ vk_get_bvh_build_pipeline_spv(struct vk_device *device, struct vk_meta_device *m
+          .offset = sizeof(args->subgroup_size) + sizeof(args->bvh_bounds_offset) +
+                    sizeof(flags) + sizeof(args->root_flags_offset) + sizeof(args->morton_sort_workgroup_size),
+          .size = sizeof(args->morton_sort_kvs_per_thread),
+-      }
++      },
++      {
++         .constantID = HAS_MICROMAPS_OFFSET_ID,
++         .offset = 6 * sizeof(uint32_t),
++         .size = sizeof(args->has_micromaps_offset),
++      },
+    };
+ 
+-   uint32_t spec_constants[6] = {
++   uint32_t spec_constants[7] = {
+       args->subgroup_size,
+       args->bvh_bounds_offset,
+       flags,
+       args->root_flags_offset,
+       args->morton_sort_workgroup_size,
+       args->morton_sort_kvs_per_thread,
++      args->has_micromaps_offset,
+    };
+ 
+    VkSpecializationInfo spec_info = {
+@@ -522,6 +539,26 @@ vk_fill_geometry_data(VkAccelerationStructureTypeKHR type, uint32_t first_id, ui
+       data.stride = geometry->geometry.triangles.vertexStride;
+       data.vertex_format = geometry->geometry.triangles.vertexFormat;
+       data.index_format = geometry->geometry.triangles.indexType;
++
++      const VkAccelerationStructureTrianglesOpacityMicromapKHR *micromap_info =
++         vk_find_struct_const(geometry->geometry.triangles.pNext,
++                              ACCELERATION_STRUCTURE_TRIANGLES_OPACITY_MICROMAP_KHR);
++
++      if (micromap_info) {
++         data.micromap_indices = micromap_info->indexBuffer;
++         data.micromap_index_type = micromap_info->indexType;
++         data.micromap_index_stride = (int32_t)micromap_info->indexStride;
++         data.micromap_base_index = micromap_info->baseTriangle;
++
++         data.micromap_addr = 0;
++         if (micromap_info->micromap) {
++            VK_FROM_HANDLE(vk_acceleration_structure, micromap, micromap_info->micromap);
++            data.micromap_addr = vk_acceleration_structure_get_va(micromap);
++         }
++      } else {
++         data.micromap_indices = 0;
++      }
++
+       break;
+    case VK_GEOMETRY_TYPE_AABBS_KHR:
+       assert(type == VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR);
+@@ -668,6 +705,8 @@ build_leaves(VkCommandBuffer commandBuffer, struct vk_device *device,
+       commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+ 
+    for (uint32_t i = 0; i < build_count; ++i) {
++      if (states[i].build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR)
++         continue;
+       if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
+          continue;
+       if ((states[i].config.build_flags & VK_LEAF_BUILD_FLAGS) != build_flags)
+@@ -757,6 +796,8 @@ morton_generate(VkCommandBuffer commandBuffer, struct vk_device *device,
+       commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+ 
+    for (uint32_t i = 0; i < build_count; ++i) {
++      if (states[i].build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR)
++         continue;
+       if (states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE)
+          continue;
+       if ((states[i].config.build_flags & VK_MORTON_BUILD_FLAGS) != build_flags)
+@@ -965,6 +1006,8 @@ lbvh_main(VkCommandBuffer commandBuffer, struct vk_device *device,
+       commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+ 
+    for (uint32_t i = 0; i < build_count; ++i) {
++      if (states[i].build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR)
++         continue;
+       if (states[i].config.internal_type != VK_INTERNAL_BUILD_TYPE_LBVH)
+          continue;
+       if ((states[i].config.build_flags & VK_LBVH_MAIN_BUILD_FLAGS) != build_flags)
+@@ -1029,6 +1072,8 @@ lbvh_generate_ir(VkCommandBuffer commandBuffer, struct vk_device *device,
+       commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+ 
+    for (uint32_t i = 0; i < build_count; ++i) {
++      if (states[i].build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR)
++         continue;
+       if (states[i].config.internal_type != VK_INTERNAL_BUILD_TYPE_LBVH)
+          continue;
+       if ((states[i].config.build_flags & VK_LBVH_GENERATE_IR_BUILD_FLAGS) != build_flags)
+@@ -1090,6 +1135,8 @@ ploc_build_internal(VkCommandBuffer commandBuffer, struct vk_device *device,
+       commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+ 
+    for (uint32_t i = 0; i < build_count; ++i) {
++      if (states[i].build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR)
++         continue;
+       if (states[i].config.internal_type != VK_INTERNAL_BUILD_TYPE_PLOC)
+          continue;
+       if ((states[i].config.build_flags & VK_PLOC_BUILD_FLAGS) != build_flags)
+@@ -1158,6 +1205,8 @@ hploc_build_internal(VkCommandBuffer commandBuffer, struct vk_device *device,
+       commandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+ 
+    for (uint32_t i = 0; i < build_count; ++i) {
++      if (states[i].build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR)
++         continue;
+       if (states[i].config.internal_type != VK_INTERNAL_BUILD_TYPE_HPLOC)
+          continue;
+       if ((states[i].config.build_flags & VK_HPLOC_BUILD_FLAGS) != build_flags)
+@@ -1197,7 +1246,8 @@ vk_build_stage(vk_build_stage_cb cb, VkCommandBuffer commandBuffer, struct vk_de
+ {
+    for (uint32_t i = 0; i < build_count; i++) {
+       bool build_is_update = states[i].config.internal_type == VK_INTERNAL_BUILD_TYPE_UPDATE;
+-      if (states[i].processed || (update != build_is_update)) {
++      if (states[i].processed || (update != build_is_update) ||
++          states[i].build_info->type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR) {
+          states[i].processed = false;
+          continue;
+       }
+@@ -1253,10 +1303,14 @@ vk_cmd_build_acceleration_structures(VkCommandBuffer commandBuffer,
+    }
+ 
+    for (uint32_t i = 0; i < infoCount; ++i) {
++      if (pInfos[i].type == VK_ACCELERATION_STRUCTURE_TYPE_OPACITY_MICROMAP_KHR) {
++         states[i].build_info = &pInfos[i];
++         continue;
++      }
++
+       uint32_t leaf_node_count = 0;
+-      for (uint32_t j = 0; j < pInfos[i].geometryCount; ++j) {
++      for (uint32_t j = 0; j < pInfos[i].geometryCount; ++j)
+          leaf_node_count += ppBuildRangeInfos[i][j].primitiveCount;
+-      }
+ 
+       vk_acceleration_structure_build_state_init(&states[i], cmd_buffer->base.device, leaf_node_count,
+                                                  pInfos + i, args);
+diff --git a/src/vulkan/runtime/vk_acceleration_structure.h b/src/vulkan/runtime/vk_acceleration_structure.h
+index 7168654..a6b96d3 100644
+--- a/src/vulkan/runtime/vk_acceleration_structure.h
++++ b/src/vulkan/runtime/vk_acceleration_structure.h
+@@ -132,6 +132,7 @@ struct vk_acceleration_structure_build_state {
+    uint32_t internal_node_count;
+    struct vk_scratch_layout scratch;
+    struct vk_build_config config;
++   bool has_micromap;
+ 
+    /* Internal state of vk_acceleration_structure.c */
+    uint32_t scratch_offset;
+@@ -149,6 +150,7 @@ struct vk_acceleration_structure_build_args {
+    uint32_t root_flags_offset;
+    uint32_t morton_sort_workgroup_size;
+    uint32_t morton_sort_kvs_per_thread;
++   uint32_t has_micromaps_offset;
+    bool propagate_cull_flags;
+    bool emit_markers;
+    bool has_update;
+@@ -258,6 +260,8 @@ vk_ir_node_size(VkGeometryTypeKHR geometry_type, uint32_t build_flags)
+       size = sizeof(struct vk_ir_triangle_node);
+       if (build_flags & VK_BUILD_FLAG_HAS_QUADS)
+          size += sizeof(struct vk_ir_triangle_node_quad);
++      if (build_flags & VK_BUILD_FLAG_HAS_MICROMAPS)
++         size += sizeof(struct vk_ir_triangle_node_micromap);
+    } else if (geometry_type == VK_GEOMETRY_TYPE_AABBS_KHR) {
+       size = sizeof(struct vk_ir_aabb_node);
+    } else {

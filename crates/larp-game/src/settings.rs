@@ -961,13 +961,21 @@ mod renamed_tests {
             .iter()
             .find(|setting| setting.key == "frame_rate")
             .unwrap();
+        assert_eq!(setting.env, Some("LARP_FRAME_RATE"));
         assert_eq!(
             setting
                 .choices
                 .iter()
-                .map(|choice| choice.text)
+                .map(|choice| (choice.text, choice.value))
                 .collect::<Vec<_>>(),
-            ["15", "20", "25", "30", "40", "60"]
+            [
+                ("15", 15.0),
+                ("20", 20.0),
+                ("25", 25.0),
+                ("30", 30.0),
+                ("40", 40.0),
+                ("60", 60.0),
+            ]
         );
     }
 

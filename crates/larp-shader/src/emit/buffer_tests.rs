@@ -2060,19 +2060,20 @@ pub(super) mod gpu {
 
     /// [`rank_loop`] as above, with its lane pairs refused. The form `emit` chose runs the
     /// console wave as two host waves that meet in the loop's test, which can hang the GPU, so
-    /// the program is refused, and the error names the program and both causes. The refusal is
-    /// the one `pair_lanes` gives a write to memory other than the group's (`OTHER_MEMORY` in
-    /// `bitcode/pairs.rs`), given here as the lowering returns it: the lowering writes no such
-    /// memory, so no console program gets it. The controls: the same form with the pairing
-    /// that succeeds gives the paired form, a paired form of 64-lane waves is refused too, and
-    /// without a pairing (no loop barriers kept) the chosen form is kept. On a 64-lane host's
-    /// retry with the forms for 32 lanes, a pairing that succeeds gives the paired form, and one
-    /// that is refused, or asks for 64-lane waves, gives the chosen form.
-    /// No console program is known whose lane pairs are refused after such a form, so the test
-    /// gives the forms to [`super::super::paired_or_refused`] rather than going through `emit`.
+    /// the program is refused, and the error names the program and both causes. Each refusal
+    /// is given as the lowering returns it: the one `pair_lanes` gives a write to memory other
+    /// than the group's (`OTHER_MEMORY` in `bitcode/pairs.rs`), and resource tracking's of a
+    /// per-lane descriptor written where some lanes may keep the old one. The controls: the
+    /// same form with the pairing that succeeds gives the paired form, a paired form of 64-lane
+    /// waves is refused too, and without a pairing (no loop barriers kept) the chosen form is
+    /// kept. On a 64-lane host's retry with the forms for 32 lanes, a pairing that succeeds
+    /// gives the paired form, and one that is refused, or asks for 64-lane waves, gives the
+    /// chosen form. The test gives the forms to [`super::super::paired_or_refused`] rather than
+    /// building programs `emit` refuses for each reason.
     #[test]
     fn a_loop_barrier_form_whose_lane_pairs_are_refused_is_refused() {
         const OTHER_MEMORY: &str = "lane pairs: a write to memory other than the thread group's";
+        const PER_LANE_DESCRIPTOR: &str = "a per-lane descriptor written where some lanes may keep the old one";
         let body = rank_loop();
         let threads = [64, 1, 1];
         let was = lower::TEST_HOST_WAVE32.replace(Some(true));
@@ -2099,20 +2100,26 @@ pub(super) mod gpu {
             what: OTHER_MEMORY,
         };
 
-        let got = super::super::paired_or_refused(Ok(split.clone()), Some(Err(refusal)), hash, true);
-        let Err(ShaderError::Unsupported { what, .. }) = &got else {
-            panic!(
-                "expected a refusal, got {:?}",
-                got.map(|s| (s.dxil.len(), s.lds_meetings))
-            );
+        let descriptor = ShaderError::Unsupported {
+            offset: 0,
+            what: PER_LANE_DESCRIPTOR,
         };
-        for cause in [
-            "0123456789abcdef",
-            "a loop each lane leaves on its own",
-            "32-lane",
-            OTHER_MEMORY,
-        ] {
-            assert!(what.contains(cause), "{cause:?} not in {what:?}");
+        for (refusal, reason) in [(refusal, OTHER_MEMORY), (descriptor, PER_LANE_DESCRIPTOR)] {
+            let got = super::super::paired_or_refused(Ok(split.clone()), Some(Err(refusal)), hash, true);
+            let Err(ShaderError::Unsupported { what, .. }) = &got else {
+                panic!(
+                    "{reason}: expected a refusal, got {:?}",
+                    got.map(|s| (s.dxil.len(), s.lds_meetings))
+                );
+            };
+            for cause in [
+                "0123456789abcdef",
+                "a loop each lane leaves on its own",
+                "32-lane",
+                reason,
+            ] {
+                assert!(what.contains(cause), "{cause:?} not in {what:?}");
+            }
         }
 
         let (pairs, wave) = paired.expect("lane pairs");
@@ -2130,10 +2137,9 @@ pub(super) mod gpu {
         let kept_form = super::super::paired_or_refused(Ok(split.clone()), None, hash, true);
         assert_eq!(kept_form, Ok(split.clone()));
 
-        // A 64-lane host's retry with the forms for 32 lanes keeps a pairing that succeeded
-        // (#4326's own behaviour), and falls back to the chosen form, as main does, where the
-        // pairing is refused or asks for 64-lane waves; the 32-lane host's refusals above are
-        // its own.
+        // A 64-lane host's retry with the forms for 32 lanes keeps a pairing that succeeded, and
+        // falls back to the chosen form where the pairing is refused or asks for 64-lane waves;
+        // the 32-lane host's refusals above are its own.
         let retry = |paired| super::super::paired_or_refused(Ok(split.clone()), Some(paired), hash, false);
         let refused = ShaderError::Unsupported {
             offset: 0,

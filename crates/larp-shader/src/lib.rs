@@ -29,6 +29,7 @@ pub mod io;
 pub mod ir;
 pub mod native;
 pub mod resource;
+pub(crate) mod scope;
 pub mod spill;
 pub mod structure;
 
@@ -92,6 +93,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/container.rs"),
         include_str!("emit/halves.rs"),
         include_str!("emit/lower.rs"),
+        include_str!("emit/lower/dot.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/mod.rs"),
         include_str!("emit/sampler.rs"),
@@ -108,6 +110,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("lib.rs"),
         include_str!("native.rs"),
         include_str!("resource.rs"),
+        include_str!("scope.rs"),
         include_str!("spill.rs"),
         include_str!("structure.rs"),
     ]

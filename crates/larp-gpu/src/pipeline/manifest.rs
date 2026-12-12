@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, scripted input (a path that a test harness gives each
 /// run), logging, stall and crash diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 38] = [
+const RUNTIME_ONLY: &[&str] = &[
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -69,6 +69,8 @@ const RUNTIME_ONLY: [&str; 38] = [
     "LARP_INPUT_SCRIPT",
     "LARP_WARM_MANIFEST",
     "LARP_TITLE_TEXTURES_IN_HEAPS",
+    // Alias-pool sharing selects resource backing memory, independent of the PSO description.
+    "LARP_ALIAS_SHARE",
     "LARP_ANTILAG2",
     "LARP_SWAP_BUFFERS",
     "LARP_EVEN_PACING",
@@ -81,6 +83,10 @@ const RUNTIME_ONLY: [&str; 38] = [
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
+    // Where some render targets' memory comes from (#3285, `placedrt`): a
+    // texture is made with the same description either way, so no
+    // pipeline's description or translation follows from it.
+    "LARP_COMMITTED_RT_PLACED_TEST",
     // The CPU convolution reverb's bypass (`larp_hle` `dsp`) and the title's
     // recording-thread count (`apps/larp` `subrender`): neither reaches a
     // pipeline's description, so live A/B of either keeps the manifest.
@@ -906,6 +912,8 @@ mod tests {
             ("LARP_OPT_RECORD_PRIORITY", "1"),
             ("LARP_OPT_RECORD_PRIORITY", "ab"),
             ("LARP_OPT_RECORD_PRIORITY", "0"),
+            ("LARP_ALIAS_SHARE", "0"),
+            ("LARP_ALIAS_SHARE", "1"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
@@ -1001,6 +1009,26 @@ mod tests {
         assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
     }
 
+    /// Switching the placed render targets (#3285) on or off keeps the warm
+    /// manifest: where a render target's memory comes from names no blob.
+    #[test]
+    fn placed_render_target_switch_keeps_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for value in ["1", "0"] {
+            assert_eq!(
+                with(Some(("LARP_COMMITTED_RT_PLACED_TEST", value))),
+                base,
+                "LARP_COMMITTED_RT_PLACED_TEST={value} changed the identity"
+            );
+        }
+    }
+
     /// A test harness gives each run its own script file; the path is no input
     /// of a blob's name, so a run with another path still reads the manifest.
     /// Only that name is left out: a longer one still changes the identity.
@@ -1034,7 +1062,7 @@ mod tests {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
         }
-        for knob in RUNTIME_ONLY {
+        for &knob in RUNTIME_ONLY {
             assert!(!affects_blobs(OsStr::new(knob)), "{knob}");
         }
         for place in PLACES {

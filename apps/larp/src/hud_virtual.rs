@@ -212,3 +212,18 @@ pub fn install(base: usize, hash: &str, original: &[u8], output: (u32, u32)) -> 
     println!("hud            virtual stage {}x{} ({} verified patches)", actual as u32, actual >> 32, applied);
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    /// A patch overwrites exactly the bytes it checked, so the instruction after it stays whole.
+    #[test]
+    fn each_branch_patch_is_as_long_as_the_bytes_it_replaces() {
+        for (rva, original, patched) in super::BRANCHES {
+            assert_eq!(patched.len(), original.len(), "branch {rva:#x}");
+        }
+        let mut rvas: Vec<u32> = super::BRANCHES.iter().map(|branch| branch.0).collect();
+        rvas.sort_unstable();
+        rvas.dedup();
+        assert_eq!(rvas.len(), super::BRANCHES.len(), "each branch is patched once");
+    }
+}

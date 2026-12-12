@@ -570,6 +570,7 @@ fn translator_setters_are_all_hashed_in_translation_settings() {
         ("set_view_heap_limit", "view_heap_limit"),
         ("set_view_title_limit", "view_title_limit"),
         ("set_host_max_wave", "host_uses_wave32"),
+        ("set_host_native16", "host_native16"),
         ("set_host_nvidia", "host_nvidia"),
         ("set_host_amd", "bvh_fences_enabled"),
         ("set_single_return", "single_return"),

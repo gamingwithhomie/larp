@@ -590,6 +590,7 @@ fn identity_now(dir: &Path) -> [u8; IDENTITY] {
 /// (`view_title_limit`), whether the host runs waves of 32
 /// (`host_uses_wave32`), the host's float lowering mode
 /// (`host_float_bits`), whether the host is NVIDIA's (`host_nvidia`),
+/// whether it runs SM 6.2 native 16-bit ops (`host_native16`),
 /// every switch a translation reads
 /// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
 /// hashes the same settings, by the same accessors, the switches by name
@@ -597,12 +598,14 @@ fn identity_now(dir: &Path) -> [u8; IDENTITY] {
 /// pipeline sources plus package version live in [`Parts::sources`].
 /// An input added to `build` is to be added here.
 fn translation_settings() -> [u8; 32] {
-    translation_settings_for(larp_shader::emit::host_float_bits())
+    translation_settings_for(
+        larp_shader::emit::host_float_bits(),
+        larp_shader::emit::host_native16(),
+    )
 }
 
-/// [`translation_settings`], with the host's float bits given so a test can
-/// prove they change the identity.
-fn translation_settings_for(float_bits: u32) -> [u8; 32] {
+/// Host modes are explicit so tests can vary them without changing global state.
+fn translation_settings_for(float_bits: u32, native16: bool) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
     // The view heap's limits follow from the host's regions, known once
@@ -627,6 +630,8 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     // under another mode must not be reused.
     hash.update(&float_bits.to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+    // `LARP_HOST_NATIVE16`: likewise hashed by the shader cache.
+    hash.update(&[u8::from(native16)]);
     if larp_shader::emit::ps_keep_waterfall_enabled() {
         hash.update(b"ps_keep_waterfall");
     }
@@ -806,9 +811,9 @@ mod tests {
     fn a_host_float_mode_changes_the_translation_identity() {
         // `shader_cache::build` hashes the same bits; a warm entry made under
         // one mode must not be reused under another.
-        assert_ne!(translation_settings_for(0), translation_settings_for(1));
-        assert_ne!(translation_settings_for(1), translation_settings_for(0b111));
-        assert_eq!(translation_settings_for(0b101), translation_settings_for(0b101));
+        assert_ne!(translation_settings_for(0, false), translation_settings_for(1, false));
+        assert_ne!(translation_settings_for(1, false), translation_settings_for(0b111, false));
+        assert_eq!(translation_settings_for(0b101, false), translation_settings_for(0b101, false));
     }
 
     #[test]
@@ -1221,6 +1226,14 @@ mod tests {
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
         }
+    }
+
+    #[test]
+    fn translation_settings_changes_with_host_native16() {
+        assert_ne!(
+            translation_settings_for(0, false),
+            translation_settings_for(0, true)
+        );
     }
 
     #[test]

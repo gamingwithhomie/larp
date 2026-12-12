@@ -101,6 +101,8 @@ fn build() -> &'static [u8; 32] {
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+        // And whether the host supports SM 6.2 native 16-bit shader ops.
+        hash.update(&[u8::from(larp_shader::emit::host_native16())]);
         // And whether pixel shaders keep the console's own waterfall loops (Windows RDNA 1),
         // separating enabled vs. disabled translations within the same build (even when
         // `LARP_PS_KEEP_WATERFALL` is unset and resolved from the host default). Adding

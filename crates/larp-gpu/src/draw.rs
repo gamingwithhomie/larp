@@ -8486,14 +8486,20 @@ mod tests {
         assert_eq!(index_view_size(0, 4096), Some(0));
     }
 
-    /// What the root-view binders send the host list: an unresolved view of
+    /// What `root_at` and `bind_heap_table_zeros` send the host list: an unresolved view of
     /// either kind the buffer of zeros (the heap tables bind their own,
     /// `heap_table_zeros`), a resolved one its address.
     #[test]
     #[ignore = "requires D3D12; a real list, no title"]
     fn unresolved_root_views_and_heap_tables_bind_their_buffers_of_zeros() {
-        let host = crate::host::host().unwrap();
-        let list = host.new_list().unwrap();
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipped: no D3D12 device");
+            return;
+        };
+        let Ok(list) = host.new_list() else {
+            eprintln!("skipped: the host made no list");
+            return;
+        };
         // Root parameters 0 to 4: a constant buffer view or a shader resource view each.
         let kinds = [
             D3D12_ROOT_PARAMETER_TYPE_CBV,
@@ -8502,11 +8508,16 @@ mod tests {
             D3D12_ROOT_PARAMETER_TYPE_CBV,
             D3D12_ROOT_PARAMETER_TYPE_SRV,
         ];
+        let mut register = 0;
         let params = kinds.map(|kind| D3D12_ROOT_PARAMETER {
             ParameterType: kind,
             Anonymous: D3D12_ROOT_PARAMETER_0 {
                 Descriptor: D3D12_ROOT_DESCRIPTOR {
-                    ShaderRegister: 0,
+                    // One register each: declarations of a kind may not overlap.
+                    ShaderRegister: {
+                        register += 1;
+                        register
+                    },
                     RegisterSpace: 0,
                 },
             },

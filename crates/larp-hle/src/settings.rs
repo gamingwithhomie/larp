@@ -357,7 +357,7 @@ fn env_with(
             t => t.parse::<f64>().ok().filter(|v| (-2.0..=2.0).contains(v)),
         },
         // One of the option's own values, by its text.
-        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::RayReconstruction => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
         // Also the switch's old numbers, which the documented variable
         // takes: 0 off, 1 on.
         Target::AntiLag2 => match text.trim() {
@@ -456,7 +456,7 @@ fn env_values(s: &Setting) -> String {
         Target::FrameGenerator => format!("{}, or 1 to 4", names()),
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
-        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => names(),
+        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) | Target::RayReconstruction => names(),
         Target::AntiLag2 => format!("{}, or 0 or 1", names()),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
         Target::OutputSize { .. } => {
@@ -512,6 +512,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
+        Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
@@ -576,6 +577,7 @@ fn ours_status(target: Target) -> String {
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
+        Target::RayReconstruction => larp_gpu::rr::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::WeatherFix => crate::weather::status(),
@@ -1169,6 +1171,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::RayReconstruction
             | Target::TextureDetail
             | Target::WeatherFix
             | Target::NvapiCvv
@@ -1224,6 +1227,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::RayReconstruction
             | Target::TextureDetail
             | Target::WeatherFix
             | Target::NvapiCvv
@@ -1493,6 +1497,23 @@ mod tests {
         assert_eq!(parsed_dims("2160p"), Some((3840, 2160)));
         assert_eq!(parse(res, "default"), Some(None));
         assert_eq!(parse(res, "800x600"), None);
+    }
+
+    #[test]
+    fn ray_reconstruction_setting_parses_on_and_off() {
+        let def = SETTINGS
+            .iter()
+            .find(|s| s.target == Target::RayReconstruction)
+            .expect("ray reconstruction setting exists");
+        assert_eq!(def.key, "ray_reconstruction");
+        assert_eq!(def.env, None);
+        assert!(!Target::RayReconstruction.in_block());
+        assert_eq!(Target::RayReconstruction.layer_default(), Some("off"));
+        let value = |raw: &str| parse(def, raw).flatten().map(|idx| def.choices[idx].value);
+        assert_eq!(value("on"), Some(1.0));
+        assert_eq!(value("off"), Some(0.0));
+        assert_eq!(value("ON"), Some(1.0));
+        assert_eq!(value("maybe"), None);
     }
 
     #[test]

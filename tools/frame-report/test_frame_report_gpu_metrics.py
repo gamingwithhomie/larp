@@ -38,8 +38,8 @@ class GpuMetricTests(unittest.TestCase):
     def test_host_can_submit_without_waiting_while_the_graphics_queue_works(self):
         lines = [
             "2026-01-01T00:00:00Z times between presents over 10 frames: median 30, 95th percentile 40, longest 50",
-            "30 fps, 33.3 ms/frame (4 ms preparing: copies 0 ms 0 MB; 0.0 ms on the GPU; "
-            "0 ms copying back 0 MB), 100 draws/frame; dropped per frame: 0; the card about 81% busy",
+            ("30 fps, 33.3 ms/frame (4 ms preparing: copies 0 ms 0 MB; 0.0 ms on the GPU; "
+             "0 ms copying back 0 MB), 100 draws/frame; dropped per frame: 0; the card about 81% busy"),
             "card's time by what ran, per frame over 10 frames: graphics queue 12.5 ms",
         ]
         result = frame_report.summarize(list(frame_report.windows(lines)))

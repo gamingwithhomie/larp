@@ -226,7 +226,7 @@ class SnapshotTests(unittest.TestCase):
             ["added.dxil", "unchanged.dxil"],
         )
 
-    def test_cli_verbose_lists_added_and_removed_files(self):
+    def test_cli_lists_added_and_removed_rows_only_in_verbose_output(self):
         old = self.root / "old"
         new = self.root / "new"
         old.mkdir()
@@ -234,22 +234,32 @@ class SnapshotTests(unittest.TestCase):
         self.write(old, "removed.dxil", b"old")
         self.write(new, "added.dxil", b"new")
 
-        result = subprocess.run(
-            [
-                sys.executable,
-                str(Path(audit.__file__).resolve()),
-                str(old),
-                str(new),
-                "--verbose",
-            ],
+        command = [
+            sys.executable,
+            str(Path(audit.__file__).resolve()),
+            str(old),
+            str(new),
+        ]
+
+        brief = subprocess.run(
+            command,
             capture_output=True,
             text=True,
             check=False,
         )
+        self.assertEqual(brief.returncode, 0, brief.stderr)
+        self.assertNotIn("+ added.dxil", brief.stdout)
+        self.assertNotIn("- removed.dxil", brief.stdout)
 
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("added.dxil", result.stdout)
-        self.assertIn("removed.dxil", result.stdout)
+        verbose = subprocess.run(
+            command + ["--verbose"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(verbose.returncode, 0, verbose.stderr)
+        self.assertIn("+ added.dxil (3 bytes, sha256 ", verbose.stdout)
+        self.assertIn("- removed.dxil (3 bytes, sha256 ", verbose.stdout)
 
     def test_cli_rejects_missing_directory(self):
         result = subprocess.run(

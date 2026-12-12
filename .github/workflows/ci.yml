@@ -253,6 +253,9 @@ jobs:
       - name: Test PR guardrail cache classification
         run: node --test .github/tests/pr-guardrails-cache.test.cjs
 
+      - name: Test conflicted-PR approval dismissal
+        run: node --test .github/tests/dismiss-conflicted-approvals.test.cjs
+
       - name: Test Radicle clone deadline and retries
         run: bash .github/tests/radicle-clone-deadline.test.sh
 

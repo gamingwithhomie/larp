@@ -951,7 +951,7 @@ mod tests {
         let (shader, meta) = sample_shader_and_meta();
         let code_key = Some((704, 0x38bf_6bf8_a176_2414));
         let rules = [0x5Au8; 32];
-        let facts = emit::ProgramFacts::from_bits(0b1_0101).expect("valid facts");
+        let facts = emit::ProgramFacts::from_bits(0b10_0101).expect("valid facts");
         let encoded = encode_entry(&shader, &meta, code_key, facts, &rules);
         assert_eq!(&encoded[..4], b"VSH2");
 

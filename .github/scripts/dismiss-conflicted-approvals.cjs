@@ -23,15 +23,19 @@ query OpenPullRequests($owner: String!, $name: String!, $cursor: String) {
 }`;
 
 const PULL_REQUEST_QUERY = `
-query PullRequestForReview($owner: String!, $name: String!, $number: Int!) {
+query PullRequestForReview($owner: String!, $name: String!, $number: Int!, $cursor: String) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       state
       mergeable
-      latestReviews(first: 100) {
+      latestReviews(first: 100, after: $cursor) {
         nodes {
           id
           state
+        }
+        pageInfo {
+          hasNextPage
+          endCursor
         }
       }
     }
@@ -80,13 +84,39 @@ async function graphql(query, variables, token, fetchImpl) {
 }
 
 async function getPullRequest(owner, repo, number, token, fetchImpl) {
-  const data = await graphql(
-    PULL_REQUEST_QUERY,
-    { owner, name: repo, number },
-    token,
-    fetchImpl,
-  );
-  return data.repository?.pullRequest ?? null;
+  const latestReviews = [];
+  let cursor = null;
+  let pullRequest = null;
+
+  do {
+    const data = await graphql(
+      PULL_REQUEST_QUERY,
+      { owner, name: repo, number, cursor },
+      token,
+      fetchImpl,
+    );
+    pullRequest = data.repository?.pullRequest ?? null;
+    if (!pullRequest) return null;
+
+    // A conflict may resolve while review pages are being read. Stop immediately
+    // rather than acting on an incomplete or no-longer-actionable snapshot.
+    if (pullRequest.state !== 'OPEN' || pullRequest.mergeable !== 'CONFLICTING') {
+      return { ...pullRequest, latestReviews: { nodes: latestReviews } };
+    }
+
+    const connection = pullRequest.latestReviews;
+    if (!connection) throw new Error(`GitHub did not return latest reviews for #${number}.`);
+    latestReviews.push(...(connection.nodes ?? []));
+
+    if (!connection.pageInfo?.hasNextPage) {
+      cursor = null;
+    } else {
+      cursor = connection.pageInfo.endCursor;
+      if (!cursor) throw new Error(`GitHub indicated another review page without an end cursor on #${number}.`);
+    }
+  } while (cursor);
+
+  return { ...pullRequest, latestReviews: { nodes: latestReviews } };
 }
 
 async function run({ token, owner, repo, fetchImpl = fetch, log = console.log }) {

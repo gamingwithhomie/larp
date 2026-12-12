@@ -8,6 +8,7 @@ function fakeFetch({ pages, pullRequests }) {
   const calls = [];
   const dismissed = [];
   let activeNumber;
+  let activeSnapshot;
 
   const fetchImpl = async (_url, options) => {
     const request = JSON.parse(options.body);
@@ -20,8 +21,19 @@ function fakeFetch({ pages, pullRequests }) {
     } else if (request.query.includes('query PullRequestForReview')) {
       activeNumber = request.variables.number;
       const snapshots = pullRequests[activeNumber];
-      const snapshot = snapshots.length > 1 ? snapshots.shift() : snapshots[0];
-      data = { repository: { pullRequest: snapshot ?? null } };
+      const cursor = request.variables.cursor ?? null;
+      if (!cursor) activeSnapshot = snapshots.length > 1 ? snapshots.shift() : snapshots[0];
+      const snapshot = activeSnapshot;
+      const latestReviews = cursor
+        ? snapshot?.reviewPages?.[cursor]
+        : snapshot?.latestReviews;
+      data = {
+        repository: {
+          pullRequest: snapshot
+            ? { state: snapshot.state, mergeable: snapshot.mergeable, latestReviews }
+            : null,
+        },
+      };
     } else if (request.query.includes('mutation DismissConflictedApprovals')) {
       const reviewIds = Object.keys(request.variables)
         .filter((key) => /^reviewId\d+$/.test(key))
@@ -30,9 +42,15 @@ function fakeFetch({ pages, pullRequests }) {
 
       reviewIds.forEach((reviewId, index) => {
         dismissed.push({ reviewId, message: request.variables.message });
-        for (const snapshot of pullRequests[activeNumber] ?? []) {
-          for (const review of snapshot.latestReviews?.nodes ?? []) {
-            if (review.id === reviewId) review.state = 'DISMISSED';
+        for (const snapshot of new Set([activeSnapshot, ...(pullRequests[activeNumber] ?? [])])) {
+          const connections = [
+            snapshot?.latestReviews,
+            ...Object.values(snapshot?.reviewPages ?? {}),
+          ];
+          for (const connection of connections) {
+            for (const review of connection?.nodes ?? []) {
+              if (review.id === reviewId) review.state = 'DISMISSED';
+            }
           }
         }
         data ??= {};
@@ -58,8 +76,13 @@ function page(nodes, hasNextPage = false, endCursor = null) {
   return { nodes, pageInfo: { hasNextPage, endCursor } };
 }
 
-function pullRequest(mergeable, reviews = [], state = 'OPEN') {
-  return { mergeable, state, latestReviews: { nodes: reviews } };
+function pullRequest(mergeable, reviews = [], state = 'OPEN', nextReviews = null) {
+  return {
+    mergeable,
+    state,
+    latestReviews: page(reviews, Boolean(nextReviews), nextReviews?.cursor ?? null),
+    reviewPages: nextReviews ? { [nextReviews.cursor]: page(nextReviews.nodes) } : {},
+  };
 }
 
 const approved = (id) => ({ id, state: 'APPROVED' });
@@ -173,6 +196,38 @@ test('paginates the open pull request list', async () => {
   assert.deepEqual(result, { conflicted: 0, dismissed: 0 });
   assert.equal(mock.calls.length, 2);
   assert.equal(mock.calls[1].variables.cursor, 'cursor-2');
+});
+
+test('paginates latest reviews and dismisses an approval beyond the first page', async () => {
+  const firstPage = Array.from({ length: 100 }, (_, index) => ({
+    id: `review-commented-${index}`,
+    state: 'COMMENTED',
+  }));
+  const mock = fakeFetch({
+    pages: { first: page([{ number: 47, mergeable: 'CONFLICTING' }]) },
+    pullRequests: {
+      47: [pullRequest('CONFLICTING', firstPage, 'OPEN', {
+        cursor: 'reviews-page-2',
+        nodes: [approved('review-100')],
+      })],
+    },
+  });
+
+  const result = await run({
+    token: 'test-token',
+    owner: 'larpcity',
+    repo: 'larp',
+    fetchImpl: mock.fetchImpl,
+    log: () => {},
+  });
+
+  assert.deepEqual(result, { conflicted: 1, dismissed: 1 });
+  assert.deepEqual(mock.dismissed.map((entry) => entry.reviewId), ['review-100']);
+  const reviewQueries = mock.calls.filter((call) => call.query.includes('query PullRequestForReview'));
+  assert.equal(reviewQueries.length, 4);
+  assert.equal(reviewQueries[1].variables.cursor, 'reviews-page-2');
+  assert.equal(reviewQueries[2].variables.cursor, null);
+  assert.equal(reviewQueries[3].variables.cursor, 'reviews-page-2');
 });
 
 test('fails closed when the write token is missing', async () => {

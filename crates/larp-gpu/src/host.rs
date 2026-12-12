@@ -11836,20 +11836,11 @@ impl Host {
         Ok(())
     }
 
-    /// The graphics queue (frame generation's lists when they cannot run
-    /// on `crate::present_queue`'s: what its presents wait for).
-    pub(crate) fn graphics_queue(&self) -> &ID3D12CommandQueue {
-        &self.queues[crate::queues::GRAPHICS]
-    }
-
     /// The graphics queue's next work waits until `fence` has reached
     /// `value` (frame generation's lists on the present queue,
     /// `crate::present_queue`, that read what it is about to write).
     pub(crate) fn graphics_waits_for(&self, fence: &ID3D12Fence, value: u64) {
-        // SAFETY: our queue and the caller's fence.
-        unsafe {
-            let _ = self.queues[crate::queues::GRAPHICS].Wait(fence, value);
-        }
+        let _ = crate::present_queue::Graphics::wait(self, fence, value);
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
@@ -18844,6 +18835,30 @@ mod execute_own_retirement_tests {
 }
 
 impl Host {
+    /// Before the swap chain's buffers are made again or the swap chain is
+    /// let go (`why`): whether everything that names a back buffer has run,
+    /// on the graphics queue and on the swap chain's own
+    /// (`crate::present_queue`). The waits are bounded, so a queue that is
+    /// held up can still have such work when they are over: false then,
+    /// and the caller leaves the swap chain as it is and shows nothing; the
+    /// title's next present asks again. A removed device counts as run.
+    fn presents_ran(&self, why: &str) -> bool {
+        settle_now(WHY_SYNC);
+        let generated = crate::dlssfg::before_resize(self);
+        // (Asked even if frame generation's lists have not run: its wait is
+        // what lets the title's present's earlier pictures go.)
+        let own = crate::present_queue::get().is_none_or(|own| own.idle());
+        if !(generated && own) {
+            tracing::warn!(
+                why,
+                generated,
+                own,
+                "swap chain: work that names its buffers has not run yet; it is left as it is and nothing is shown at this present"
+            );
+        }
+        generated && own
+    }
+
     /// Shows `shown`, a title texture's host copy, as frame `frame` (saved
     /// if captures are on), with the planes `over` laid over it in their
     /// order (`crate::planes`), at the selected output size or, without an
@@ -18921,10 +18936,8 @@ impl Host {
                 "swap chain: its window was destroyed; making it again for the title's current window"
             );
             // As before a resize: nothing of ours still holds a back buffer.
-            settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
-            if let Some(own) = crate::present_queue::get() {
-                own.idle();
+            if !self.presents_ran("its window was destroyed") {
+                return None;
             }
             crate::slfg::resizing();
             // Also retire windows whose destruction we did not observe.
@@ -18943,10 +18956,8 @@ impl Host {
         let p = presenter.as_mut()?;
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
-            settle_now(WHY_SYNC);
-            crate::dlssfg::before_resize();
-            if let Some(own) = crate::present_queue::get() {
-                own.idle();
+            if !self.presents_ran("its buffers are of another size or format") {
+                return None;
             }
             crate::slfg::resizing();
             let count = buffers();
@@ -19002,10 +19013,17 @@ impl Host {
             // buffer waits until that buffer is free (`crate::present_queue`).
             // Only that queue may write the buffer: the picture is drawn
             // into a texture of its own and copied there at the present.
-            let staged = crate::present_queue::get().and_then(|own| {
-                own.before_copy(&self.queues[crate::queues::GRAPHICS]);
-                own.staging(&self.device, &buffer)
-            });
+            // Without that texture, or without the wait, nothing is shown:
+            // a list on the graphics queue must not write the buffer.
+            let staged = match crate::present_queue::get() {
+                Some(own) => {
+                    if !own.before_copy(self) {
+                        return None;
+                    }
+                    Some(own.staging(&self.device, &buffer)?)
+                }
+                None => None,
+            };
             let back = staged.clone().unwrap_or_else(|| buffer.clone());
             // Sent ahead ([`late`]) unless the frame is to be
             // read back at once (a saved or listed frame): then a list of
@@ -19122,21 +19140,13 @@ impl Host {
                 // On the present queue: in this present's turn, until the
                 // signal behind it.
                 let turn = crate::present_queue::get().map(|own| own.present());
-                if let Some(turn) = &turn {
-                    let graphics = &self.queues[crate::queues::GRAPHICS];
-                    match &staged {
-                        Some(staging) => {
-                            turn.copy_to_back(&self.device, graphics, &buffer, staging);
-                        }
-                        None => {
-                            turn.behind(graphics);
-                        }
-                    }
+                if let (Some(turn), Some(staging)) = (&turn, &staged) {
+                    turn.copy_to_back(&self.device, self, &buffer, staging);
                 }
                 presented(match &turn {
+                    // On the present queue, in this present's turn.
                     Some(_) => p.swap_chain.Present(0, present_flags()),
-                    // On the graphics queue: not while something is sent to
-                    // it (#4785 / #2568).
+                    // On the graphics queue: not while something is sent to it.
                     None => self.present_swap_chain(&p.swap_chain),
                 });
                 if let Some(turn) = turn {
@@ -22498,6 +22508,20 @@ mod fullscreen_tests {
             let _ = DestroyWindow(hwnd);
             pump();
         }
+    }
+}
+
+/// What the presents on a queue of their own send to the graphics queue,
+/// under `graphics_queue_lock` like everything else sent to it.
+impl crate::present_queue::Graphics for Host {
+    fn signal(&self, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        // SAFETY: our queue and the caller's fence.
+        self.with_queue(crate::queues::GRAPHICS, |queue| unsafe { queue.Signal(fence, value) })
+    }
+
+    fn wait(&self, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
+        // SAFETY: our queue and the caller's fence.
+        self.with_queue(crate::queues::GRAPHICS, |queue| unsafe { queue.Wait(fence, value) })
     }
 }
 

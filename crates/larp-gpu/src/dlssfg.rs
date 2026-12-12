@@ -1682,6 +1682,8 @@ struct OnPresentQueue {
     /// Signalled behind each of our lists on the present queue.
     fence: ID3D12Fence,
     sent: u64,
+    /// A list of ours was sent with no signal behind it ([`Owed`]).
+    owed: Owed,
     lists: Vec<OwnList>,
     /// Things lists of ours on the present queue name, each until `fence`
     /// passes its value.
@@ -1726,6 +1728,7 @@ impl OnPresentQueue {
         Some(OnPresentQueue {
             fence,
             sent: 0,
+            owed: Owed::default(),
             lists: Vec::new(),
             retiring: Vec::new(),
             sets: [None, None],
@@ -1742,6 +1745,119 @@ impl OnPresentQueue {
     fn set(&self) -> usize {
         (self.frame % 2) as usize
     }
+
+    /// [`Owed::settle`] on the present queue: true once every list of ours
+    /// sent there has a signal behind it.
+    fn settle_owed(&mut self) -> bool {
+        let Some(present) = crate::present_queue::get() else { return !self.owed.0 };
+        // SAFETY: the present queue and our fence.
+        self.owed.settle(&mut self.sent, |value| unsafe { present.queue().Signal(&self.fence, value) })
+    }
+}
+
+/// A pool's list was sent, or may have been, with no signal on the pool's
+/// fence behind it ([`Tried::Unsignalled`]): no value of the fence says yet
+/// that it has run. Until a signal is sent behind it:
+/// - what is kept for the pool's lists is kept until the next value, the
+///   one that signal will send ([`Self::behind`]);
+/// - no other list of the pool is sent, nothing waits for the pool's
+///   fence, and the pool does not count as run ([`has_run`]).
+#[derive(Clone, Copy, Default)]
+struct Owed(bool);
+
+impl Owed {
+    /// The value of the pool's fence, of which `sent` was signalled last,
+    /// that is behind every list sent so far.
+    fn behind(self, sent: u64) -> u64 {
+        sent + u64::from(self.0)
+    }
+
+    /// Sends the signal that is owed, if one is, with `signal` (the next
+    /// value on the lists' queue); `sent` is then that value. True if none
+    /// is owed any more.
+    fn settle(&mut self, sent: &mut u64, signal: impl FnOnce(u64) -> windows::core::Result<()>) -> bool {
+        if self.0 && signal(*sent + 1).is_ok() {
+            *sent += 1;
+            self.0 = false;
+        }
+        !self.0
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_list_sent_without_its_signal_is_owed_one_until_it_is_sent() {
+    use windows::Win32::Foundation::E_FAIL;
+    let (mut owed, mut sent) = (Owed::default(), 4);
+    // Nothing owed: what is kept goes with the last value, nothing is sent.
+    assert_eq!(owed.behind(sent), 4);
+    assert!(owed.settle(&mut sent, |_| panic!("no signal is owed")));
+    // A list went without its signal: what it names is kept until the next
+    // value, which nothing has sent yet, and the pool has not run even
+    // where the fence has come to the last value sent.
+    owed = Owed(true);
+    assert_eq!(owed.behind(sent), 5);
+    assert!(!has_run(4, sent, owed));
+    // The signal fails again: still owed, the value is not counted.
+    assert!(!owed.settle(&mut sent, |_| Err(E_FAIL.into())));
+    assert_eq!((sent, owed.behind(sent)), (4, 5));
+    // It is sent: the next value, behind that list too.
+    assert!(owed.settle(&mut sent, |value| {
+        assert_eq!(value, 5);
+        Ok(())
+    }));
+    assert_eq!((sent, owed.behind(sent)), (5, 5));
+    assert!(!has_run(4, sent, owed));
+    assert!(has_run(5, sent, owed));
+    // A removed device runs nothing more: run, owed or not.
+    assert!(has_run(u64::MAX, sent, Owed(true)));
+}
+
+/// Every list of a pool has run: its fence, of which `sent` was signalled
+/// last, has come to that value and no list is [`Owed`] a signal. A removed
+/// device's fence reads `u64::MAX`: nothing more runs on it, so that counts
+/// whatever is owed.
+fn has_run(completed: u64, sent: u64, owed: Owed) -> bool {
+    completed == u64::MAX || (!owed.0 && completed >= sent)
+}
+
+/// Waits until a pool's lists have run ([`has_run`]), `patience` at most:
+/// a queue that is held up, or a list owed its signal, is not waited out.
+fn wait_run(fence: &ID3D12Fence, sent: u64, owed: Owed, patience: Duration) -> bool {
+    let until = Instant::now() + patience;
+    loop {
+        // SAFETY: the pool's fence.
+        if has_run(unsafe { fence.GetCompletedValue() }, sent, owed) {
+            return true;
+        }
+        if owed.0 || Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
+/// How long [`Presenting::ran`] waits for each queue where the caller
+/// cannot go on before our lists have run.
+const RUN_WAIT: Duration = Duration::from_secs(2);
+
+/// Presenting sides let go ([`switch`]) while lists of theirs had not run:
+/// kept, with everything those lists name, until they have
+/// ([`earlier_ran`]).
+static UNFINISHED: Mutex<Vec<Presenting>> = Mutex::new(Vec::new());
+
+/// Lets go the presenting sides kept in [`UNFINISHED`] whose lists have run
+/// by now; true if none is left.
+fn earlier_ran(host: &Host) -> bool {
+    let mut unfinished = held(&UNFINISHED);
+    unfinished.retain_mut(|p| {
+        let ran = p.ran(host, Duration::ZERO);
+        if ran {
+            p.land();
+        }
+        !ran
+    });
+    unfinished.is_empty()
 }
 
 /// What [`pacer`] does next on the present queue.
@@ -1769,6 +1885,8 @@ struct Presenting {
     sent: u64,
     /// Auto-reset Win32 event signalled when `fence` reaches `sent`.
     event: HANDLE,
+    /// A list of ours was sent with no signal behind it ([`Owed`]).
+    owed: Owed,
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
     feature: Option<Arc<Feature>>,
@@ -2121,6 +2239,7 @@ impl Presenting {
             fence,
             sent: 0,
             event,
+            owed: Owed::default(),
             lists: Vec::new(),
             pictures: None,
             feature: None,
@@ -2156,7 +2275,8 @@ impl Presenting {
     /// Records with `record` into a list of ours whose last run has
     /// finished (a new one if none has), runs it on the graphics queue and
     /// signals our fence behind it. False if there was no list or it did
-    /// not run. The card's time in the list goes under `name` up to where
+    /// not run, and where a list before it is still [`Owed`] its signal.
+    /// The card's time in the list goes under `name` up to where
     /// `record` marks another (`crate::cardzones::OwnerLanded::mark`).
     fn run(
         &mut self,
@@ -2164,6 +2284,9 @@ impl Presenting {
         name: &'static str,
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
     ) -> bool {
+        if !self.settle_owed(host) {
+            return false;
+        }
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
         self.retiring.retain(|(value, _)| *value > finished);
@@ -2195,7 +2318,8 @@ impl Presenting {
             }
             Ok(Err(e)) => {
                 own.zones.not_sent();
-                tracing::warn!(error = %e, "frame generation: a list of ours did not run");
+                self.owed = Owed(true);
+                tracing::warn!(error = %e, "frame generation: a list of ours has no signal behind it; no other is sent until it has one");
                 Tried::Unsignalled
             }
         };
@@ -2210,6 +2334,9 @@ impl Presenting {
         let Some(present) = crate::present_queue::get() else { return false };
         let made_on = self.fence.clone();
         let Some(side) = self.on_queue.as_mut() else { return false };
+        if !side.settle_owed() {
+            return false;
+        }
         // SAFETY: our fence.
         let finished = unsafe { side.fence.GetCompletedValue() };
         side.retiring.retain(|(value, _)| *value > finished);
@@ -2243,7 +2370,8 @@ impl Presenting {
                         Tried::Sent(side.sent)
                     }
                     Err(e) => {
-                        tracing::warn!(error = %e, "frame generation: no signal behind a list of ours on the present queue");
+                        side.owed = Owed(true);
+                        tracing::warn!(error = %e, "frame generation: no signal behind a list of ours on the present queue; no other is sent until it has one");
                         Tried::Unsignalled
                     }
                 }
@@ -2259,7 +2387,13 @@ impl Presenting {
 
     /// Keeps `thing` until the list of ours run last has finished.
     fn retire(&mut self, thing: Box<dyn std::any::Any + Send>) {
-        self.retiring.push((self.sent, thing));
+        self.retiring.push((self.owed.behind(self.sent), thing));
+    }
+
+    /// [`Owed::settle`] on the graphics queue: true once every list of
+    /// ours sent there has a signal behind it.
+    fn settle_owed(&mut self, host: &Host) -> bool {
+        self.owed.settle(&mut self.sent, |value| crate::present_queue::Graphics::signal(host, &self.fence, value))
     }
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
@@ -2286,9 +2420,15 @@ impl Presenting {
         // Our list on the graphics queue, the swap chain on the present
         // queue: only that queue may write the buffer, so the list draws
         // into a texture of its own, copied there at the present.
-        let staged = match on_queue {
-            None if self.on_queue.is_none() => {
-                crate::present_queue::get().and_then(|own| own.staging(&host.device, &buffer))
+        // Without that texture, or where the list cannot wait until what
+        // it writes is free, the picture is not shown.
+        let staged = match (on_queue, crate::present_queue::get()) {
+            (None, Some(own)) if self.on_queue.is_none() => {
+                if !own.before_copy(host) {
+                    return;
+                }
+                let Some(staging) = own.staging(&host.device, &buffer) else { return };
+                Some(staging)
             }
             _ => None,
         };
@@ -2334,27 +2474,22 @@ impl Presenting {
             }
         };
         let ran = match on_queue {
-            None => {
-                // Our list on the graphics queue, the swap chain on the
-                // present queue: the list waits until what it writes is free.
-                if self.on_queue.is_none()
-                    && let Some(own) = crate::present_queue::get()
-                {
-                    own.before_copy(host.graphics_queue());
-                }
-                self.run(host, CARD_SHOWN, |list, _| record(list))
-            }
+            None => self.run(host, CARD_SHOWN, |list, _| record(list)),
             Some((made_by, _)) => self.run_on_present_queue(host, made_by, record),
         };
         match (on_queue, self.on_queue.as_mut()) {
             (Some((_, set)), Some(side)) => {
-                // Until that list has run (or at once, if it did not).
+                // Until that list has run (or at once, if it was not sent).
+                let behind = side.owed.behind(side.sent);
                 if let Some(panel) = panel {
-                    side.retiring.push((side.sent, Box::new(panel)));
+                    side.retiring.push((behind, Box::new(panel)));
                 }
-                side.retiring.push((side.sent, Box::new(pictures.clone())));
+                side.retiring.push((behind, Box::new(pictures.clone())));
+                // (Owed its signal, it may read the set all the same.)
+                if ran || side.owed.0 {
+                    side.read[set] = behind;
+                }
                 if ran {
-                    side.read[set] = side.sent;
                     side.last_sent = Some(Instant::now());
                 }
             }
@@ -2446,16 +2581,9 @@ impl Presenting {
         // Our list ran on the graphics queue: the present waits for it,
         // behind the copy of what it drew into the buffer.
         if self.on_queue.is_none()
-            && let Some(turn) = &turn
+            && let (Some(turn), Some((buffer, staging))) = (&turn, staged)
         {
-            match staged {
-                Some((buffer, staging)) => {
-                    turn.copy_to_back(&host.device, host.graphics_queue(), buffer, staging);
-                }
-                None => {
-                    turn.behind(host.graphics_queue());
-                }
-            }
+            turn.copy_to_back(&host.device, host, buffer, staging);
         }
         let presented = crate::host::presented(match &turn {
             // SAFETY: our swap chain, on the present queue, in this present's turn.
@@ -2505,39 +2633,17 @@ impl Presenting {
         }
     }
 
-    /// Waits until every list of ours has run (bounded: a removed device
-    /// never signals).
-    fn wait(&self) {
-        if let Some(side) = &self.on_queue {
-            let until = Instant::now() + Duration::from_secs(2);
-            // SAFETY: the present side's fence.
-            while unsafe { side.fence.GetCompletedValue() } < side.sent && Instant::now() < until {
-                std::thread::sleep(Duration::from_micros(200));
-            }
-        }
-        // SAFETY: our fence.
-        if unsafe { self.fence.GetCompletedValue() } >= self.sent {
-            return;
-        }
-        let until = Instant::now() + Duration::from_secs(2);
-        // The event may still be signalled by a completion an earlier wait
-        // gave up on: cleared first, and the fence read again after the wait
-        // (the loop below), so a stale signal never ends this wait early.
-        // SAFETY: our fence and event; wait at most 2 seconds.
-        if !self.event.is_invalid()
-            && unsafe {
-                let _ = ResetEvent(self.event);
-                self.fence.SetEventOnCompletion(self.sent, self.event)
-            }
-            .is_ok()
-        {
-            // SAFETY: live event handle with finite timeout.
-            unsafe { WaitForSingleObject(self.event, 2000) };
-        }
-        // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
-            std::thread::sleep(Duration::from_micros(200));
-        }
+    /// Waits until every list of ours has run, on the present queue and on
+    /// the graphics queue, `patience` at most on each; whether they have
+    /// ([`has_run`]). A signal still owed is sent first if it can be.
+    fn ran(&mut self, host: &Host, patience: Duration) -> bool {
+        let on_queue = self.on_queue.as_mut().is_none_or(|side| {
+            side.settle_owed();
+            wait_run(&side.fence, side.sent, side.owed, patience)
+        });
+        self.settle_owed(host);
+        // (Waited for even if the present queue's have not run.)
+        wait_run(&self.fence, self.sent, self.owed, patience) && on_queue
     }
 
     /// Our pictures for a frame of this size and format, with `count`
@@ -2582,7 +2688,7 @@ impl Presenting {
         match (set, self.on_queue.as_mut()) {
             (Some(set), Some(side)) => {
                 if let Some(old) = side.sets[set].replace(made.clone()) {
-                    side.retiring.push((side.sent, Box::new(old)));
+                    side.retiring.push((side.owed.behind(side.sent), Box::new(old)));
                 }
             }
             _ => {
@@ -3163,9 +3269,15 @@ fn switch(
             // The last frame's own picture before the caller presents this
             // one; then nothing of ours runs when all of it is released.
             p.catch_up(host);
-            p.wait();
-            p.land();
+            if p.ran(host, RUN_WAIT) {
+                p.land();
+            } else {
+                // Its lists, and what they name, outlive it until they have.
+                tracing::warn!("frame generation: off before its lists have run; they are kept until they have");
+                held(&UNFINISHED).push(p);
+            }
         }
+        earlier_ran(host);
         forget_inputs();
         GENERATED_EACH.store(0, Relaxed);
         RUNNING.store(0, Relaxed);
@@ -3325,6 +3437,10 @@ pub(crate) fn present(
     }
     // On the present queue: this frame's set, written on the graphics queue
     // only once the last list of ours that read it has run.
+    if p.on_queue.as_mut().is_some_and(|side| !side.settle_owed()) {
+        // No value says when the last list of ours there has read its set.
+        return aside(p, failed);
+    }
     let set = p.on_queue.as_mut().map(|side| {
         side.frame += 1;
         let set = side.set();
@@ -3625,23 +3741,29 @@ pub(crate) fn present(
     true
 }
 
-/// The swap chain's buffers are about to be made again: nothing of ours
-/// waits to be shown, and no list of ours that names a buffer still runs.
-pub(crate) fn before_resize() {
+/// The swap chain's buffers are about to be made again, or the swap chain
+/// let go: nothing of ours waits to be shown any more. True if no list of
+/// ours that names a buffer still runs either, of this presenting side or
+/// of one let go before ([`UNFINISHED`]); false after waits that ran out,
+/// and the caller then leaves the swap chain as it is.
+#[must_use]
+pub(crate) fn before_resize(host: &Host) -> bool {
     MIDFRAME_TARGET.store(0, Release);
     let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else { return };
-    p.mid.observe.clear();
-    DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
-    p.waiting.clear();
-    if let Some(side) = p.on_queue.as_mut() {
-        DROPPED.fetch_add(side.waiting.len() as u64, Relaxed);
-        side.waiting.clear();
-    }
-    p.let_go_of_anchor();
-    p.anew = true;
-    p.earlier = None;
-    p.wait();
+    let ours = presenting.as_mut().is_none_or(|p| {
+        p.mid.observe.clear();
+        DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
+        p.waiting.clear();
+        if let Some(side) = p.on_queue.as_mut() {
+            DROPPED.fetch_add(side.waiting.len() as u64, Relaxed);
+            side.waiting.clear();
+        }
+        p.let_go_of_anchor();
+        p.anew = true;
+        p.earlier = None;
+        p.ran(host, RUN_WAIT)
+    });
+    earlier_ran(host) && ours
 }
 
 /// Whether the steps between shown pictures start when the card has made

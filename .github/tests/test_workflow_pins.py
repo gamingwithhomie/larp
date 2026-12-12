@@ -93,12 +93,36 @@ EXPLICIT_FLOW_KEY_START = re.compile(
 EXPLICIT_KEY_CONTINUATION = re.compile(
     r"^\s*(?:(?:&\S+|!\S+)\s+)*[\"']?(uses|permissions|<<)[\"']?\s*(?:[:#\s]|$)"
 )
+# A tag property is a YAML token followed by whitespace/end. Requiring that
+# boundary avoids mistaking GitHub's folded-expression negation (`!contains`)
+# for a standalone YAML tag.
+_NODE_PROPERTY_TOKEN = r"(?:&[^\s{}\[\],]+|!(?:[A-Za-z0-9_.-]+|<[^>\s]+>))"
 NODE_PROPERTY_ONLY = re.compile(
-    r"^\s*(?:-\s*)?(?:[{},]\s*)?(?:(?:&\S+|!\S+)\s*)+(?:#.*)?$"
+    r"^\s*(?:-\s*)?(?:[{},]\s*)?(?:" + _NODE_PROPERTY_TOKEN + r"\s*)+(?:#.*)?$"
 )
 PERM_SCOPE = re.compile(
     r"^(\s*)[\"']?([A-Za-z0-9_-]+)[\"']?\s*:\s*([^#\s,}]+)[,\}]?\s*(?:#.*)?$"
 )
+
+
+_BLOCK_SCALAR_HEADER = re.compile(r"^(\s*)(?:-\s*)?.+?:\s*[>|][+-]?\s*(?:#.*)?$")
+
+
+def _block_scalar_content(lines: list[str]) -> list[bool]:
+    """Mark block-scalar body lines so YAML-looking script/if text is ignored."""
+    result: list[bool] = []
+    header_indent: int | None = None
+    for line in lines:
+        indent = len(line) - len(line.lstrip())
+        if header_indent is not None:
+            if not line.strip() or indent > header_indent:
+                result.append(True)
+                continue
+            header_indent = None
+        result.append(False)
+        if _BLOCK_SCALAR_HEADER.match(line):
+            header_indent = indent
+    return result
 
 
 def _normalise(text: str) -> list[str]:
@@ -195,7 +219,10 @@ def _uses_problem(name: str, number: int, raw: str) -> str | None:
 def find_unpinned(name: str, text: str) -> list[str]:
     problems: list[str] = []
     lines = _normalise(text)
+    scalar_content = _block_scalar_content(lines)
     for number, line in enumerate(lines, 1):
+        if scalar_content[number - 1]:
+            continue
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         if (
@@ -279,10 +306,14 @@ def permission_writes(text: str) -> list[str]:
     absent block returns [].
     """
     lines = _normalise(text)
+    scalar_content = _block_scalar_content(lines)
     writes: list[str] = []
     index = 0
     while index < len(lines):
         line = lines[index]
+        if scalar_content[index]:
+            index += 1
+            continue
         if not line.strip() or line.lstrip().startswith("#"):
             # Blank/comment lines; inside a block they are skipped below.
             index += 1
@@ -432,6 +463,10 @@ class WorkflowPinTest(unittest.TestCase):
         ))
         self.assertEqual(permission_writes("permissions: read-all\n"), [])
         self.assertEqual(permission_writes("permissions: {}\n"), [])
+        self.assertEqual(
+            permission_writes("steps:\n  - run: |\n      permissions: write\n"),
+            [],
+        )
         # Flow-style mappings are valid YAML and must be covered.
         self.assertTrue(permission_writes("permissions: { contents: write }\n"))
         self.assertTrue(
@@ -542,6 +577,16 @@ class WorkflowPinTest(unittest.TestCase):
 
     def test_detector(self) -> None:
         pinned = "a" * 40
+        # `!` is also the GitHub expression negation operator in folded YAML
+        # scalars, not necessarily a YAML tag property.
+        for expression in (
+            "if: >-\n  !contains(fromJSON('[\"OWNER\"]'), github.actor)\n",
+            "if: >-\n  !github.event.issue.pull_request &&\n  contains(github.event.issue.labels.*.name, 'needs-logs')\n",
+        ):
+            self.assertFalse(find_unpinned("x.yml", expression), expression)
+        self.assertFalse(
+            find_unpinned("x.yml", "steps:\n  - run: |\n      uses: actions/checkout@v4\n")
+        )
         self.assertTrue(find_unpinned("x.yml", "      - uses: actions/checkout@v4\n"))
         self.assertTrue(find_unpinned("x.yml", "      - uses: actions/checkout\n"))
         self.assertFalse(

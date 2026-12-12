@@ -2096,8 +2096,8 @@ mod tests {
         }
         assert_eq!(rejected.len(), 4);
         // Check the exact warning payload for both rejected and accepted values.
-        assert!(invalid_environment_warning(&[]).is_none());
-        let warning = invalid_environment_warning(&rejected).expect("rejections produce a warning");
+        assert!(super::invalid_environment_warning(&[]).is_none());
+        let warning = super::invalid_environment_warning(&rejected).expect("rejections produce a warning");
         for (entry, (var, rejected_value, accepted_value)) in rejected.iter().zip([
             ("LARP_NATIVE_OUTPUT", "960x540", "1280x720"),
             ("LARP_UPSCALER_SCALE", "ultra-performance", "ultra performance"),

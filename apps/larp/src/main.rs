@@ -27,6 +27,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod dpi;
 mod fgtools;
 mod header;
 mod heap_events;
@@ -301,6 +302,7 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 fn main() -> Result<()> {
     agility::choose();
     larp_core::logging::init();
+    dpi::declare();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();

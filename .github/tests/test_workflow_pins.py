@@ -76,10 +76,20 @@ MERGE_EXPLICIT_KEY = re.compile(
     r"^\s*(?:-\s*)?\?\s*" + _NODE_PROPERTIES + r"<<\s*(?:[:#\s]|$)"
     r"|(?<=[{,])\s*\?\s*" + _NODE_PROPERTIES + r"<<\s*(?:[:#\s]|$)"
 )
+_MERGE_TAG = r"(?:!!merge|!\S*!merge|!<tag:yaml\.org,2002:merge>)"
+MERGE_TAGGED_QUOTED_KEY = re.compile(
+    r"(?:&\S+\s+)*" + _MERGE_TAG + r"(?:\s+&\S+)*\s+[\"']<<[\"']\s*(?:[:#]|$)"
+)
 USES_EXPLICIT_FLOW = re.compile(r"(?<=[{,])\s*\?\s*" + _NODE_PROPERTIES + r"[\"']?uses[\"']?\s*(?:[:#\s]|$)")
 PERM_EXPLICIT_FLOW = re.compile(r"(?<=[{,])\s*\?\s*" + _NODE_PROPERTIES + r"[\"']?permissions[\"']?\s*(?:[:#\s]|$)")
-EXPLICIT_KEY_START = re.compile(r"^\s*(?:-\s*)?\?\s*(?:#.*)?$")
-EXPLICIT_FLOW_KEY_START = re.compile(r"(?<=[{,])\s*\?\s*(?:#.*)?$")
+# Explicit-key indicators can carry node properties before a scalar key on a later line.
+_EXPLICIT_NODE_PROPERTIES = r"(?:(?:&\S+|!\S+)(?:\s+|$))*"
+EXPLICIT_KEY_START = re.compile(
+    r"^\s*(?:-\s*)?\?\s*" + _EXPLICIT_NODE_PROPERTIES + r"(?:#.*)?$"
+)
+EXPLICIT_FLOW_KEY_START = re.compile(
+    r"(?<=[{,])\s*\?\s*" + _EXPLICIT_NODE_PROPERTIES + r"(?:#.*)?$"
+)
 EXPLICIT_KEY_CONTINUATION = re.compile(
     r"^\s*(?:(?:&\S+|!\S+)\s+)*[\"']?(uses|permissions|<<)[\"']?\s*(?:[:#\s]|$)"
 )
@@ -107,16 +117,20 @@ def _normalise(text: str) -> list[str]:
 
 
 def _has_explicit_key_continuation(lines: list[str], index: int, key: str) -> bool:
-    if not EXPLICIT_KEY_START.match(lines[index]):
+    line = lines[index]
+    block_start = EXPLICIT_KEY_START.match(line)
+    flow_start = EXPLICIT_FLOW_KEY_START.search(line)
+    if not block_start and not flow_start:
         return False
-    base_indent = len(lines[index]) - len(lines[index].lstrip())
+    base_indent = len(line) - len(line.lstrip())
     for candidate in lines[index + 1 :]:
         if not candidate.strip() or candidate.lstrip().startswith("#"):
             continue
-        if candidate.lstrip().startswith(":"):
+        stripped = candidate.lstrip()
+        if stripped.startswith(":") or (flow_start and stripped.startswith(("}", ","))):
             return False
-        indent = len(candidate) - len(candidate.lstrip())
-        if indent <= base_indent:
+        indent = len(candidate) - len(stripped)
+        if block_start and indent <= base_indent:
             return False
         match = EXPLICIT_KEY_CONTINUATION.match(candidate)
         if match and match.group(1) == key:
@@ -194,6 +208,7 @@ def find_unpinned(name: str, text: str) -> list[str]:
         if (
             MERGE_KEY.search(line)
             or MERGE_EXPLICIT_KEY.search(line)
+            or MERGE_TAGGED_QUOTED_KEY.search(line)
             or _has_explicit_key_continuation(lines, number - 1, "<<")
         ):
             problems.append(f"{name}:{number}: YAML merge key is unverifiable")
@@ -285,6 +300,7 @@ def permission_writes(text: str) -> list[str]:
         if (
             MERGE_KEY.search(line)
             or MERGE_EXPLICIT_KEY.search(line)
+            or MERGE_TAGGED_QUOTED_KEY.search(line)
             or _has_explicit_key_continuation(lines, index, "<<")
         ):
             writes.append(
@@ -755,6 +771,10 @@ class WorkflowPinTest(unittest.TestCase):
             "steps: [{<<: *base}]\n",
             "steps:\n  - ? <<\n    : *base\n",
             "steps:\n  - !!merge <<: *base\n",
+            "steps:\n  - !!merge '<<': *base\n",
+            'steps: [{!!merge "<<" : *base}]\n',
+            "steps:\n  - ? !!merge '<<' : *base\n",
+            'steps: [{? !!merge "<<" : *base}]\n',
             "steps:\n  - ?\n    <<\n    : *base\n",
         )
         for workflow in action_examples:
@@ -766,6 +786,10 @@ class WorkflowPinTest(unittest.TestCase):
             "jobs: {build: {<<: *base}}\n",
             "jobs:\n  build:\n    ? <<\n    : *base\n",
             "jobs:\n  build:\n    !!merge <<: *base\n",
+            "jobs:\n  build:\n    !!merge '<<': *base\n",
+            'jobs: {build: {!!merge "<<" : *base}}\n',
+            "jobs:\n  build:\n    ? !!merge '<<' : *base\n",
+            'jobs: {build: {? !!merge "<<" : *base}}\n',
             "jobs:\n  build:\n    ?\n      <<\n    : *base\n",
         )
         for workflow in permission_examples:
@@ -774,6 +798,40 @@ class WorkflowPinTest(unittest.TestCase):
 
         self.assertFalse(find_unpinned("x.yml", "# <<: *base\n"))
         self.assertEqual(permission_writes("# <<: *base\n"), [])
+        self.assertEqual(find_unpinned("x.yml", 'steps: [{"<<": *base}]\n'), [])
+        self.assertEqual(
+            permission_writes('jobs: {build: {"<<": *base}}\n'),
+            [],
+        )
+
+
+    def test_explicit_key_properties_can_precede_the_key_on_a_new_line(self) -> None:
+        action_examples = (
+            "steps:\n  - ? !!str\n      uses\n    : actions/checkout@v4\n",
+            "steps: [{? !!str\n  uses\n  : actions/checkout@v4}]\n",
+        )
+        for workflow in action_examples:
+            with self.subTest(workflow=workflow):
+                self.assertTrue(find_unpinned("x.yml", workflow))
+
+        permission_examples = (
+            "? !!str\n  permissions\n: write-all\n",
+            "jobs: {build: {? !!str\n  permissions\n  : write-all}}\n",
+        )
+        for workflow in permission_examples:
+            with self.subTest(workflow=workflow):
+                self.assertTrue(permission_writes(workflow))
+
+        merge_examples = (
+            "steps:\n  - ? !!merge\n      <<\n    : *base\n",
+            "steps: [{? !!merge\n  <<\n  : *base}]\n",
+            "? !!merge\n  <<\n: *base\n",
+            "jobs: {build: {? !!merge\n  <<\n  : *base}}\n",
+        )
+        for workflow in merge_examples:
+            with self.subTest(workflow=workflow):
+                self.assertTrue(find_unpinned("x.yml", workflow))
+                self.assertTrue(permission_writes(workflow))
 
 
 if __name__ == "__main__":

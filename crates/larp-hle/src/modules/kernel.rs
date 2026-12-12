@@ -281,6 +281,9 @@ pub extern "C" fn exit(code: i32) -> ! {
     tracing::info!(code, from = %host::callers(), "title: exits");
     super::gameinput::shutdown();
     crate::playtime::checkpoint();
+    // Compiled host pipelines kept for the next run, as at the window's
+    // close (`lifecycle::end`).
+    larp_gpu::pipeline::save_pipeline_cache();
     host::exit(code)
 }
 
@@ -375,6 +378,9 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
         tracing::info!(code, from = %host::callers(), "title: terminates the process");
         crate::playtime::checkpoint();
         super::gameinput::shutdown();
+        // Compiled host pipelines kept for the next run, as at the title's
+        // exit ([`exit`]).
+        larp_gpu::pipeline::save_pipeline_cache();
     }
     host::terminate_process(process, code)
 }

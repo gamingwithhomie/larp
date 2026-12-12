@@ -19,6 +19,54 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 
 ---
 
+## Safe Mode (Crash Recovery)
+
+Use Safe Mode for a title that crashes or hangs at startup, in the menu, or soon after loading, before deleting `Larp\cache` or reporting the crash. It starts the same title with the optional pieces that are the usual suspects turned off and with conservative memory budgets, so a crash caused by one of them can be told from one this PC cannot run at all.
+
+### What it turns off
+
+| Override | Effect |
+|---|---|
+| `LARP_NO_MODS=1` | No `.dll` / `.asi` mods from `mods\`. |
+| `LARP_MFG_UNLOCKER=0`, `LARP_MFG_UNLOCKER_DLL=` | The MFG Unlocker loader is not asked for and no external DLL is named. Safe Mode suppresses larp's own mod/MFG loading, **not every third-party DLL Windows can load**: a `winmm.dll` proxy beside `larp.exe` can still be loaded by NVIDIA's API even with the mod loader off. Remove that file if it is the suspect. |
+| `LARP_FRAME_GENERATION=off` | No generated frames, so the frame-generation path is not used. |
+| `LARP_DISPLAY_MODE=windowed` | A normal window instead of borderless or fullscreen. |
+| `LARP_PIPELINE_CACHE_DIR=<cache>\safe-pipelines` | A separate pipeline cache. A stale or corrupt normal `cache\pipelines` is not read, and the normal one is not changed. |
+
+When the command line does not give them, Safe Mode also uses a **2000 MB** stream budget, a **4096 MB** card budget and **Series S**. Budgets and a console passed on the command line are kept.
+
+`--safe-strict` (`LARP_SAFE_STRICT=1`) adds:
+
+| Override | Effect |
+|---|---|
+| `LARP_UPSCALER=off` | The title's own upscaler path; no DLSS/FSR/DittoSR. |
+| `LARP_SHADER_REPLACE=0` | Every shader as translated; no replacement shaders. |
+
+`LARP_AGILITY=0` is **not** part of strict: the Agility SDK runtime is chosen before the command line is read. Set `LARP_AGILITY=0` in the environment yourself if you need to bisect a device removal on Windows' own D3D12 runtime.
+
+The first Safe Mode start compiles pipelines again, because its cache starts empty. Later Safe Mode starts reuse it.
+
+`larp run` also remembers an unclean end across starts. Before it starts the title it writes `<cache>\safe-mode.marker` with the title executable's path, size and modification time, and removes it when the run returns. If the process is killed, the next start of that same executable runs Safe Mode once and says so in the banner (`the previous run ... ended without a clean exit`). A rebuilt or updated title has a different identity, so an old marker is cleared and the launch is normal. The write is atomic (a temporary file in the same folder, synced, then renamed over the marker), and a truncated or corrupt marker is treated as absent and cleared, never as a crash.
+
+### How to run it
+
+- In a shell, from the `Larp` folder:
+  ```powershell
+  & bin\larp.exe run "<game_exe>" --execute --safe
+  # or the stricter one:
+  & bin\larp.exe run "<game_exe>" --execute --safe-strict
+  ```
+- With the launchers: **`6-Play-Safe-Mode.bat`** runs normally first and, if that exits non-zero, runs once more with `LARP_SAFE_MODE=1`. It prints both log paths.
+- From any launcher or script, set `LARP_SAFE_MODE=1` (or `LARP_SAFE_STRICT=1`) before `larp.exe run`.
+
+Every override, its reason, and the budgets and console in effect are printed at the top of the run and written to `logs\play.log`, starting with `SAFE MODE`. If the title still crashes in Safe Mode, the log and the crash address are what to report:
+
+1. Attach `logs\play.log` (or `bin\larp.exe zip-logs`), including the `SAFE MODE` lines.
+2. Say whether it was `--safe` or `--safe-strict`, and whether the normal start crashed differently.
+3. From `data\<title id>\crashes.log`, include the `#0` line with the `+0x...` offset (see section 3 below).
+
+---
+
 ## 2. Detailed Fixes for Common Errors
 
 ### A. Device removed (`0x887A0005`) or device hung (`0x887A0006`)
@@ -121,8 +169,8 @@ Match the **`+0x...`** offset after `dll` to the table below:
 - **Exact Cause:** The title's render-target alias pool is full: the render targets it needs at one step (`rax`) are more than the pool larp gives it (`rcx`, 2 GiB in v1.3.0 and v1.3.1-rc.2). Seen on Series X at `3840x2160` with `upscaler_mode = native` and every `[untested]` quality option at `ultra`.
 - **Fix:** Fixed on the v1.3.1 release lines from v1.3.1-rc.3 (v1.3.1-linux-rc.3 on Linux): the pool is now as large as the title can count (4 GiB less 64 KiB; addresses only, no memory). On an older build, lower the render size (`upscaler_mode = quality` or `balanced`) or set the `[untested]` quality options in `settings.ini` back to `default`.
 
-### Green/Red Fringes Along Water Edges or Colored Blocks in Focus (≤10 GB Cards)
-- **Cause:** On cards whose DXGI local budget is under 10 GiB, and on UMA hosts (APUs), larp automatically enables shared memory for the render-target alias pool (`LARP_ALIAS_SHARE`) to save ~1–1.5 GiB of VRAM. Discarded render targets read without a fresh write can sample leftover data from other pool members, causing green/red fringes along water/object edges ([#5320](https://github.com/larpcity/larp/issues/5320)) or green/yellow blocks in Focus on Series S ([#4307](https://github.com/larpcity/larp/pull/4307)).
+### Green/Red Fringes Along Water Edges or Colored Blocks in Focus (Cards under 10 GB, or 16 GB under Wine/Proton)
+- **Cause:** On cards whose DXGI local budget is under 10 GiB (under 16 GiB with Wine/Proton), and on UMA hosts (APUs), larp automatically enables shared memory for the render-target alias pool (`LARP_ALIAS_SHARE`) to save ~1–1.5 GiB of VRAM. Discarded render targets read without a fresh write can sample leftover data from other pool members, causing green/red fringes along water/object edges ([#5320](https://github.com/larpcity/larp/issues/5320)) or green/yellow blocks in Focus on Series S ([#4307](https://github.com/larpcity/larp/pull/4307)).
 - **Workaround:** Set `LARP_ALIAS_SHARE=0` (in `launch.ps1` / `user.env` or your shell) to give each alias-pool target its own backing memory.
 
 ### `+0x2219650` — Crashes During Boot Screens

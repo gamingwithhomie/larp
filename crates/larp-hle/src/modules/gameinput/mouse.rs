@@ -3735,14 +3735,20 @@ static WHEEL_PHONE_BACK: AtomicBool = AtomicBool::new(true);
 /// at the wheel. Past it a lean key leans again, as before.
 const WHEEL_PHONE_IDLE: std::time::Duration = std::time::Duration::from_secs(8);
 
+/// Keep the phone's B/back binding active briefly after a back press. This
+/// lets a second press navigate out of a nested phone screen before Ctrl/Shift
+/// returns to its normal lean action.
+const WHEEL_PHONE_BACK_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Whether the phone is likely open at the wheel. Nothing in the title is
 /// read: the phone key (D-pad Up) pressed at the wheel opens it, phone input
 /// (D-pad, A, B) keeps it open, and [`WHEEL_PHONE_IDLE`] without any, or leaving
-/// the wheel, closes it.
+/// the wheel, closes it. A back press gets the shorter [`WHEEL_PHONE_BACK_GRACE`].
 #[derive(Clone, Copy, Debug, Default)]
 struct WheelPhone {
     up_was_held: bool,
     last_input: Option<Instant>,
+    last_back: Option<Instant>,
 }
 
 impl WheelPhone {
@@ -3758,30 +3764,47 @@ impl WheelPhone {
             *self = Self::default();
             return false;
         }
+        let mut open = self
+            .last_input
+            .is_some_and(|t| now.duration_since(t) < WHEEL_PHONE_IDLE)
+            || self
+                .last_back
+                .is_some_and(|t| now.duration_since(t) < WHEEL_PHONE_BACK_GRACE);
         if up_held && !self.up_was_held {
             self.last_input = Some(now);
+            self.last_back = None;
+            open = true;
         }
         self.up_was_held = up_held;
-        match self.last_input {
-            Some(t) if now.duration_since(t) < WHEEL_PHONE_IDLE => {
-                if back_held {
-                    self.last_input = None;
-                } else if phone_input {
-                    self.last_input = Some(now);
-                }
-                true
-            }
-            _ => {
+        if open {
+            if back_held {
+                // B may be held across several polls. Keep it latched as B
+                // until release, then allow a short window for another back.
                 self.last_input = None;
-                false
+                self.last_back = Some(now);
+            } else if phone_input {
+                self.last_back = None;
+                self.last_input = Some(now);
             }
         }
+        let open = self
+            .last_input
+            .is_some_and(|t| now.duration_since(t) < WHEEL_PHONE_IDLE)
+            || self
+                .last_back
+                .is_some_and(|t| now.duration_since(t) < WHEEL_PHONE_BACK_GRACE);
+        if !open {
+            self.last_input = None;
+            self.last_back = None;
+        }
+        open
     }
 }
 
 static WHEEL_PHONE: Mutex<WheelPhone> = Mutex::new(WheelPhone {
     up_was_held: false,
     last_input: None,
+    last_back: None,
 });
 
 /// At the wheel the lean keys (Shift / Ctrl) only lean (`eval_buttons`), so the
@@ -4792,17 +4815,41 @@ mod tests {
         assert!(p.step(at(14_000), true, false, false, false), "8 s after the last input");
         assert!(!p.step(at(15_100), true, false, false, false), "idle 8 s: closed");
         assert!(!p.step(at(15_200), true, false, true, false), "other input does not reopen it");
+        assert!(
+            !p.step(at(15_250), true, false, true, true),
+            "back alone does not open the phone"
+        );
         assert!(p.step(at(15_300), true, true, false, false), "a new press does");
         assert!(
             p.step(at(15_350), true, false, true, true),
-            "B is forwarded on the frame that closes the phone"
+            "B is forwarded while the phone is open"
         );
         assert!(
-            !p.step(at(15_360), true, false, false, false),
-            "the phone is closed on the next poll, so Ctrl can lean again"
+            p.step(at(15_360), true, false, true, true),
+            "a held back key stays B rather than turning into lean"
         );
         assert!(
-            !p.step(at(15_400), false, false, false, false),
+            p.step(at(15_400), true, false, false, false),
+            "brief grace after release"
+        );
+        assert!(
+            p.step(at(16_000), true, false, true, true),
+            "a second back reaches the nested screen"
+        );
+        assert!(
+            p.step(at(16_010), true, false, false, false),
+            "the second back also gets a grace window"
+        );
+        assert!(
+            p.step(at(17_999), true, false, false, false),
+            "grace remains just under two seconds"
+        );
+        assert!(
+            !p.step(at(18_011), true, false, false, false),
+            "idle grace expires and Ctrl can lean again"
+        );
+        assert!(
+            !p.step(at(18_020), false, false, false, false),
             "leaving the wheel closes it"
         );
         let b = build_bindings(&preset_entries(Profile::Classic));

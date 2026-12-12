@@ -129,6 +129,10 @@ pub(crate) struct Host {
     /// The adapter the device is on, for its memory budget
     /// ([`Host::video_memory`]); `None` if the system does not name it.
     adapter: Option<IDXGIAdapter3>,
+    /// Whether `copy_send_refs` batches overlapping runs into one list with a
+    /// `D3D12_BARRIER_TYPE_GLOBAL` enhanced barrier, resolved per adapter/Host
+    /// (`false` on AMD `0x1002` by default, overrideable via `LARP_COPY_ENHANCED_BARRIER`).
+    copy_enhanced_barrier: bool,
     /// Whether the adapter reports a Unified Memory Architecture (APU/iGPU).
     /// None if both architecture queries failed and no override resolved it.
     uma: Option<bool>,
@@ -4425,6 +4429,15 @@ fn create() -> windows::core::Result<Host> {
             "host device: memory architecture"
         );
         say_card(adapter.as_ref());
+        let copy_enhanced_barrier = copy_enhanced_barrier_enabled(
+            is_amd,
+            larp_core::switch::asked("LARP_COPY_ENHANCED_BARRIER"),
+        );
+        tracing::info!(
+            enabled = copy_enhanced_barrier,
+            amd = is_amd,
+            "copy queue: single-list enhanced barrier batching"
+        );
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -4450,6 +4463,7 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             pix_queue_events: [Mutex::default(), Mutex::default()],
             adapter,
+            copy_enhanced_barrier,
             uma,
             cache_coherent_uma,
             graphics_queues,
@@ -10084,7 +10098,13 @@ impl Host {
             });
         };
         let mut first_list: Option<Small> = None;
-        if opt && count > 1 {
+        // Enhanced GLOBAL barriers on D3D12_COMMAND_LIST_TYPE_COPY (AMD SDMA)
+        // can trigger 0x887A0006 device hangs on AMD Windows drivers; order
+        // overlapping runs via separate ExecuteCommandLists submissions per Host
+        // when `copy_enhanced_barrier` is false (default on AMD).
+        if copy_submission_path(opt, count, self.copy_enhanced_barrier)
+            == CopySubmissionPath::SingleListGlobalBarrier
+        {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -24234,6 +24254,97 @@ mod graphics_queue_lock_tests {
         }
         assert_eq!(overlap.load(Ordering::Relaxed), 0);
         assert_eq!(compute_done.load(Ordering::Relaxed), 2000);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopySubmissionPath {
+    SingleListGlobalBarrier,
+    SeparateExecutePerRun,
+}
+
+/// Temporary diagnostic escape hatch (LARP_COPY_ENHANCED_BARRIER) controlling
+/// whether single-list D3D12_BARRIER_TYPE_GLOBAL batching on the COPY queue
+/// is allowed for an adapter. Defaults to false on AMD (0x1002) where SDMA
+/// GLOBAL barriers trigger 0x887A0006, and true on other vendors.
+///
+/// Removal criterion: remove this temporary diagnostic override once AMD
+/// Windows drivers no longer hang (0x887A0006) on COPY-queue
+/// D3D12_BARRIER_TYPE_GLOBAL or once copy-queue barrier handling is unified.
+fn copy_enhanced_barrier_enabled(is_amd: bool, override_value: Option<bool>) -> bool {
+    override_value.unwrap_or(!is_amd)
+}
+
+fn copy_submission_path(
+    opt: bool,
+    run_count: usize,
+    allow_enhanced_barrier: bool,
+) -> CopySubmissionPath {
+    if opt && allow_enhanced_barrier && run_count > 1 {
+        CopySubmissionPath::SingleListGlobalBarrier
+    } else {
+        CopySubmissionPath::SeparateExecutePerRun
+    }
+}
+
+#[cfg(test)]
+mod copy_enhanced_barrier_tests {
+    use super::{CopySubmissionPath, copy_enhanced_barrier_enabled, copy_submission_path};
+
+    #[test]
+    fn defaults_are_vendor_specific_and_per_host() {
+        let non_amd = copy_enhanced_barrier_enabled(false, None);
+        let amd = copy_enhanced_barrier_enabled(true, None);
+        assert!(non_amd);
+        assert!(!amd);
+        assert_eq!(
+            copy_submission_path(true, 3, amd),
+            CopySubmissionPath::SeparateExecutePerRun
+        );
+        assert_eq!(
+            copy_submission_path(true, 3, non_amd),
+            CopySubmissionPath::SingleListGlobalBarrier
+        );
+        assert_eq!(
+            copy_submission_path(true, 2, copy_enhanced_barrier_enabled(true, None)),
+            CopySubmissionPath::SeparateExecutePerRun
+        );
+        assert_eq!(
+            copy_submission_path(true, 2, copy_enhanced_barrier_enabled(false, None)),
+            CopySubmissionPath::SingleListGlobalBarrier
+        );
+    }
+
+    #[test]
+    fn single_run_or_disabled_batching_always_uses_separate_submissions() {
+        for allow in [false, true] {
+            assert_eq!(
+                copy_submission_path(true, 0, allow),
+                CopySubmissionPath::SeparateExecutePerRun
+            );
+            assert_eq!(
+                copy_submission_path(true, 1, allow),
+                CopySubmissionPath::SeparateExecutePerRun
+            );
+            assert_eq!(
+                copy_submission_path(false, 4, allow),
+                CopySubmissionPath::SeparateExecutePerRun
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_override_controls_each_host_independently() {
+        let amd_enabled = copy_enhanced_barrier_enabled(true, Some(true));
+        let non_amd_disabled = copy_enhanced_barrier_enabled(false, Some(false));
+        assert_eq!(
+            copy_submission_path(true, 2, amd_enabled),
+            CopySubmissionPath::SingleListGlobalBarrier
+        );
+        assert_eq!(
+            copy_submission_path(true, 2, non_amd_disabled),
+            CopySubmissionPath::SeparateExecutePerRun
+        );
     }
 }
 

@@ -698,45 +698,34 @@ pub(crate) fn save_read_back(
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
     let f = footprint.Footprint;
-    // The request and its folder are taken together, and the slot is held
-    // until the write ends: a mapping that fails lets it go at once.
-    if let Some((folder, writing)) = PHOTO.claim(frame) {
-        let mut data = std::ptr::null_mut();
-        // SAFETY: the copy finished (every submission is waited for); the
-        // mapping spans the footprint's rows.
-        unsafe {
-            if buffer.Map(0, None, Some(&mut data)).is_err() {
-                tracing::warn!("photo: not saved, the picture read back could not be mapped");
-                return;
-            }
-            let len = f.RowPitch as usize * f.Height as usize;
-            let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-            save_photo(folder, writing, f.Width, f.Height, f.RowPitch as usize, f.Format, rows);
-            buffer.Unmap(0, None);
-        }
-        // A frame the capture folder wants as well is saved there too.
-        if !folder_wants(frame) {
-            return;
-        }
-    }
-    let bgra = match f.Format {
-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
-        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
-        other => {
-            tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit colour");
-            return;
-        }
-    };
+    // Both destinations use the same readback. Map it only once, and
+    // release the photo slot on failure even when a capture was due too.
+    let photo = PHOTO.claim(frame);
+    let capture = photo.is_none() || folder_wants(frame);
     let mut data = std::ptr::null_mut();
     // SAFETY: the copy finished (every submission is waited for); the
-    // mapping spans the footprint's rows.
+    // mapping spans the footprint's rows. Both saves copy before Unmap.
     unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() {
+            tracing::warn!(frame, "capture: could not map the picture for saving");
             return;
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        if let Some((folder, writing)) = photo {
+            save_photo(folder, writing, f.Width, f.Height, f.RowPitch as usize, f.Format, rows);
+        }
+        if capture {
+            match f.Format {
+                DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => {
+                    save(frame, f.Width, f.Height, f.RowPitch as usize, false, rows);
+                }
+                DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => {
+                    save(frame, f.Width, f.Height, f.RowPitch as usize, true, rows);
+                }
+                other => tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit colour"),
+            }
+        }
         buffer.Unmap(0, None);
     }
 }

@@ -2214,11 +2214,6 @@ mod tests {
         assert!(state.buddy.free.iter().any(|free| free.contains(&16)));
     }
 
-    // Both arena tests replace the process-wide pager state ([`set_arena`]),
-    // so they run one at a time under this lock: while one test's arena is
-    // open, the other's hand-outs and leases would otherwise move it.
-    static ARENA_LOCK: Mutex<()> = Mutex::new(());
-
     /// Restores the process-wide pager state and frees the test's reservation
     /// on drop, so opening an arena leaves nothing behind, even on panic.
     struct ArenaGuard {
@@ -2244,7 +2239,7 @@ mod tests {
         // block out, a deferred read leases it, the block is given back under
         // the lease so it rests instead of going back to the free ones, and the
         // read's `Lease` drop settles it in place.
-        let _serial = ARENA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const LEN: usize = 16 * PAGE;
         // SAFETY: reserving this test's address space alone.
@@ -2298,7 +2293,7 @@ mod tests {
         // under the lease cannot be handed to a new owner whose bytes the
         // read would then consume: the page rests out of the runs until the
         // lease's end re-indexes it.
-        let _serial = ARENA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         const LEN: usize = 16 * PAGE;
         // SAFETY: reserving this test's address space alone.
@@ -2500,6 +2495,10 @@ mod tests {
         );
     }
 
+    // One lock for every test that replaces the process-wide pager state (the
+    // arena, the installed title and the used counters): while one such test
+    // runs, another's hand-outs would move the state and counters it asserts
+    // on, so they take this lock instead of separate ones.
     static TEST_SERIAL: Mutex<()> = Mutex::new(());
     static TEST_TITLE_LOCK: AtomicBool = AtomicBool::new(false);
     static TEST_USED: AtomicU64 = AtomicU64::new(0);

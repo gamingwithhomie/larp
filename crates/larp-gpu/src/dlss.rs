@@ -1758,6 +1758,12 @@ fn ensure_feature(
     (feature, true)
 }
 
+/// Even a cached feature can change command-list state before evaluation fails.
+/// Only a previously refused request skips both creation and evaluation.
+fn touches_list(creation_attempted: bool, will_evaluate: bool) -> bool {
+    creation_attempted || will_evaluate
+}
+
 /// Drops the feature in `slot`; whether there was one.
 fn release_idle(slot: &Mutex<Option<Arc<Feature>>>) -> bool {
     let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -1795,8 +1801,6 @@ fn view_to_clip(planes: [f32; 2], fov: f32, aspect: f32, depth_inverted: bool) -
     ])
 }
 
-/// The parameters every upscaler evaluation sets, whichever feature runs.
-#[allow(clippy::too_many_arguments)]
 /// The guides one evaluation binds, under the names NGX reads them. NGX keeps
 /// the last value a name was given, so a guide this frame lacks is bound as
 /// null: leaving it out would denoise with the previous frame's texture.
@@ -1820,7 +1824,10 @@ fn guide_bindings(
     ]
 }
 
+/// The parameters every upscaler evaluation sets, whichever feature runs.
+#[allow(clippy::too_many_arguments)]
 fn set_eval_common(
+    _held: &std::sync::MutexGuard<'static, ()>,
     map: &Map,
     color: *mut c_void,
     out: *mut c_void,
@@ -1962,7 +1969,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         // With no exposure texture the feature finds the exposure.
         let auto_exposure = ctx.flags & FFX_AUTO_EXPOSURE != 0 || exposure.is_none();
         let request = FeatureRequest { render: wanted_render, output: upscale, auto_exposure };
-        let mut made_here = false;
+        let mut foreign_state = false;
         let mut feature = None;
         let mut rr = false;
         let mut final_reset = reset;
@@ -1975,27 +1982,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             )
         {
             let packed = guides.packed;
-            let converted = guides.converted;
+            foreign_state |= guides.converted;
             let (made, made_now) =
                 ensure_feature(ngx, ctx, &ctx.rr_feature, list, request, Some(packed), FeatureKind::RayReconstruction);
-            made_here |= made_now;
+            foreign_state |= touches_list(made_now, made.is_some());
             if let Some(f) = made {
                 let map = Map { params: f.params as *mut Params, layout: ngx.layout };
-                let reset = f.history.needs_reset(dispatch, reset || crate::rr::switching(true));
-                set_eval_common(
-                    &map, color, out, depth, vectors, exposure, jitter, scale, reset, render, pre_exposure, frame_ms,
-                );
-                for (name, value) in guide_bindings(
-                    guides.albedo.as_raw(),
-                    guides.specular.as_raw(),
-                    guides.normals.as_raw(),
-                    guides.roughness.as_ref().map(Interface::as_raw),
-                    guides.hit.as_ref().map(Interface::as_raw),
-                    guides.reactive.as_ref().map(Interface::as_raw),
-                    guides.specular_mv.as_ref().map(Interface::as_raw),
-                ) {
-                    map.set_resource(name, value);
-                }
                 let matrices = guides.view.and_then(|v| {
                     view_to_clip(
                         [read(desc, 0x19C), read(desc, 0x1A0)],
@@ -2005,8 +1997,25 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     )
                     .map(|clip| (v.world_to_view, clip))
                 });
-                let result = {
+                let (result, reset) = {
                     let _held = lock();
+                    let reset = f.history.needs_reset(dispatch, reset || crate::rr::switching(true));
+                    // Parameter writes and evaluation share the same NGX critical section.
+                    set_eval_common(
+                        &_held, &map, color, out, depth, vectors, exposure, jitter, scale, reset, render, pre_exposure,
+                        frame_ms,
+                    );
+                    for (name, value) in guide_bindings(
+                        guides.albedo.as_raw(),
+                        guides.specular.as_raw(),
+                        guides.normals.as_raw(),
+                        guides.roughness.as_ref().map(Interface::as_raw),
+                        guides.hit.as_ref().map(Interface::as_raw),
+                        guides.reactive.as_ref().map(Interface::as_raw),
+                        guides.specular_mv.as_ref().map(Interface::as_raw),
+                    ) {
+                        map.set_resource(name, value);
+                    }
                     let (world_to_view, clip) = matrices
                         .as_ref()
                         .map_or((std::ptr::null(), std::ptr::null()), |(w, c)| (w.as_ptr().cast(), c.as_ptr().cast()));
@@ -2016,7 +2025,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     let result = unsafe { (ngx.evaluate)(raw, f.handle as *const c_void, map.params, std::ptr::null()) };
                     EVALUATED.fetch_add(1, Relaxed);
                     f.history.evaluated(dispatch, result);
-                    result
+                    (result, reset)
                 };
                 if succeeded(result) {
                     f.last_evaluated.store(dispatch, Relaxed);
@@ -2028,9 +2037,6 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     crate::rr::eval_failed(result);
                 }
             } else {
-                if made_here || converted {
-                    state.after_foreign(list);
-                }
                 crate::rr::creation_failed();
             }
         }
@@ -2040,7 +2046,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         if feature.is_none() {
             let (made, made_now) =
                 ensure_feature(ngx, ctx, &ctx.feature, list, request, None, FeatureKind::SuperResolution);
-            made_here |= made_now;
+            foreign_state |= touches_list(made_now, made.is_some());
             if let Some(f) = made {
                 let map = Map { params: f.params as *mut Params, layout: ngx.layout };
                 let result = {
@@ -2057,7 +2063,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     }
                     let reset = f.history.needs_reset(dispatch, reset || crate::rr::switching(false));
                     set_eval_common(
-                        &map, color, out, depth, vectors, exposure, jitter, scale, reset, render, pre_exposure, frame_ms,
+                        &_held, &map, color, out, depth, vectors, exposure, jitter, scale, reset, render, pre_exposure,
+                        frame_ms,
                     );
                     // SAFETY: an open host list, a live feature and its map.
                     let result = unsafe { (ngx.evaluate)(raw, f.handle as *const c_void, map.params, std::ptr::null()) };
@@ -2077,8 +2084,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
         }
         let Some(feature) = feature else {
-            if made_here {
-                // A failed creation may have set heaps, a root signature or
+            if foreign_state {
+                // Failed creation, conversion or evaluation may have set heaps, a root signature or
                 // a pipeline of NGX's: the title's next draw sets its own.
                 state.after_foreign(list);
                 crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
@@ -2270,6 +2277,14 @@ mod tests {
     /// The sizes a frame asks a feature for, the same for both features.
     fn request() -> FeatureRequest {
         FeatureRequest { render: [1920, 1080], output: [2560, 1440], auto_exposure: false }
+    }
+
+    #[test]
+    fn cached_evaluation_requires_state_restore_even_without_creation() {
+        assert!(super::touches_list(false, true));
+        assert!(super::touches_list(true, false));
+        assert!(super::touches_list(true, true));
+        assert!(!super::touches_list(false, false));
     }
 
     #[test]

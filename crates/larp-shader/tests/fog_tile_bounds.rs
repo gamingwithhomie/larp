@@ -167,6 +167,11 @@ fn largest_fog_grid_keeps_both_lists_addressable() {
     assert_eq!(stride.checked_add(stride - 1), Some(8_388_607));
 }
 
+// These tests pin the table's entries against the layout its comments state (the spans, the
+// exit, each word's decoded operands); they do not apply the entries the way `replace_code`
+// does (padding, the host filter), which a test file cannot reach. A change to any entry is
+// a deliberate edit of both the table and its pin here.
+
 /// A stretch of a program's code that `emit::by_hash` replaces, as its data file writes it:
 /// a copy of `by_hash::Code`, which a test file cannot reach. A field `code.rs` sets and
 /// this copy lacks fails to compile.
@@ -179,6 +184,7 @@ struct Code {
     every_host: bool,
 }
 
+// `code.rs` names this constant, so the file only compiles here with it in scope.
 const DEFRAG_SCAN: &[u32] = include!("../src/emit/by_hash/defrag_scan.rs");
 const CODE: &[Code] = include!("../src/emit/by_hash/code.rs");
 
@@ -189,16 +195,23 @@ fn fog_stretches() -> Vec<&'static Code> {
         .collect()
 }
 
-/// The program's exit after its last barrier, which every skip of the append goes to.
+/// The program's exit after its last barrier, which every skip of the append goes to, as the
+/// table's comments give it: the tests place an `s_endpgm` there and cannot check it against
+/// the program itself.
 const EXIT: usize = 0x7b4;
 
 /// What the code from `from` to [`EXIT`] decodes to with `words` at `from` and `s_endpgm`
-/// after them: the offset and name of each instruction reached from `from`.
+/// in every word after them: the offset and name of each decoded instruction, in order.
 fn reached(from: usize, words: &[u32]) -> Vec<(usize, &'static str)> {
     let mut code = vec![0xbf81_0000_u32; (EXIT - from) / 4 + 1];
+    assert!(
+        words.len() <= code.len(),
+        "stretch at {from:#x} runs past the exit {EXIT:#x}"
+    );
     code[..words.len()].copy_from_slice(words);
     let bytes: Vec<_> = code.into_iter().flat_map(u32::to_le_bytes).collect();
-    let ins = gfx10::decode(&bytes).unwrap();
+    let ins = gfx10::decode(&bytes)
+        .unwrap_or_else(|e| panic!("stretch at {from:#x} does not decode: {e:?}"));
     ins.iter()
         .map(|i| (from + i.offset, i.name().unwrap_or("?")))
         .collect()
@@ -210,14 +223,20 @@ fn fog_stretches_fill_their_spans_on_every_host() {
         .iter()
         .map(|c| (c.from, c.to, c.words.len()))
         .collect();
+    // (from, to, words): spans in bytes, in hex as the table writes them.
+    let hex = |s: &[(usize, usize, usize)]| {
+        s.iter()
+            .map(|(f, t, n)| format!("{f:#x}..{t:#x} {n} words"))
+            .collect::<Vec<_>>()
+    };
     assert_eq!(
-        spans,
-        [
+        hex(&spans),
+        hex(&[
             (0x708, 0x718, 4),
             (0x750, 0x75c, 3),
             (0x76c, 0x780, 5),
             (0x798, 0x79c, 1)
-        ]
+        ])
     );
     assert!(fog_stretches().iter().all(|c| c.every_host));
 }
@@ -226,6 +245,10 @@ fn fog_stretches_fill_their_spans_on_every_host() {
 fn both_fog_skips_go_to_the_exit() {
     let s = fog_stretches();
     // The skip of a group with no lane left, then the bounds check's skip.
+    assert!(
+        s.len() >= 2,
+        "the fog classifier's entries are not in the table"
+    );
     let first = reached(s[0].from, s[0].words);
     assert_eq!(first[0], (0x708, "s_cbranch_execz"));
     assert_eq!(first.last(), Some(&(EXIT, "s_endpgm")));
@@ -242,6 +265,13 @@ fn fog_stretches_are_the_bounds_check_in_place() {
     let mut code = vec![S_NOP; EXIT / 4 + 1];
     code[EXIT / 4] = 0xbf81_0000; // s_endpgm
     for c in fog_stretches() {
+        assert_eq!(
+            c.words.len() * 4,
+            c.to - c.from,
+            "stretch {:#x}..{:#x} is not filled by its words",
+            c.from,
+            c.to
+        );
         code[c.from / 4..c.to / 4].copy_from_slice(c.words);
     }
     let bytes: Vec<_> = code.into_iter().flat_map(u32::to_le_bytes).collect();

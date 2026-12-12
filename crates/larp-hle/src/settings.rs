@@ -476,8 +476,6 @@ fn env_values(s: &Setting) -> String {
     }
 }
 
-/// Gives the layer the value of one of its own options that takes effect
-/// while the title runs (`None`: its default); nothing for the others.
 /// The single warning emitted for rejected environment overrides; none if there are no rejections.
 fn invalid_environment_warning(rejected: &[String]) -> Option<String> {
     if rejected.is_empty() {
@@ -490,6 +488,8 @@ fn invalid_environment_warning(rejected: &[String]) -> Option<String> {
     ))
 }
 
+/// Gives the layer the value of one of its own options that takes effect
+/// while the title runs (`None`: its default); nothing for the others.
 fn ours(target: Target, value: Option<f64>) {
     use larp_gpu::reflex::{self, Mode};
     match target {

@@ -329,6 +329,12 @@ fn env_with(
                 .map(|c| c.value)
                 .or_else(|| t.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
         }
+        // Any factor from 0.05 to 20, not only the menu's.
+        Target::TouchpadSpeed | Target::TouchpadAimSpeed => text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| (0.05..=20.0).contains(v)),
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -471,6 +477,9 @@ fn env_values(s: &Setting) -> String {
         Target::HdrPaperWhite => format!("{}, or a number of nits from 80 to 500", names()),
         Target::HdrPeakNits => format!("{}, or a number of nits from 200 to 10000", names()),
         Target::Language => format!("auto, system, {}", names()),
+        Target::TouchpadSpeed | Target::TouchpadAimSpeed => {
+            format!("{}, or a number from 0.05 to 20", names())
+        }
     }
 }
 
@@ -506,6 +515,12 @@ fn ours(target: Target, value: Option<f64>) {
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
         Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
         Target::WeatherFix => crate::weather::set(value.map(|v| v >= 0.5)),
+        Target::TouchpadSpeed => {
+            crate::modules::gameinput::set_touchpad_speed(value.unwrap_or(1.0))
+        }
+        Target::TouchpadAimSpeed => {
+            crate::modules::gameinput::set_touchpad_aim_speed(value.unwrap_or(2.0))
+        }
         Target::Language => {
             const LANG_TAGS: [&str; 11] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR", "ru", "it"];
@@ -574,6 +589,8 @@ fn ours_status(target: Target) -> String {
         | Target::HdrPaperWhite
         | Target::HdrPeakNits
         | Target::Fov(_)
+        | Target::TouchpadSpeed
+        | Target::TouchpadAimSpeed
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -1162,6 +1179,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
             | Target::Fov(_)
+            | Target::TouchpadSpeed
+            | Target::TouchpadAimSpeed
             | Target::Language => None,
         }
     }
@@ -1217,6 +1236,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
             | Target::Fov(_)
+            | Target::TouchpadSpeed
+            | Target::TouchpadAimSpeed
             | Target::Language => {}
         }
     }

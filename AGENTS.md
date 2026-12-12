@@ -94,3 +94,4 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 
 ## 6. Instruction Files Stay Lean
 - `AGENTS.md` (and `CLAUDE.md`, which imports it) holds only invariants and one-line rules; agents load it whole on every task. Detail goes in one doc per activity under `docs/agents/` (`coding.md`, `errors.md`, `unsafe.md`, `hot-paths.md`, `concurrency.md`, `shaders.md`, `git.md`, `verifying.md`, `testing.md`, `reviewing.md`; later e.g. `debugging.md`, `issues.md`), read only for that activity. A new rule adds one line here, or falls under its doc's trigger line, and its explanation goes in the activity's doc, not a new file. A new doc adds its trigger line to "Read Before You Act".
+
